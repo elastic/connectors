@@ -49,6 +49,7 @@ pyasn1==0.6.5
 # transitive pins for CVE fixes; soupsieve 4.1.1 requires Python >=3.11.5, dnspython 2.9.2 >=3.11
 soupsieve==4.1.1; python_full_version>='3.11.5'
 dnspython==2.9.2; python_version>='3.11'
+pydantic==2.14.2
 azure-identity==1.19.0
 requests==2.33.0
 oauthlib==4.0.0
