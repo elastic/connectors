@@ -12,12 +12,12 @@ To run a self-managed connector client on your own infrastructure, you have two 
 
 You'll need to carry out the following steps:
 
-1. Go to Kibana, _Search_ > _Create an Elasticsearch index_. Select the service type of the connector you wish to use.
+1. In Kibana, find _Content crawlers_ (Kibana 9.7 and later) or _Connectors_ (earlier versions) using the global search field, click _New Content Crawler_ (_New Connector_ in earlier versions), and select the service type of the connector you wish to use.
 2. Create an API key to work with the connector. Use the `Generate API key` button under `Configuration` tab.
 3. Configure your connector service application. You need to configure the following fields, and leave the rest as default.
    1. `elasticsearch.host`: Configure this to the Elasticsearch endpoint.
    2. `elasticsearch.api_key`: Configure the API key generated in step 2. If you run multiple connector clients, or customized connectors in one connector service, you can configure the API key of any connector here. This is recommended over utilizing `elasticsearch.username/password` so that access can be automatically and narrowly scoped.
-   3. `connectors`: Configure per-connector configuration here. It should at least contain `connector_id` (You can find the `connector_id` in step 3 `Deploy a connector` under `Configuration` tab in Kibana) and `service_type`. You can also configure the `api_key` if the global `elasticsearch` configuration does not have access to the content index of this connector. One example:
+   3. `connectors`: Configure per-connector configuration here. It should at least contain `connector_id` (You can find the `connector_id` on the connector's `Configuration` tab in Kibana) and `service_type`. You can also configure the `api_key` if the global `elasticsearch` configuration does not have access to the content index of this connector. One example:
 
    ```yaml
    connectors:
