@@ -96,8 +96,8 @@ use those instead. To do this and still use the `run-stack.sh` script:
 
 1. Run the stack without the connectors service:
     1. Run `./app/connectors_service/scripts/stack/run-stack.sh --no-connectors` to run the full stack without the Connectors service
-    2. From the main menu of Kibana, go to "Content", "Indices", and create a new index for your connector
-    3. Choose the "Connector" index type
+    2. From the main menu of Kibana, find _Content crawlers_ (Kibana 9.7 and later) or _Connectors_ (earlier versions) using the global search field
+    3. Click _New Content Crawler_ (_New Connector_ in earlier versions) and choose the self-managed option
     4. Select the connector type
     5. Set the index name
     6. Generate a new API Key, and copy it somewhere safe

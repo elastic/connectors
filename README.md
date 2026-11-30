@@ -1,11 +1,11 @@
 [![Build status](https://badge.buildkite.com/a1319036cb613e63515320f44b187cd233771715c811d3dc7a.svg?branch=main)](https://buildkite.com/elastic/connectors)
-# Elastic connectors (aka crawlers)
+# Elastic connectors (content crawlers)
 
 <img width="250" alt="search-icon" src="https://github.com/elastic/connectors/assets/32779855/2f594d89-7369-4c49-994a-1d67eefce436">
 
 Use connectors to sync data from popular data sources to Elasticsearch.
 
-This repository contains the source code for all Elastic connectors, also known as crawlers.
+This repository contains the source code for all Elastic connectors, also known as content crawlers.
 Kibana 9.7 and later shows the UI page for managing connectors as Content crawlers.
 
 Self-managed connectors run on your own infrastructure. For an overview of the deployment steps, refer to [Self-managed connectors](https://www.elastic.co/guide/en/elasticsearch/reference/current/es-build-connector.html) in the official Elastic documentation.

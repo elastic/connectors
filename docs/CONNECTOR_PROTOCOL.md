@@ -525,13 +525,13 @@ sequenceDiagram
     participant Connector
     participant Data source
     alt Custom connector
-        User->>Kibana: Creates a connector via Build a connector
+        User->>Kibana: Creates a connector via New Self-managed Content Crawler
         Kibana->>Elasticsearch: Saves connector definition
         User->>Kibana: Generates new API key & id
         Kibana->>Elasticsearch: Saves API key & id
         User->>Connector: Deploys with API key, id & Elasticsearch host (for custom connector)
     else Native connector
-        User->>Kibana: Creates a connector via Use a connector
+        User->>Kibana: Creates a connector via New Elastic managed Content Crawler
         Kibana->>Elasticsearch: Saves connector definition
     end
     alt Job type: full
@@ -575,13 +575,13 @@ sequenceDiagram
     participant Connector
     participant Data source
     alt Custom connector
-        User->>Kibana: Creates a connector via Build a connector
+        User->>Kibana: Creates a connector via New Self-managed Content Crawler
         Kibana->>Elasticsearch: Saves connector definition
         User->>Kibana: Generates new API key & id
         Kibana->>Elasticsearch: Saves API key & id
         User->>Connector: Deploys with API key, id & Elasticsearch host (for custom connector)
     else Native connector
-        User->>Kibana: Creates a connector via Use a connector
+        User->>Kibana: Creates a connector via New Elastic managed Content Crawler
         Kibana->>Elasticsearch: Saves connector definition
     end
     User->>Kibana: Enters necessary configuration and access control synchronization schedule
