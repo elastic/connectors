@@ -51,7 +51,10 @@ RUNNING_FTEST = (
     "RUNNING_FTEST" in os.environ
 )  # Flag to check if a connector is run for ftest or not.
 
-ORDER_BY_CREATION_DATE_QUERY = "ORDERBYsys_created_on^"
+# Pages are fetched with sysparm_offset, so the order must be total: records
+# created in the same second could otherwise come back in a different order
+# from one page request to the next. sys_id is unique and breaks those ties.
+ORDER_BY_CREATION_DATE_QUERY = "ORDERBYsys_created_on^ORDERBYsys_id^"
 ENDPOINTS = {
     "TABLE": "/api/now/table/{table}",
     "ATTACHMENT": "/api/now/attachment",
