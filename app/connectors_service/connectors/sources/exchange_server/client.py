@@ -421,9 +421,14 @@ class ExchangeUsers:
                     paged_cookie=cookie,
                 )
 
-                # A later page may be empty, but must not have failed.
-                if not has_value and (
-                    not users or (result or {}).get("result") != RESULT_SUCCESS
+                # A page that failed (sizeLimitExceeded, for example) can still
+                # carry entries, so check its result code even when has_value
+                # is set: a partial listing would make the sync delete the
+                # documents of every user it missed. A later page may be
+                # empty, but must not have failed.
+                result_code = (result or {}).get("result")
+                if result_code not in (None, RESULT_SUCCESS) or (
+                    not has_value and (not users or result_code != RESULT_SUCCESS)
                 ):
                     msg = "Error while fetching users from Exchange Active Directory."
                     raise UsersFetchFailed(msg)

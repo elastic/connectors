@@ -533,6 +533,34 @@ def test_ldap_search_raises_when_a_later_page_fails(mock_connection, _mock_sleep
         _exchange_users()._ldap_search("DC=example,DC=com", "(mail=*)")
 
 
+@pytest.mark.parametrize(
+    "pages",
+    [
+        # Active Directory ends an unpaged search at MaxPageSize this way.
+        [(True, {"result": 4}, [{"attributes": {"mail": "a@example.com"}}], None)],
+        [
+            (
+                True,
+                _paged_search_result(b"next-page"),
+                [{"attributes": {"mail": "a@example.com"}}],
+                None,
+            ),
+            (True, {"result": 4}, [{"attributes": {"mail": "b@example.com"}}], None),
+        ],
+    ],
+    ids=["first-page", "later-page"],
+)
+@patch("connectors.utils.time_to_sleep_between_retries", return_value=0)
+@patch("connectors.sources.exchange_server.client.Connection")
+def test_ldap_search_raises_on_a_failed_page_with_entries(
+    mock_connection, _mock_sleep, pages
+):
+    mock_connection.return_value.search.side_effect = pages
+
+    with pytest.raises(UsersFetchFailed):
+        _exchange_users()._ldap_search("DC=example,DC=com", "(mail=*)")
+
+
 @pytest.mark.asyncio
 async def test_ping_closes_the_users_generator():
     closed = []
