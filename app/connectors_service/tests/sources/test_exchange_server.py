@@ -481,6 +481,58 @@ async def test_ping_raises_when_users_cannot_be_fetched(mock_connection, _mock_s
             await source.ping()
 
 
+def _paged_search_result(cookie):
+    return {
+        "result": 0,
+        "controls": {"1.2.840.113556.1.4.319": {"value": {"cookie": cookie}}},
+    }
+
+
+def _exchange_users():
+    return ExchangeUsers(
+        ad_server="ad.example.com",
+        domain="example.com",
+        exchange_server="exchange.example.com",
+        user="user",
+        password="password",
+        ssl_enabled=False,
+        ssl_ca=None,
+    )
+
+
+@patch("connectors.sources.exchange_server.client.Connection")
+def test_ldap_search_follows_paged_results_cookie(mock_connection):
+    first_user = {"attributes": {"mail": "first@example.com"}}
+    second_user = {"attributes": {"mail": "second@example.com"}}
+    search = mock_connection.return_value.search
+    search.side_effect = [
+        (True, _paged_search_result(b"next-page"), [first_user], None),
+        (True, _paged_search_result(b""), [second_user], None),
+    ]
+
+    users = _exchange_users()._ldap_search("DC=example,DC=com", "(mail=*)")
+
+    assert users == [first_user, second_user]
+    assert search.call_count == 2
+    assert search.call_args_list[0].kwargs["paged_size"] == 1000
+    assert search.call_args_list[0].kwargs["paged_cookie"] is None
+    assert search.call_args_list[1].kwargs["paged_cookie"] == b"next-page"
+    mock_connection.return_value.unbind.assert_called_once()
+
+
+@patch("connectors.utils.time_to_sleep_between_retries", return_value=0)
+@patch("connectors.sources.exchange_server.client.Connection")
+def test_ldap_search_raises_when_a_later_page_fails(mock_connection, _mock_sleep):
+    user = {"attributes": {"mail": "first@example.com"}}
+    mock_connection.return_value.search.side_effect = [
+        (True, _paged_search_result(b"next-page"), [user], None),
+        (False, {"result": 1}, [], None),
+    ]
+
+    with pytest.raises(UsersFetchFailed):
+        _exchange_users()._ldap_search("DC=example,DC=com", "(mail=*)")
+
+
 @pytest.mark.asyncio
 async def test_ping_closes_the_users_generator():
     closed = []

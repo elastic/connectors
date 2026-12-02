@@ -79,6 +79,7 @@ from exchangelib.items import Item, Message
 from exchangelib.protocol import BaseProtocol, NoVerifyHTTPAdapter
 from exchangelib.transport import GSSAPI as EWS_GSSAPI
 from ldap3 import GSSAPI, SAFE_SYNC, SASL, Connection, Server
+from ldap3.core.results import RESULT_SUCCESS
 
 from connectors.sources.exchange_server.auth import (
     AUTH_METHOD_KERBEROS,
@@ -114,6 +115,10 @@ FOLDER_SKIP_ERRORS = (ErrorFolderNotFound, ErrorManagedFolderNotFound)
 # Extra folders are opt-in and best effort, so any per-folder EWS fault skips
 # them. TransportError is the base class of those faults.
 EXTRA_MAIL_FOLDER_ERRORS = (TransportError,)
+
+# Users requested per LDAP page; Active Directory's default MaxPageSize.
+LDAP_PAGE_SIZE = 1000
+PAGED_RESULTS_CONTROL_OID = "1.2.840.113556.1.4.319"
 
 # Items read per worker-thread call; matches exchangelib's GetItem chunk size.
 FOLDER_ITEMS_BATCH_SIZE = 100
@@ -402,17 +407,37 @@ class ExchangeUsers:
     def _ldap_search(self, search_query, search_filter):
         connection = self._create_ldap_connection()
         try:
-            has_value, _, response, _ = connection.search(
-                search_query,
-                search_filter,
-                attributes=["mail"],
-            )
+            # Active Directory stops a search without paging at MaxPageSize
+            # (1000 by default) with sizeLimitExceeded, which ldap3 does not
+            # raise, so the rest of the users would be dropped silently.
+            users = []
+            cookie = None
+            while True:
+                has_value, result, response, _ = connection.search(
+                    search_query,
+                    search_filter,
+                    attributes=["mail"],
+                    paged_size=LDAP_PAGE_SIZE,
+                    paged_cookie=cookie,
+                )
 
-            if not has_value:
-                msg = "Error while fetching users from Exchange Active Directory."
-                raise UsersFetchFailed(msg)
+                # A later page may be empty, but must not have failed.
+                if not has_value and (
+                    not users or (result or {}).get("result") != RESULT_SUCCESS
+                ):
+                    msg = "Error while fetching users from Exchange Active Directory."
+                    raise UsersFetchFailed(msg)
 
-            return response
+                users.extend(response)
+                cookie = (
+                    (result or {})
+                    .get("controls", {})
+                    .get(PAGED_RESULTS_CONTROL_OID, {})
+                    .get("value", {})
+                    .get("cookie")
+                )
+                if not cookie:
+                    return users
         finally:
             try:
                 connection.unbind()
