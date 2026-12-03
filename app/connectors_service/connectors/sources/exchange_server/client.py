@@ -79,6 +79,7 @@ from exchangelib.items import Item, Message
 from exchangelib.protocol import BaseProtocol, NoVerifyHTTPAdapter
 from exchangelib.transport import GSSAPI as EWS_GSSAPI
 from ldap3 import GSSAPI, SAFE_SYNC, SASL, Connection, Server
+from ldap3.core.results import RESULT_REFERRAL, RESULT_SUCCESS
 
 from connectors.sources.exchange_server.auth import (
     AUTH_METHOD_KERBEROS,
@@ -114,6 +115,9 @@ FOLDER_SKIP_ERRORS = (ErrorFolderNotFound, ErrorManagedFolderNotFound)
 # Extra folders are opt-in and best effort, so any per-folder EWS fault skips
 # them. TransportError is the base class of those faults.
 EXTRA_MAIL_FOLDER_ERRORS = (TransportError,)
+
+LDAP_PAGE_SIZE = 1000
+PAGED_RESULTS_CONTROL_OID = "1.2.840.113556.1.4.319"
 
 # Items read per worker-thread call; matches exchangelib's GetItem chunk size.
 FOLDER_ITEMS_BATCH_SIZE = 100
@@ -402,17 +406,33 @@ class ExchangeUsers:
     def _ldap_search(self, search_query, search_filter):
         connection = self._create_ldap_connection()
         try:
-            has_value, _, response, _ = connection.search(
-                search_query,
-                search_filter,
-                attributes=["mail"],
-            )
+            users = []
+            cookie = None
+            while True:
+                has_value, result, response, _ = connection.search(
+                    search_query,
+                    search_filter,
+                    attributes=["mail"],
+                    paged_size=LDAP_PAGE_SIZE,
+                    paged_cookie=cookie,
+                )
+                result = result or {}
 
-            if not has_value:
-                msg = "Error while fetching users from Exchange Active Directory."
-                raise UsersFetchFailed(msg)
+                failed = result.get("result", RESULT_SUCCESS) not in (
+                    RESULT_SUCCESS,
+                    RESULT_REFERRAL,
+                )
+                if failed or not (has_value or users):
+                    msg = "Error while fetching users from Exchange Active Directory."
+                    raise UsersFetchFailed(msg)
 
-            return response
+                users.extend(response)
+                paged_control = result.get("controls", {}).get(
+                    PAGED_RESULTS_CONTROL_OID, {}
+                )
+                cookie = paged_control.get("value", {}).get("cookie")
+                if not cookie:
+                    return users
         finally:
             try:
                 connection.unbind()
@@ -563,7 +583,7 @@ class ExchangeServerClient:
             yield user
 
     async def ping(self):
-        # Only the first page is needed; close the generator instead of leaving
+        # Only the first user is needed; close the generator instead of leaving
         # it suspended.
         async with aclosing(self._get_user_instance.get_users()) as users:
             await anext(users)
