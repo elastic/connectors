@@ -1,11 +1,11 @@
 aiofiles
 23.2.1
-Apache-2.0; Apache Software License
+Apache Software License; Apache-2.0
 UNKNOWN
 
 aiohappyeyeballs
 2.7.1
-PSF-2.0; Python Software Foundation License
+Python Software Foundation License; PSF-2.0
 UNKNOWN
 
 aiohttp
@@ -25,7 +25,7 @@ UNKNOWN
 
 base64io
 1.0.3
-Apache License 2.0; Apache Software License
+Apache Software License; Apache License 2.0
 UNKNOWN
 
 build
@@ -45,7 +45,7 @@ UNKNOWN
 
 fastjsonschema
 2.16.2
-BSD License; BSD
+BSD; BSD License
 UNKNOWN
 
 frozenlist
