@@ -5,7 +5,7 @@ UNKNOWN
 
 aiohappyeyeballs
 2.7.1
-Python Software Foundation License; PSF-2.0
+PSF-2.0; Python Software Foundation License
 UNKNOWN
 
 aiohttp
@@ -15,7 +15,7 @@ UNKNOWN
 
 aiosignal
 1.4.0
-Apache 2.0; Apache Software License
+Apache Software License; Apache 2.0
 UNKNOWN
 
 attrs
@@ -45,7 +45,7 @@ UNKNOWN
 
 fastjsonschema
 2.16.2
-BSD; BSD License
+BSD License; BSD
 UNKNOWN
 
 frozenlist
