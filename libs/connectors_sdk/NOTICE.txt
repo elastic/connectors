@@ -5,7 +5,7 @@ UNKNOWN
 
 aiohappyeyeballs
 2.7.1
-Python Software Foundation License; PSF-2.0
+PSF-2.0; Python Software Foundation License
 UNKNOWN
 
 aiohttp
