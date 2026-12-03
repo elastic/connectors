@@ -5,7 +5,7 @@ UNKNOWN
 
 aiohappyeyeballs
 2.7.1
-PSF-2.0; Python Software Foundation License
+Python Software Foundation License; PSF-2.0
 UNKNOWN
 
 aiohttp
@@ -25,7 +25,7 @@ UNKNOWN
 
 base64io
 1.0.3
-Apache License 2.0; Apache Software License
+Apache Software License; Apache License 2.0
 UNKNOWN
 
 build
