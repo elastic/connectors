@@ -100,6 +100,7 @@ from exchangelib.items import (
 )
 from exchangelib.protocol import BaseProtocol, NoVerifyHTTPAdapter
 from ldap3 import SAFE_SYNC, Connection, Server
+from ldap3.core.results import RESULT_REFERRAL, RESULT_SUCCESS
 
 from connectors.access_control import (
     ACCESS_CONTROL,
@@ -542,6 +543,10 @@ class InMemoryCAAdapter(requests.adapters.HTTPAdapter):
         return super().proxy_manager_for(*args, **kwargs)
 
 
+LDAP_PAGE_SIZE = 1000
+PAGED_RESULTS_CONTROL_OID = "1.2.840.113556.1.4.319"
+
+
 class ExchangeUsers:
     """Fetch users from Exchange Active Directory"""
 
@@ -574,17 +579,33 @@ class ExchangeUsers:
     def _ldap_search(self, search_query, search_filter):
         connection = self._create_ldap_connection()
         try:
-            has_value, _, response, _ = connection.search(
-                search_query,
-                search_filter,
-                attributes=["mail"],
-            )
+            users = []
+            cookie = None
+            while True:
+                has_value, result, response, _ = connection.search(
+                    search_query,
+                    search_filter,
+                    attributes=["mail"],
+                    paged_size=LDAP_PAGE_SIZE,
+                    paged_cookie=cookie,
+                )
+                result = result or {}
 
-            if not has_value:
-                msg = "Error while fetching users from Exchange Active Directory."
-                raise UsersFetchFailed(msg)
+                failed = result.get("result", RESULT_SUCCESS) not in (
+                    RESULT_SUCCESS,
+                    RESULT_REFERRAL,
+                )
+                if failed or not (has_value or users):
+                    msg = "Error while fetching users from Exchange Active Directory."
+                    raise UsersFetchFailed(msg)
 
-            return response
+                users.extend(response)
+                paged_control = result.get("controls", {}).get(
+                    PAGED_RESULTS_CONTROL_OID, {}
+                )
+                cookie = paged_control.get("value", {}).get("cookie")
+                if not cookie:
+                    return users
         finally:
             try:
                 connection.unbind()
