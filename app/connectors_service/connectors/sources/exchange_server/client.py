@@ -79,7 +79,7 @@ from exchangelib.items import Item, Message
 from exchangelib.protocol import BaseProtocol, NoVerifyHTTPAdapter
 from exchangelib.transport import GSSAPI as EWS_GSSAPI
 from ldap3 import GSSAPI, SAFE_SYNC, SASL, Connection, Server
-from ldap3.core.results import RESULT_SUCCESS
+from ldap3.core.results import RESULT_REFERRAL, RESULT_SUCCESS
 
 from connectors.sources.exchange_server.auth import (
     AUTH_METHOD_KERBEROS,
@@ -116,7 +116,6 @@ FOLDER_SKIP_ERRORS = (ErrorFolderNotFound, ErrorManagedFolderNotFound)
 # them. TransportError is the base class of those faults.
 EXTRA_MAIL_FOLDER_ERRORS = (TransportError,)
 
-# Users requested per LDAP page; Active Directory's default MaxPageSize.
 LDAP_PAGE_SIZE = 1000
 PAGED_RESULTS_CONTROL_OID = "1.2.840.113556.1.4.319"
 
@@ -407,9 +406,6 @@ class ExchangeUsers:
     def _ldap_search(self, search_query, search_filter):
         connection = self._create_ldap_connection()
         try:
-            # Active Directory stops a search without paging at MaxPageSize
-            # (1000 by default) with sizeLimitExceeded, which ldap3 does not
-            # raise, so the rest of the users would be dropped silently.
             users = []
             cookie = None
             while True:
@@ -420,27 +416,21 @@ class ExchangeUsers:
                     paged_size=LDAP_PAGE_SIZE,
                     paged_cookie=cookie,
                 )
+                result = result or {}
 
-                # A page that failed (sizeLimitExceeded, for example) can still
-                # carry entries, so check its result code even when has_value
-                # is set: a partial listing would make the sync delete the
-                # documents of every user it missed. A later page may be
-                # empty, but must not have failed.
-                result_code = (result or {}).get("result")
-                if result_code not in (None, RESULT_SUCCESS) or (
-                    not has_value and (not users or result_code != RESULT_SUCCESS)
-                ):
+                failed = result.get("result", RESULT_SUCCESS) not in (
+                    RESULT_SUCCESS,
+                    RESULT_REFERRAL,
+                )
+                if failed or not (has_value or users):
                     msg = "Error while fetching users from Exchange Active Directory."
                     raise UsersFetchFailed(msg)
 
                 users.extend(response)
-                cookie = (
-                    (result or {})
-                    .get("controls", {})
-                    .get(PAGED_RESULTS_CONTROL_OID, {})
-                    .get("value", {})
-                    .get("cookie")
+                paged_control = result.get("controls", {}).get(
+                    PAGED_RESULTS_CONTROL_OID, {}
                 )
+                cookie = paged_control.get("value", {}).get("cookie")
                 if not cookie:
                     return users
         finally:
@@ -593,7 +583,7 @@ class ExchangeServerClient:
             yield user
 
     async def ping(self):
-        # Only the first page is needed; close the generator instead of leaving
+        # Only the first user is needed; close the generator instead of leaving
         # it suspended.
         async with aclosing(self._get_user_instance.get_users()) as users:
             await anext(users)

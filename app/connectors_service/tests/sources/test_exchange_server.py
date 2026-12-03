@@ -533,6 +533,33 @@ def test_ldap_search_raises_when_a_later_page_fails(mock_connection, _mock_sleep
         _exchange_users()._ldap_search("DC=example,DC=com", "(mail=*)")
 
 
+@patch("connectors.sources.exchange_server.client.Connection")
+def test_ldap_search_without_paging_support_returns_the_single_page(mock_connection):
+    user = {"attributes": {"mail": "first@example.com"}}
+    mock_connection.return_value.search.return_value = (
+        True,
+        {"result": 0, "controls": {}},
+        [user],
+        None,
+    )
+
+    assert _exchange_users()._ldap_search("DC=example,DC=com", "(mail=*)") == [user]
+    mock_connection.return_value.search.assert_called_once()
+
+
+@patch("connectors.sources.exchange_server.client.Connection")
+def test_ldap_search_tolerates_a_referral_result(mock_connection):
+    user = {"attributes": {"mail": "first@example.com"}}
+    mock_connection.return_value.search.return_value = (
+        True,
+        {"result": 10},
+        [user],
+        None,
+    )
+
+    assert _exchange_users()._ldap_search("DC=example,DC=com", "(mail=*)") == [user]
+
+
 @pytest.mark.parametrize(
     "pages",
     [
