@@ -32,7 +32,7 @@ config.yml:
 	.venv/bin/python -m pip install build
 
 .venv/bin/pip-licenses: .venv/bin/python
-	.venv/bin/pip install pip-licenses
+	.venv/bin/pip install pip-licenses==5.5.5
 
 notice: .venv/bin/python .venv/bin/pip-licenses .venv/bin/elastic-ingest
 	.venv/bin/pip-licenses --format=plain-vertical --with-license-file --no-license-path > NOTICE.txt
