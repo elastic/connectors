@@ -1,6 +1,6 @@
 aiofiles
 23.2.1
-Apache-2.0; Apache Software License
+Apache Software License; Apache-2.0
 UNKNOWN
 
 aiohappyeyeballs
@@ -45,7 +45,7 @@ UNKNOWN
 
 fastjsonschema
 2.16.2
-BSD; BSD License
+BSD License; BSD
 UNKNOWN
 
 frozenlist
