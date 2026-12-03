@@ -46,6 +46,7 @@ ACCESS_MASK_DENIED_WRITE_PERMISSION = 278
 SECURITY_INFO_DACL = 0x00000004
 RETRIES = 3
 RETRY_INTERVAL = 2
+WILDCARDS = ("*", "?", "[", "{", "!", "^")
 
 WINDOWS = "windows"
 LINUX = "linux"
@@ -168,6 +169,15 @@ class NASDataSource(BaseDataSource):
                 "ui_restrictions": ["advanced"],
                 "value": False,
             },
+            "skip_extension_filter": {
+                "display": "toggle",
+                "label": "Attempt extraction for all file types",
+                "order": 10,
+                "tooltip": "Skips the file extension check, so every file within the size limit is downloaded and extraction is attempted. This can significantly slow down syncs.",
+                "type": "bool",
+                "ui_restrictions": ["advanced"],
+                "value": False,
+            },
         }
 
     def format_document(self, file):
@@ -255,6 +265,9 @@ class NASDataSource(BaseDataSource):
         )
         stack = deque()
         stack.append(path)
+        # A pattern without wildcards names a single path, so there is no need to
+        # descend into subfolders to look for it.
+        has_wildcard = any(char in glob_pattern for char in WILDCARDS)
 
         while stack:
             directory_info = []
@@ -272,7 +285,7 @@ class NASDataSource(BaseDataSource):
                 )
                 for file in directory_info:
                     match_with_previous_rules = False
-                    if file.is_dir():
+                    if file.is_dir() and has_wildcard:
                         stack.append(file.path)
                     file_path = file.path.split("/", 1)[1].replace("\\", "/")
                     is_file_match = glob.globmatch(
@@ -297,11 +310,12 @@ class NASDataSource(BaseDataSource):
                 continue
 
     def get_base_path(self, pattern):
-        wildcards = ["*", "?", "[", "{", "!", "^"]
         for i, char in enumerate(pattern):
-            if char in wildcards:
+            if char in WILDCARDS:
                 return rf"\\{self.server_ip}/{pattern[:i].rsplit('/', 1)[0]}/"
-        return rf"\\{self.server_ip}/{pattern}"
+        # A pattern without wildcards names one file or folder. It can only match as an
+        # entry of its parent folder, so scan the parent instead of the path itself.
+        return rf"\\{self.server_ip}/{pattern.rsplit('/', 1)[0]}/"
 
     async def fetch_filtered_directory(self, advanced_rules):
         """
@@ -412,9 +426,17 @@ class NASDataSource(BaseDataSource):
         filename = file["title"]
         file_size = file["size"]
         file_extension = self.get_file_extension(filename)
-        if not self.can_file_be_downloaded(file_extension, filename, file_size):
+        if not self.configuration[
+            "skip_extension_filter"
+        ] and not self.is_valid_file_type(file_extension, filename):
             self._logger.warning(
-                f"File size {file['size']} of {file['title']} bytes is larger than {self.framework_config.max_file_size} bytes. Discarding the file content"
+                f"File {filename} has unsupported extension '{file_extension}'. Discarding the file content"
+            )
+            return
+
+        if not self.is_file_size_within_limit(file_size, filename):
+            self._logger.warning(
+                f"File size {file_size} of {filename} bytes is larger than {self.framework_config.max_file_size} bytes. Discarding the file content"
             )
             return
 

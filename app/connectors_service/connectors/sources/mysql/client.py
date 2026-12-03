@@ -7,6 +7,7 @@ import re
 
 import aiomysql
 from connectors_sdk.utils import iso_utc
+from pymysql.constants import SERVER_STATUS
 
 from connectors.sources.mysql.common import (
     DEFAULT_FETCH_SIZE,
@@ -20,6 +21,57 @@ from connectors.utils import (
     retryable,
     ssl_context,
 )
+
+
+def strip_trailing_semicolons(query):
+    """Drop the statement terminator, and any whitespace around it, from a custom
+    query so that it can be wrapped in a subquery or extended with ORDER BY/LIMIT."""
+    return re.sub(r"[\s;]+$", "", query)
+
+
+def _order_by_scan(backslash_escapes):
+    """Tokens that matter when looking for the ORDER BY of the query itself:
+    string literals, quoted identifiers and comments (skipped), parentheses and
+    ORDER BY. A backslash escapes a quote unless the server runs with the
+    NO_BACKSLASH_ESCAPES SQL mode. The content of an executable comment
+    (`/*! ... */`, `/*!80000 ... */`) is SQL, so only its delimiters are skipped."""
+    escape = r"|\\." if backslash_escapes else ""
+    single = r"\\'" if backslash_escapes else "'"
+    double = r'\\"' if backslash_escapes else '"'
+    return re.compile(
+        rf"'(?:[^{single}]{escape}|'')*'"
+        rf'|"(?:[^{double}]{escape}|"")*"'
+        r"|`(?:[^`]|``)*`"
+        r"|(?:--(?=\s)|\#)[^\n]*"
+        r"|/\*(?!!).*?\*/"
+        r"|(?P<open>\()"
+        r"|(?P<close>\))"
+        r"|(?P<order_by>\bORDER\s+BY\b)",
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+
+_ORDER_BY_SCAN = _order_by_scan(backslash_escapes=True)
+_ORDER_BY_SCAN_NO_BACKSLASH_ESCAPES = _order_by_scan(backslash_escapes=False)
+
+
+def has_top_level_order_by(query, backslash_escapes=True):
+    """Whether the query orders its own result.
+
+    An ORDER BY inside parentheses belongs to a subquery, a derived table or a
+    window definition (`ROW_NUMBER() OVER (ORDER BY ...)`) and doesn't order the
+    rows the query returns. One inside a string literal or a comment isn't SQL.
+    """
+    scan = _ORDER_BY_SCAN if backslash_escapes else _ORDER_BY_SCAN_NO_BACKSLASH_ESCAPES
+    depth = 0
+    for match in scan.finditer(query):
+        if match.group("open"):
+            depth += 1
+        elif match.group("close"):
+            depth = max(depth - 1, 0)
+        elif match.group("order_by") and depth == 0:
+            return True
+    return False
 
 
 class MySQLClient:
@@ -102,7 +154,10 @@ class MySQLClient:
     )
     async def get_column_names_for_query(self, query):
         async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-            await cursor.execute(f"SELECT q.* FROM ({query}) as q LIMIT 0")
+            # The newline keeps a trailing `-- comment` from swallowing the closing parenthesis
+            await cursor.execute(
+                f"SELECT q.* FROM ({strip_trailing_semicolons(query)}\n) as q LIMIT 0"
+            )
 
             return [f"{column[0]}" for column in cursor.description]
 
@@ -217,18 +272,28 @@ class MySQLClient:
             table_row_count = await cursor.fetchone()
             return int(table_row_count[0])
 
+    def _backslash_escapes(self):
+        """Whether a backslash escapes a quote in string literals. The server
+        reports the NO_BACKSLASH_ESCAPES SQL mode in the status of every reply,
+        which is also what pymysql escapes parameters by."""
+        server_status = getattr(self.connection, "server_status", None) or 0
+        return not server_status & SERVER_STATUS.SERVER_STATUS_NO_BACKSLASH_ESCAPES
+
     def _update_query_with_pagination_attributes(
         self, query, offset, primary_key_columns
     ):
         updated_query = ""
-        has_orderby = bool(re.search(r"\bORDER\s+BY\b", query, flags=re.IGNORECASE))
-        # Checking if custom query has a semicolon at the end or not
-        if query.endswith(";"):
-            query = query[:-1]
+        # Paging with LIMIT/OFFSET needs a stable order, so add one unless the
+        # query already orders its result.
+        has_orderby = has_top_level_order_by(
+            query, backslash_escapes=self._backslash_escapes()
+        )
+        query = strip_trailing_semicolons(query)
+        # The newline keeps a trailing `-- comment` from swallowing the generated suffix
         if has_orderby:
-            updated_query = f"{query} LIMIT {self.fetch_size} OFFSET {offset};"
+            updated_query = f"{query}\nLIMIT {self.fetch_size} OFFSET {offset};"
         else:
-            updated_query = f"{query} ORDER BY {', '.join(primary_key_columns)} LIMIT {self.fetch_size} OFFSET {offset};"
+            updated_query = f"{query}\nORDER BY {', '.join(primary_key_columns)} LIMIT {self.fetch_size} OFFSET {offset};"
 
         return updated_query
 

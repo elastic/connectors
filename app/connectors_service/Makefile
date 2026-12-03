@@ -28,11 +28,11 @@ config.yml:
 .venv/bin/python: | config.yml
 	$(PYTHON) -m venv .venv
 	.venv/bin/pip install --upgrade pip
-	.venv/bin/pip install setuptools==83.0.0
+	.venv/bin/pip install setuptools==84.1.0
 	.venv/bin/python -m pip install build
 
 .venv/bin/pip-licenses: .venv/bin/python
-	.venv/bin/pip install pip-licenses
+	.venv/bin/pip install pip-licenses==5.5.5
 
 notice: .venv/bin/python .venv/bin/pip-licenses .venv/bin/elastic-ingest
 	.venv/bin/pip-licenses --format=plain-vertical --with-license-file --no-license-path > NOTICE.txt

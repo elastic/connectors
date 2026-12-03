@@ -37,6 +37,33 @@ from connectors.utils import (
     retryable,
 )
 
+# Keywords that can follow the object name in a SOQL FROM clause, so they are
+# not an alias
+SOQL_CLAUSE_KEYWORDS = {
+    "WHERE",
+    "WITH",
+    "GROUP",
+    "ORDER",
+    "LIMIT",
+    "OFFSET",
+    "FOR",
+    "UPDATE",
+    "USING",
+}
+
+# SOQL keywords are case-insensitive. Matching them as whole words keeps field
+# names such as Fields__c or Credit_Limit__c from being read as a FIELDS()
+# function or a LIMIT clause.
+FIELDS_FUNCTION_PATTERN = re.compile(r"\bFIELDS\s*\(", re.IGNORECASE)
+LIMIT_CLAUSE_PATTERN = re.compile(r"\bLIMIT\s+\d+", re.IGNORECASE)
+OFFSET_CLAUSE_PATTERN = re.compile(r"\bOFFSET\s+\d+", re.IGNORECASE)
+QUOTED_LITERAL_PATTERN = re.compile(r"'(?:\\.|[^'\\])*'")
+
+
+def mask_literals(query):
+    """Blanks out quoted literals, keeping positions, so keyword checks skip them."""
+    return QUOTED_LITERAL_PATTERN.sub(lambda match: " " * len(match.group()), query)
+
 
 class RateLimitedException(Exception):
     """Notifies that Salesforce has begun rate limiting the current account"""
@@ -116,48 +143,97 @@ class SalesforceClient:
         del self.session
 
     def modify_soql_query(self, query):
-        lowered_query = query.lower()
-        match_limit = re.search(r"(?i)(.*)FROM\s+(.*?)(?:LIMIT)(.*)", lowered_query)
-        match_offset = re.search(r"(?i)(.*)FROM\s+(.*?)(?:OFFSET)(.*)", lowered_query)
-
-        if "fields" in lowered_query and not match_limit:
-            query += " LIMIT 200 OFFSET 0"
-
-        elif "fields" in lowered_query and match_limit and not match_offset:
-            query += " OFFSET 0"
-
-        elif "fields" in lowered_query and match_limit and match_offset:
+        masked_query = mask_literals(query)
+        if not FIELDS_FUNCTION_PATTERN.search(masked_query):
             return query
 
+        if not LIMIT_CLAUSE_PATTERN.search(masked_query):
+            return query + " LIMIT 200 OFFSET 0"
+
+        if not OFFSET_CLAUSE_PATTERN.search(masked_query):
+            return query + " OFFSET 0"
+
         return query
+
+    def _split_select_clause(self, query):
+        """Split the field list of the outer SELECT clause of a SOQL query.
+
+        Commas and FROM keywords inside parentheses (subqueries, functions)
+        or single-quoted string literals are skipped. Returns the selected
+        fields and the position of the outer FROM keyword, or (None, None) if
+        the query has no SELECT ... FROM.
+        """
+        select = re.match(r"(?i)\s*SELECT\s", query)
+        if not select:
+            return None, None
+
+        fields = []
+        depth = 0
+        field_start = select.end()
+        for token in re.finditer(
+            r"(?i)'(?:\\.|[^'\\])*'|[(),]|\bFROM\b", query[select.end() :]
+        ):
+            position = select.end() + token.start()
+            if token.group().startswith("'"):
+                continue
+            if token.group() == "(":
+                depth += 1
+            elif token.group() == ")":
+                depth -= 1
+            elif depth == 0:
+                fields.append(query[field_start:position].strip())
+                if token.group() != ",":
+                    return fields, position
+                field_start = position + 1
+
+        return None, None
+
+    def _outer_object_qualifiers(self, query, from_position):
+        """Return the lowercased object name and alias of the outer FROM clause"""
+        match = re.match(r"(?i)FROM\s+(\w+)(?:\s+(\w+))?", query[from_position:])
+        if not match:
+            return set()
+
+        qualifiers = {match.group(1).lower()}
+        alias = match.group(2)
+        if alias and alias.upper() not in SOQL_CLAUSE_KEYWORDS:
+            qualifiers.add(alias.lower())
+        return qualifiers
+
+    def _add_selected_field(self, query, field):
+        """Add a field to the outer SELECT clause unless it is already selected"""
+        lowered_query = query.lower()
+        if "fields(all)" in lowered_query or "fields(standard)" in lowered_query:
+            return query
+
+        fields, from_position = self._split_select_clause(query)
+        if fields is None:
+            return query
+
+        # `a.Id` in `SELECT a.Id FROM Account a` is the outer object's own
+        # field, unlike a relationship field such as `Owner.Id`.
+        qualifiers = self._outer_object_qualifiers(query, from_position)
+        for name in fields:
+            qualifier, _, unqualified = name.lower().rpartition(".")
+            if unqualified == field.lower() and (
+                not qualifier or qualifier in qualifiers
+            ):
+                return query
+
+        return f"{query[:from_position].rstrip()}, {field} {query[from_position:]}"
 
     def _add_last_modified_date(self, query):
-        lowered_query = query.lower()
-        if (
-            not ("fields(all)" in lowered_query or "fields(standard)" in lowered_query)
-            and "lastmodifieddate" not in lowered_query
-        ):
-            query = re.sub(
-                r"(?i)SELECT (.*) FROM", r"SELECT \1, LastModifiedDate FROM", query
-            )
-
-        return query
+        return self._add_selected_field(query=query, field="LastModifiedDate")
 
     def _add_id(self, query):
-        lowered_query = query.lower()
-        if not (
-            "fields(all)" in lowered_query or "fields(standard)" in lowered_query
-        ) and not re.search(r"\bid\b", lowered_query):
-            query = re.sub(r"(?i)SELECT (.*) FROM", r"SELECT \1, Id FROM", query)
-
-        return query
+        return self._add_selected_field(query=query, field="Id")
 
     async def get_sync_rules_results(self, rule):
         if rule["language"] == "SOQL":
             query_with_id = self._add_id(query=rule["query"])
             query = self._add_last_modified_date(query=query_with_id)
 
-            if "fields" not in query.lower():
+            if not FIELDS_FUNCTION_PATTERN.search(mask_literals(query)):
                 async for records in self._yield_non_bulk_query_pages(soql_query=query):
                     for record in records:
                         yield record
@@ -477,10 +553,9 @@ class SalesforceClient:
         """loops through SOQL query response pages and yields lists of records"""
 
         def modify_offset(query, new_offset):
-            offset_pattern = r"OFFSET (\d+)"
-            new_query = re.sub(offset_pattern, f"OFFSET {new_offset}", query)
-
-            return new_query
+            offset_clause = OFFSET_CLAUSE_PATTERN.search(mask_literals(query))
+            start, end = offset_clause.span()
+            return f"{query[:start]}OFFSET {new_offset}{query[end:]}"
 
         url = f"{self.base_url}{QUERY_ENDPOINT}"
         offset = OFFSET

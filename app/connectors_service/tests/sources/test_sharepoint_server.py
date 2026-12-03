@@ -17,6 +17,7 @@ from connectors_sdk.source import ConfigurableFieldValueError
 from httpx import ByteStream
 
 from connectors.sources.sharepoint.sharepoint_server import SharepointServerDataSource
+from connectors.sources.sharepoint.sharepoint_server.constants import SELECTED_FIELDS
 from tests.commons import AsyncIterator
 from tests.sources.support import create_source
 
@@ -648,14 +649,14 @@ async def test_get_docs_drive_items_for_web_pages():
     }
     item_content_response = {
         "RootFolder": {
-            "ServerRelativeUrl": "/sites/enterprise/ctest/_api",
+            "ServerRelativeUrl": "/sites/enterprise/ctest/SitePages",
         },
         "Created": "2023-03-19T05:02:52Z",
         "BaseType": 1,
         "Id": "f764b597-ed44-49be-8867-f8e9ca5d0a6e",
         "LastItemModifiedDate": "2023-03-19T05:02:52Z",
         "ParentWebUrl": "/sites/enterprise/ctest/_api",
-        "Title": "Site Pages",
+        "Title": "Pages du site",
     }
 
     drive_content_response = {
@@ -684,6 +685,59 @@ async def test_get_docs_drive_items_for_web_pages():
         async for document, _ in source.get_docs():
             actual_response.append(document)
         assert len(actual_response) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "title, root_folder, is_site_pages",
+    [
+        ("Site Pages", "/sites/enterprise/ctest/SitePages", True),
+        ("Pages du site", "/sites/enterprise/ctest/SitePages", True),
+        ("Pages du site", "/sites/enterprise/ctest/sitepages/", True),
+        ("Site Pages", "/sites/enterprise/ctest/Shared Documents", False),
+        ("Documents", "/sites/enterprise/ctest/MySitePages", False),
+    ],
+)
+async def test_site_pages_library_detected_by_url_not_title(
+    title, root_folder, is_site_pages
+):
+    site = {
+        "Title": "ctest",
+        "Id": "f764b597-ed44-49be-8867-f8e9ca5d0a6e",
+        "Url": f"{HOST_URL}/sites/enterprise/ctest",
+        "ServerRelativeUrl": "/sites/enterprise/ctest",
+        "LastItemModifiedDate": "2023-03-19T05:02:52Z",
+        "Created": "2023-03-19T05:02:52Z",
+    }
+    library = {
+        "RootFolder": {"ServerRelativeUrl": root_folder},
+        "Created": "2023-03-19T05:02:52Z",
+        "BaseType": 1,
+        "Id": "f764b597-ed44-49be-8867-f8e9ca5d0a6e",
+        "LastItemModifiedDate": "2023-03-19T05:02:52Z",
+        "ParentWebUrl": "/sites/enterprise/ctest",
+        "Title": title,
+    }
+    used_fields = []
+
+    async def get_drive_items(**kwargs):
+        used_fields.append(kwargs["selected_field"])
+        return
+        yield
+
+    async with create_sps_source() as source:
+        source.sharepoint_client._fetch_data_with_query = AsyncIterator([])
+        source.sharepoint_client.get_site = AsyncIterator([site])
+        source.sharepoint_client.get_lists = AsyncIterator([library])
+        source.sharepoint_client.get_drive_items = get_drive_items
+        async for _ in source.get_docs():
+            pass
+
+    assert used_fields == [
+        SELECTED_FIELDS
+        if is_site_pages
+        else "*,Author/Name,Editor/Name,Author/Id,Editor/Id"
+    ]
 
 
 @pytest.mark.asyncio
@@ -957,6 +1011,63 @@ async def test_fetch_data_with_next_url_list_items():
         ]
 
 
+def api_call_failing_after(responses, max_calls=5):
+    """Fake `_api_call` that yields each response once, then yields nothing,
+    like `_api_call` does when every retry of a request has failed."""
+    calls = []
+
+    async def _api_call(url_name, url="", **url_kwargs):
+        calls.append(url or url_kwargs)
+        assert len(calls) <= max_calls, "the failed request was repeated forever"
+        if len(calls) <= len(responses):
+            yield responses[len(calls) - 1]
+
+    return _api_call, calls
+
+
+@pytest.mark.asyncio
+@patch("connectors.sources.sharepoint.sharepoint_server.client.TOP", 2)
+async def test_fetch_data_with_query_stops_when_a_later_page_fails():
+    full_page = {"value": [{"Id": "1"}, {"Id": "2"}]}
+    async with create_sps_source() as source:
+        api_call, calls = api_call_failing_after([full_page])
+        source.sharepoint_client._api_call = api_call
+
+        pages = [
+            page
+            async for page in source.sharepoint_client._fetch_data_with_query(
+                site_url="/sites/collection1", param_name="lists"
+            )
+        ]
+
+        assert pages == [[{"Id": "1"}, {"Id": "2"}]]
+        assert [call["skip"] for call in calls] == [0, 2]
+
+
+@pytest.mark.asyncio
+async def test_fetch_data_with_next_url_stops_when_a_later_page_fails():
+    first_page = {
+        "value": [{"Id": "1"}],
+        "odata.nextLink": "https://sharepoint.example/next-page",
+    }
+    async with create_sps_source() as source:
+        api_call, calls = api_call_failing_after([first_page])
+        source.sharepoint_client._api_call = api_call
+
+        pages = [
+            page
+            async for page in source.sharepoint_client._fetch_data_with_next_url(
+                site_url="/sites/collection1",
+                list_id="123abc",
+                param_name="list_items",
+            )
+        ]
+
+        assert pages == [[{"Id": "1"}]]
+        assert len(calls) == 2
+        assert calls[1] == "https://sharepoint.example/next-page"
+
+
 class ClientSession:
     """Mock Client Session Class"""
 
@@ -1206,6 +1317,52 @@ async def test_get_list_items_with_no_extension():
         ):
             expected_response.append(item)
         assert expected_response == target_response
+
+
+@pytest.mark.asyncio
+async def test_get_list_items_doubles_apostrophe_in_attachment_url():
+    # The attachment URL is put inside a quoted OData string literal
+    # (getfilebyserverrelativeurl('...')), where an apostrophe must be doubled.
+    api_response = [
+        {
+            "AttachmentFiles": [
+                {
+                    "FileName": "Bob's notes.txt",
+                    "ServerRelativeUrl": "/sites/collection1/ctest/Lists/ctestlist/Attachments/1/Bob's notes.txt",
+                }
+            ],
+            "Title": "HelloWorld",
+            "Id": 1,
+            "FileRef": "/site",
+            "ContentTypeId": "12345",
+            "Attachments": True,
+            "GUID": "111111122222222-adfa-4e4f-93c4-bfedddda8510",
+        },
+    ]
+    escaped_url = (
+        "/sites/collection1/ctest/Lists/ctestlist/Attachments/1/Bob%27%27s%20notes.txt"
+    )
+    async with create_sps_source() as source:
+        source.sharepoint_client._fetch_data_with_next_url = AsyncIterator(
+            [api_response]
+        )
+        source.sharepoint_client._api_call = Mock(
+            return_value=async_native_coroutine_generator({"UniqueId": "1"})
+        )
+        file_relative_urls = []
+        async for _, file_relative_url in source.sharepoint_client.get_list_items(
+            list_id="620070a1-ee50-4585-b6a7-0f6210b1a69d",
+            site_url=f"{HOST_URL}/sites/collection1/ctest",
+            server_relative_url="/sites/collection1/ctest",
+            list_relative_url="/Lists/ctestlist",
+        ):
+            file_relative_urls.append(file_relative_url)
+
+        assert (
+            source.sharepoint_client._api_call.call_args.kwargs["file_relative_url"]
+            == escaped_url
+        )
+        assert file_relative_urls == [escaped_url]
 
 
 @pytest.mark.asyncio

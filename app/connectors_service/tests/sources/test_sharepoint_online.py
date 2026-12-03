@@ -673,6 +673,31 @@ class TestMicrosoftAPISession:
         assert response == second_response
 
     @pytest.mark.asyncio
+    async def test_post_with_batch_item_not_found(
+        self, microsoft_api_session, mock_responses
+    ):
+        url = "https://graph.microsoft.com/v1.0/$batch"
+        payload = {"key": "value"}
+        # One drive item was deleted after it was listed
+        batch_response = {
+            "responses": [
+                {"id": "1", "status": 200, "body": {"value": []}},
+                {
+                    "id": "2",
+                    "status": 404,
+                    "body": {"error": {"code": "itemNotFound"}},
+                },
+                {"id": "3", "status": 200, "body": {"value": []}},
+            ]
+        }
+
+        mock_responses.post(url, payload=batch_response)
+
+        response = await microsoft_api_session.post(url, payload)
+
+        assert response == batch_response
+
+    @pytest.mark.asyncio
     async def test_post_with_consecutive_batch_failures(
         self, microsoft_api_session, mock_responses, patch_cancellable_sleeps
     ):
@@ -1659,16 +1684,133 @@ class TestSharepointOnlineClient:
         assert [{"Id": i["Id"]} for i in returned_items] == actual_items
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "site_path, expected_path",
+        [
+            ("", "/SitePages"),
+            ("/sites/site/", "/sites/site/SitePages"),
+            ("/sites/my%20site", "/sites/my%20site/SitePages"),
+            ("/sites/my site", "/sites/my%20site/SitePages"),
+            ("/sites/caf%C3%A9", "/sites/caf%C3%A9/SitePages"),
+            ("/sites/o'x", "/sites/o''x/SitePages"),
+            ("/sites/a/b", "/sites/a/b/SitePages"),
+        ],
+    )
+    async def test_site_pages_urls_are_language_independent(
+        self, client, patch_scroll, patch_fetch, site_path, expected_path
+    ):
+        site_url = f"https://{self.tenant_name}.sharepoint.com{site_path}"
+        list_url = f"{site_url.rstrip('/')}/_api/web/GetList('{expected_path}')"
+        patch_scroll.side_effect = NotFound()
+        patch_fetch.return_value = {"value": True}
+
+        async for _ in client.site_pages(site_url):
+            pass
+        assert patch_scroll.call_args.args[0].startswith(f"{list_url}/items")
+
+        await client.site_page_has_unique_role_assignments(site_url, 1)
+        assert patch_fetch.call_args.args[0] == (
+            f"{list_url}/items('1')/HasUniqueRoleAssignments"
+        )
+
+        async for _ in client.site_page_role_assignments(site_url, 1):
+            pass
+        assert patch_scroll.call_args.args[0].startswith(
+            f"{list_url}/items('1')/roleassignments"
+        )
+
+    @pytest.mark.asyncio
+    async def test_site_list_item_first_unique_ancestor_escapes_title(
+        self, client, patch_fetch, patch_scroll
+    ):
+        site_url = f"https://{self.tenant_name}.sharepoint.com"
+        patch_fetch.return_value = {"odata.type": "SP.Web"}
+        patch_scroll.side_effect = NotFound()
+
+        await client.site_list_item_first_unique_ancestor_type(site_url, "L'a#b", 5)
+        assert "GetByTitle('L''a%23b')" in patch_fetch.call_args.args[0]
+
+        async for _ in client.site_list_item_first_unique_ancestor_role_assignments(
+            site_url, "L'a#b", 5
+        ):
+            pass
+        assert "GetByTitle('L''a%23b')" in patch_scroll.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_site_list_methods_escape_title(
+        self, client, patch_fetch, patch_scroll
+    ):
+        site_url = f"https://{self.tenant_name}.sharepoint.com"
+        list_title = "Bob's #1 List"
+        escaped_title = "GetByTitle('Bob''s %231 List')"
+
+        patch_fetch.return_value = {"value": False, "AttachmentFiles": []}
+        patch_scroll.side_effect = NotFound()
+
+        await client.site_list_has_unique_role_assignments(site_url, list_title)
+        assert escaped_title in patch_fetch.call_args.args[0]
+
+        await client.site_list_item_has_unique_role_assignments(site_url, list_title, 5)
+        assert escaped_title in patch_fetch.call_args.args[0]
+
+        async for _ in client.site_list_item_attachments(site_url, list_title, 5):
+            pass
+        assert escaped_title in patch_fetch.call_args.args[0]
+
+        async for _ in client.site_list_role_assignments(site_url, list_title):
+            pass
+        assert escaped_title in patch_scroll.call_args.args[0]
+
+        async for _ in client.site_list_item_role_assignments(site_url, list_title, 5):
+            pass
+        assert escaped_title in patch_scroll.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_site_pages_list_title(self, client, patch_fetch):
+        site_url = f"https://{self.tenant_name}.sharepoint.com/sites/site"
+        patch_fetch.return_value = {"Title": "Pages du site"}
+
+        assert await client.site_pages_list_title(site_url) == "Pages du site"
+        patch_fetch.assert_called_once_with(
+            f"{site_url}/_api/web/GetList('/sites/site/SitePages')?$select=Title"
+        )
+
+    @pytest.mark.asyncio
+    async def test_site_pages_list_title_missing_title(self, client, patch_fetch):
+        patch_fetch.return_value = {}
+
+        assert (
+            await client.site_pages_list_title(
+                f"https://{self.tenant_name}.sharepoint.com"
+            )
+            == "Site Pages"
+        )
+
+    @pytest.mark.asyncio
+    async def test_site_pages_list_title_not_found(self, client, patch_fetch):
+        patch_fetch.side_effect = NotFound()
+
+        with patch.object(client, "_logger") as mock_logger:
+            title = await client.site_pages_list_title(
+                f"https://{self.tenant_name}.sharepoint.com"
+            )
+
+        assert title == "Site Pages"
+        mock_logger.warning.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_site_pages_not_found(self, client, patch_scroll):
         page_url_path = f"https://{self.tenant_name}.sharepoint.com/random/totally/made/up/page.aspx"
 
         patch_scroll.side_effect = NotFound()
 
         returned_items = []
-        async for site_page in client.site_pages(page_url_path):
-            returned_items.append(site_page)
+        with patch.object(client, "_logger") as mock_logger:
+            async for site_page in client.site_pages(page_url_path):
+                returned_items.append(site_page)
 
         assert len(returned_items) == 0
+        mock_logger.warning.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_site_page_has_unique_role_assignments(self, client, patch_fetch):
@@ -3333,6 +3475,40 @@ class TestSharepointOnlineDataSource:
                 drive_items_with_permissions.append(drive_item_with_permission)
 
             assert len(drive_items_with_permissions) == len(drive_item_ids)
+            assert all(
+                ACCESS_CONTROL in drive_item
+                for drive_item in drive_items_with_permissions
+            )
+
+    @pytest.mark.asyncio
+    async def test_drive_items_batch_with_permissions_skips_drive_item_not_found(
+        self, patch_sharepoint_client
+    ):
+        async with create_spo_source(use_document_level_security=True) as source:
+            drive_items_batch = [{"id": "1"}, {"id": "2"}, {"id": "3"}]
+            permission = {"grantedToV2": {"user": {"id": "some user id"}}}
+
+            # Drive item "2" was deleted after the delta page was fetched
+            patch_sharepoint_client.drive_items_permissions_batch = AsyncIterator(
+                [
+                    {"id": "1", "status": 200, "body": {"value": [permission]}},
+                    {
+                        "id": "2",
+                        "status": 404,
+                        "body": {"error": {"code": "itemNotFound"}},
+                    },
+                    {"id": "3", "status": 200, "body": {"value": [permission]}},
+                ]
+            )
+
+            drive_items_with_permissions = [
+                drive_item
+                async for drive_item in source._drive_items_batch_with_permissions(
+                    1, drive_items_batch, "dummy_site_web_url"
+                )
+            ]
+
+            assert [item["id"] for item in drive_items_with_permissions] == ["1", "3"]
             assert all(
                 ACCESS_CONTROL in drive_item
                 for drive_item in drive_items_with_permissions
@@ -5409,6 +5585,9 @@ class TestSharepointOnlineDataSource:
             source.client.site_page_has_unique_role_assignments = AsyncMock(
                 return_value=False
             )
+            source.client.site_pages_list_title = AsyncMock(
+                return_value="Pages du site"
+            )
             source.client.site_list_item_first_unique_ancestor_type = AsyncMock(
                 return_value="SP.Data.Site_x0020_PagesItem"
             )
@@ -5426,6 +5605,7 @@ class TestSharepointOnlineDataSource:
             ]
 
             assert len(pages) == 1
+            source.client.site_pages_list_title.assert_awaited_once()
             assert pages[0]["published"] is published
             access_control = pages[0][ALLOW_ACCESS_CONTROL_PATCHED]
             for email in expected_in:
@@ -5436,8 +5616,57 @@ class TestSharepointOnlineDataSource:
             assert _prefix_user("site_user") not in access_control
             assert _prefix_user("site_editor") not in access_control
             source.client.site_list_item_first_unique_ancestor_type.assert_awaited_once_with(
-                "http://fakesharepoint.com/site", "Site Pages", "4"
+                "http://fakesharepoint.com/site", "Pages du site", "4"
             )
+
+    @pytest.mark.asyncio
+    @patch(
+        "connectors.sources.sharepoint.sharepoint_online.datasource.ACCESS_CONTROL",
+        ALLOW_ACCESS_CONTROL_PATCHED,
+    )
+    async def test_site_pages_list_title_resolved_once_per_site(
+        self, patch_sharepoint_client
+    ):
+        async with create_spo_source(use_document_level_security=True) as source:
+            source.client.site_pages = AsyncIterator(
+                [
+                    {
+                        "Id": "4",
+                        "Modified": self.day_ago,
+                        "OData__UIVersionString": "2.0",
+                    },
+                    {
+                        "Id": "5",
+                        "Modified": self.day_ago,
+                        "OData__UIVersionString": "2.0",
+                    },
+                ]
+            )
+            source.client.site_pages_list_title = AsyncMock(
+                return_value="Pages du site"
+            )
+            source.client.site_page_has_unique_role_assignments = AsyncMock(
+                return_value=False
+            )
+            source.client.site_list_item_first_unique_ancestor_type = AsyncMock(
+                return_value="SP.Web"
+            )
+
+            pages = [
+                page
+                async for page in source.site_pages(
+                    {"id": "1", "webUrl": "http://fakesharepoint.com/site"},
+                    site_access_control=[],
+                    site_editors_access_control=[],
+                )
+            ]
+
+            assert len(pages) == 2
+            source.client.site_pages_list_title.assert_awaited_once()
+            assert [
+                c.args[1]
+                for c in source.client.site_list_item_first_unique_ancestor_type.await_args_list
+            ] == ["Pages du site", "Pages du site"]
 
     @pytest.mark.asyncio
     @patch(

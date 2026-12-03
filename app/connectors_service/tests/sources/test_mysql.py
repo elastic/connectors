@@ -13,6 +13,7 @@ from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
 from connectors_sdk.logger import logger
 from connectors_sdk.source import ConfigurableFieldValueError
 from freezegun import freeze_time
+from pymysql.constants import SERVER_STATUS
 
 from connectors.sources.mysql import (
     MySQLAdvancedRulesValidator,
@@ -388,6 +389,55 @@ async def test_client_get_column_names_for_query(patch_connection_pool):
         expected_columns = [column[0] for column in columns]
 
         assert result == expected_columns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT id, class FROM students",
+        "SELECT id, class FROM students;",
+        "SELECT id, class FROM students; \n",
+        "SELECT id, class FROM students ;;",
+    ],
+)
+async def test_client_get_column_names_for_query_drops_trailing_semicolon(
+    patch_connection_pool, query
+):
+    mock_cursor = MagicMock(spec=aiomysql.Cursor)
+    mock_cursor.description = [("id",), ("class",)]
+    mock_cursor.__aenter__.return_value = mock_cursor
+
+    patch_connection_pool.acquire.return_value = await mock_connection(mock_cursor)
+
+    client = await setup_mysql_client()
+
+    async with client:
+        await client.get_column_names_for_query(query)
+
+    mock_cursor.execute.assert_awaited_once_with(
+        "SELECT q.* FROM (SELECT id, class FROM students\n) as q LIMIT 0"
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_get_column_names_for_query_keeps_closing_parenthesis_after_comment(
+    patch_connection_pool,
+):
+    mock_cursor = MagicMock(spec=aiomysql.Cursor)
+    mock_cursor.description = [("id",)]
+    mock_cursor.__aenter__.return_value = mock_cursor
+
+    patch_connection_pool.acquire.return_value = await mock_connection(mock_cursor)
+
+    client = await setup_mysql_client()
+
+    async with client:
+        await client.get_column_names_for_query("SELECT id FROM students -- all\n")
+
+    mock_cursor.execute.assert_awaited_once_with(
+        "SELECT q.* FROM (SELECT id FROM students -- all\n) as q LIMIT 0"
+    )
 
 
 @pytest.mark.asyncio
@@ -1241,22 +1291,108 @@ def test_row2doc(
         # Query without ORDER BY and semicolon
         (
             "SELECT id, name FROM table_name",
-            "SELECT id, name FROM table_name ORDER BY id LIMIT 5000 OFFSET 0;",
+            "SELECT id, name FROM table_name\nORDER BY id LIMIT 5000 OFFSET 0;",
         ),
         # Query with semicolon but without ORDER BY
         (
             "SELECT id, name FROM table_name;",
-            "SELECT id, name FROM table_name ORDER BY id LIMIT 5000 OFFSET 0;",
+            "SELECT id, name FROM table_name\nORDER BY id LIMIT 5000 OFFSET 0;",
         ),
         # Query with ORDER BY but without semicolon
         (
             "SELECT id, name FROM table_name ORDER BY marks",
-            "SELECT id, name FROM table_name ORDER BY marks LIMIT 5000 OFFSET 0;",
+            "SELECT id, name FROM table_name ORDER BY marks\nLIMIT 5000 OFFSET 0;",
         ),
         # Query with ORDER BY and semicolon
         (
             "SELECT id, name FROM table_name ORDER BY marks;",
-            "SELECT id, name FROM table_name ORDER BY marks LIMIT 5000 OFFSET 0;",
+            "SELECT id, name FROM table_name ORDER BY marks\nLIMIT 5000 OFFSET 0;",
+        ),
+        # Query with whitespace after the semicolon
+        (
+            "SELECT id, name FROM table_name;\n",
+            "SELECT id, name FROM table_name\nORDER BY id LIMIT 5000 OFFSET 0;",
+        ),
+        # Query with whitespace before the semicolon and after ORDER BY
+        (
+            "SELECT id, name FROM table_name ORDER BY marks ; ",
+            "SELECT id, name FROM table_name ORDER BY marks\nLIMIT 5000 OFFSET 0;",
+        ),
+        # Query with trailing whitespace only
+        (
+            "SELECT id, name FROM table_name  ",
+            "SELECT id, name FROM table_name\nORDER BY id LIMIT 5000 OFFSET 0;",
+        ),
+        # Query ending with a line comment: the suffix must not end up in the comment
+        (
+            "SELECT id, name FROM table_name -- all rows\n",
+            "SELECT id, name FROM table_name -- all rows\nORDER BY id LIMIT 5000 OFFSET 0;",
+        ),
+        # ORDER BY of a window function doesn't order the result
+        (
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY marks) AS rank_no FROM table_name",
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY marks) AS rank_no FROM table_name\nORDER BY id LIMIT 5000 OFFSET 0;",
+        ),
+        # ORDER BY of a subquery doesn't order the result
+        (
+            "SELECT id, name FROM table_name WHERE id IN (SELECT id FROM top_ids ORDER BY marks LIMIT 10)",
+            "SELECT id, name FROM table_name WHERE id IN (SELECT id FROM top_ids ORDER BY marks LIMIT 10)\nORDER BY id LIMIT 5000 OFFSET 0;",
+        ),
+        # ORDER BY of a derived table doesn't order the result
+        (
+            "SELECT t.id, t.name FROM (SELECT id, name FROM table_name ORDER BY marks) AS t",
+            "SELECT t.id, t.name FROM (SELECT id, name FROM table_name ORDER BY marks) AS t\nORDER BY id LIMIT 5000 OFFSET 0;",
+        ),
+        # ORDER BY in a string literal, a quoted identifier or a comment isn't SQL
+        (
+            "SELECT id, name FROM table_name WHERE note = 'order by date'",
+            "SELECT id, name FROM table_name WHERE note = 'order by date'\nORDER BY id LIMIT 5000 OFFSET 0;",
+        ),
+        (
+            "SELECT id, `order by` FROM table_name",
+            "SELECT id, `order by` FROM table_name\nORDER BY id LIMIT 5000 OFFSET 0;",
+        ),
+        (
+            "SELECT id, name FROM table_name /* order by marks */",
+            "SELECT id, name FROM table_name /* order by marks */\nORDER BY id LIMIT 5000 OFFSET 0;",
+        ),
+        (
+            "SELECT id, name FROM table_name # order by marks\n",
+            "SELECT id, name FROM table_name # order by marks\nORDER BY id LIMIT 5000 OFFSET 0;",
+        ),
+        # A quote or parenthesis inside a literal doesn't hide the query's ORDER BY
+        (
+            "SELECT id, name FROM table_name WHERE note = 'it''s (open' ORDER BY marks",
+            "SELECT id, name FROM table_name WHERE note = 'it''s (open' ORDER BY marks\nLIMIT 5000 OFFSET 0;",
+        ),
+        # The query's own ORDER BY after a subquery and a window function is kept
+        (
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY marks) AS rank_no FROM table_name WHERE id IN (SELECT id FROM top_ids) ORDER BY rank_no",
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY marks) AS rank_no FROM table_name WHERE id IN (SELECT id FROM top_ids) ORDER BY rank_no\nLIMIT 5000 OFFSET 0;",
+        ),
+        # ORDER BY of a UNION applies to the whole result
+        (
+            "SELECT id, name FROM a UNION SELECT id, name FROM b ORDER BY name",
+            "SELECT id, name FROM a UNION SELECT id, name FROM b ORDER BY name\nLIMIT 5000 OFFSET 0;",
+        ),
+        # MySQL executes the content of an executable comment
+        (
+            "SELECT id, name FROM table_name /*! ORDER BY marks */",
+            "SELECT id, name FROM table_name /*! ORDER BY marks */\nLIMIT 5000 OFFSET 0;",
+        ),
+        (
+            "SELECT id, name FROM table_name /*!80000 ORDER BY marks */",
+            "SELECT id, name FROM table_name /*!80000 ORDER BY marks */\nLIMIT 5000 OFFSET 0;",
+        ),
+        # ... but not of an optimizer hint
+        (
+            "SELECT /*+ ORDER_INDEX(table_name idx) */ id, name FROM table_name",
+            "SELECT /*+ ORDER_INDEX(table_name idx) */ id, name FROM table_name\nORDER BY id LIMIT 5000 OFFSET 0;",
+        ),
+        # A backslash-escaped quote doesn't end the literal
+        (
+            "SELECT id, name FROM table_name WHERE note = 'it\\'s ( order by date'",
+            "SELECT id, name FROM table_name WHERE note = 'it\\'s ( order by date'\nORDER BY id LIMIT 5000 OFFSET 0;",
         ),
     ],
 )
@@ -1266,6 +1402,38 @@ async def test_update_query_with_pagination_attributes(query, updated_query):
         query=query, offset=0, primary_key_columns=["id"]
     )
     assert expected_updated_query == updated_query
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query, updated_query",
+    [
+        # With NO_BACKSLASH_ESCAPES the backslash is a plain character, so the
+        # literal ends at the next quote and the query's ORDER BY is found
+        (
+            "SELECT id FROM t WHERE note = '\\' AND label = '(' ORDER BY id DESC",
+            "SELECT id FROM t WHERE note = '\\' AND label = '(' ORDER BY id DESC\nLIMIT 5000 OFFSET 0;",
+        ),
+        (
+            "SELECT id FROM t WHERE note = 'a\\' OR b = 'order by x'",
+            "SELECT id FROM t WHERE note = 'a\\' OR b = 'order by x'\nORDER BY id LIMIT 5000 OFFSET 0;",
+        ),
+    ],
+)
+async def test_update_query_with_pagination_attributes_no_backslash_escapes(
+    query, updated_query
+):
+    client = await setup_mysql_client()
+    client.connection = Mock(
+        server_status=SERVER_STATUS.SERVER_STATUS_AUTOCOMMIT
+        | SERVER_STATUS.SERVER_STATUS_NO_BACKSLASH_ESCAPES
+    )
+    assert (
+        client._update_query_with_pagination_attributes(
+            query=query, offset=0, primary_key_columns=["id"]
+        )
+        == updated_query
+    )
 
 
 @pytest.mark.asyncio
