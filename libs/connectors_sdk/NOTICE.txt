@@ -25,7 +25,7 @@ UNKNOWN
 
 base64io
 1.0.3
-Apache License 2.0; Apache Software License
+Apache Software License; Apache License 2.0
 UNKNOWN
 
 build
