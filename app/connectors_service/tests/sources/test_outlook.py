@@ -2601,3 +2601,110 @@ async def test_decorate_with_access_control_drops_unknown_identities():
 )
 def test_prefix_email_normalises_casing(email, expected):
     assert _prefix_email(email) == expected
+
+
+def _paged_search_result(cookie):
+    return {
+        "result": 0,
+        "controls": {"1.2.840.113556.1.4.319": {"value": {"cookie": cookie}}},
+    }
+
+
+def _exchange_users():
+    return ExchangeUsers(
+        ad_server="ad.example.com",
+        domain="example.com",
+        exchange_server="exchange.example.com",
+        user="user",
+        password="password",
+        ssl_enabled=False,
+        ssl_ca=None,
+    )
+
+
+@patch("connectors.sources.outlook.client.Connection")
+def test_ldap_search_follows_paged_results_cookie(mock_connection):
+    first_user = {"attributes": {"mail": "first@example.com"}}
+    second_user = {"attributes": {"mail": "second@example.com"}}
+    search = mock_connection.return_value.search
+    search.side_effect = [
+        (True, _paged_search_result(b"next-page"), [first_user], None),
+        (True, _paged_search_result(b""), [second_user], None),
+    ]
+
+    users = _exchange_users()._ldap_search("DC=example,DC=com", "(mail=*)")
+
+    assert users == [first_user, second_user]
+    assert search.call_count == 2
+    assert search.call_args_list[0].kwargs["paged_size"] == 1000
+    assert search.call_args_list[0].kwargs["paged_cookie"] is None
+    assert search.call_args_list[1].kwargs["paged_cookie"] == b"next-page"
+    mock_connection.return_value.unbind.assert_called_once()
+
+
+@patch("connectors.utils.time_to_sleep_between_retries", return_value=0)
+@patch("connectors.sources.outlook.client.Connection")
+def test_ldap_search_raises_when_a_later_page_fails(mock_connection, _mock_sleep):
+    user = {"attributes": {"mail": "first@example.com"}}
+    mock_connection.return_value.search.side_effect = [
+        (True, _paged_search_result(b"next-page"), [user], None),
+        (False, {"result": 1}, [], None),
+    ]
+
+    with pytest.raises(UsersFetchFailed):
+        _exchange_users()._ldap_search("DC=example,DC=com", "(mail=*)")
+
+
+@patch("connectors.sources.outlook.client.Connection")
+def test_ldap_search_without_paging_support_returns_the_single_page(mock_connection):
+    user = {"attributes": {"mail": "first@example.com"}}
+    mock_connection.return_value.search.return_value = (
+        True,
+        {"result": 0, "controls": {}},
+        [user],
+        None,
+    )
+
+    assert _exchange_users()._ldap_search("DC=example,DC=com", "(mail=*)") == [user]
+    mock_connection.return_value.search.assert_called_once()
+
+
+@patch("connectors.sources.outlook.client.Connection")
+def test_ldap_search_tolerates_a_referral_result(mock_connection):
+    user = {"attributes": {"mail": "first@example.com"}}
+    mock_connection.return_value.search.return_value = (
+        True,
+        {"result": 10},
+        [user],
+        None,
+    )
+
+    assert _exchange_users()._ldap_search("DC=example,DC=com", "(mail=*)") == [user]
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        # Active Directory ends an unpaged search at MaxPageSize this way.
+        [(True, {"result": 4}, [{"attributes": {"mail": "a@example.com"}}], None)],
+        [
+            (
+                True,
+                _paged_search_result(b"next-page"),
+                [{"attributes": {"mail": "a@example.com"}}],
+                None,
+            ),
+            (True, {"result": 4}, [{"attributes": {"mail": "b@example.com"}}], None),
+        ],
+    ],
+    ids=["first-page", "later-page"],
+)
+@patch("connectors.utils.time_to_sleep_between_retries", return_value=0)
+@patch("connectors.sources.outlook.client.Connection")
+def test_ldap_search_raises_on_a_failed_page_with_entries(
+    mock_connection, _mock_sleep, pages
+):
+    mock_connection.return_value.search.side_effect = pages
+
+    with pytest.raises(UsersFetchFailed):
+        _exchange_users()._ldap_search("DC=example,DC=com", "(mail=*)")
