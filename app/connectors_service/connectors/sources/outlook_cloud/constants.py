@@ -94,3 +94,13 @@ CONTACTS_PAGE_SIZE = 100
 # `members` is not returned by $select, only by $expand.
 DISTRIBUTION_LIST_FIELDS = "id,displayName,lastModifiedDateTime"
 DISTRIBUTION_LIST_EXPAND = "members"
+
+TASK_OBJECT = "Task"
+# Legacy reads only the Tasks folder, which is To Do's default list (design #4346 section 2).
+DEFAULT_TASK_LIST = "defaultList"
+TASK_FIELDS = (
+    "id,title,body,importance,status,startDateTime,dueDateTime,completedDateTime,"
+    "categories,lastModifiedDateTime,hasAttachments"
+)
+TASKS_PAGE_SIZE = 100
+TASK_LISTS_PAGE_SIZE = 100

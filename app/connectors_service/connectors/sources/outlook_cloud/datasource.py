@@ -167,17 +167,27 @@ class OutlookCloudDataSource(BaseDataSource):
                 None,
             )
 
+    async def _yield_user_tasks(self, user):
+        async for task in self.client.get_tasks(user["id"]):
+            yield (
+                self.doc_formatter.task_doc_formatter(task, user.get("displayName")),
+                None,
+            )
+
     async def get_docs(self, filtering=None):
         self.client.mail_folder_stats.clear()
         self.client.calendar_stats.clear()
         self.client.contact_stats.clear()
         self.client.distribution_list_stats.clear()
+        self.client.task_stats.clear()
         async for user in self.client.get_accessible_mailboxes():
             async for document, lazy_download in self._yield_user_mail(user):
                 yield document, lazy_download
             async for document, lazy_download in self._yield_user_calendars(user):
                 yield document, lazy_download
             async for document, lazy_download in self._yield_user_contacts(user):
+                yield document, lazy_download
+            async for document, lazy_download in self._yield_user_tasks(user):
                 yield document, lazy_download
 
         stats = self.client.mail_folder_stats
@@ -190,6 +200,10 @@ class OutlookCloudDataSource(BaseDataSource):
             self._logger.info(f"Contact listings: {skipped} skipped.")
         if skipped := self.client.distribution_list_stats["skipped"]:
             self._logger.info(f"Distribution list listings: {skipped} skipped.")
+        if skipped := self.client.task_stats["skipped"]:
+            self._logger.info(
+                f"Tasks skipped for {skipped} users: To Do was not readable. Grant Tasks.Read.All to sync tasks."
+            )
         if not stats["read"]:
             # Every mailbox passed the access probe, yet no folder could be read (for
             # example the permission was removed during the sync). Failing here keeps

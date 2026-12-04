@@ -7,6 +7,7 @@
 import asyncio
 from collections import Counter
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from functools import cached_property
 
 import aiohttp
@@ -24,6 +25,7 @@ from connectors.sources.outlook_cloud.constants import (
     CONTACTS_PAGE_SIZE,
     DEFAULT_MAIL_FOLDERS,
     DEFAULT_RETRY_SECONDS,
+    DEFAULT_TASK_LIST,
     DISTRIBUTION_LIST_EXPAND,
     DISTRIBUTION_LIST_FIELDS,
     EVENT_FIELDS,
@@ -45,6 +47,9 @@ from connectors.sources.outlook_cloud.constants import (
     REQUEST_TIMEOUT,
     RETRIES,
     RETRYABLE_STATUSES,
+    TASK_FIELDS,
+    TASK_LISTS_PAGE_SIZE,
+    TASKS_PAGE_SIZE,
     USER_FIELDS,
     USERS_PAGE_SIZE,
 )
@@ -76,6 +81,8 @@ class OutlookCloudClient:
         self.contact_stats = Counter()
         # Distribution list listings skipped (403/404) since the last reset.
         self.distribution_list_stats = Counter()
+        # Users whose To Do tasks were refused (403/404) since the last reset.
+        self.task_stats = Counter()
 
     def set_logger(self, logger_):
         self._logger = logger_
@@ -525,3 +532,28 @@ class OutlookCloudClient:
             url, user_id, "distribution lists", self.distribution_list_stats
         ):
             yield distribution_list
+
+    async def get_tasks(self, user_id) -> AsyncIterator[dict]:
+        """Yield the tasks of the default To Do list. A user without it, or without access, has none."""
+        lists_url = (
+            f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists"
+            f"?$select=id,wellknownListName&$top={TASK_LISTS_PAGE_SIZE}"
+        )
+        list_id = None
+        async with aclosing(
+            self._get_user_listing(lists_url, user_id, "To Do lists", self.task_stats)
+        ) as task_lists:
+            async for task_list in task_lists:
+                if task_list.get("wellknownListName") == DEFAULT_TASK_LIST:
+                    list_id = task_list.get("id")
+                    break
+        if not list_id:
+            return
+        tasks_url = (
+            f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists/{url_encode(list_id)}/tasks"
+            f"?$select={TASK_FIELDS}&$top={TASKS_PAGE_SIZE}"
+        )
+        async for task in self._get_user_listing(
+            tasks_url, user_id, "To Do tasks", self.task_stats
+        ):
+            yield task
