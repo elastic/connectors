@@ -82,3 +82,14 @@ EVENT_FIELDS = (
     "lastModifiedDateTime"
 )
 EVENTS_PAGE_SIZE = 100
+
+CONTACT_OBJECT = "Contact"
+DISTRIBUTION_LIST_OBJECT = "Distribution List"
+CONTACT_FIELDS = (
+    "id,displayName,emailAddresses,businessPhones,homePhones,mobilePhone,"
+    "companyName,birthday,lastModifiedDateTime"
+)
+CONTACTS_PAGE_SIZE = 100
+# Graph v1.0 has no personal distribution lists (design #4346 section 2). Beta only; shortcut: move to v1.0 when Microsoft ships it.
+GRAPH_BETA_URL = "https://graph.microsoft.com/beta"
+DISTRIBUTION_LIST_FIELDS = "id,displayName,lastModifiedDateTime,members"

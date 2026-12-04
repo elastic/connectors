@@ -4,7 +4,11 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 
-from connectors.sources.outlook_cloud.constants import CALENDAR_OBJECT
+from connectors.sources.outlook_cloud.constants import (
+    CALENDAR_OBJECT,
+    CONTACT_OBJECT,
+    DISTRIBUTION_LIST_OBJECT,
+)
 from connectors.sources.outlook_cloud.mail_eml import _smtp_address
 from connectors.sources.outlook_cloud.utils import (
     graph_datetime_to_iso_utc,
@@ -70,6 +74,54 @@ class OutlookCloudDocFormatter:
                 }
             )
         return document
+
+    @staticmethod
+    def contact_doc_formatter(contact):
+        phones = [
+            *(contact.get("businessPhones") or []),
+            *(contact.get("homePhones") or []),
+            contact.get("mobilePhone"),
+        ]
+        return {
+            "_id": contact["id"],
+            "_timestamp": graph_datetime_to_iso_utc(
+                contact.get("lastModifiedDateTime")
+            ),
+            "type": CONTACT_OBJECT,
+            "name": contact.get("displayName"),
+            "email_addresses": _addresses(contact.get("emailAddresses")),
+            "contact_numbers": [phone for phone in phones if phone],
+            "company_name": contact.get("companyName"),
+            "birthday": graph_datetime_to_iso_utc(contact.get("birthday")),
+        }
+
+    @staticmethod
+    def distribution_list_doc_formatter(distribution_list):
+        members = distribution_list.get("members")
+        return {
+            "_id": distribution_list["id"],
+            "_timestamp": graph_datetime_to_iso_utc(
+                distribution_list.get("lastModifiedDateTime")
+            ),
+            "type": DISTRIBUTION_LIST_OBJECT,
+            "name": distribution_list.get("displayName"),
+            # Beta member shape is unconfirmed (#4359): accept {"emailAddress": {...}} and a bare {"address"}.
+            "email_addresses": _addresses(members),
+        }
+
+
+def _addresses(entries):
+    if not isinstance(entries, list):
+        return []
+    found = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        address = _smtp_address({"emailAddress": entry}) if "address" in entry else None
+        address = address or _smtp_address(entry)
+        if address:
+            found.append(address)
+    return found
 
 
 def _meeting_type(event):
