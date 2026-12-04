@@ -39,12 +39,15 @@ from connectors.sources.outlook_cloud import client as outlook_cloud_client
 from connectors.sources.outlook_cloud.client import NoAccessibleMailboxes
 from connectors.sources.outlook_cloud.constants import (
     CALENDAR_FIELDS,
+    CONTACT_FIELDS,
     DEFAULT_MAIL_FOLDERS,
     DEFAULT_RETRY_SECONDS,
+    DISTRIBUTION_LIST_FIELDS,
     EVENT_FIELDS,
     EXCLUDED_WELL_KNOWN_FOLDERS,
     FOLDER_FIELDS,
     GRAPH_BASE_URL,
+    GRAPH_BETA_URL,
     INBOX_MAIL_OBJECT,
     MAILBOX_ACCESSIBLE,
     MAILBOX_MISSING,
@@ -497,6 +500,16 @@ def calendars_url(user_id):
     )
 
 
+def contacts_url(user_id):
+    return (
+        f"{GRAPH_BASE_URL}/users/{user_id}/contacts?$select={CONTACT_FIELDS}&$top=100"
+    )
+
+
+def distribution_lists_url(user_id):
+    return f"{GRAPH_BETA_URL}/users/{user_id}/distributionLists?$select={DISTRIBUTION_LIST_FIELDS}"
+
+
 def graph_message(**overrides):
     message = {
         "id": "msg-1",
@@ -526,10 +539,21 @@ def decode_eml(document):
 
 
 def register_accessible_user(
-    graph, user_id="user-1", mail="user@example.com", empty_calendars=True
+    graph,
+    user_id="user-1",
+    mail="user@example.com",
+    empty_calendars=True,
+    contacts=None,
+    distribution_lists=None,
 ):
+    """`contacts` / `distribution_lists`: aioresponses kwargs (payload, status); empty by default."""
     graph.get(USERS_URL, payload={"value": [user(user_id, mail=mail)]})
     graph.get(mailbox_url(user_id), payload={"id": "inbox-id"})
+    graph.get(contacts_url(user_id), **(contacts or {"payload": {"value": []}}))
+    graph.get(
+        distribution_lists_url(user_id),
+        **(distribution_lists or {"payload": {"value": []}}),
+    )
     if empty_calendars:
         graph.get(events_url(user_id), payload={"value": []})
         graph.get(calendars_url(user_id), payload={"value": []})
@@ -1403,3 +1427,313 @@ def test_invalid_recurrence_falls_back_to_event_type(pattern):
     )
 
     assert document["meeting_type"] == "RecurringMaster"
+
+
+@pytest.mark.asyncio
+async def test_get_docs_raises_when_a_later_contact_page_is_refused(graph):
+    next_url = f"{GRAPH_BASE_URL}/users/user-1/contacts?$skiptoken=2"
+    register_accessible_user(
+        graph,
+        contacts={"payload": {"value": [graph_contact()], "@odata.nextLink": next_url}},
+    )
+    register_default_folders_empty(graph)
+    graph.get(next_url, status=403)
+
+    with pytest.raises(ClientResponseError):
+        await get_documents()
+
+
+@pytest.mark.asyncio
+async def test_distribution_list_pages_are_followed(graph):
+    next_url = f"{GRAPH_BETA_URL}/users/user-1/distributionLists?$skiptoken=2"
+    dl = {
+        "displayName": "Team",
+        "lastModifiedDateTime": "2023-12-10T08:00:00Z",
+        "members": [],
+    }
+    register_accessible_user(
+        graph,
+        distribution_lists={
+            "payload": {
+                "value": [{"id": "dl-1", **dl}],
+                "@odata.nextLink": next_url,
+            }
+        },
+    )
+    register_default_folders_empty(graph)
+    graph.get(next_url, payload={"value": [{"id": "dl-2", **dl}]})
+
+    assert [d["_id"] for d in await get_documents()] == ["dl-1", "dl-2"]
+
+
+@pytest.mark.asyncio
+@patch("connectors.sources.outlook_cloud.client.RETRIES", 1)
+async def test_beta_network_fault_is_soft(graph):
+    register_accessible_user(
+        graph,
+        contacts={"payload": {"value": [graph_contact()]}},
+        distribution_lists={"exception": ServerDisconnectedError()},
+    )
+    register_default_folders_empty(graph)
+
+    assert [d["_id"] for d in await get_documents()] == ["contact-1"]
+
+
+@pytest.mark.asyncio
+async def test_beta_failure_is_forgotten_by_the_next_sync(graph):
+    register_accessible_user(graph, distribution_lists={"status": 403})
+    register_default_folders_empty(graph)
+    register_accessible_user(
+        graph,
+        distribution_lists={
+            "payload": {
+                "value": [
+                    {
+                        "id": "dl-1",
+                        "displayName": "Team",
+                        "lastModifiedDateTime": "2023-12-10T08:00:00Z",
+                        "members": [],
+                    }
+                ]
+            }
+        },
+    )
+    register_default_folders_empty(graph)
+
+    async with create_outlook_cloud_source() as source:
+        first = [document async for document, _ in source.get_docs()]
+        assert source.client.distribution_lists_unavailable
+        second = [document async for document, _ in source.get_docs()]
+
+    assert first == []
+    assert [d["_id"] for d in second] == ["dl-1"]
+
+
+def graph_contact(**overrides):
+    return {
+        "id": "contact-1",
+        "displayName": "Ann Contact",
+        "emailAddresses": [
+            {"name": "Ann", "address": "ann@example.com"},
+            {"name": "None", "address": None},
+        ],
+        "businessPhones": ["111"],
+        "homePhones": ["222"],
+        "mobilePhone": "333",
+        "companyName": "Acme",
+        "birthday": "1980-02-03T00:00:00Z",
+        "lastModifiedDateTime": "2023-12-10T08:00:00Z",
+    } | overrides
+
+
+async def sync_contacts(graph, contacts):
+    """Run get_docs for one user with empty mail and calendars."""
+    register_accessible_user(graph, contacts={"payload": {"value": contacts}})
+    register_default_folders_empty(graph)
+    return await get_documents()
+
+
+@pytest.mark.asyncio
+async def test_get_docs_yields_contact_document(graph):
+    documents = await sync_contacts(graph, [graph_contact()])
+
+    assert documents == [
+        {
+            "_id": "contact-1",
+            "_timestamp": "2023-12-10T08:00:00Z",
+            "type": "Contact",
+            "name": "Ann Contact",
+            "email_addresses": ["ann@example.com"],
+            "contact_numbers": ["111", "222", "333"],
+            "company_name": "Acme",
+            "birthday": "1980-02-03T00:00:00Z",
+        }
+    ]
+    assert_conforms(documents[0])
+
+
+@pytest.mark.asyncio
+async def test_get_docs_handles_null_contact_fields(graph):
+    documents = await sync_contacts(
+        graph,
+        [
+            {
+                "id": "c",
+                "displayName": None,
+                "emailAddresses": None,
+                "businessPhones": None,
+                "homePhones": None,
+                "mobilePhone": None,
+                "companyName": None,
+                "birthday": None,
+                "lastModifiedDateTime": "2023-12-10T08:00:00Z",
+            }
+        ],
+    )
+
+    assert documents[0]["email_addresses"] == []
+    assert documents[0]["contact_numbers"] == []
+    assert documents[0]["birthday"] is None
+    assert_conforms(documents[0])
+
+
+@pytest.mark.asyncio
+async def test_get_docs_follows_contact_pages(graph):
+    next_url = f"{GRAPH_BASE_URL}/users/user-1/contacts?$skiptoken=2"
+    register_accessible_user(
+        graph,
+        contacts={"payload": {"value": [graph_contact()], "@odata.nextLink": next_url}},
+    )
+    register_default_folders_empty(graph)
+    graph.get(next_url, payload={"value": [graph_contact(id="contact-2")]})
+
+    documents = await get_documents()
+
+    assert [d["_id"] for d in documents] == ["contact-1", "contact-2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [403, 404])
+async def test_get_docs_skips_unreadable_contacts(graph, status):
+    register_accessible_user(graph, contacts={"status": status})
+    register_default_folders_empty(graph)
+
+    assert await get_documents() == []
+
+
+@pytest.mark.asyncio
+async def test_get_docs_raises_on_contact_server_error(graph):
+    register_accessible_user(graph, contacts={"status": 500})
+    register_default_folders_empty(graph)
+
+    with pytest.raises(ClientResponseError):
+        await get_documents()
+
+
+@pytest.mark.asyncio
+async def test_get_docs_yields_distribution_list_document(graph):
+    register_accessible_user(
+        graph,
+        distribution_lists={
+            "payload": {
+                "value": [
+                    {
+                        "id": "dl-1",
+                        "displayName": "Team",
+                        "lastModifiedDateTime": "2023-12-10T08:00:00Z",
+                        "members": [
+                            {"emailAddress": {"address": "a@example.com"}},
+                            {"address": "b@example.com"},
+                            {"emailAddress": {"address": None}},
+                            None,
+                        ],
+                    }
+                ]
+            }
+        },
+    )
+    register_default_folders_empty(graph)
+
+    documents = await get_documents()
+
+    assert documents == [
+        {
+            "_id": "dl-1",
+            "_timestamp": "2023-12-10T08:00:00Z",
+            "type": "Distribution List",
+            "name": "Team",
+            "email_addresses": ["a@example.com", "b@example.com"],
+        }
+    ]
+    assert_conforms(documents[0])
+
+
+@pytest.mark.asyncio
+@patch("connectors.sources.outlook_cloud.client.RETRIES", 1)
+async def test_distribution_list_failure_on_a_later_page_emits_nothing_for_that_user(
+    graph,
+):
+    next_url = f"{GRAPH_BETA_URL}/users/user-1/distributionLists?$skiptoken=2"
+    register_accessible_user(
+        graph,
+        distribution_lists={
+            "payload": {
+                "value": [{"id": "dl-1", "displayName": "Team", "members": []}],
+                "@odata.nextLink": next_url,
+            }
+        },
+    )
+    graph.get(next_url, status=403)
+    register_default_folders_empty(graph)
+
+    assert await get_documents() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value",
+    [
+        [{"id": "dl-1", "members": []}, {}],
+        [
+            {"id": "dl-1", "members": []},
+            {"id": "dl-2", "members": [], "lastModifiedDateTime": "garbage"},
+        ],
+        [{"id": "dl-1", "members": "x"}],
+        [{"id": "dl-1", "members": {}}],
+        [{"id": "dl-1"}],
+        [{"id": 7, "members": []}],
+        {},
+        None,
+    ],
+)
+async def test_malformed_beta_lists_emit_nothing_and_disable_them(graph, value):
+    register_accessible_user(graph, distribution_lists={"payload": {"value": value}})
+    register_default_folders_empty(graph)
+
+    async with create_outlook_cloud_source() as source:
+        documents = [document async for document, _ in source.get_docs()]
+        assert source.client.distribution_lists_unavailable
+
+    assert documents == []
+
+
+@pytest.mark.asyncio
+async def test_distribution_lists_404_means_no_lists_and_does_not_disable_them(graph):
+    graph.get(USERS_URL, payload={"value": [user("u1"), user("u2", "b@example.com")]})
+    for user_id in ("u1", "u2"):
+        graph.get(mailbox_url(user_id), payload={"id": "inbox-id"})
+        graph.get(events_url(user_id), payload={"value": []})
+        graph.get(calendars_url(user_id), payload={"value": []})
+        graph.get(contacts_url(user_id), payload={"value": []})
+        register_default_folders_empty(graph, user_id)
+    graph.get(distribution_lists_url("u1"), status=404)
+    graph.get(
+        distribution_lists_url("u2"),
+        payload={"value": [{"id": "dl-2", "displayName": "Team", "members": []}]},
+    )
+
+    documents = await get_documents()
+
+    assert [d["_id"] for d in documents] == ["dl-2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [{"status": 401}, {"status": 403}, {"status": 400}, {"payload": {"value": "x"}}],
+)
+async def test_beta_distribution_list_failure_is_soft_and_asked_once(graph, response):
+    graph.get(USERS_URL, payload={"value": [user("u1"), user("u2", "b@example.com")]})
+    for user_id in ("u1", "u2"):
+        graph.get(mailbox_url(user_id), payload={"id": "inbox-id"})
+        graph.get(events_url(user_id), payload={"value": []})
+        graph.get(calendars_url(user_id), payload={"value": []})
+        graph.get(contacts_url(user_id), payload={"value": [graph_contact(id=user_id)]})
+        register_default_folders_empty(graph, user_id)
+    graph.get(distribution_lists_url("u1"), **response)
+    graph.get(distribution_lists_url("u2"), payload={"value": []})
+
+    documents = await get_documents()
+
+    assert [d["_id"] for d in documents] == ["u1", "u2"]
+    assert not requests_to(graph, distribution_lists_url("u2"))

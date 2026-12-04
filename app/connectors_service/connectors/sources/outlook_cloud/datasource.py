@@ -158,13 +158,42 @@ class OutlookCloudDataSource(BaseDataSource):
             ):
                 yield document, lazy_download
 
+    async def _yield_user_contacts(self, user):
+        async for contact in self.client.get_contacts(user["id"]):
+            yield self.doc_formatter.contact_doc_formatter(contact), None
+        lists = [
+            distribution_list
+            async for distribution_list in self.client.get_distribution_lists(
+                user["id"]
+            )
+        ]
+        try:
+            # Formatted before yielding: a malformed beta item must not leave a partial listing.
+            documents = [
+                self.doc_formatter.distribution_list_doc_formatter(distribution_list)
+                for distribution_list in lists
+            ]
+        except (KeyError, ValueError, TypeError, AttributeError) as error:
+            self.client.distribution_lists_unavailable = True
+            self._logger.warning(
+                f"Distribution lists are not synced: malformed beta response for user {user['id']} "
+                f"({error.__class__.__name__}). Other items are synced normally."
+            )
+            return
+        for document in documents:
+            yield document, None
+
     async def get_docs(self, filtering=None):
         self.client.mail_folder_stats.clear()
         self.client.calendar_stats.clear()
+        self.client.contact_stats.clear()
+        self.client.distribution_lists_unavailable = False
         async for user in self.client.get_accessible_mailboxes():
             async for document, lazy_download in self._yield_user_mail(user):
                 yield document, lazy_download
             async for document, lazy_download in self._yield_user_calendars(user):
+                yield document, lazy_download
+            async for document, lazy_download in self._yield_user_contacts(user):
                 yield document, lazy_download
 
         stats = self.client.mail_folder_stats
@@ -173,6 +202,8 @@ class OutlookCloudDataSource(BaseDataSource):
         )
         if skipped := self.client.calendar_stats["skipped"]:
             self._logger.info(f"Calendars: {skipped} skipped.")
+        if skipped := self.client.contact_stats["skipped"]:
+            self._logger.info(f"Contact listings: {skipped} skipped.")
         if not stats["read"]:
             # Every mailbox passed the access probe, yet no folder could be read (for
             # example the permission was removed during the sync). Failing here keeps
