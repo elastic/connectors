@@ -501,7 +501,8 @@ class OutlookCloudClient:
         """Yield personal distribution lists from the Graph beta endpoint.
 
         The only beta call. Any failure ends it with one warning per sync and the rest
-        of the sync continues: a beta API may change without notice.
+        of the sync continues: a beta API may change without notice. A 404 on the first
+        page only means this user has no lists and is not a failure.
         """
         if self.distribution_lists_unavailable:
             return
@@ -509,9 +510,19 @@ class OutlookCloudClient:
             f"{GRAPH_BETA_URL}/users/{user_id}/distributionLists"
             f"?$select={DISTRIBUTION_LIST_FIELDS}"
         )
+        first_page = True
         try:
             while url:
-                page = await self._get_json(url)
+                try:
+                    page = await self._get_json(url)
+                except ClientResponseError as error:
+                    if error.status == 404 and first_page:
+                        self._logger.debug(
+                            f"No distribution lists for user {user_id} (404)."
+                        )
+                        return
+                    raise
+                first_page = False
                 lists = page.get("value") or []
                 if not isinstance(lists, list):
                     msg = "unexpected response shape"

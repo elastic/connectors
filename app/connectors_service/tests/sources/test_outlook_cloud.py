@@ -1477,7 +1477,7 @@ async def test_beta_network_fault_is_soft(graph):
 
 @pytest.mark.asyncio
 async def test_beta_failure_is_forgotten_by_the_next_sync(graph):
-    register_accessible_user(graph, distribution_lists={"status": 404})
+    register_accessible_user(graph, distribution_lists={"status": 403})
     register_default_folders_empty(graph)
     register_accessible_user(
         graph,
@@ -1644,8 +1644,28 @@ async def test_get_docs_yields_distribution_list_document(graph):
 
 
 @pytest.mark.asyncio
+async def test_distribution_lists_404_means_no_lists_and_does_not_disable_them(graph):
+    graph.get(USERS_URL, payload={"value": [user("u1"), user("u2", "b@example.com")]})
+    for user_id in ("u1", "u2"):
+        graph.get(mailbox_url(user_id), payload={"id": "inbox-id"})
+        graph.get(events_url(user_id), payload={"value": []})
+        graph.get(calendars_url(user_id), payload={"value": []})
+        graph.get(contacts_url(user_id), payload={"value": []})
+        register_default_folders_empty(graph, user_id)
+    graph.get(distribution_lists_url("u1"), status=404)
+    graph.get(
+        distribution_lists_url("u2"),
+        payload={"value": [{"id": "dl-2", "displayName": "Team"}]},
+    )
+
+    documents = await get_documents()
+
+    assert [d["_id"] for d in documents] == ["dl-2"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "response", [{"status": 404}, {"status": 400}, {"payload": {"value": "x"}}]
+    "response", [{"status": 403}, {"status": 400}, {"payload": {"value": "x"}}]
 )
 async def test_beta_distribution_list_failure_is_soft_and_asked_once(graph, response):
     graph.get(USERS_URL, payload={"value": [user("u1"), user("u2", "b@example.com")]})
