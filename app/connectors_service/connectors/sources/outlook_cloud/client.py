@@ -535,6 +535,7 @@ class OutlookCloudClient:
             ClientResponseError,
             ValueError,
             AttributeError,
+            PermissionsMissing,
             *TRANSIENT_ERRORS,
         ) as error:
             self.distribution_lists_unavailable = True

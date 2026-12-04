@@ -98,6 +98,12 @@ class OutlookCloudDocFormatter:
     @staticmethod
     def distribution_list_doc_formatter(distribution_list):
         members = distribution_list.get("members")
+        # Raising here makes the datasource discard the batch instead of indexing [] over real members.
+        if not isinstance(members, list) or not isinstance(
+            distribution_list.get("id"), str
+        ):
+            msg = "malformed distribution list"
+            raise ValueError(msg)
         return {
             "_id": distribution_list["id"],
             "_timestamp": graph_datetime_to_iso_utc(

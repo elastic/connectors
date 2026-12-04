@@ -1446,7 +1446,11 @@ async def test_get_docs_raises_when_a_later_contact_page_is_refused(graph):
 @pytest.mark.asyncio
 async def test_distribution_list_pages_are_followed(graph):
     next_url = f"{GRAPH_BETA_URL}/users/user-1/distributionLists?$skiptoken=2"
-    dl = {"displayName": "Team", "lastModifiedDateTime": "2023-12-10T08:00:00Z"}
+    dl = {
+        "displayName": "Team",
+        "lastModifiedDateTime": "2023-12-10T08:00:00Z",
+        "members": [],
+    }
     register_accessible_user(
         graph,
         distribution_lists={
@@ -1488,6 +1492,7 @@ async def test_beta_failure_is_forgotten_by_the_next_sync(graph):
                         "id": "dl-1",
                         "displayName": "Team",
                         "lastModifiedDateTime": "2023-12-10T08:00:00Z",
+                        "members": [],
                     }
                 ]
             }
@@ -1653,7 +1658,7 @@ async def test_distribution_list_failure_on_a_later_page_emits_nothing_for_that_
         graph,
         distribution_lists={
             "payload": {
-                "value": [{"id": "dl-1", "displayName": "Team"}],
+                "value": [{"id": "dl-1", "displayName": "Team", "members": []}],
                 "@odata.nextLink": next_url,
             }
         },
@@ -1668,8 +1673,15 @@ async def test_distribution_list_failure_on_a_later_page_emits_nothing_for_that_
 @pytest.mark.parametrize(
     "value",
     [
-        [{"id": "dl-1"}, {}],
-        [{"id": "dl-1"}, {"id": "dl-2", "lastModifiedDateTime": "garbage"}],
+        [{"id": "dl-1", "members": []}, {}],
+        [
+            {"id": "dl-1", "members": []},
+            {"id": "dl-2", "members": [], "lastModifiedDateTime": "garbage"},
+        ],
+        [{"id": "dl-1", "members": "x"}],
+        [{"id": "dl-1", "members": {}}],
+        [{"id": "dl-1"}],
+        [{"id": 7, "members": []}],
         {},
         None,
     ],
@@ -1697,7 +1709,7 @@ async def test_distribution_lists_404_means_no_lists_and_does_not_disable_them(g
     graph.get(distribution_lists_url("u1"), status=404)
     graph.get(
         distribution_lists_url("u2"),
-        payload={"value": [{"id": "dl-2", "displayName": "Team"}]},
+        payload={"value": [{"id": "dl-2", "displayName": "Team", "members": []}]},
     )
 
     documents = await get_documents()
@@ -1707,7 +1719,8 @@ async def test_distribution_lists_404_means_no_lists_and_does_not_disable_them(g
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "response", [{"status": 403}, {"status": 400}, {"payload": {"value": "x"}}]
+    "response",
+    [{"status": 401}, {"status": 403}, {"status": 400}, {"payload": {"value": "x"}}],
 )
 async def test_beta_distribution_list_failure_is_soft_and_asked_once(graph, response):
     graph.get(USERS_URL, payload={"value": [user("u1"), user("u2", "b@example.com")]})
