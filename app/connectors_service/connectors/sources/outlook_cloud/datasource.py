@@ -161,11 +161,27 @@ class OutlookCloudDataSource(BaseDataSource):
     async def _yield_user_contacts(self, user):
         async for contact in self.client.get_contacts(user["id"]):
             yield self.doc_formatter.contact_doc_formatter(contact), None
-        async for distribution_list in self.client.get_distribution_lists(user["id"]):
-            yield (
-                self.doc_formatter.distribution_list_doc_formatter(distribution_list),
-                None,
+        lists = [
+            distribution_list
+            async for distribution_list in self.client.get_distribution_lists(
+                user["id"]
             )
+        ]
+        try:
+            # Formatted before yielding: a malformed beta item must not leave a partial listing.
+            documents = [
+                self.doc_formatter.distribution_list_doc_formatter(distribution_list)
+                for distribution_list in lists
+            ]
+        except (KeyError, ValueError, TypeError, AttributeError) as error:
+            self.client.distribution_lists_unavailable = True
+            self._logger.warning(
+                f"Distribution lists are not synced: malformed beta response for user {user['id']} "
+                f"({error.__class__.__name__}). Other items are synced normally."
+            )
+            return
+        for document in documents:
+            yield document, None
 
     async def get_docs(self, filtering=None):
         self.client.mail_folder_stats.clear()

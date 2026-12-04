@@ -525,7 +525,7 @@ class OutlookCloudClient:
                         return
                     raise
                 first_page = False
-                lists = page.get("value") or []
+                lists = page.get("value")
                 if not isinstance(lists, list):
                     msg = "unexpected response shape"
                     raise ValueError(msg)  # noqa: TRY301

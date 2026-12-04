@@ -1665,6 +1665,27 @@ async def test_distribution_list_failure_on_a_later_page_emits_nothing_for_that_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value",
+    [
+        [{"id": "dl-1"}, {}],
+        [{"id": "dl-1"}, {"id": "dl-2", "lastModifiedDateTime": "garbage"}],
+        {},
+        None,
+    ],
+)
+async def test_malformed_beta_lists_emit_nothing_and_disable_them(graph, value):
+    register_accessible_user(graph, distribution_lists={"payload": {"value": value}})
+    register_default_folders_empty(graph)
+
+    async with create_outlook_cloud_source() as source:
+        documents = [document async for document, _ in source.get_docs()]
+        assert source.client.distribution_lists_unavailable
+
+    assert documents == []
+
+
+@pytest.mark.asyncio
 async def test_distribution_lists_404_means_no_lists_and_does_not_disable_them(graph):
     graph.get(USERS_URL, payload={"value": [user("u1"), user("u2", "b@example.com")]})
     for user_id in ("u1", "u2"):
