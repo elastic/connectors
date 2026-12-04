@@ -511,6 +511,8 @@ class OutlookCloudClient:
             f"?$select={DISTRIBUTION_LIST_FIELDS}"
         )
         first_page = True
+        # Buffered: a user's lists are yielded only after every page succeeded.
+        found = []
         try:
             while url:
                 try:
@@ -527,8 +529,7 @@ class OutlookCloudClient:
                 if not isinstance(lists, list):
                     msg = "unexpected response shape"
                     raise ValueError(msg)  # noqa: TRY301
-                for distribution_list in lists:
-                    yield distribution_list
+                found.extend(lists)
                 url = page.get("@odata.nextLink")
         except (
             ClientResponseError,
@@ -541,3 +542,6 @@ class OutlookCloudClient:
                 f"Distribution lists are not synced: the Graph beta endpoint failed for user {user_id} "
                 f"({error.__class__.__name__}). Other items are synced normally."
             )
+            return
+        for distribution_list in found:
+            yield distribution_list

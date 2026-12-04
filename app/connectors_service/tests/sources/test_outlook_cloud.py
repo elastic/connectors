@@ -1644,6 +1644,27 @@ async def test_get_docs_yields_distribution_list_document(graph):
 
 
 @pytest.mark.asyncio
+@patch("connectors.sources.outlook_cloud.client.RETRIES", 1)
+async def test_distribution_list_failure_on_a_later_page_emits_nothing_for_that_user(
+    graph,
+):
+    next_url = f"{GRAPH_BETA_URL}/users/user-1/distributionLists?$skiptoken=2"
+    register_accessible_user(
+        graph,
+        distribution_lists={
+            "payload": {
+                "value": [{"id": "dl-1", "displayName": "Team"}],
+                "@odata.nextLink": next_url,
+            }
+        },
+    )
+    graph.get(next_url, status=403)
+    register_default_folders_empty(graph)
+
+    assert await get_documents() == []
+
+
+@pytest.mark.asyncio
 async def test_distribution_lists_404_means_no_lists_and_does_not_disable_them(graph):
     graph.get(USERS_URL, payload={"value": [user("u1"), user("u2", "b@example.com")]})
     for user_id in ("u1", "u2"):
