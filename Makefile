@@ -19,7 +19,7 @@ config.yml:
 	.venv/bin/pip install setuptools==84.1.0
 
 .venv/bin/pip-licenses: .venv/bin/python
-	.venv/bin/pip install pip-licenses
+	.venv/bin/pip install pip-licenses==5.5.5
 
 install: .venv/bin/python .venv/bin/pip-licenses .venv/bin/elastic-ingest
 	.venv/bin/pip-licenses --format=plain-vertical --with-license-file --no-license-path > NOTICE.txt
