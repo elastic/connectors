@@ -39,6 +39,11 @@ ENDPOINTS = {
 
 GRAPH_API_MAX_BATCH_SIZE = 20
 
+# $expand on a directoryObject relationship (like a user's transitiveMemberOf)
+# returns at most 20 items and no @odata.nextLink, see
+# https://learn.microsoft.com/en-us/graph/known-issues#some-limitations-apply-to-query-parameters
+GRAPH_API_MAX_EXPAND_SIZE = 20
+
 if "OVERRIDE_URL" in os.environ:
     logger.warning("x" * 50)
     logger.warning(
