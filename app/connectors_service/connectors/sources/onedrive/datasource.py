@@ -31,6 +31,7 @@ from connectors.sources.onedrive.constants import (
     FILE,
     FOLDER,
     GRAPH_API_MAX_BATCH_SIZE,
+    GRAPH_API_MAX_EXPAND_SIZE,
     ITEM_FIELDS,
     PING,
     RETRIES,
@@ -251,7 +252,7 @@ class OneDriveDataSource(BaseDataSource):
 
         prefixed_groups = set()
         user_groups = user.get("transitiveMemberOf", [])
-        if len(user_groups) < 100:  # $expand param has a max of 100
+        if len(user_groups) < GRAPH_API_MAX_EXPAND_SIZE:
             for group in user_groups:
                 prefixed_groups.add(_prefix_group(group.get("id")))
         else:
