@@ -1481,6 +1481,37 @@ async def test_get_access_control_dls_enabled():
                 assert expected_user_access_control == user_access_control
 
 
+@pytest.mark.asyncio
+async def test_get_access_control_pages_groups_when_expand_is_truncated():
+    # Graph returns at most 20 items for $expand=transitiveMemberOf and no
+    # nextLink, so a user with exactly 20 expanded groups may be in more.
+    expanded_groups = [{"id": f"group-{i}"} for i in range(20)]
+    all_groups = [{"id": f"group-{i}"} for i in range(25)]
+    user = {
+        "mail": "AdeleV@w076v.onmicrosoft.com",
+        "id": "3fada5d6-125c-4aaa-bc23-09b5d301b2a7",
+        "userPrincipalName": "AdeleV@w076v.onmicrosoft.com",
+        "transitiveMemberOf": expanded_groups,
+    }
+
+    async with create_onedrive_source() as source:
+        source._dls_enabled = MagicMock(return_value=True)
+
+        with (
+            patch.object(
+                OneDriveClient, "list_users", return_value=AsyncIterator([user])
+            ),
+            patch.object(
+                OneDriveClient, "list_groups", return_value=AsyncIterator(all_groups)
+            ) as list_groups,
+        ):
+            user_docs = [user_doc async for user_doc in source.get_access_control()]
+
+        list_groups.assert_called_once_with(user_id=user["id"])
+        access_control = user_docs[0]["query"]["template"]["params"]["access_control"]
+        assert {f"group:group-{i}" for i in range(25)}.issubset(access_control)
+
+
 @patch.object(OneDriveClient, "list_users", return_value=AsyncIterator(EXPECTED_USERS))
 @patch.object(
     OneDriveDataSource,
