@@ -759,6 +759,56 @@ async def test_get_users_for_cloud():
 
 
 @pytest.mark.asyncio
+@mock.patch("connectors.utils.time_to_sleep_between_retries", return_value=0)
+async def test_get_users_for_cloud_retries_failed_page_without_repeating_users(
+    _mock_time_to_sleep_between_retries,
+):
+    next_page_failures = [MockException(status=503)]
+
+    def flaky_next_page(url, headers):
+        if "$skipToken" in url and next_page_failures:
+            raise next_page_failures.pop()
+        return side_effect_function(url, headers)
+
+    async with create_outlook_source() as source:
+        users = []
+        with mock.patch(
+            "aiohttp.ClientSession.post",
+            return_value=get_json_mock(
+                mock_response={"access_token": "fake-token"}, status=200
+            ),
+        ):
+            with mock.patch("aiohttp.ClientSession.get", side_effect=flaky_next_page):
+                async for response in source.client._get_user_instance.get_users():
+                    users.extend(user["mail"] for user in response["value"])
+
+        assert users == ["test.user@gmail.com", "dummy.user@gmail.com"]
+
+
+@pytest.mark.asyncio
+async def test_get_users_for_cloud_fetches_token_for_each_page():
+    tokens = iter(["first-token", "second-token"])
+    authorizations = []
+
+    def token_response(*args, **kwargs):
+        return get_json_mock(mock_response={"access_token": next(tokens)}, status=200)
+
+    def record_authorization(url, headers):
+        authorizations.append(headers["Authorization"])
+        return side_effect_function(url, headers)
+
+    async with create_outlook_source() as source:
+        with mock.patch("aiohttp.ClientSession.post", side_effect=token_response):
+            with mock.patch(
+                "aiohttp.ClientSession.get", side_effect=record_authorization
+            ):
+                async for _ in source.client._get_user_instance.get_users():
+                    pass
+
+        assert authorizations == ["Bearer first-token", "Bearer second-token"]
+
+
+@pytest.mark.asyncio
 @patch("connectors.sources.outlook.client.Connection")
 async def test_fetch_admin_users_negative(mock_connection):
     async with create_outlook_source() as source:
