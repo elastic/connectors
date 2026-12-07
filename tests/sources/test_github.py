@@ -1876,6 +1876,45 @@ async def test_fetch_files():
 
 
 @pytest.mark.asyncio
+async def test_fetch_files_walks_sub_trees_when_recursive_tree_is_truncated():
+    def blob(path):
+        return {"path": path, "mode": "100644", "type": "blob", "sha": path, "size": 30}
+
+    trees = {
+        # GitHub cut the recursive listing short, so it is missing docs/guide.md
+        "/repos/demo_repo/git/trees/main?recursive=1": {
+            "tree": [blob("README.md")],
+            "truncated": True,
+        },
+        "/repos/demo_repo/git/trees/main": {
+            "tree": [
+                blob("README.md"),
+                {"path": "docs", "mode": "040000", "type": "tree", "sha": "docs-sha"},
+            ],
+            "truncated": False,
+        },
+        "/repos/demo_repo/git/trees/docs-sha": {
+            "tree": [blob("guide.md")],
+            "truncated": False,
+        },
+    }
+
+    async def get_github_item(resource):
+        if "/commits?" in resource:
+            return MOCK_COMMITS
+        return deepcopy(trees[resource.removeprefix("/api/v3")])
+
+    async with create_github_source() as source:
+        source.github_client.get_github_item = AsyncMock(side_effect=get_github_item)
+        documents = [doc async for doc in source._fetch_files("demo_repo", "main")]
+
+    assert sorted(document["_id"] for document, _ in documents) == [
+        "demo_repo/README.md",
+        "demo_repo/docs/guide.md",
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "path",
     [
