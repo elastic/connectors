@@ -592,26 +592,27 @@ class Office365Users:
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
-    async def get_users(self):
+    async def _fetch_users_page(self, url):
+        # Retry one page at a time: retrying the whole generator would start over
+        # from the first page and yield the users already synced again. A fresh
+        # token per page also keeps a long sync from paging with an expired token.
         access_token = await self._fetch_token()
+        async with self._get_session.get(
+            url=url,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+        ) as response:
+            return await response.json()
+
+    async def get_users(self):
         filter_ = url_encode("accountEnabled eq true")
         url = f"https://graph.microsoft.com/v1.0/users?$top={TOP}&$filter={filter_}"
-        while True:
-            try:
-                async with self._get_session.get(
-                    url=url,
-                    headers={
-                        "Authorization": f"Bearer {access_token}",
-                        "Content-Type": "application/json",
-                    },
-                ) as response:
-                    json_response = await response.json()
-                    yield json_response
-                    url = json_response.get("@odata.nextLink")
-                    if url is None:
-                        break
-            except Exception:
-                raise
+        while url is not None:
+            json_response = await self._fetch_users_page(url)
+            yield json_response
+            url = json_response.get("@odata.nextLink")
 
     async def get_user_accounts(self):
         async for users in self.get_users():
