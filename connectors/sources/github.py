@@ -46,6 +46,7 @@ from connectors.utils import (
 
 WILDCARD = "*"
 BLOB = "blob"
+TREE = "tree"
 FILE = "file"
 GITHUB_CLOUD = "github_cloud"
 GITHUB_SERVER = "github_server"
@@ -679,12 +680,14 @@ class GitHubClient:
         if self.base_url == "https://api.github.com":
             self.endpoints = {
                 "TREE": "/repos/{repo_name}/git/trees/{default_branch}?recursive=1",
+                "SUBTREE": "/repos/{repo_name}/git/trees/{tree_sha}",
                 "COMMITS": "/repos/{repo_name}/commits?path={path}",
                 "PATH": "/repos/{repo_name}/contents/{path}",
             }
         else:
             self.endpoints = {
                 "TREE": "/api/v3/repos/{repo_name}/git/trees/{default_branch}?recursive=1",
+                "SUBTREE": "/api/v3/repos/{repo_name}/git/trees/{tree_sha}",
                 "COMMITS": "api/v3/repos/{repo_name}/commits?path={path}",
                 "PATH": "api/v3/repos/{repo_name}/contents/{path}",
             }
@@ -2073,13 +2076,7 @@ class GitHubDataSource(BaseDataSource):
         self._logger.info(
             f"Fetching files from repo: '{repo_name}' (branch: '{default_branch}')"
         )
-        file_tree = await self.github_client.get_github_item(
-            resource=self.github_client.endpoints["TREE"].format(
-                repo_name=repo_name, default_branch=default_branch
-            )
-        )
-
-        for repo_object in file_tree.get("tree") or []:
+        async for repo_object in self._fetch_tree(repo_name, default_branch):
             if repo_object["type"] == BLOB:
                 try:
                     document = await self._format_file_document(
@@ -2093,6 +2090,36 @@ class GitHubDataSource(BaseDataSource):
                     continue
                 if document:
                     yield document
+
+    async def _fetch_tree(self, repo_name, default_branch):
+        file_tree = await self.github_client.get_github_item(
+            resource=self.github_client.endpoints["TREE"].format(
+                repo_name=repo_name, default_branch=default_branch
+            )
+        )
+        if not file_tree.get("truncated"):
+            for repo_object in file_tree.get("tree") or []:
+                yield repo_object
+            return
+
+        # The recursive listing stops at GitHub's size limit, so walk the tree
+        # one sub-tree at a time instead, as GitHub's docs recommend.
+        self._logger.info(
+            f"The file tree of repo '{repo_name}' is too large to list at once, fetching it one directory at a time"
+        )
+        pending: list[tuple[str, str]] = [("", default_branch)]
+        while pending:
+            prefix, tree_sha = pending.pop()
+            sub_tree = await self.github_client.get_github_item(
+                resource=self.github_client.endpoints["SUBTREE"].format(
+                    repo_name=repo_name, tree_sha=tree_sha
+                )
+            )
+            for repo_object in sub_tree.get("tree") or []:
+                repo_object["path"] = f"{prefix}{repo_object['path']}"
+                if repo_object["type"] == TREE:
+                    pending.append((f"{repo_object['path']}/", repo_object["sha"]))
+                yield repo_object
 
     async def _fetch_files_by_path(self, repo_name, path):
         self._logger.info(f"Fetching files from repo: '{repo_name}' (path: '{path}')")
