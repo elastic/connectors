@@ -193,6 +193,20 @@ class NASDataSource(BaseDataSource):
         }
         return document
 
+    def _list_directory(self, path):
+        # smbclient.scandir is a generator: it queries the server while it is
+        # iterated. Read the whole listing here, so that a caller can run all of
+        # it in a worker thread.
+        return list(
+            smbclient.scandir(
+                path=path,
+                username=self.username,
+                password=self.password,
+                port=self.port,
+                connection_cache=self._connection_cache,
+            )
+        )
+
     @retryable(
         retries=RETRIES,
         interval=RETRY_INTERVAL,
@@ -203,23 +217,17 @@ class NASDataSource(BaseDataSource):
         # Retry one directory at a time: retrying the whole traversal would start
         # over from the top folder and yield every file found so far again.
         try:
-            return list(
-                await asyncio.to_thread(
-                    partial(
-                        smbclient.scandir,
-                        path=path,
-                        username=self.username,
-                        password=self.password,
-                        port=self.port,
-                        connection_cache=self._connection_cache,
-                    ),
-                )
-            )
+            return await asyncio.to_thread(self._list_directory, path)
         except SMBConnectionClosed as exception:
             self._logger.exception(
                 f"Connection got closed. Error {exception}. Registering new session"
             )
-            await asyncio.to_thread(self.smb_connection.create_connection)
+            try:
+                await asyncio.to_thread(self.smb_connection.create_connection)
+            except (SMBOSError, SMBException) as reconnect_error:
+                # The callers skip a folder on any other SMB error. Keep this a
+                # closed connection, so it is retried and then fails the sync.
+                raise exception from reconnect_error
             raise
 
     async def traverse_diretory(self, path):

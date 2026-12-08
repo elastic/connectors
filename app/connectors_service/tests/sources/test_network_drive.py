@@ -8,6 +8,7 @@
 import asyncio
 import csv
 import datetime
+import threading
 from unittest import mock
 from unittest.mock import ANY, MagicMock
 
@@ -17,6 +18,7 @@ from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
 from connectors_sdk.source import ConfigurableFieldValueError
 from smbprotocol.exceptions import (
     SMBConnectionClosed,
+    SMBException,
     SMBOSError,
     SMBResponseException,
     Unsuccessful,
@@ -286,16 +288,19 @@ async def test_traverse_diretory_retried_on_smb_timeout(dir_mock):
 
 
 def scandir_closing_once_in_subfolder():
-    """scandir for a top folder holding a1.md and folder1, where the first scan of
-    folder1 fails with SMBConnectionClosed."""
+    """scandir for a top folder holding a1.md and folder1. Like smbclient.scandir it
+    returns the entries lazily, and the first scan of folder1 fails with
+    SMBConnectionClosed after it has returned b1.md."""
     failures = [SMBConnectionClosed]
 
     def scandir(path, **kwargs):
         if path == "some_path":
-            return [mock_file(name="a1.md"), mock_folder(name="folder1")]
+            yield mock_file(name="a1.md")
+            yield mock_folder(name="folder1")
+            return
+        yield mock_file(name="b1.md")
         if failures:
             raise failures.pop()
-        return [mock_file(name="b1.md")]
 
     return scandir
 
@@ -339,6 +344,41 @@ async def test_traverse_diretory_raises_when_connection_stays_closed(dir_mock):
                     pass
 
             assert dir_mock.call_count == 3
+
+
+@mock.patch("smbclient.scandir")
+@mock.patch("connectors.utils.time_to_sleep_between_retries", mock.Mock(return_value=0))
+@pytest.mark.asyncio
+async def test_traverse_diretory_raises_when_reconnect_fails(dir_mock):
+    with mock.patch.object(
+        SMBSession, "create_connection", side_effect=SMBException("no session")
+    ) as create_connection:
+        async with create_source(NASDataSource) as source:
+            dir_mock.side_effect = SMBConnectionClosed
+
+            with pytest.raises(SMBConnectionClosed):
+                async for _ in source.traverse_diretory(path="some_path"):
+                    pass
+
+            assert create_connection.call_count == 3
+
+
+@mock.patch("smbclient.scandir")
+@pytest.mark.asyncio
+async def test_scan_directory_reads_the_listing_in_a_worker_thread(dir_mock):
+    read_in = []
+
+    def scandir(path, **kwargs):
+        read_in.append(threading.get_ident())
+        yield mock_file(name="a1.md")
+
+    async with create_source(NASDataSource) as source:
+        dir_mock.side_effect = scandir
+
+        entries = await source._scan_directory("some_path")
+
+        assert [entry.name for entry in entries] == ["a1.md"]
+        assert read_in and threading.get_ident() not in read_in
 
 
 @pytest.mark.asyncio
@@ -1378,6 +1418,25 @@ async def test_traverse_directory_for_syncrule_retries_only_the_failed_folder(
                 "\\1.2.3.4/dummy_path/folder1",
                 "\\1.2.3.4/dummy_path/b1.md",
             ]
+
+
+@mock.patch("smbclient.scandir")
+@mock.patch("connectors.utils.time_to_sleep_between_retries", mock.Mock(return_value=0))
+@pytest.mark.asyncio
+async def test_traverse_directory_for_syncrule_raises_when_reconnect_fails(dir_mock):
+    with mock.patch.object(
+        SMBSession, "create_connection", side_effect=SMBException("no session")
+    ):
+        async with create_source(NASDataSource) as source:
+            dir_mock.side_effect = SMBConnectionClosed
+
+            with pytest.raises(SMBConnectionClosed):
+                async for _ in source.traverse_directory_for_syncrule(
+                    path="some_path", glob_pattern="dummy_path/**", indexed_rules=[]
+                ):
+                    pass
+
+            assert dir_mock.call_count == 3
 
 
 @mock.patch("smbclient.scandir")
