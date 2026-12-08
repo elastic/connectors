@@ -324,6 +324,7 @@ class ExchangeServerDataSource(BaseDataSource):
                     "KRB5CCNAME); username and password are not used. Exchange and "
                     "Active Directory servers must be set by host name (FQDN), not IP address."
                 ),
+                "required": False,
                 "type": "str",
                 "ui_restrictions": ["advanced"],
                 "value": "ntlm",

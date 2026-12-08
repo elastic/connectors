@@ -257,6 +257,14 @@ async def test_validate_config_rejects_blank_required_field(field):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("auth_method", ["", None])
+async def test_validate_config_accepts_empty_auth_method(auth_method):
+    # An empty value must reach the NTLM fallback in get_auth_method().
+    async with create_exchange_server_source(auth_method=auth_method) as source:
+        await source.validate_config()
+
+
+@pytest.mark.asyncio
 async def test_validate_config_passes_with_valid_fields():
     async with create_exchange_server_source() as source:
         await source.validate_config()
