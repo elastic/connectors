@@ -1292,6 +1292,69 @@ async def test_soql_rule_follows_next_records_url_of_nested_subqueries():
 
 
 @pytest.mark.asyncio
+async def test_soql_rule_with_fields_function_follows_next_records_url_of_subquery():
+    async with create_salesforce_source() as source:
+        requests = []
+        query = (
+            "SELECT FIELDS(STANDARD), (SELECT Id FROM Contacts) FROM Account LIMIT 200"
+        )
+        query_url = f"{TEST_BASE_URL}{QUERY_ENDPOINT}"
+        pages = {
+            (query_url, f"{query} OFFSET 0"): {
+                "done": True,
+                "records": [
+                    {
+                        "Id": "account_1",
+                        "Contacts": {
+                            "totalSize": 2,
+                            "done": False,
+                            "nextRecordsUrl": "/contacts-2",
+                            "records": [{"Id": "contact_1"}],
+                        },
+                    }
+                ],
+            },
+            (f"{TEST_BASE_URL}/contacts-2", None): {
+                "totalSize": 2,
+                "done": True,
+                "records": [{"Id": "contact_2"}],
+            },
+            (query_url, f"{query} OFFSET 200"): {
+                "done": True,
+                "records": [{"Id": "account_2", "Contacts": None}],
+            },
+            (query_url, f"{query} OFFSET 400"): {"done": True, "records": []},
+        }
+
+        async def get_json(url, params=None):
+            request = (url, params["q"] if params else None)
+            requests.append(request)
+            return pages[request]
+
+        source.salesforce_client._get_json = get_json
+        rule = {"query": query, "language": "SOQL"}
+
+        records = [
+            record
+            async for record in source.salesforce_client.get_sync_rules_results(rule)
+        ]
+
+        assert records == [
+            {
+                "Id": "account_1",
+                "Contacts": {
+                    "totalSize": 2,
+                    "done": True,
+                    "records": [{"Id": "contact_1"}, {"Id": "contact_2"}],
+                },
+            },
+            {"Id": "account_2", "Contacts": None},
+        ]
+        # the subquery is read to the end before the next page of parents
+        assert requests == list(pages)
+
+
+@pytest.mark.asyncio
 async def test_get_accounts_keeps_fetched_subquery_records_when_cursor_is_gone(
     patch_sleep, mock_responses
 ):

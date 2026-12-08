@@ -610,10 +610,14 @@ class SalesforceClient:
                 url,
                 params={"q": soql_query},
             )
-            yield response.get("records", [])
+            records = response.get("records", [])
+            # As in _yield_non_bulk_query_pages, the subqueries in this page
+            # are read to the end before the next page is requested.
+            await self._fetch_remaining_subquery_records(records)
+            yield records
 
             # Note: we can't set offset more than 2000 if SOQL query contains `FIELDS` function
-            if not response.get("records") or offset > 2000:
+            if not records or offset > 2000:
                 break
 
             soql_query = modify_offset(soql_query, offset)
