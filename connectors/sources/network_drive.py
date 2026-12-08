@@ -456,12 +456,43 @@ class NASDataSource(BaseDataSource):
         }
         return document
 
+    def _list_directory(self, path):
+        # smbclient.scandir is a generator: it queries the server while it is
+        # iterated. Read the whole listing here, so that a caller can run all of
+        # it in a worker thread.
+        return list(
+            smbclient.scandir(
+                path=path,
+                username=self.username,
+                password=self.password,
+                port=self.port,
+                connection_cache=self._connection_cache,
+            )
+        )
+
     @retryable(
         retries=RETRIES,
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
         skipped_exceptions=[SMBOSError, SMBException],
     )
+    async def _scan_directory(self, path):
+        # Retry one directory at a time: retrying the whole traversal would start
+        # over from the top folder and yield every file found so far again.
+        try:
+            return await asyncio.to_thread(self._list_directory, path)
+        except SMBConnectionClosed as exception:
+            self._logger.exception(
+                f"Connection got closed. Error {exception}. Registering new session"
+            )
+            try:
+                await asyncio.to_thread(self.smb_connection.create_connection)
+            except (SMBOSError, SMBException) as reconnect_error:
+                # The callers skip a folder on any other SMB error. Keep this a
+                # closed connection, so it is retried and then fails the sync.
+                raise exception from reconnect_error
+            raise
+
     async def traverse_diretory(self, path):
         self._logger.debug(
             "Fetching the directory tree from remote server and content of directory on path"
@@ -473,29 +504,15 @@ class NASDataSource(BaseDataSource):
         while stack:
             current_path = stack.pop()
 
-            directory_info = []
             try:
-                directory_info = list(
-                    await asyncio.to_thread(
-                        partial(
-                            smbclient.scandir,
-                            path=current_path,
-                            username=self.username,
-                            password=self.password,
-                            port=self.port,
-                            connection_cache=self._connection_cache,
-                        ),
-                    )
-                )
+                directory_info = await self._scan_directory(current_path)
                 for file in directory_info:
                     yield self.format_document(file=file)
                     if file.is_dir():
                         stack.append(file.path)
-            except SMBConnectionClosed as exception:
-                self._logger.exception(
-                    f"Connection got closed. Error {exception}. Registering new session"
-                )
-                await asyncio.to_thread(self.smb_connection.create_connection)
+            except SMBConnectionClosed:
+                # Still closed after the retries in _scan_directory: fail the sync
+                # rather than skip the folder.
                 raise
             except (SMBOSError, SMBException) as exception:
                 self._logger.exception(
@@ -516,12 +533,6 @@ class NASDataSource(BaseDataSource):
                     break
         return match_with_previous_rules
 
-    @retryable(
-        retries=RETRIES,
-        interval=RETRY_INTERVAL,
-        strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
-        skipped_exceptions=[SMBOSError, SMBException],
-    )
     async def traverse_directory_for_syncrule(self, path, glob_pattern, indexed_rules):
         self._logger.debug(
             "Fetching the directory tree from remote server and content of directory on path"
@@ -533,19 +544,9 @@ class NASDataSource(BaseDataSource):
         has_wildcard = any(char in glob_pattern for char in WILDCARDS)
 
         while stack:
-            directory_info = []
             current_path = stack.pop()
             try:
-                directory_info = await asyncio.to_thread(
-                    partial(
-                        smbclient.scandir,
-                        path=current_path,
-                        port=self.port,
-                        username=self.username,
-                        password=self.password,
-                        connection_cache=self._connection_cache,
-                    ),
-                )
+                directory_info = await self._scan_directory(current_path)
                 for file in directory_info:
                     match_with_previous_rules = False
                     if file.is_dir() and has_wildcard:
@@ -560,11 +561,9 @@ class NASDataSource(BaseDataSource):
 
                     if not match_with_previous_rules and is_file_match:
                         yield self.format_document(file=file)
-            except SMBConnectionClosed as exception:
-                self._logger.exception(
-                    f"Connection got closed. Error {exception}. Registering new session"
-                )
-                await asyncio.to_thread(self.smb_connection.create_connection)
+            except SMBConnectionClosed:
+                # Still closed after the retries in _scan_directory: fail the sync
+                # rather than skip the folder.
                 raise
             except (SMBOSError, SMBException) as exception:
                 self._logger.exception(
