@@ -311,6 +311,7 @@ class ExchangeServerDataSource(BaseDataSource):
                 "type": "str",
             },
             "auth_method": {
+                "default_value": "ntlm",
                 "display": "dropdown",
                 "label": "Authentication method",
                 "options": [

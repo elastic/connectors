@@ -1289,6 +1289,17 @@ async def test_validate_config_accepts_empty_auth_method(auth_method):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["username", "password"])
+async def test_validate_config_empty_auth_method_still_requires_credentials(field):
+    # Empty auth_method means NTLM, so NTLM credentials must still be checked.
+    async with create_outlook_source(
+        data_source=OUTLOOK_SERVER, auth_method="", **{field: ""}
+    ) as source:
+        with pytest.raises(ConfigurableFieldValueError):
+            await source.validate_config()
+
+
+@pytest.mark.asyncio
 async def test_validate_config_raises_when_ssl_enabled_without_certificate():
     # SSL enabled without a certificate must be rejected up front, not silently
     # downgraded or failed mid-sync.

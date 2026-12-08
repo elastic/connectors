@@ -96,6 +96,7 @@ class OutlookDataSource(ExchangeServerDataSource):
                 "type": "str",
             },
             "auth_method": {
+                "default_value": "ntlm",
                 "depends_on": [{"field": "data_source", "value": OUTLOOK_SERVER}],
                 "display": "dropdown",
                 "label": "Authentication method",

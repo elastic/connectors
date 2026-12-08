@@ -265,6 +265,15 @@ async def test_validate_config_accepts_empty_auth_method(auth_method):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["username", "password"])
+async def test_validate_config_empty_auth_method_still_requires_credentials(field):
+    # Empty auth_method means NTLM, so NTLM credentials must still be checked.
+    async with create_exchange_server_source(auth_method="", **{field: ""}) as source:
+        with pytest.raises(ConfigurableFieldValueError):
+            await source.validate_config()
+
+
+@pytest.mark.asyncio
 async def test_validate_config_passes_with_valid_fields():
     async with create_exchange_server_source() as source:
         await source.validate_config()
