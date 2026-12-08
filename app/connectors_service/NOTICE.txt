@@ -4241,7 +4241,7 @@ Apache Software License
 
 
 google-auth
-2.63.2
+2.63.3
 Apache Software License
                                  Apache License
                            Version 2.0, January 2004
@@ -8785,7 +8785,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 
 xmltodict
-1.0.5
+1.0.6
 MIT
 Copyright (C) 2012 Martin Blech and individual contributors.
 
