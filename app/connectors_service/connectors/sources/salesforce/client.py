@@ -65,6 +65,18 @@ def mask_literals(query):
     return QUOTED_LITERAL_PATTERN.sub(lambda match: " " * len(match.group()), query)
 
 
+def last_clause_value(query, pattern):
+    """Return the number in the last match of a LIMIT or OFFSET clause pattern.
+
+    The clause of the outer query comes after any subquery in its SELECT list
+    or WHERE clause, so the last match is the outer one.
+    """
+    matches = pattern.findall(mask_literals(query))
+    if not matches:
+        return None
+    return int(re.search(r"\d+", matches[-1]).group(0))
+
+
 class RateLimitedException(Exception):
     """Notifies that Salesforce has begun rate limiting the current account"""
 
@@ -558,7 +570,10 @@ class SalesforceClient:
             return f"{query[:start]}OFFSET {new_offset}{query[end:]}"
 
         url = f"{self.base_url}{QUERY_ENDPOINT}"
-        offset = OFFSET
+        # Each page holds as many records as the query's LIMIT, and the first
+        # page starts at the query's OFFSET, so the next page starts right after.
+        page_size = last_clause_value(soql_query, LIMIT_CLAUSE_PATTERN) or OFFSET
+        offset = (last_clause_value(soql_query, OFFSET_CLAUSE_PATTERN) or 0) + page_size
 
         while True:
             response = await self._get_json(
@@ -572,7 +587,7 @@ class SalesforceClient:
                 break
 
             soql_query = modify_offset(soql_query, offset)
-            offset += OFFSET
+            offset += page_size
 
     async def _yield_sosl_query_pages(self, sosl_query):
         """loops through SOSL query response pages and yields lists of records"""

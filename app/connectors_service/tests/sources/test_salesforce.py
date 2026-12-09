@@ -1893,6 +1893,60 @@ async def test_soql_rule_with_lowercase_offset_advances_the_offset():
         assert [record["Id"] for record in records] == ["0", "200"]
 
 
+@pytest.mark.parametrize(
+    "query, expected_offsets",
+    [
+        # The page size is the query's LIMIT, so no records are skipped
+        (
+            "SELECT FIELDS(ALL) FROM Account LIMIT 50",
+            [0, 50, 100, 150, 200],
+        ),
+        # Paging starts at the query's OFFSET instead of jumping back to 200
+        (
+            "SELECT FIELDS(ALL) FROM Account LIMIT 100 OFFSET 30",
+            [30, 130, 230],
+        ),
+        # A LIMIT inside a subquery is not the page size
+        (
+            "SELECT FIELDS(ALL), (SELECT Id FROM Contacts LIMIT 5) FROM Account LIMIT 100",
+            [0, 100, 200],
+        ),
+        # Without a LIMIT the connector adds LIMIT 200 and pages by 200
+        (
+            "SELECT FIELDS(STANDARD) FROM Account",
+            [0, 200],
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_soql_rule_with_fields_pages_by_the_query_limit(query, expected_offsets):
+    total_records = 160
+
+    async with create_salesforce_source() as source:
+        requested_offsets = []
+
+        async def get_json(url, params=None):
+            limit = int(re.findall(r"(?i)limit (\d+)", params["q"])[-1])
+            offset = int(re.findall(r"(?i)offset (\d+)", params["q"])[-1])
+            requested_offsets.append(offset)
+            ids = range(offset, min(offset + limit, total_records))
+            return {"done": True, "records": [{"Id": str(i)} for i in ids]}
+
+        source.salesforce_client._get_json = get_json
+        rule = {"query": query, "language": "SOQL"}
+
+        records = [
+            record
+            async for record in source.salesforce_client.get_sync_rules_results(rule)
+        ]
+
+        first = expected_offsets[0]
+        assert requested_offsets == expected_offsets
+        assert [record["Id"] for record in records] == [
+            str(i) for i in range(first, total_records)
+        ]
+
+
 @pytest.mark.asyncio
 async def test_soql_rule_keeps_offset_text_inside_quoted_literal():
     async with create_salesforce_source() as source:
