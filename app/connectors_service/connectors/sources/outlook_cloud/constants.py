@@ -82,3 +82,15 @@ EVENT_FIELDS = (
     "lastModifiedDateTime"
 )
 EVENTS_PAGE_SIZE = 100
+
+CONTACT_OBJECT = "Contact"
+DISTRIBUTION_LIST_OBJECT = "Distribution List"
+CONTACT_FIELDS = (
+    "id,displayName,emailAddresses,businessPhones,homePhones,mobilePhone,"
+    "companyName,birthday,lastModifiedDateTime"
+)
+CONTACTS_PAGE_SIZE = 100
+# Personal distribution lists are in Graph v1.0 (users/{id}/distributionLists, Contacts.Read).
+# `members` is not returned by $select, only by $expand.
+DISTRIBUTION_LIST_FIELDS = "id,displayName,lastModifiedDateTime"
+DISTRIBUTION_LIST_EXPAND = "members"
