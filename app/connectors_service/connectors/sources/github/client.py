@@ -60,12 +60,14 @@ class GitHubClient:
         if self.base_url == "https://api.github.com":
             self.endpoints = {
                 "TREE": "/repos/{repo_name}/git/trees/{default_branch}?recursive=1",
+                "SUBTREE": "/repos/{repo_name}/git/trees/{tree_sha}",
                 "COMMITS": "/repos/{repo_name}/commits?path={path}",
                 "PATH": "/repos/{repo_name}/contents/{path}",
             }
         else:
             self.endpoints = {
                 "TREE": "/api/v3/repos/{repo_name}/git/trees/{default_branch}?recursive=1",
+                "SUBTREE": "/api/v3/repos/{repo_name}/git/trees/{tree_sha}",
                 "COMMITS": "api/v3/repos/{repo_name}/commits?path={path}",
                 "PATH": "api/v3/repos/{repo_name}/contents/{path}",
             }
