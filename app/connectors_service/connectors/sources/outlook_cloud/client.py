@@ -24,6 +24,7 @@ from connectors.sources.outlook_cloud.constants import (
     CONTACTS_PAGE_SIZE,
     DEFAULT_MAIL_FOLDERS,
     DEFAULT_RETRY_SECONDS,
+    DISTRIBUTION_LIST_EXPAND,
     DISTRIBUTION_LIST_FIELDS,
     EVENT_FIELDS,
     EVENTS_PAGE_SIZE,
@@ -508,7 +509,7 @@ class OutlookCloudClient:
             return
         url = (
             f"{GRAPH_BETA_URL}/users/{user_id}/distributionLists"
-            f"?$select={DISTRIBUTION_LIST_FIELDS}"
+            f"?$select={DISTRIBUTION_LIST_FIELDS}&$expand={DISTRIBUTION_LIST_EXPAND}"
         )
         first_page = True
         # Buffered: a user's lists are yielded only after every page succeeded.

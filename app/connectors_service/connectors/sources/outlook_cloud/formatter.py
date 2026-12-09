@@ -111,7 +111,7 @@ class OutlookCloudDocFormatter:
             ),
             "type": DISTRIBUTION_LIST_OBJECT,
             "name": distribution_list.get("displayName"),
-            # Beta member shape is unconfirmed (#4359): accept {"emailAddress": {...}} and a bare {"address"}.
+            # Real beta members are {"id": <email>, "displayName", "type": "oneOff", "memberId": ""}.
             "email_addresses": _addresses(members),
         }
 
@@ -125,6 +125,9 @@ def _addresses(entries):
             continue
         address = _smtp_address({"emailAddress": entry}) if "address" in entry else None
         address = address or _smtp_address(entry)
+        member_id = entry.get("id")
+        if not address and isinstance(member_id, str) and "@" in member_id:
+            address = member_id
         if address:
             found.append(address)
     return found

@@ -42,6 +42,7 @@ from connectors.sources.outlook_cloud.constants import (
     CONTACT_FIELDS,
     DEFAULT_MAIL_FOLDERS,
     DEFAULT_RETRY_SECONDS,
+    DISTRIBUTION_LIST_EXPAND,
     DISTRIBUTION_LIST_FIELDS,
     EVENT_FIELDS,
     EXCLUDED_WELL_KNOWN_FOLDERS,
@@ -507,7 +508,7 @@ def contacts_url(user_id):
 
 
 def distribution_lists_url(user_id):
-    return f"{GRAPH_BETA_URL}/users/{user_id}/distributionLists?$select={DISTRIBUTION_LIST_FIELDS}"
+    return f"{GRAPH_BETA_URL}/users/{user_id}/distributionLists?$select={DISTRIBUTION_LIST_FIELDS}&$expand={DISTRIBUTION_LIST_EXPAND}"
 
 
 def graph_message(**overrides):
@@ -1622,8 +1623,14 @@ async def test_get_docs_yields_distribution_list_document(graph):
                         "displayName": "Team",
                         "lastModifiedDateTime": "2023-12-10T08:00:00Z",
                         "members": [
-                            {"emailAddress": {"address": "a@example.com"}},
-                            {"address": "b@example.com"},
+                            {
+                                "id": "a@example.com",
+                                "displayName": "A",
+                                "type": "oneOff",
+                                "memberId": "",
+                            },
+                            {"emailAddress": {"address": "b@example.com"}},
+                            {"id": "not-an-email", "memberId": ""},
                             {"emailAddress": {"address": None}},
                             None,
                         ],
