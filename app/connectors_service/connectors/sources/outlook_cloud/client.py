@@ -494,7 +494,11 @@ class OutlookCloudClient:
                 )
                 return
             first_page = False
-            for contact in page.get("value") or []:
+            contacts = page.get("value")
+            if not isinstance(contacts, list):
+                msg = "unexpected contacts response"
+                raise ValueError(msg)
+            for contact in contacts:
                 yield contact
             url = page.get("@odata.nextLink")
 

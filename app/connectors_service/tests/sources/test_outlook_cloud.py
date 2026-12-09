@@ -1535,6 +1535,44 @@ async def test_get_docs_handles_null_contact_fields(graph):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "birthday",
+    ["0001-01-01T00:00:00Z", "0001-01-01T00:00:00+02:00", "not a date", ""],
+)
+async def test_get_docs_indexes_no_birthday_for_placeholder_or_unreadable_values(
+    graph, birthday
+):
+    documents = await sync_contacts(graph, [graph_contact(birthday=birthday)])
+
+    assert documents[0]["birthday"] is None
+    assert_conforms(documents[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page", [{}, {"value": None}, {"value": {}}])
+async def test_get_docs_raises_on_malformed_contact_page(graph, page):
+    register_accessible_user(graph, contacts={"payload": page})
+    register_default_folders_empty(graph)
+
+    with pytest.raises(ValueError):
+        await get_documents()
+
+
+@pytest.mark.asyncio
+async def test_get_docs_raises_on_malformed_later_contact_page(graph):
+    next_url = f"{GRAPH_BASE_URL}/users/user-1/contacts?$skiptoken=2"
+    register_accessible_user(
+        graph,
+        contacts={"payload": {"value": [graph_contact()], "@odata.nextLink": next_url}},
+    )
+    register_default_folders_empty(graph)
+    graph.get(next_url, payload={"value": None})
+
+    with pytest.raises(ValueError):
+        await get_documents()
+
+
+@pytest.mark.asyncio
 async def test_get_docs_follows_contact_pages(graph):
     next_url = f"{GRAPH_BASE_URL}/users/user-1/contacts?$skiptoken=2"
     register_accessible_user(

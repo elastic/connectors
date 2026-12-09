@@ -92,7 +92,7 @@ class OutlookCloudDocFormatter:
             "email_addresses": _addresses(contact.get("emailAddresses")),
             "contact_numbers": [phone for phone in phones if phone],
             "company_name": contact.get("companyName"),
-            "birthday": graph_datetime_to_iso_utc(contact.get("birthday")),
+            "birthday": _birthday(contact.get("birthday")),
         }
 
     @staticmethod
@@ -114,6 +114,16 @@ class OutlookCloudDocFormatter:
             # Members are {"id": <email>, "displayName", "type": "oneOff", "memberId": ""}.
             "email_addresses": _addresses(members),
         }
+
+
+def _birthday(value):
+    """None when Graph has no birthday (empty, or the `0001-01-01` placeholder) or it cannot be read."""
+    if not value or str(value).startswith("0001-01-01"):
+        return None
+    try:
+        return graph_datetime_to_iso_utc(value)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _addresses(entries):
