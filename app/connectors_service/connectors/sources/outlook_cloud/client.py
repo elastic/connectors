@@ -31,7 +31,6 @@ from connectors.sources.outlook_cloud.constants import (
     EXCLUDED_WELL_KNOWN_FOLDERS,
     FOLDER_FIELDS,
     GRAPH_BASE_URL,
-    GRAPH_BETA_URL,
     GRAPH_HOST_URL,
     GRAPH_REQUEST_HEADERS,
     MAIL_OBJECT,
@@ -75,7 +74,8 @@ class OutlookCloudClient:
         self.calendar_stats = Counter()
         # Contact listings skipped (403/404) since the last reset.
         self.contact_stats = Counter()
-        self.distribution_lists_unavailable = False
+        # Distribution list listings skipped (403/404) since the last reset.
+        self.distribution_list_stats = Counter()
 
     def set_logger(self, logger_):
         self._logger = logger_
@@ -499,51 +499,34 @@ class OutlookCloudClient:
             url = page.get("@odata.nextLink")
 
     async def get_distribution_lists(self, user_id) -> AsyncIterator[dict]:
-        """Yield personal distribution lists from the Graph beta endpoint.
+        """Yield the personal distribution lists, members included. 403/404 on the first page skips them.
 
-        The only beta call. Any failure ends it with one warning per sync and the rest
-        of the sync continues: a beta API may change without notice. A 404 on the first
-        page only means this user has no lists and is not a failure.
+        Raises:
+            ValueError: the response is not a list of distribution lists.
         """
-        if self.distribution_lists_unavailable:
-            return
         url = (
-            f"{GRAPH_BETA_URL}/users/{user_id}/distributionLists"
+            f"{GRAPH_BASE_URL}/users/{user_id}/distributionLists"
             f"?$select={DISTRIBUTION_LIST_FIELDS}&$expand={DISTRIBUTION_LIST_EXPAND}"
         )
         first_page = True
-        # Buffered: a user's lists are yielded only after every page succeeded.
-        found = []
-        try:
-            while url:
-                try:
-                    page = await self._get_json(url)
-                except ClientResponseError as error:
-                    if error.status == 404 and first_page:
-                        self._logger.debug(
-                            f"No distribution lists for user {user_id} (404)."
-                        )
-                        return
+        while url:
+            try:
+                page = await self._get_json(url)
+            except ClientResponseError as error:
+                # Later pages are never skipped: a partial list would delete the rest on a full sync.
+                if error.status not in (403, 404) or not first_page:
                     raise
-                first_page = False
-                lists = page.get("value")
-                if not isinstance(lists, list):
-                    msg = "unexpected response shape"
-                    raise ValueError(msg)  # noqa: TRY301
-                found.extend(lists)
-                url = page.get("@odata.nextLink")
-        except (
-            ClientResponseError,
-            ValueError,
-            AttributeError,
-            PermissionsMissing,
-            *TRANSIENT_ERRORS,
-        ) as error:
-            self.distribution_lists_unavailable = True
-            self._logger.warning(
-                f"Distribution lists are not synced: the Graph beta endpoint failed for user {user_id} "
-                f"({error.__class__.__name__}). Other items are synced normally."
-            )
-            return
-        for distribution_list in found:
-            yield distribution_list
+                self.distribution_list_stats["skipped"] += 1
+                self._logger.debug(
+                    f"Could not read distribution lists for user {user_id}, skipping: "
+                    f"{error.__class__.__name__} ({error.status})."
+                )
+                return
+            first_page = False
+            lists = page.get("value")
+            if not isinstance(lists, list):
+                msg = "unexpected distribution lists response"
+                raise ValueError(msg)
+            for distribution_list in lists:
+                yield distribution_list
+            url = page.get("@odata.nextLink")

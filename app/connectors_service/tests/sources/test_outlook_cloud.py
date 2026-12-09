@@ -48,7 +48,6 @@ from connectors.sources.outlook_cloud.constants import (
     EXCLUDED_WELL_KNOWN_FOLDERS,
     FOLDER_FIELDS,
     GRAPH_BASE_URL,
-    GRAPH_BETA_URL,
     INBOX_MAIL_OBJECT,
     MAILBOX_ACCESSIBLE,
     MAILBOX_MISSING,
@@ -508,7 +507,7 @@ def contacts_url(user_id):
 
 
 def distribution_lists_url(user_id):
-    return f"{GRAPH_BETA_URL}/users/{user_id}/distributionLists?$select={DISTRIBUTION_LIST_FIELDS}&$expand={DISTRIBUTION_LIST_EXPAND}"
+    return f"{GRAPH_BASE_URL}/users/{user_id}/distributionLists?$select={DISTRIBUTION_LIST_FIELDS}&$expand={DISTRIBUTION_LIST_EXPAND}"
 
 
 def graph_message(**overrides):
@@ -1446,7 +1445,7 @@ async def test_get_docs_raises_when_a_later_contact_page_is_refused(graph):
 
 @pytest.mark.asyncio
 async def test_distribution_list_pages_are_followed(graph):
-    next_url = f"{GRAPH_BETA_URL}/users/user-1/distributionLists?$skiptoken=2"
+    next_url = f"{GRAPH_BASE_URL}/users/user-1/distributionLists?$skiptoken=2"
     dl = {
         "displayName": "Team",
         "lastModifiedDateTime": "2023-12-10T08:00:00Z",
@@ -1465,49 +1464,6 @@ async def test_distribution_list_pages_are_followed(graph):
     graph.get(next_url, payload={"value": [{"id": "dl-2", **dl}]})
 
     assert [d["_id"] for d in await get_documents()] == ["dl-1", "dl-2"]
-
-
-@pytest.mark.asyncio
-@patch("connectors.sources.outlook_cloud.client.RETRIES", 1)
-async def test_beta_network_fault_is_soft(graph):
-    register_accessible_user(
-        graph,
-        contacts={"payload": {"value": [graph_contact()]}},
-        distribution_lists={"exception": ServerDisconnectedError()},
-    )
-    register_default_folders_empty(graph)
-
-    assert [d["_id"] for d in await get_documents()] == ["contact-1"]
-
-
-@pytest.mark.asyncio
-async def test_beta_failure_is_forgotten_by_the_next_sync(graph):
-    register_accessible_user(graph, distribution_lists={"status": 403})
-    register_default_folders_empty(graph)
-    register_accessible_user(
-        graph,
-        distribution_lists={
-            "payload": {
-                "value": [
-                    {
-                        "id": "dl-1",
-                        "displayName": "Team",
-                        "lastModifiedDateTime": "2023-12-10T08:00:00Z",
-                        "members": [],
-                    }
-                ]
-            }
-        },
-    )
-    register_default_folders_empty(graph)
-
-    async with create_outlook_cloud_source() as source:
-        first = [document async for document, _ in source.get_docs()]
-        assert source.client.distribution_lists_unavailable
-        second = [document async for document, _ in source.get_docs()]
-
-    assert first == []
-    assert [d["_id"] for d in second] == ["dl-1"]
 
 
 def graph_contact(**overrides):
@@ -1656,11 +1612,8 @@ async def test_get_docs_yields_distribution_list_document(graph):
 
 
 @pytest.mark.asyncio
-@patch("connectors.sources.outlook_cloud.client.RETRIES", 1)
-async def test_distribution_list_failure_on_a_later_page_emits_nothing_for_that_user(
-    graph,
-):
-    next_url = f"{GRAPH_BETA_URL}/users/user-1/distributionLists?$skiptoken=2"
+async def test_get_docs_raises_when_a_later_distribution_list_page_is_refused(graph):
+    next_url = f"{GRAPH_BASE_URL}/users/user-1/distributionLists?$skiptoken=2"
     register_accessible_user(
         graph,
         distribution_lists={
@@ -1670,10 +1623,11 @@ async def test_distribution_list_failure_on_a_later_page_emits_nothing_for_that_
             }
         },
     )
-    graph.get(next_url, status=403)
     register_default_folders_empty(graph)
+    graph.get(next_url, status=403)
 
-    assert await get_documents() == []
+    with pytest.raises(ClientResponseError):
+        await get_documents()
 
 
 @pytest.mark.asyncio
@@ -1693,43 +1647,17 @@ async def test_distribution_list_failure_on_a_later_page_emits_nothing_for_that_
         None,
     ],
 )
-async def test_malformed_beta_lists_emit_nothing_and_disable_them(graph, value):
+async def test_malformed_distribution_lists_raise(graph, value):
     register_accessible_user(graph, distribution_lists={"payload": {"value": value}})
     register_default_folders_empty(graph)
 
-    async with create_outlook_cloud_source() as source:
-        documents = [document async for document, _ in source.get_docs()]
-        assert source.client.distribution_lists_unavailable
-
-    assert documents == []
+    with pytest.raises(ValueError):
+        await get_documents()
 
 
 @pytest.mark.asyncio
-async def test_distribution_lists_404_means_no_lists_and_does_not_disable_them(graph):
-    graph.get(USERS_URL, payload={"value": [user("u1"), user("u2", "b@example.com")]})
-    for user_id in ("u1", "u2"):
-        graph.get(mailbox_url(user_id), payload={"id": "inbox-id"})
-        graph.get(events_url(user_id), payload={"value": []})
-        graph.get(calendars_url(user_id), payload={"value": []})
-        graph.get(contacts_url(user_id), payload={"value": []})
-        register_default_folders_empty(graph, user_id)
-    graph.get(distribution_lists_url("u1"), status=404)
-    graph.get(
-        distribution_lists_url("u2"),
-        payload={"value": [{"id": "dl-2", "displayName": "Team", "members": []}]},
-    )
-
-    documents = await get_documents()
-
-    assert [d["_id"] for d in documents] == ["dl-2"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "response",
-    [{"status": 401}, {"status": 403}, {"status": 400}, {"payload": {"value": "x"}}],
-)
-async def test_beta_distribution_list_failure_is_soft_and_asked_once(graph, response):
+@pytest.mark.parametrize("status", [403, 404])
+async def test_get_docs_skips_unreadable_distribution_lists(graph, status):
     graph.get(USERS_URL, payload={"value": [user("u1"), user("u2", "b@example.com")]})
     for user_id in ("u1", "u2"):
         graph.get(mailbox_url(user_id), payload={"id": "inbox-id"})
@@ -1737,10 +1665,23 @@ async def test_beta_distribution_list_failure_is_soft_and_asked_once(graph, resp
         graph.get(calendars_url(user_id), payload={"value": []})
         graph.get(contacts_url(user_id), payload={"value": [graph_contact(id=user_id)]})
         register_default_folders_empty(graph, user_id)
-    graph.get(distribution_lists_url("u1"), **response)
-    graph.get(distribution_lists_url("u2"), payload={"value": []})
+    graph.get(distribution_lists_url("u1"), status=status)
+    graph.get(
+        distribution_lists_url("u2"),
+        payload={"value": [{"id": "dl-2", "displayName": "Team", "members": []}]},
+    )
 
-    documents = await get_documents()
+    async with create_outlook_cloud_source() as source:
+        documents = [document async for document, _ in source.get_docs()]
+        assert source.client.distribution_list_stats["skipped"] == 1
 
-    assert [d["_id"] for d in documents] == ["u1", "u2"]
-    assert not requests_to(graph, distribution_lists_url("u2"))
+    assert [d["_id"] for d in documents] == ["u1", "u2", "dl-2"]
+
+
+@pytest.mark.asyncio
+async def test_get_docs_raises_on_distribution_list_client_error(graph):
+    register_accessible_user(graph, distribution_lists={"status": 400})
+    register_default_folders_empty(graph)
+
+    with pytest.raises(ClientResponseError):
+        await get_documents()

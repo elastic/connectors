@@ -90,8 +90,7 @@ CONTACT_FIELDS = (
     "companyName,birthday,lastModifiedDateTime"
 )
 CONTACTS_PAGE_SIZE = 100
-# Graph v1.0 has no personal distribution lists (design #4346 section 2). Beta only; shortcut: move to v1.0 when Microsoft ships it.
-GRAPH_BETA_URL = "https://graph.microsoft.com/beta"
-# `members` is not returned by $select, only by $expand (verified against the real beta API).
+# Personal distribution lists are in Graph v1.0 (users/{id}/distributionLists, Contacts.Read).
+# `members` is not returned by $select, only by $expand.
 DISTRIBUTION_LIST_FIELDS = "id,displayName,lastModifiedDateTime"
 DISTRIBUTION_LIST_EXPAND = "members"

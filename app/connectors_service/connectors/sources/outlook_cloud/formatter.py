@@ -98,7 +98,7 @@ class OutlookCloudDocFormatter:
     @staticmethod
     def distribution_list_doc_formatter(distribution_list):
         members = distribution_list.get("members")
-        # Raising here makes the datasource discard the batch instead of indexing [] over real members.
+        # Rejected, not indexed as []: that would overwrite real members.
         if not isinstance(members, list) or not isinstance(
             distribution_list.get("id"), str
         ):
@@ -111,7 +111,7 @@ class OutlookCloudDocFormatter:
             ),
             "type": DISTRIBUTION_LIST_OBJECT,
             "name": distribution_list.get("displayName"),
-            # Real beta members are {"id": <email>, "displayName", "type": "oneOff", "memberId": ""}.
+            # Members are {"id": <email>, "displayName", "type": "oneOff", "memberId": ""}.
             "email_addresses": _addresses(members),
         }
 
