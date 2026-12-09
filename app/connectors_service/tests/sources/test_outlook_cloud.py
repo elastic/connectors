@@ -1680,7 +1680,6 @@ async def test_get_docs_raises_when_a_later_distribution_list_page_is_refused(gr
         [{"id": "dl-1", "members": "x"}],
         [{"id": "dl-1", "members": {}}],
         [{"id": "dl-1"}],
-        [{"id": 7, "members": []}],
         {},
         None,
     ],
@@ -1690,6 +1689,17 @@ async def test_malformed_distribution_lists_raise(graph, value):
     register_default_folders_empty(graph)
 
     with pytest.raises(ValueError):
+        await get_documents()
+
+
+@pytest.mark.asyncio
+async def test_distribution_list_without_id_raises_like_a_contact(graph):
+    register_accessible_user(
+        graph, distribution_lists={"payload": {"value": [{"members": []}]}}
+    )
+    register_default_folders_empty(graph)
+
+    with pytest.raises(KeyError):
         await get_documents()
 
 

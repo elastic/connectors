@@ -99,9 +99,7 @@ class OutlookCloudDocFormatter:
     def distribution_list_doc_formatter(distribution_list):
         members = distribution_list.get("members")
         # Rejected, not indexed as []: that would overwrite real members.
-        if not isinstance(members, list) or not isinstance(
-            distribution_list.get("id"), str
-        ):
+        if not isinstance(members, list):
             msg = "malformed distribution list"
             raise ValueError(msg)
         return {

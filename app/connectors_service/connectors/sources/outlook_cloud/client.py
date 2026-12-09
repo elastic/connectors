@@ -473,64 +473,55 @@ class OutlookCloudClient:
                 if not calendar.get("isDefaultCalendar") and owner == mail:
                     yield calendar
 
+    async def _get_user_listing(self, url, user_id, name, stats) -> AsyncIterator[dict]:
+        """Yield the `value` items of every page of a per-user listing.
+
+        A 403/404 on the first page is counted in `stats` and skips the listing. An error
+        on a later page is never skipped: a partial list would delete the rest on a full sync.
+
+        Raises:
+            ValueError: a page has no list in `value`.
+        """
+        first_page = True
+        while url:
+            try:
+                page = await self._get_json(url)
+            except ClientResponseError as error:
+                if error.status not in (403, 404) or not first_page:
+                    raise
+                stats["skipped"] += 1
+                self._logger.debug(
+                    f"Could not read {name} for user {user_id}, skipping: "
+                    f"{error.__class__.__name__} ({error.status})."
+                )
+                return
+            first_page = False
+            items = page.get("value")
+            if not isinstance(items, list):
+                msg = f"unexpected {name} response"
+                raise ValueError(msg)
+            for item in items:
+                yield item
+            url = page.get("@odata.nextLink")
+
     async def get_contacts(self, user_id) -> AsyncIterator[dict]:
         """Yield the contacts of the default contacts folder. 403/404 is logged and skips them."""
         url = (
             f"{GRAPH_BASE_URL}/users/{user_id}/contacts"
             f"?$select={CONTACT_FIELDS}&$top={CONTACTS_PAGE_SIZE}"
         )
-        first_page = True
-        while url:
-            try:
-                page = await self._get_json(url)
-            except ClientResponseError as error:
-                # Later pages are never skipped: a partial list would delete the rest on a full sync.
-                if error.status not in (403, 404) or not first_page:
-                    raise
-                self.contact_stats["skipped"] += 1
-                self._logger.debug(
-                    f"Could not read contacts for user {user_id}, skipping: "
-                    f"{error.__class__.__name__} ({error.status})."
-                )
-                return
-            first_page = False
-            contacts = page.get("value")
-            if not isinstance(contacts, list):
-                msg = "unexpected contacts response"
-                raise ValueError(msg)
-            for contact in contacts:
-                yield contact
-            url = page.get("@odata.nextLink")
+        async for contact in self._get_user_listing(
+            url, user_id, "contacts", self.contact_stats
+        ):
+            yield contact
 
     async def get_distribution_lists(self, user_id) -> AsyncIterator[dict]:
-        """Yield the personal distribution lists, members included. 403/404 on the first page skips them.
-
-        Raises:
-            ValueError: the response is not a list of distribution lists.
-        """
+        """Yield the personal distribution lists, members included. 403/404 on the first page skips them."""
         url = (
             f"{GRAPH_BASE_URL}/users/{user_id}/distributionLists"
             f"?$select={DISTRIBUTION_LIST_FIELDS}&$expand={DISTRIBUTION_LIST_EXPAND}"
         )
-        first_page = True
-        while url:
-            try:
-                page = await self._get_json(url)
-            except ClientResponseError as error:
-                # Later pages are never skipped: a partial list would delete the rest on a full sync.
-                if error.status not in (403, 404) or not first_page:
-                    raise
-                self.distribution_list_stats["skipped"] += 1
-                self._logger.debug(
-                    f"Could not read distribution lists for user {user_id}, skipping: "
-                    f"{error.__class__.__name__} ({error.status})."
-                )
-                return
-            first_page = False
-            lists = page.get("value")
-            if not isinstance(lists, list):
-                msg = "unexpected distribution lists response"
-                raise ValueError(msg)
-            for distribution_list in lists:
-                yield distribution_list
-            url = page.get("@odata.nextLink")
+        async for distribution_list in self._get_user_listing(
+            url, user_id, "distribution lists", self.distribution_list_stats
+        ):
+            yield distribution_list
