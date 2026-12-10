@@ -6,7 +6,7 @@
 
 import asyncio
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from functools import cached_property
 
@@ -480,7 +480,9 @@ class OutlookCloudClient:
                 if not calendar.get("isDefaultCalendar") and owner == mail:
                     yield calendar
 
-    async def _get_user_listing(self, url, user_id, name, stats) -> AsyncIterator[dict]:
+    async def _get_user_listing(
+        self, url, user_id, name, stats
+    ) -> AsyncGenerator[dict, None]:
         """Yield the `value` items of every page of a per-user listing.
 
         A 403/404 on the first page is counted in `stats` and skips the listing. An error
