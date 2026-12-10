@@ -82,7 +82,8 @@ class OutlookCloudClient:
         self.contact_stats = Counter()
         # Distribution list listings skipped (403/404) since the last reset.
         self.distribution_list_stats = Counter()
-        # Users whose To Do tasks were refused (403/404) since the last reset.
+        # Users whose To Do tasks were refused (403/404), and tasks deleted before their
+        # attachments were listed (`attachments_gone`), since the last reset.
         self.task_stats = Counter()
 
     def set_logger(self, logger_):
@@ -588,7 +589,8 @@ class OutlookCloudClient:
             except ClientResponseError as error:
                 # The task can be deleted between its listing and this call. Not a To Do permission gap.
                 if error.status == 404 and first_page:
-                    self._logger.debug(f"Task {task_id} is gone, no attachments.")
+                    self.task_stats["attachments_gone"] += 1
+                    self._logger.info(f"Task {task_id} is gone, no attachments.")
                     return
                 raise
             first_page = False

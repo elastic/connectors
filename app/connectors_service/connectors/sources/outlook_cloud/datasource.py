@@ -309,6 +309,10 @@ class OutlookCloudDataSource(BaseDataSource):
                 f"To Do returned 403/404 for {skipped} users, so their tasks were skipped. "
                 "Check the Tasks.Read.All permission and the user licensing/mailbox."
             )
+        if gone := self.client.task_stats["attachments_gone"]:
+            self._logger.info(
+                f"{gone} tasks were deleted before their attachments were listed."
+            )
         if not stats["read"]:
             # Every mailbox passed the access probe, yet no folder could be read (for
             # example the permission was removed during the sync). Failing here keeps

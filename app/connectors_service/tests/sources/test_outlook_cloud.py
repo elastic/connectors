@@ -2085,6 +2085,7 @@ async def test_deleted_task_attachment_listing_is_not_a_to_do_permission_gap(gra
     assert [d["type"] for d in documents] == ["Task"]
     assert "attachments" not in documents[0]
     assert not task_stats["skipped"]
+    assert task_stats["attachments_gone"] == 1
 
 
 @pytest.mark.asyncio
@@ -2240,7 +2241,7 @@ async def test_task_attachments_are_listed_only_for_tasks_that_have_them(graph):
 
 
 @asynccontextmanager
-async def first_attachment_download(graph, **document_overrides):
+async def first_attachment_download(graph, config=None, **document_overrides):
     register_accessible_user(graph)
     graph.get(
         messages_url("user-1", "inbox"),
@@ -2252,7 +2253,7 @@ async def first_attachment_download(graph, **document_overrides):
         repeat=False,
     )
     register_default_folders_empty(graph)
-    async with create_outlook_cloud_source() as source:
+    async with create_outlook_cloud_source(**(config or {})) as source:
         items = [item async for item in source.get_docs()]
         yield items[1][1]
 
@@ -2287,3 +2288,91 @@ async def test_attachment_content_is_skipped_when_it_was_deleted(graph):
     graph.get(attachment_value_url("messages/msg-1"), status=404)
     async with first_attachment_download(graph) as download:
         assert await download(doit=True) is None
+
+
+@pytest.mark.asyncio
+async def test_task_attachment_listing_follows_next_link(graph):
+    second_page = f"{task_attachments_url()}?$skiptoken=2"
+    graph.get(
+        task_attachments_url(),
+        payload={
+            "value": [graph_attachment("att-1", **{"@odata.type": TASK_FILE})],
+            "@odata.nextLink": second_page,
+        },
+    )
+    graph.get(
+        second_page,
+        payload={"value": [graph_attachment("att-2", **{"@odata.type": TASK_FILE})]},
+    )
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(
+        todo_tasks_url("user-1"), payload={"value": [graph_task(hasAttachments=True)]}
+    )
+
+    documents = await get_documents()
+
+    assert [d["_id"] for d in documents if d["type"] == "Task Attachment"] == [
+        "att-1",
+        "att-2",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_task_attachment_listing_error_on_later_page_raises(graph):
+    second_page = f"{task_attachments_url()}?$skiptoken=2"
+    graph.get(
+        task_attachments_url(),
+        payload={
+            "value": [graph_attachment("att-1", **{"@odata.type": TASK_FILE})],
+            "@odata.nextLink": second_page,
+        },
+    )
+    graph.get(second_page, status=404)
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(
+        todo_tasks_url("user-1"), payload={"value": [graph_task(hasAttachments=True)]}
+    )
+
+    with pytest.raises(ClientResponseError):
+        await get_documents()
+
+
+TASK_FILE = "#microsoft.graph.taskFileAttachment"
+
+
+@pytest.mark.parametrize(
+    "attachment",
+    [
+        {"id": "att-1"},
+        {"@odata.type": FILE},
+        {"@odata.type": FILE, "id": ""},
+        "not-a-dict",
+    ],
+)
+def test_attachments_without_id_or_file_type_are_ignored(attachment):
+    assert OutlookCloudDocFormatter.file_attachments([attachment]) == []
+    assert OutlookCloudDocFormatter.file_attachments(None) == []
+
+
+@pytest.mark.asyncio
+async def test_attachment_content_uses_text_extraction_service(graph):
+    graph.get(attachment_value_url("messages/msg-1"), body=b"hello", repeat=True)
+    with (
+        patch(
+            "connectors_sdk.content_extraction.ContentExtraction.extract_text",
+            return_value="extracted text",
+        ),
+        patch(
+            "connectors_sdk.content_extraction.ContentExtraction.get_extraction_config",
+            return_value={"host": "http://localhost:8090"},
+        ),
+    ):
+        async with first_attachment_download(
+            graph, config={"use_text_extraction_service": True}
+        ) as download:
+            content = await download(doit=True)
+
+    assert content["body"] == "extracted text"
+    assert "_attachment" not in content
