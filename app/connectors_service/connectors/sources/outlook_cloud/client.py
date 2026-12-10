@@ -6,7 +6,8 @@
 
 import asyncio
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from functools import cached_property
 
 import aiohttp
@@ -24,6 +25,7 @@ from connectors.sources.outlook_cloud.constants import (
     CONTACTS_PAGE_SIZE,
     DEFAULT_MAIL_FOLDERS,
     DEFAULT_RETRY_SECONDS,
+    DEFAULT_TASK_LIST,
     DISTRIBUTION_LIST_EXPAND,
     DISTRIBUTION_LIST_FIELDS,
     EVENT_FIELDS,
@@ -45,6 +47,9 @@ from connectors.sources.outlook_cloud.constants import (
     REQUEST_TIMEOUT,
     RETRIES,
     RETRYABLE_STATUSES,
+    TASK_LISTS_PAGE_SIZE,
+    TASK_REQUEST_HEADERS,
+    TASKS_PAGE_SIZE,
     USER_FIELDS,
     USERS_PAGE_SIZE,
 )
@@ -76,6 +81,8 @@ class OutlookCloudClient:
         self.contact_stats = Counter()
         # Distribution list listings skipped (403/404) since the last reset.
         self.distribution_list_stats = Counter()
+        # Users whose To Do tasks were refused (403/404) since the last reset.
+        self.task_stats = Counter()
 
     def set_logger(self, logger_):
         self._logger = logger_
@@ -121,16 +128,18 @@ class OutlookCloudClient:
         )
         return first * 2 ** (attempt - 1)
 
-    async def _get(self, url, *, as_json=True):
+    async def _get(self, url, *, as_json=True, headers=None):
         """GET a Graph URL with retries. Returns JSON or raw bytes."""
         if not url.startswith(GRAPH_HOST_URL):
             msg = f"Refusing to send the Microsoft Graph access token to {url.split('?')[0]}"
             raise ValueError(msg)
         for attempt in range(1, RETRIES + 1):
             token = await self._token.get()
-            headers = {"Authorization": f"Bearer {token}"} | GRAPH_REQUEST_HEADERS
+            request_headers = {"Authorization": f"Bearer {token}"} | (
+                headers or GRAPH_REQUEST_HEADERS
+            )
             try:
-                async with self.session.get(url, headers=headers) as response:
+                async with self.session.get(url, headers=request_headers) as response:
                     if as_json:
                         return await response.json()
                     return await response.read()
@@ -151,14 +160,14 @@ class OutlookCloudClient:
             )
             await self._sleeps.sleep(delay)
 
-    async def _get_json(self, url):
+    async def _get_json(self, url, headers=None):
         """GET a Graph URL. Throttling, temporary server errors and network faults are retried, then raised.
 
         Raises:
             ValueError: the URL is not on Microsoft Graph. The access token is never sent elsewhere,
                 e.g. to a paging link (`@odata.nextLink`) that points to another host.
         """
-        return await self._get(url, as_json=True)
+        return await self._get(url, as_json=True, headers=headers)
 
     async def _get_bytes(self, url):
         return await self._get(url, as_json=False)
@@ -473,7 +482,9 @@ class OutlookCloudClient:
                 if not calendar.get("isDefaultCalendar") and owner == mail:
                     yield calendar
 
-    async def _get_user_listing(self, url, user_id, name, stats) -> AsyncIterator[dict]:
+    async def _get_user_listing(
+        self, url, user_id, name, stats, headers=None
+    ) -> AsyncGenerator[dict, None]:
         """Yield the `value` items of every page of a per-user listing.
 
         A 403/404 on the first page is counted in `stats` and skips the listing. An error
@@ -485,7 +496,7 @@ class OutlookCloudClient:
         first_page = True
         while url:
             try:
-                page = await self._get_json(url)
+                page = await self._get_json(url, headers=headers)
             except ClientResponseError as error:
                 if error.status not in (403, 404) or not first_page:
                     raise
@@ -525,3 +536,37 @@ class OutlookCloudClient:
             url, user_id, "distribution lists", self.distribution_list_stats
         ):
             yield distribution_list
+
+    async def get_tasks(self, user_id) -> AsyncIterator[dict]:
+        """Yield the tasks of the default To Do list. A user without it, or without access, has none."""
+        lists_url = (
+            f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists?$top={TASK_LISTS_PAGE_SIZE}"
+        )
+        list_id = None
+        async with aclosing(
+            self._get_user_listing(
+                lists_url,
+                user_id,
+                "To Do lists",
+                self.task_stats,
+                headers=TASK_REQUEST_HEADERS,
+            )
+        ) as task_lists:
+            async for task_list in task_lists:
+                if task_list.get("wellknownListName") == DEFAULT_TASK_LIST:
+                    list_id = task_list.get("id")
+                    break
+        if not list_id:
+            return
+        tasks_url = (
+            f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists/{url_encode(list_id)}/tasks"
+            f"?$top={TASKS_PAGE_SIZE}"
+        )
+        async for task in self._get_user_listing(
+            tasks_url,
+            user_id,
+            "To Do tasks",
+            self.task_stats,
+            headers=TASK_REQUEST_HEADERS,
+        ):
+            yield task

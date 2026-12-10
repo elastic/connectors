@@ -4,10 +4,16 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from connectors_sdk.logger import logger
+
 from connectors.sources.outlook_cloud.constants import (
     CALENDAR_OBJECT,
     CONTACT_OBJECT,
     DISTRIBUTION_LIST_OBJECT,
+    TASK_OBJECT,
 )
 from connectors.sources.outlook_cloud.mail_eml import _smtp_address
 from connectors.sources.outlook_cloud.utils import (
@@ -15,6 +21,7 @@ from connectors.sources.outlook_cloud.utils import (
     graph_event_type_to_legacy,
     graph_importance_to_legacy,
     graph_recurrence_to_legacy,
+    graph_task_status_to_legacy,
 )
 from connectors.utils import html_to_text
 
@@ -74,6 +81,23 @@ class OutlookCloudDocFormatter:
                 }
             )
         return document
+
+    @staticmethod
+    def task_doc_formatter(task, owner):
+        return {
+            "_id": task["id"],
+            "_timestamp": graph_datetime_to_iso_utc(task.get("lastModifiedDateTime")),
+            "type": TASK_OBJECT,
+            "title": task.get("title"),
+            "owner": owner,
+            "start_date": _task_time(task.get("startDateTime")),
+            "due_date": _task_time(task.get("dueDateTime")),
+            "complete_date": _task_time(task.get("completedDateTime")),
+            "categories": list(task.get("categories") or []),
+            "importance": graph_importance_to_legacy(task.get("importance")),
+            "content": _message_text(task.get("body")),
+            "status": graph_task_status_to_legacy(task.get("status")),
+        }
 
     @staticmethod
     def contact_doc_formatter(contact):
@@ -153,6 +177,28 @@ def _meeting_type(event):
 def _event_time(date_time_zone):
     """A Graph `dateTimeTimeZone` (UTC via the Prefer header) as ISO UTC."""
     return graph_datetime_to_iso_utc((date_time_zone or {}).get("dateTime"))
+
+
+def _task_time(date_time_zone):
+    """A To Do `dateTimeTimeZone` as ISO UTC.
+
+    Unlike events, To Do returns the zone the task was stored in, not UTC.
+    shortcut: Windows zone names (no IANA match) give None rather than a wrong time; map them when #4359 shows they occur.
+    """
+    if not isinstance(date_time_zone, dict):
+        return None
+    zone = date_time_zone.get("timeZone")
+    utc_value = _event_time(date_time_zone)
+    if utc_value is None or zone in (None, "UTC"):
+        return utc_value
+    try:
+        local = datetime.strptime(utc_value, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=ZoneInfo(zone)
+        )
+    except (ValueError, KeyError, OSError, TypeError):
+        logger.debug(f"Dropping a task date: unknown time zone {zone!r}.")
+        return None
+    return local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _required_attendees(attendees):

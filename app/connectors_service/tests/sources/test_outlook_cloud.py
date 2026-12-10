@@ -36,6 +36,7 @@ from connectors.config import _default_config
 from connectors.sources import outlook_cloud
 from connectors.sources.outlook_cloud import OutlookCloudDataSource
 from connectors.sources.outlook_cloud import client as outlook_cloud_client
+from connectors.sources.outlook_cloud import formatter as outlook_cloud_formatter
 from connectors.sources.outlook_cloud.client import NoAccessibleMailboxes
 from connectors.sources.outlook_cloud.constants import (
     CALENDAR_FIELDS,
@@ -510,6 +511,14 @@ def distribution_lists_url(user_id):
     return f"{GRAPH_BASE_URL}/users/{user_id}/distributionLists?$select={DISTRIBUTION_LIST_FIELDS}&$expand={DISTRIBUTION_LIST_EXPAND}"
 
 
+def todo_lists_url(user_id):
+    return f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists?$top=100"
+
+
+def todo_tasks_url(user_id, list_id="list-1"):
+    return f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists/{list_id}/tasks?$top=100"
+
+
 def graph_message(**overrides):
     message = {
         "id": "msg-1",
@@ -545,6 +554,7 @@ def register_accessible_user(
     empty_calendars=True,
     contacts=None,
     distribution_lists=None,
+    todo_lists=None,
 ):
     """`contacts` / `distribution_lists`: aioresponses kwargs (payload, status); empty by default."""
     graph.get(USERS_URL, payload={"value": [user(user_id, mail=mail)]})
@@ -554,6 +564,7 @@ def register_accessible_user(
         distribution_lists_url(user_id),
         **(distribution_lists or {"payload": {"value": []}}),
     )
+    graph.get(todo_lists_url(user_id), **(todo_lists or {"payload": {"value": []}}))
     if empty_calendars:
         graph.get(events_url(user_id), payload={"value": []})
         graph.get(calendars_url(user_id), payload={"value": []})
@@ -1711,6 +1722,7 @@ async def test_get_docs_skips_unreadable_distribution_lists(graph, status):
         graph.get(mailbox_url(user_id), payload={"id": "inbox-id"})
         graph.get(events_url(user_id), payload={"value": []})
         graph.get(calendars_url(user_id), payload={"value": []})
+        graph.get(todo_lists_url(user_id), payload={"value": []})
         graph.get(contacts_url(user_id), payload={"value": [graph_contact(id=user_id)]})
         register_default_folders_empty(graph, user_id)
     graph.get(distribution_lists_url("u1"), status=status)
@@ -1733,3 +1745,313 @@ async def test_get_docs_raises_on_distribution_list_client_error(graph):
 
     with pytest.raises(ClientResponseError):
         await get_documents()
+
+
+@pytest.mark.asyncio
+async def test_get_docs_raises_when_a_later_task_page_is_refused(graph):
+    next_url = f"{GRAPH_BASE_URL}/users/user-1/todo/lists/list-1/tasks?$skiptoken=2"
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(
+        todo_tasks_url("user-1"),
+        payload={"value": [graph_task()], "@odata.nextLink": next_url},
+    )
+    graph.get(next_url, status=404)
+
+    with pytest.raises(ClientResponseError):
+        await get_documents()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [403, 404])
+async def test_get_docs_skips_tasks_when_the_task_list_is_refused(graph, status):
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(todo_tasks_url("user-1"), status=status)
+
+    assert await get_documents() == []
+
+
+@pytest.mark.parametrize(
+    ("date_time", "zone", "expected"),
+    [
+        ("2023-12-05T08:00:00.0000000", "UTC", "2023-12-05T08:00:00Z"),
+        ("2023-12-05T08:00:00.0000000", None, "2023-12-05T08:00:00Z"),
+        ("2023-12-05T08:00:00.0000000", "America/New_York", "2023-12-05T13:00:00Z"),
+        ("2023-07-05T08:00:00.0000000", "Europe/Kyiv", "2023-07-05T05:00:00Z"),
+        # shortcut: no IANA match, so no date rather than a wrong one
+        ("2023-12-05T08:00:00.0000000", "Pacific Standard Time", None),
+    ],
+)
+def test_task_dates_are_converted_to_utc(date_time, zone, expected):
+    task = graph_task(dueDateTime={"dateTime": date_time, "timeZone": zone})
+
+    assert (
+        OutlookCloudDocFormatter().task_doc_formatter(task, "me")["due_date"]
+        == expected
+    )
+
+
+TODO_LISTS = {
+    "payload": {
+        "value": [
+            {"id": "flagged", "wellknownListName": "flaggedEmails"},
+            {"id": "list-1", "wellknownListName": "defaultList"},
+        ]
+    }
+}
+
+
+def graph_task(**overrides):
+    return {
+        "id": "task-1",
+        "title": "Write report",
+        "body": {"contentType": "text", "content": "Details"},
+        "importance": "high",
+        "status": "notStarted",
+        "startDateTime": {"dateTime": "2023-12-01T08:00:00.0000000", "timeZone": "UTC"},
+        "dueDateTime": {"dateTime": "2023-12-05T08:00:00.0000000", "timeZone": "UTC"},
+        "completedDateTime": None,
+        "categories": ["Blue"],
+        "lastModifiedDateTime": "2023-12-10T08:00:00.1234567Z",
+        "hasAttachments": False,
+    } | overrides
+
+
+@pytest.mark.asyncio
+async def test_get_docs_yields_task_from_default_list_only(graph):
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(todo_tasks_url("user-1"), payload={"value": [graph_task()]})
+
+    documents = await get_documents()
+
+    assert documents == [
+        {
+            "_id": "task-1",
+            "_timestamp": "2023-12-10T08:00:00Z",
+            "type": "Task",
+            "title": "Write report",
+            "owner": "user-1",
+            "start_date": "2023-12-01T08:00:00Z",
+            "due_date": "2023-12-05T08:00:00Z",
+            "complete_date": None,
+            "categories": ["Blue"],
+            "importance": "High",
+            "content": "Details",
+            "status": "NotStarted",
+        }
+    ]
+    assert_conforms(documents[0])
+    assert not requests_to(graph, todo_tasks_url("user-1", "flagged"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("graph_status", "legacy"),
+    [
+        ("notStarted", "NotStarted"),
+        ("inProgress", "InProgress"),
+        ("completed", "Completed"),
+        ("waitingOnOthers", "WaitingOnOthers"),
+        ("deferred", "Deferred"),
+    ],
+)
+async def test_task_status_uses_legacy_vocabulary(graph, graph_status, legacy):
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(
+        todo_tasks_url("user-1"), payload={"value": [graph_task(status=graph_status)]}
+    )
+
+    assert (await get_documents())[0]["status"] == legacy
+
+
+@pytest.mark.asyncio
+async def test_get_docs_handles_null_task_fields(graph):
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(
+        todo_tasks_url("user-1"),
+        payload={
+            "value": [
+                {
+                    "id": "t",
+                    "title": None,
+                    "body": None,
+                    "importance": "normal",
+                    "status": "completed",
+                    "startDateTime": None,
+                    "dueDateTime": None,
+                    "completedDateTime": {"dateTime": "2023-12-06T08:00:00.0000000"},
+                    "categories": None,
+                    "lastModifiedDateTime": "2023-12-10T08:00:00Z",
+                }
+            ]
+        },
+    )
+
+    documents = await get_documents()
+
+    assert documents[0]["categories"] == []
+    assert documents[0]["complete_date"] == "2023-12-06T08:00:00Z"
+    assert_conforms(documents[0])
+
+
+@pytest.mark.asyncio
+async def test_get_docs_follows_task_pages(graph):
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    next_url = f"{GRAPH_BASE_URL}/users/user-1/todo/lists/list-1/tasks?$skiptoken=2"
+    graph.get(
+        todo_tasks_url("user-1"),
+        payload={"value": [graph_task()], "@odata.nextLink": next_url},
+    )
+    graph.get(next_url, payload={"value": [graph_task(id="task-2")]})
+
+    assert [d["_id"] for d in await get_documents()] == ["task-1", "task-2"]
+
+
+@pytest.mark.asyncio
+async def test_get_docs_without_default_list_has_no_tasks(graph):
+    register_accessible_user(
+        graph,
+        todo_lists={"payload": {"value": [{"id": "x", "wellknownListName": "none"}]}},
+    )
+    register_default_folders_empty(graph)
+
+    assert await get_documents() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [403, 404])
+async def test_get_docs_skips_tasks_when_to_do_is_refused(graph, status):
+    register_accessible_user(graph, todo_lists={"status": status})
+    register_default_folders_empty(graph)
+
+    assert await get_documents() == []
+
+
+@pytest.mark.asyncio
+async def test_get_docs_raises_on_task_server_error(graph):
+    register_accessible_user(graph, todo_lists={"status": 500})
+    register_default_folders_empty(graph)
+
+    with pytest.raises(ClientResponseError):
+        await get_documents()
+
+
+@pytest.mark.asyncio
+async def test_task_requests_prefer_utc_and_mail_requests_keep_immutable_ids(graph):
+    next_url = f"{GRAPH_BASE_URL}/users/user-1/todo/lists/list-1/tasks?$skiptoken=2"
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(
+        todo_tasks_url("user-1"),
+        payload={"value": [graph_task()], "@odata.nextLink": next_url},
+    )
+    graph.get(next_url, payload={"value": []})
+
+    await get_documents()
+
+    for url in (todo_lists_url("user-1"), todo_tasks_url("user-1"), next_url):
+        for call in requests_to(graph, url):
+            assert call.kwargs["headers"]["Prefer"] == 'outlook.timezone="UTC"'
+    for call in requests_to(graph, messages_url("user-1", "inbox")):
+        assert "ImmutableId" in call.kwargs["headers"]["Prefer"]
+
+
+@pytest.mark.asyncio
+async def test_task_list_pages_are_followed_and_cleaned_up(graph):
+    next_url = f"{GRAPH_BASE_URL}/users/user-1/todo/lists?$skiptoken=2"
+    register_accessible_user(
+        graph,
+        todo_lists={
+            "payload": {
+                "value": [{"id": "flagged", "wellknownListName": "flaggedEmails"}],
+                "@odata.nextLink": next_url,
+            }
+        },
+    )
+    register_default_folders_empty(graph)
+    graph.get(
+        next_url,
+        payload={"value": [{"id": "list-1", "wellknownListName": "defaultList"}]},
+    )
+    graph.get(todo_tasks_url("user-1"), payload={"value": [graph_task()]})
+
+    assert [d["_id"] for d in await get_documents()] == ["task-1"]
+    assert requests_to(graph, next_url)
+
+
+@pytest.mark.asyncio
+async def test_task_list_pagination_stops_after_default_list_is_found(graph):
+    next_url = f"{GRAPH_BASE_URL}/users/user-1/todo/lists?$skiptoken=2"
+    register_accessible_user(
+        graph,
+        todo_lists={
+            "payload": {
+                "value": [{"id": "list-1", "wellknownListName": "defaultList"}],
+                "@odata.nextLink": next_url,
+            }
+        },
+    )
+    register_default_folders_empty(graph)
+    graph.get(todo_tasks_url("user-1"), payload={"value": []})
+
+    await get_documents()
+
+    assert not requests_to(graph, next_url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [None, 5, ["completed"], "unheard-of"])
+async def test_unknown_task_status_passes_through(graph, status):
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(todo_tasks_url("user-1"), payload={"value": [graph_task(status=status)]})
+
+    assert (await get_documents())[0]["status"] == status
+
+
+@pytest.mark.parametrize("zone", ["/etc/passwd", "../UTC", "Not/A_Zone", 5])
+def test_malformed_task_time_zone_gives_no_date_and_is_logged(zone):
+    task = graph_task(
+        dueDateTime={"dateTime": "2023-12-05T08:00:00.0000000", "timeZone": zone}
+    )
+
+    with patch.object(outlook_cloud_formatter.logger, "debug") as debug:
+        document = OutlookCloudDocFormatter().task_doc_formatter(task, "me")
+
+    assert document["due_date"] is None
+    debug.assert_called_once()
+    assert repr(zone) in debug.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_get_docs_logs_when_to_do_is_refused(graph):
+    register_accessible_user(graph, todo_lists={"status": 403})
+    register_default_folders_empty(graph)
+
+    async with create_outlook_cloud_source() as source:
+        with patch.object(source._logger, "info") as info:
+            [document async for document, _ in source.get_docs()]
+
+    messages = [call.args[0] for call in info.call_args_list]
+    assert any(
+        "403/404 for 1 users" in message and "Tasks.Read.All" in message
+        for message in messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_throttled_task_request_waits_for_retry_after(
+    graph, patch_cancellable_sleeps
+):
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(todo_tasks_url("user-1"), status=429, headers={"Retry-After": "3"})
+    graph.get(todo_tasks_url("user-1"), payload={"value": [graph_task()]})
+
+    assert [d["_id"] for d in await get_documents()] == ["task-1"]
+    patch_cancellable_sleeps.assert_awaited_once_with(3)
