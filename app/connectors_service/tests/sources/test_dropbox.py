@@ -191,8 +191,6 @@ MOCK_LIST_FILE_FOLDER_PERMISSION_CONTINUE = {
             }
         }
     ],
-    "cursor": "abcd#1234",
-    "has_more": True,
 }
 
 MOCK_FILES_FOLDERS_CONTINUE = {
@@ -277,10 +275,14 @@ EXPECTED_FILES_FOLDERS = [
 ]
 
 
+# Members of both pages: MOCK_LIST_FILE_FOLDER_PERMISSION has a cursor for the second.
 EXPECTED_FILE_PERMISSION = [
     "user_id:dbid:AAH4f99T0taONIb-OurWxbNQ6ywGRopQngc",
+    "user_id:dbid:678",
     "email:jessica@example.com",
+    "email:dummy@example.com",
     "group:g:e2db7665347abcd600000000001a2b3c",
+    "group:g:123",
     "user_id:456",
 ]
 
@@ -1598,3 +1600,68 @@ async def test_add_document_to_list_with_exclude_inherited_users_and_groups():
         ):
             documents.append(item)
         assert documents == EXPECTED_DOCUMENT_TUPLE
+
+
+def _file_member(account_id):
+    return {"access_type": {".tag": "viewer"}, "user": {"account_id": account_id}}
+
+
+@pytest.mark.asyncio
+async def test_add_document_to_list_follows_the_member_cursor_of_a_batch_result():
+    # list_file_members/batch returns at most BATCH_RESPONSE_COUNT (20) members per
+    # file, and a cursor for the rest, read with list_file_members/continue.
+    first_members = [_file_member(f"dbid:{i}") for i in range(20)]
+    other_members = [_file_member(f"dbid:{i}") for i in range(20, 25)]
+    batch_response = [
+        {
+            "file": "id:1",
+            "result": {
+                ".tag": "result",
+                "members": {
+                    "users": first_members,
+                    "groups": [],
+                    "invitees": [],
+                    "cursor": "members-cursor",
+                },
+                "member_count": 25,
+            },
+        }
+    ]
+    continue_response = {
+        "users": other_members,
+        "groups": [{"group": {"group_id": "g:1"}}],
+        "invitees": [],
+    }
+    async with create_source(DropboxDataSource) as source:
+        setup_dropbox(source)
+        source._dls_enabled = MagicMock(return_value=True)
+        source._fetch_files_folders = Mock(
+            return_value=AsyncIterator(
+                [({"_id": "id:1", "type": "File"}, {"id": "id:1", "name": "a.txt"})]
+            )
+        )
+        with patch.object(
+            source.dropbox_client,
+            "api_call",
+            side_effect=[
+                AsyncIterator([JSONAsyncMock(batch_response, status=200)]),
+                AsyncIterator([JSONAsyncMock(continue_response, status=200)]),
+            ],
+        ) as api_call:
+            documents = [
+                document
+                async for document, _ in source.add_document_to_list(
+                    func=source._fetch_files_folders, account_id="dbid:0"
+                )
+            ]
+
+        assert api_call.call_args_list[1].kwargs["url_name"] == (
+            "sharing/list_file_members/continue"
+        )
+        assert json.loads(api_call.call_args_list[1].kwargs["data"]) == {
+            "cursor": "members-cursor"
+        }
+        assert len(documents) == 1
+        assert sorted(documents[0]["_allow_access_control"]) == sorted(
+            [f"user_id:dbid:{i}" for i in range(25)] + ["group:g:1"]
+        )
