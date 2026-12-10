@@ -7,6 +7,8 @@
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+from connectors_sdk.logger import logger
+
 from connectors.sources.outlook_cloud.constants import (
     CALENDAR_OBJECT,
     CONTACT_OBJECT,
@@ -193,7 +195,8 @@ def _task_time(date_time_zone):
         local = datetime.strptime(utc_value, "%Y-%m-%dT%H:%M:%SZ").replace(
             tzinfo=ZoneInfo(zone)
         )
-    except (ValueError, KeyError, OSError):
+    except (ValueError, KeyError, OSError, TypeError):
+        logger.debug(f"Dropping a task date: unknown time zone {zone!r}.")
         return None
     return local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 

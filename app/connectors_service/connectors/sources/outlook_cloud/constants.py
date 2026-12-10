@@ -100,7 +100,10 @@ TASK_OBJECT = "Task"
 DEFAULT_TASK_LIST = "defaultList"
 TASK_FIELDS = (
     "id,title,body,importance,status,startDateTime,dueDateTime,completedDateTime,"
+    # hasAttachments is selected in preparation for the attachments work.
     "categories,lastModifiedDateTime,hasAttachments"
 )
+# To Do requests ask only for UTC dates; the formatter still converts IANA zone names as a fallback.
+TASK_REQUEST_HEADERS = {"Prefer": 'outlook.timezone="UTC"'}
 TASKS_PAGE_SIZE = 100
 TASK_LISTS_PAGE_SIZE = 100

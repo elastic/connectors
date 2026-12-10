@@ -202,7 +202,8 @@ class OutlookCloudDataSource(BaseDataSource):
             self._logger.info(f"Distribution list listings: {skipped} skipped.")
         if skipped := self.client.task_stats["skipped"]:
             self._logger.info(
-                f"Tasks skipped for {skipped} users: To Do was not readable. Grant Tasks.Read.All to sync tasks."
+                f"To Do returned 403/404 for {skipped} users, so their tasks were skipped. "
+                "Check the Tasks.Read.All permission and the user licensing/mailbox."
             )
         if not stats["read"]:
             # Every mailbox passed the access probe, yet no folder could be read (for

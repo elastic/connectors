@@ -49,6 +49,7 @@ from connectors.sources.outlook_cloud.constants import (
     RETRYABLE_STATUSES,
     TASK_FIELDS,
     TASK_LISTS_PAGE_SIZE,
+    TASK_REQUEST_HEADERS,
     TASKS_PAGE_SIZE,
     USER_FIELDS,
     USERS_PAGE_SIZE,
@@ -128,16 +129,18 @@ class OutlookCloudClient:
         )
         return first * 2 ** (attempt - 1)
 
-    async def _get(self, url, *, as_json=True):
+    async def _get(self, url, *, as_json=True, headers=None):
         """GET a Graph URL with retries. Returns JSON or raw bytes."""
         if not url.startswith(GRAPH_HOST_URL):
             msg = f"Refusing to send the Microsoft Graph access token to {url.split('?')[0]}"
             raise ValueError(msg)
         for attempt in range(1, RETRIES + 1):
             token = await self._token.get()
-            headers = {"Authorization": f"Bearer {token}"} | GRAPH_REQUEST_HEADERS
+            request_headers = {"Authorization": f"Bearer {token}"} | (
+                headers or GRAPH_REQUEST_HEADERS
+            )
             try:
-                async with self.session.get(url, headers=headers) as response:
+                async with self.session.get(url, headers=request_headers) as response:
                     if as_json:
                         return await response.json()
                     return await response.read()
@@ -158,14 +161,14 @@ class OutlookCloudClient:
             )
             await self._sleeps.sleep(delay)
 
-    async def _get_json(self, url):
+    async def _get_json(self, url, headers=None):
         """GET a Graph URL. Throttling, temporary server errors and network faults are retried, then raised.
 
         Raises:
             ValueError: the URL is not on Microsoft Graph. The access token is never sent elsewhere,
                 e.g. to a paging link (`@odata.nextLink`) that points to another host.
         """
-        return await self._get(url, as_json=True)
+        return await self._get(url, as_json=True, headers=headers)
 
     async def _get_bytes(self, url):
         return await self._get(url, as_json=False)
@@ -481,7 +484,7 @@ class OutlookCloudClient:
                     yield calendar
 
     async def _get_user_listing(
-        self, url, user_id, name, stats
+        self, url, user_id, name, stats, headers=None
     ) -> AsyncGenerator[dict, None]:
         """Yield the `value` items of every page of a per-user listing.
 
@@ -494,7 +497,7 @@ class OutlookCloudClient:
         first_page = True
         while url:
             try:
-                page = await self._get_json(url)
+                page = await self._get_json(url, headers=headers)
             except ClientResponseError as error:
                 if error.status not in (403, 404) or not first_page:
                     raise
@@ -543,7 +546,13 @@ class OutlookCloudClient:
         )
         list_id = None
         async with aclosing(
-            self._get_user_listing(lists_url, user_id, "To Do lists", self.task_stats)
+            self._get_user_listing(
+                lists_url,
+                user_id,
+                "To Do lists",
+                self.task_stats,
+                headers=TASK_REQUEST_HEADERS,
+            )
         ) as task_lists:
             async for task_list in task_lists:
                 if task_list.get("wellknownListName") == DEFAULT_TASK_LIST:
@@ -556,6 +565,10 @@ class OutlookCloudClient:
             f"?$select={TASK_FIELDS}&$top={TASKS_PAGE_SIZE}"
         )
         async for task in self._get_user_listing(
-            tasks_url, user_id, "To Do tasks", self.task_stats
+            tasks_url,
+            user_id,
+            "To Do tasks",
+            self.task_stats,
+            headers=TASK_REQUEST_HEADERS,
         ):
             yield task
