@@ -56,7 +56,6 @@ from connectors.sources.outlook_cloud.constants import (
     MESSAGE_FIELDS,
     NETWORK_RETRY_SECONDS,
     RETRIES,
-    TASK_FIELDS,
 )
 from connectors.sources.outlook_cloud.formatter import OutlookCloudDocFormatter
 from connectors.sources.outlook_cloud.utils import graph_recurrence_to_legacy
@@ -513,11 +512,11 @@ def distribution_lists_url(user_id):
 
 
 def todo_lists_url(user_id):
-    return f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists?$select=id,wellknownListName&$top=100"
+    return f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists?$top=100"
 
 
 def todo_tasks_url(user_id, list_id="list-1"):
-    return f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists/{list_id}/tasks?$select={TASK_FIELDS}&$top=100"
+    return f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists/{list_id}/tasks?$top=100"
 
 
 def graph_message(**overrides):

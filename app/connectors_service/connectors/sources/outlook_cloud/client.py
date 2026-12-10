@@ -47,7 +47,6 @@ from connectors.sources.outlook_cloud.constants import (
     REQUEST_TIMEOUT,
     RETRIES,
     RETRYABLE_STATUSES,
-    TASK_FIELDS,
     TASK_LISTS_PAGE_SIZE,
     TASK_REQUEST_HEADERS,
     TASKS_PAGE_SIZE,
@@ -541,8 +540,7 @@ class OutlookCloudClient:
     async def get_tasks(self, user_id) -> AsyncIterator[dict]:
         """Yield the tasks of the default To Do list. A user without it, or without access, has none."""
         lists_url = (
-            f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists"
-            f"?$select=id,wellknownListName&$top={TASK_LISTS_PAGE_SIZE}"
+            f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists?$top={TASK_LISTS_PAGE_SIZE}"
         )
         list_id = None
         async with aclosing(
@@ -562,7 +560,7 @@ class OutlookCloudClient:
             return
         tasks_url = (
             f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists/{url_encode(list_id)}/tasks"
-            f"?$select={TASK_FIELDS}&$top={TASKS_PAGE_SIZE}"
+            f"?$top={TASKS_PAGE_SIZE}"
         )
         async for task in self._get_user_listing(
             tasks_url,

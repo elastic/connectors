@@ -98,11 +98,7 @@ DISTRIBUTION_LIST_EXPAND = "members"
 TASK_OBJECT = "Task"
 # Legacy reads only the Tasks folder, which is To Do's default list (design #4346 section 2).
 DEFAULT_TASK_LIST = "defaultList"
-TASK_FIELDS = (
-    "id,title,body,importance,status,startDateTime,dueDateTime,completedDateTime,"
-    # hasAttachments is selected in preparation for the attachments work.
-    "categories,lastModifiedDateTime,hasAttachments"
-)
+# The To Do endpoints reject `$select` (400 RequestBroker--ParseUri), so tasks are read with all fields.
 # To Do requests ask only for UTC dates; the formatter still converts IANA zone names as a fallback.
 TASK_REQUEST_HEADERS = {"Prefer": 'outlook.timezone="UTC"'}
 TASKS_PAGE_SIZE = 100
