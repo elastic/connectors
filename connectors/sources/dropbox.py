@@ -454,6 +454,18 @@ class DropboxClient:
         ):
             yield result
 
+    async def list_file_permission_continue(self, cursor):
+        """Yield the remaining member pages of a file, from the cursor of
+        `list_file_members` or `list_file_members/batch`."""
+        async for result in self._paginated_api_call(
+            continue_endpoint=EndpointName.FILE_MEMBERS_CONTINUE.value,
+            base_url=BASE_URLS["FILES_FOLDERS_BASE_URL"],
+            url_name=ENDPOINTS.get(EndpointName.FILE_MEMBERS_CONTINUE.value),
+            data={BreakingField.CURSOR.value: cursor},
+            breaking_field=BreakingField.CURSOR.value,
+        ):
+            yield result
+
     async def list_file_permission_with_batching(self, file_ids):
         data = {
             "files": list(file_ids),
@@ -658,6 +670,10 @@ class DropBoxAdvancedRulesValidator(AdvancedRulesValidator):
         return SyncRuleValidationResult.valid_result(
             SyncRuleValidationResult.ADVANCED_RULES
         )
+
+
+# Member types in the pages of list_file_members and list_folder_members.
+MEMBER_TYPES = ("users", "groups", "invitees")
 
 
 class DropboxDataSource(BaseDataSource):
@@ -1066,20 +1082,39 @@ class DropboxDataSource(BaseDataSource):
         ):
             return [account_id]
 
-        async for permission in self.dropbox_client.list_folder_permission(
-            shared_folder_id=shared_folder_id
-        ):
-            return await self.get_permission(
-                permission=permission, account_id=account_id
+        members = await self._merge_member_pages(
+            self.dropbox_client.list_folder_permission(
+                shared_folder_id=shared_folder_id
             )
+        )
+        if members is None:
+            return None
+        return await self.get_permission(permission=members, account_id=account_id)
 
     async def get_file_permission_without_batching(self, file_id, account_id):
-        async for (
-            permission
-        ) in self.dropbox_client.list_file_permission_without_batching(file_id=file_id):
-            return await self.get_permission(
-                permission=permission, account_id=account_id
-            )
+        members = await self._merge_member_pages(
+            self.dropbox_client.list_file_permission_without_batching(file_id=file_id)
+        )
+        if members is None:
+            return None
+        return await self.get_permission(permission=members, account_id=account_id)
+
+    async def _merge_member_pages(self, pages, first_page=None):
+        """Combine the users, groups and invitees of every page of a member listing.
+
+        Dropbox returns at most `limit` members per page and a cursor for the rest.
+        `first_page` is a page already read, as in a `list_file_members/batch` result.
+        Returns None when no page was read.
+        """
+        merged = None
+        if first_page is not None:
+            merged = {key: list(first_page.get(key) or []) for key in MEMBER_TYPES}
+        async for page in pages:
+            if merged is None:
+                merged = {key: [] for key in MEMBER_TYPES}
+            for key in MEMBER_TYPES:
+                merged[key].extend(page.get(key) or [])
+        return merged
 
     async def get_account_details(self):
         response = await anext(
@@ -1116,12 +1151,21 @@ class DropboxDataSource(BaseDataSource):
             file_ids=batched_document.keys()
         ):
             for permission in permissions:
+                members = permission.get("result", {}).get("members", {})
+                if members and members.get("cursor"):
+                    # The batch returns at most BATCH_RESPONSE_COUNT members per file.
+                    members = await self._merge_member_pages(
+                        self.dropbox_client.list_file_permission_continue(
+                            cursor=members["cursor"]
+                        ),
+                        first_page=members,
+                    )
                 file_permission = (
                     await self.get_permission(
-                        permission=permission["result"]["members"],
+                        permission=members,
                         account_id=account_id,
                     )
-                    if permission.get("result", {}).get("members", {})
+                    if members
                     else []
                 )
                 file_id = batched_document[permission["file"]]
