@@ -9,6 +9,7 @@ import ast
 import asyncio
 import base64
 import re
+from contextlib import asynccontextmanager
 from email import message_from_bytes
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -47,6 +48,7 @@ from connectors.sources.outlook_cloud.constants import (
     DISTRIBUTION_LIST_FIELDS,
     EVENT_FIELDS,
     EXCLUDED_WELL_KNOWN_FOLDERS,
+    EXPAND_ATTACHMENTS,
     FOLDER_FIELDS,
     GRAPH_BASE_URL,
     INBOX_MAIL_OBJECT,
@@ -119,6 +121,7 @@ def test_get_configuration():
         "client_id",
         "client_secret",
         "sync_all_mail_folders",
+        "use_text_extraction_service",
         "include_full_raw_message",
     ]
     assert config.to_dict()["client_secret"]["sensitive"] is True
@@ -486,13 +489,13 @@ async def test_close_does_not_create_a_client():
 def messages_url(user_id, folder_segment):
     return (
         f"{GRAPH_BASE_URL}/users/{user_id}/mailFolders/{folder_segment}/messages"
-        f"?$select={MESSAGE_FIELDS}&$top=100"
+        f"?$select={MESSAGE_FIELDS}&$expand={EXPAND_ATTACHMENTS}&$top=100"
     )
 
 
 def events_url(user_id, calendar_id=None):
     path = "calendar" if calendar_id is None else f"calendars/{calendar_id}"
-    return f"{GRAPH_BASE_URL}/users/{user_id}/{path}/events?$select={EVENT_FIELDS}&$top=100"
+    return f"{GRAPH_BASE_URL}/users/{user_id}/{path}/events?$select={EVENT_FIELDS}&$expand={EXPAND_ATTACHMENTS}&$top=100"
 
 
 def calendars_url(user_id):
@@ -2055,3 +2058,335 @@ async def test_throttled_task_request_waits_for_retry_after(
 
     assert [d["_id"] for d in await get_documents()] == ["task-1"]
     patch_cancellable_sleeps.assert_awaited_once_with(3)
+
+
+def task_attachments_url(task_id="task-1"):
+    return (
+        f"{GRAPH_BASE_URL}/users/user-1/todo/lists/list-1/tasks/{task_id}/attachments"
+    )
+
+
+async def sync_task_with_attachments(graph, **listing):
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(
+        todo_tasks_url("user-1"), payload={"value": [graph_task(hasAttachments=True)]}
+    )
+    graph.get(task_attachments_url(), **listing)
+    async with create_outlook_cloud_source() as source:
+        documents = [document async for document, _ in source.get_docs()]
+        return documents, source.client.task_stats
+
+
+@pytest.mark.asyncio
+async def test_deleted_task_attachment_listing_is_not_a_to_do_permission_gap(graph):
+    documents, task_stats = await sync_task_with_attachments(graph, status=404)
+
+    assert [d["type"] for d in documents] == ["Task"]
+    assert "attachments" not in documents[0]
+    assert not task_stats["skipped"]
+    assert task_stats["attachments_gone"] == 1
+
+
+@pytest.mark.asyncio
+async def test_task_attachment_listing_has_no_select_and_asks_for_utc(graph):
+    await sync_task_with_attachments(graph, payload={"value": []})
+
+    (call,) = requests_to(graph, task_attachments_url())
+    assert call.kwargs["headers"]["Prefer"] == 'outlook.timezone="UTC"'
+
+
+@pytest.mark.asyncio
+async def test_refused_task_attachment_listing_raises(graph):
+    with pytest.raises(ClientResponseError):
+        await sync_task_with_attachments(graph, status=403)
+
+
+@pytest.mark.asyncio
+async def test_inline_attachments_are_kept(graph):
+    register_accessible_user(graph)
+    graph.get(
+        messages_url("user-1", "inbox"),
+        payload={
+            "value": [graph_message(attachments=[graph_attachment(isInline=True)])]
+        },
+        repeat=False,
+    )
+    register_default_folders_empty(graph)
+
+    documents = await get_documents()
+
+    assert [d["type"] for d in documents] == ["Inbox Mails", "Mail Attachment"]
+
+
+FILE = "#microsoft.graph.fileAttachment"
+
+
+def graph_attachment(attachment_id="att-1", **overrides):
+    return {
+        "@odata.type": FILE,
+        "id": attachment_id,
+        "name": "notes.txt",
+        "size": 5,
+        "lastModifiedDateTime": "2023-12-11T08:00:00Z",
+        "isInline": False,
+    } | overrides
+
+
+def attachment_value_url(parent_path, attachment_id="att-1"):
+    return f"{GRAPH_BASE_URL}/users/user-1/{parent_path}/attachments/{attachment_id}/$value"
+
+
+async def get_documents_with_downloads(**config):
+    async with create_outlook_cloud_source(**config) as source:
+        return [item async for item in source.get_docs()]
+
+
+def attachments_of(documents, attachment_type):
+    return [d for d in documents if d.get("type") == attachment_type]
+
+
+@pytest.mark.asyncio
+async def test_mail_file_attachments_become_documents_with_parent_link(graph):
+    register_accessible_user(graph)
+    graph.get(
+        messages_url("user-1", "inbox"),
+        payload={
+            "value": [
+                graph_message(
+                    attachments=[
+                        graph_attachment(),
+                        graph_attachment(
+                            "item-1",
+                            **{"@odata.type": "#microsoft.graph.itemAttachment"},
+                        ),
+                        graph_attachment(
+                            "ref-1",
+                            **{"@odata.type": "#microsoft.graph.referenceAttachment"},
+                        ),
+                    ]
+                )
+            ]
+        },
+        repeat=False,
+    )
+    register_default_folders_empty(graph)
+
+    items = await get_documents_with_downloads()
+    documents = [document for document, _ in items]
+
+    mail, attachment = documents
+    assert mail["attachments"] == [{"id": "att-1", "title": "notes.txt"}]
+    assert attachment == {
+        "_id": "att-1",
+        "title": "notes.txt",
+        "type": "Mail Attachment",
+        "parent_id": mail["_id"],
+        "_timestamp": "2023-12-11T08:00:00Z",
+        "size": 5,
+    }
+    assert_conforms(attachment)
+    assert_conforms(mail)
+
+
+@pytest.mark.asyncio
+async def test_calendar_file_attachments_become_documents(graph):
+    register_accessible_user(graph, empty_calendars=False)
+    register_default_folders_empty(graph)
+    graph.get(
+        events_url("user-1"),
+        payload={"value": [graph_event(attachments=[graph_attachment()])]},
+    )
+    graph.get(calendars_url("user-1"), payload={"value": []})
+
+    documents = await get_documents()
+
+    assert [d["type"] for d in documents] == ["Calendar", "Calendar Attachment"]
+    assert documents[0]["attachments"] == [{"id": "att-1", "title": "notes.txt"}]
+    assert documents[1]["parent_id"] == "event-1"
+    assert_conforms(documents[1])
+
+
+@pytest.mark.asyncio
+async def test_task_attachments_are_listed_only_for_tasks_that_have_them(graph):
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(
+        todo_tasks_url("user-1"),
+        payload={
+            "value": [
+                graph_task(hasAttachments=True),
+                graph_task(id="task-2", hasAttachments=False),
+            ]
+        },
+    )
+    graph.get(
+        f"{GRAPH_BASE_URL}/users/user-1/todo/lists/list-1/tasks/task-1/attachments",
+        payload={
+            "value": [
+                graph_attachment(
+                    **{"@odata.type": "#microsoft.graph.taskFileAttachment"}
+                )
+            ]
+        },
+    )
+
+    documents = await get_documents()
+
+    assert [d["type"] for d in documents] == ["Task", "Task Attachment", "Task"]
+    assert documents[1]["parent_id"] == "task-1"
+    assert documents[0]["attachments"] == [{"id": "att-1", "title": "notes.txt"}]
+    assert "attachments" not in documents[2]
+    assert_conforms(documents[1])
+
+
+@asynccontextmanager
+async def first_attachment_download(graph, config=None, **document_overrides):
+    register_accessible_user(graph)
+    graph.get(
+        messages_url("user-1", "inbox"),
+        payload={
+            "value": [
+                graph_message(attachments=[graph_attachment(**document_overrides)])
+            ]
+        },
+        repeat=False,
+    )
+    register_default_folders_empty(graph)
+    async with create_outlook_cloud_source(**(config or {})) as source:
+        items = [item async for item in source.get_docs()]
+        yield items[1][1]
+
+
+@pytest.mark.asyncio
+async def test_attachment_content_is_downloaded_only_on_request(graph):
+    graph.get(attachment_value_url("messages/msg-1"), body=b"hello", repeat=True)
+    async with first_attachment_download(graph) as download:
+        assert await download() is None
+        assert not requests_to(graph, attachment_value_url("messages/msg-1"))
+
+        content = await download(doit=True, timestamp="ignored")
+
+    assert content["_id"] == "att-1"
+    assert content["_timestamp"] == "2023-12-11T08:00:00Z"
+    assert base64.b64decode(content["_attachment"]) == b"hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [{"size": 0}, {"size": None}, {"name": None}, {"name": "malware.exe"}],
+)
+async def test_attachment_content_is_skipped_by_filters(graph, overrides):
+    async with first_attachment_download(graph, **overrides) as download:
+        assert await download(doit=True) is None
+    assert not requests_to(graph, attachment_value_url("messages/msg-1"))
+
+
+@pytest.mark.asyncio
+async def test_attachment_content_is_skipped_when_it_was_deleted(graph):
+    graph.get(attachment_value_url("messages/msg-1"), status=404)
+    async with first_attachment_download(graph) as download:
+        assert await download(doit=True) is None
+
+
+@pytest.mark.asyncio
+async def test_task_attachment_listing_follows_next_link(graph):
+    second_page = f"{task_attachments_url()}?$skiptoken=2"
+    graph.get(
+        task_attachments_url(),
+        payload={
+            "value": [graph_attachment("att-1", **{"@odata.type": TASK_FILE})],
+            "@odata.nextLink": second_page,
+        },
+    )
+    graph.get(
+        second_page,
+        payload={"value": [graph_attachment("att-2", **{"@odata.type": TASK_FILE})]},
+    )
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(
+        todo_tasks_url("user-1"), payload={"value": [graph_task(hasAttachments=True)]}
+    )
+
+    documents = await get_documents()
+
+    assert [d["_id"] for d in documents if d["type"] == "Task Attachment"] == [
+        "att-1",
+        "att-2",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_task_attachment_listing_error_on_later_page_raises(graph):
+    second_page = f"{task_attachments_url()}?$skiptoken=2"
+    graph.get(
+        task_attachments_url(),
+        payload={
+            "value": [graph_attachment("att-1", **{"@odata.type": TASK_FILE})],
+            "@odata.nextLink": second_page,
+        },
+    )
+    graph.get(second_page, status=404)
+    register_accessible_user(graph, todo_lists=TODO_LISTS)
+    register_default_folders_empty(graph)
+    graph.get(
+        todo_tasks_url("user-1"), payload={"value": [graph_task(hasAttachments=True)]}
+    )
+
+    with pytest.raises(ClientResponseError):
+        await get_documents()
+
+
+TASK_FILE = "#microsoft.graph.taskFileAttachment"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page", [{}, {"value": None}, {"value": {}}])
+async def test_malformed_task_attachment_page_raises(graph, page):
+    with pytest.raises(ValueError, match="task attachments"):
+        await sync_task_with_attachments(graph, payload=page)
+
+
+@pytest.mark.parametrize(
+    "attachment",
+    [
+        {"id": "att-1"},
+        {"@odata.type": FILE},
+        {"@odata.type": FILE, "id": ""},
+        "not-a-dict",
+    ],
+)
+def test_attachments_without_id_or_file_type_are_ignored(attachment):
+    assert OutlookCloudDocFormatter.file_attachments([attachment]) == []
+    assert OutlookCloudDocFormatter.file_attachments(None) == []
+
+
+@pytest.mark.asyncio
+async def test_attachment_content_uses_text_extraction_service(graph):
+    graph.get(attachment_value_url("messages/msg-1"), body=b"hello", repeat=True)
+    with (
+        patch(
+            "connectors_sdk.content_extraction.ContentExtraction.extract_text",
+            return_value="extracted text",
+        ),
+        patch(
+            "connectors_sdk.content_extraction.ContentExtraction.get_extraction_config",
+            return_value={"host": "http://localhost:8090"},
+        ),
+    ):
+        async with first_attachment_download(
+            graph, config={"use_text_extraction_service": True}
+        ) as download:
+            content = await download(doit=True)
+
+    assert content["body"] == "extracted text"
+    assert "_attachment" not in content
+
+
+@pytest.mark.asyncio
+async def test_attachment_content_is_skipped_when_the_download_fails(graph):
+    graph.get(attachment_value_url("messages/msg-1"), status=403)
+    async with first_attachment_download(graph) as download:
+        assert await download(doit=True) is None

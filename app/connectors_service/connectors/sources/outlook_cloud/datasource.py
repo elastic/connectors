@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 
-from functools import cached_property
+from functools import cached_property, partial
 
 from aiohttp.client_exceptions import ClientResponseError
 from connectors_sdk.source import BaseDataSource
@@ -15,10 +15,15 @@ from connectors.sources.outlook_cloud.client import (
 )
 from connectors.sources.outlook_cloud.constants import (
     BIRTHDAYS_CALENDAR_NAME,
+    CALENDAR_ATTACHMENT,
     DEFAULT_MAIL_FOLDERS,
+    GRAPH_BASE_URL,
+    MAIL_ATTACHMENT,
+    TASK_ATTACHMENT,
 )
 from connectors.sources.outlook_cloud.formatter import OutlookCloudDocFormatter
 from connectors.sources.outlook_cloud.mail_eml import mail_attachment_base64
+from connectors.utils import url_encode
 
 
 class OutlookCloudDataSource(BaseDataSource):
@@ -72,6 +77,15 @@ class OutlookCloudDataSource(BaseDataSource):
                 "ui_restrictions": ["advanced"],
                 "value": False,
             },
+            "use_text_extraction_service": {
+                "display": "toggle",
+                "label": "Use text extraction service",
+                "order": 5,
+                "tooltip": "Requires a separate deployment of the Elastic Text Extraction Service. Requires that pipeline settings disable text extraction.",
+                "type": "bool",
+                "ui_restrictions": ["advanced"],
+                "value": False,
+            },
             "include_full_raw_message": {
                 "display": "toggle",
                 "label": "Index full raw email (including headers)",
@@ -117,13 +131,82 @@ class OutlookCloudDataSource(BaseDataSource):
             logger=self._logger,
         )
 
+    async def get_content(
+        self, content_url, filename, size, identity, timestamp=None, doit=False
+    ):
+        """Download one attachment when the framework asks for it (`doit`).
+
+        Size and extension limits are checked first. Returns None to skip. `identity` is the
+        `_id` and `_timestamp` of the attachment; `timestamp` is passed by the sink and unused.
+        """
+        if not (doit and size and size > 0 and filename):
+            return
+        extension = self.get_file_extension(filename)
+        if not self.can_file_be_downloaded(extension, filename, size):
+            return
+        try:
+            content = await self.client.get_attachment_content(content_url)
+        except Exception as error:
+            # The framework drops a document whose lazy download raises. Without content it
+            # is still indexed with its metadata.
+            self._logger.warning(
+                f"Could not download attachment {filename!r}, indexing it without content: {error}"
+            )
+            return
+        if content is None:
+            return
+        return await self.download_and_extract_file(
+            dict(identity),
+            filename,
+            extension,
+            partial(self._downloaded, content),
+        )
+
+    @staticmethod
+    async def _downloaded(content):
+        """The bytes are already in memory; this lets them reach the temp file."""
+        yield content
+
+    def _attachment_documents(
+        self, attachments, attachment_type, parent_id, content_prefix
+    ):
+        """Yield (document, lazy_download) for each file attachment of a parent."""
+        for attachment in attachments:
+            document = self.doc_formatter.attachment_doc_formatter(
+                attachment, attachment_type, parent_id
+            )
+            yield (
+                document,
+                partial(
+                    self.get_content,
+                    content_url=f"{content_prefix}/attachments/{url_encode(attachment['id'])}/$value",
+                    filename=attachment.get("name"),
+                    size=attachment.get("size"),
+                    identity={
+                        "_id": document["_id"],
+                        "_timestamp": document["_timestamp"],
+                    },
+                ),
+            )
+
     async def _yield_mail_documents(self, user_id, folder_segment, mail_type):
         async for message in self.client.get_messages(
             user_id, folder_segment, mail_type
         ):
             document = self.doc_formatter.mail_doc_formatter(message, mail_type)
             document["_attachment"] = await self._mail_attachment(user_id, message)
+            attachments = self.doc_formatter.file_attachments(
+                message.get("attachments")
+            )
+            self.doc_formatter.add_attachments_field(document, attachments)
             yield document, None
+            for item in self._attachment_documents(
+                attachments,
+                MAIL_ATTACHMENT,
+                message["id"],
+                f"{GRAPH_BASE_URL}/users/{user_id}/messages/{url_encode(message['id'])}",
+            ):
+                yield item
 
     async def _yield_user_mail(self, user):
         user_id = user["id"]
@@ -146,7 +229,17 @@ class OutlookCloudDataSource(BaseDataSource):
     async def _yield_calendar_documents(self, user_id, calendar=None):
         birthday = bool(calendar) and calendar.get("name") == BIRTHDAYS_CALENDAR_NAME
         async for event in self.client.get_events(user_id, calendar):
-            yield self.doc_formatter.calendar_doc_formatter(event, birthday), None
+            document = self.doc_formatter.calendar_doc_formatter(event, birthday)
+            attachments = self.doc_formatter.file_attachments(event.get("attachments"))
+            self.doc_formatter.add_attachments_field(document, attachments)
+            yield document, None
+            for item in self._attachment_documents(
+                attachments,
+                CALENDAR_ATTACHMENT,
+                event["id"],
+                f"{GRAPH_BASE_URL}/users/{user_id}/events/{url_encode(event['id'])}",
+            ):
+                yield item
 
     async def _yield_user_calendars(self, user):
         async for document, lazy_download in self._yield_calendar_documents(user["id"]):
@@ -168,11 +261,30 @@ class OutlookCloudDataSource(BaseDataSource):
             )
 
     async def _yield_user_tasks(self, user):
-        async for task in self.client.get_tasks(user["id"]):
-            yield (
-                self.doc_formatter.task_doc_formatter(task, user.get("displayName")),
-                None,
+        user_id = user["id"]
+        async for task in self.client.get_tasks(user_id):
+            document = self.doc_formatter.task_doc_formatter(
+                task, user.get("displayName")
             )
+            attachments = []
+            if task.get("hasAttachments"):
+                attachments = self.doc_formatter.file_attachments(
+                    [
+                        attachment
+                        async for attachment in self.client.get_task_attachments(
+                            user_id, task["_list_id"], task["id"]
+                        )
+                    ]
+                )
+            self.doc_formatter.add_attachments_field(document, attachments)
+            yield document, None
+            for item in self._attachment_documents(
+                attachments,
+                TASK_ATTACHMENT,
+                task["id"],
+                f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists/{url_encode(task['_list_id'])}/tasks/{url_encode(task['id'])}",
+            ):
+                yield item
 
     async def get_docs(self, filtering=None):
         self.client.mail_folder_stats.clear()
@@ -204,6 +316,10 @@ class OutlookCloudDataSource(BaseDataSource):
             self._logger.info(
                 f"To Do returned 403/404 for {skipped} users, so their tasks were skipped. "
                 "Check the Tasks.Read.All permission and the user licensing/mailbox."
+            )
+        if gone := self.client.task_stats["attachments_gone"]:
+            self._logger.info(
+                f"{gone} tasks were deleted before their attachments were listed."
             )
         if not stats["read"]:
             # Every mailbox passed the access probe, yet no folder could be read (for

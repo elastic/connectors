@@ -31,6 +31,7 @@ from connectors.sources.outlook_cloud.constants import (
     EVENT_FIELDS,
     EVENTS_PAGE_SIZE,
     EXCLUDED_WELL_KNOWN_FOLDERS,
+    EXPAND_ATTACHMENTS,
     FOLDER_FIELDS,
     GRAPH_BASE_URL,
     GRAPH_HOST_URL,
@@ -81,7 +82,8 @@ class OutlookCloudClient:
         self.contact_stats = Counter()
         # Distribution list listings skipped (403/404) since the last reset.
         self.distribution_list_stats = Counter()
-        # Users whose To Do tasks were refused (403/404) since the last reset.
+        # Users whose To Do tasks were refused (403/404), and tasks deleted before their
+        # attachments were listed (`attachments_gone`), since the last reset.
         self.task_stats = Counter()
 
     def set_logger(self, logger_):
@@ -336,7 +338,7 @@ class OutlookCloudClient:
         folder_label = mail_type.get("folder_name") or mail_type["constant"]
         url = (
             f"{GRAPH_BASE_URL}/users/{user_id}/mailFolders/{url_encode(folder_segment)}/messages"
-            f"?$select={MESSAGE_FIELDS}&$top={MESSAGES_PAGE_SIZE}"
+            f"?$select={MESSAGE_FIELDS}&$expand={EXPAND_ATTACHMENTS}&$top={MESSAGES_PAGE_SIZE}"
         )
         page = await self._get_page_or_skip(url, user_id, folder_label)
         if page is not None:
@@ -463,7 +465,7 @@ class OutlookCloudClient:
             label = f"calendar {calendar.get('name')!r}"
         url = (
             f"{GRAPH_BASE_URL}/users/{user_id}/{calendar_path}/events"
-            f"?$select={EVENT_FIELDS}&$top={EVENTS_PAGE_SIZE}"
+            f"?$select={EVENT_FIELDS}&$expand={EXPAND_ATTACHMENTS}&$top={EVENTS_PAGE_SIZE}"
         )
         async for page in self._get_calendar_pages(url, user_id, label):
             for event in page.get("value") or []:
@@ -569,4 +571,47 @@ class OutlookCloudClient:
             self.task_stats,
             headers=TASK_REQUEST_HEADERS,
         ):
+            task["_list_id"] = list_id
             yield task
+
+    async def get_task_attachments(
+        self, user_id, list_id, task_id
+    ) -> AsyncIterator[dict]:
+        """Yield the attachment metadata of a task (taskFileAttachment, ...).
+
+        Raises:
+            ValueError: a page has no list in `value`.
+        """
+        url = (
+            f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists/{url_encode(list_id)}"
+            f"/tasks/{url_encode(task_id)}/attachments"
+        )
+        first_page = True
+        while url:
+            try:
+                page = await self._get_json(url, headers=TASK_REQUEST_HEADERS)
+            except ClientResponseError as error:
+                # The task can be deleted between its listing and this call. Not a To Do permission gap.
+                if error.status == 404 and first_page:
+                    self.task_stats["attachments_gone"] += 1
+                    self._logger.info(f"Task {task_id} is gone, no attachments.")
+                    return
+                raise
+            first_page = False
+            attachments = page.get("value")
+            if not isinstance(attachments, list):
+                # A page without a list must not look like "no attachments": a full sync would delete them.
+                msg = "unexpected task attachments response"
+                raise ValueError(msg)
+            for attachment in attachments:
+                yield attachment
+            url = page.get("@odata.nextLink")
+
+    async def get_attachment_content(self, url):
+        """The raw bytes of an attachment. None if it is gone (404)."""
+        try:
+            return await self._get_bytes(url)
+        except ClientResponseError as error:
+            if error.status == 404:
+                return None
+            raise

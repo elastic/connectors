@@ -81,6 +81,15 @@ EVENT_FIELDS = (
     "id,subject,type,recurrence,organizer,attendees,start,end,location,body,"
     "lastModifiedDateTime"
 )
+# Metadata only: never `contentBytes`, which would inline every file in the list call.
+ATTACHMENT_FIELDS = "id,name,size,lastModifiedDateTime,isInline"
+EXPAND_ATTACHMENTS = f"attachments($select={ATTACHMENT_FIELDS})"
+FILE_ATTACHMENT_TYPES = frozenset(
+    {"#microsoft.graph.fileAttachment", "#microsoft.graph.taskFileAttachment"}
+)
+MAIL_ATTACHMENT = "Mail Attachment"
+CALENDAR_ATTACHMENT = "Calendar Attachment"
+TASK_ATTACHMENT = "Task Attachment"
 EVENTS_PAGE_SIZE = 100
 
 CONTACT_OBJECT = "Contact"
