@@ -2383,3 +2383,10 @@ async def test_attachment_content_uses_text_extraction_service(graph):
 
     assert content["body"] == "extracted text"
     assert "_attachment" not in content
+
+
+@pytest.mark.asyncio
+async def test_attachment_content_is_skipped_when_the_download_fails(graph):
+    graph.get(attachment_value_url("messages/msg-1"), status=403)
+    async with first_attachment_download(graph) as download:
+        assert await download(doit=True) is None

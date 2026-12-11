@@ -144,7 +144,15 @@ class OutlookCloudDataSource(BaseDataSource):
         extension = self.get_file_extension(filename)
         if not self.can_file_be_downloaded(extension, filename, size):
             return
-        content = await self.client.get_attachment_content(content_url)
+        try:
+            content = await self.client.get_attachment_content(content_url)
+        except Exception as error:
+            # The framework drops a document whose lazy download raises. Without content it
+            # is still indexed with its metadata.
+            self._logger.warning(
+                f"Could not download attachment {filename!r}, indexing it without content: {error}"
+            )
+            return
         if content is None:
             return
         return await self.download_and_extract_file(
