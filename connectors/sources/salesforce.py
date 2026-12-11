@@ -51,8 +51,6 @@ DESCRIBE_ENDPOINT = f"/services/data/{API_VERSION}/sobjects"
 DESCRIBE_SOBJECT_ENDPOINT = f"/services/data/{API_VERSION}/sobjects/<sobject>/describe"
 # https://developer.salesforce.com/docs/atlas.en-us.api_rest.meta/api_rest/resources_sobject_blob_retrieve.htm
 CONTENT_VERSION_DOWNLOAD_ENDPOINT = f"/services/data/{API_VERSION}/sobjects/ContentVersion/<content_version_id>/VersionData"
-OFFSET = 200
-
 OBJECT_READ_PERMISSION_USERS = "SELECT AssigneeId FROM PermissionSetAssignment WHERE PermissionSetId IN (SELECT ParentId FROM ObjectPermissions WHERE PermissionsRead = true AND SObjectType = '{sobject}')"
 USERNAME_FROM_IDS = "SELECT Name, Email FROM User WHERE Id IN {user_list}"
 FILE_ACCESS = "SELECT ContentDocumentId, LinkedEntityId, LinkedEntity.Name FROM ContentDocumentLink WHERE ContentDocumentId = '{document_id}'"
@@ -169,6 +167,35 @@ def mask_literals(query):
     return QUOTED_LITERAL_PATTERN.sub(lambda match: " " * len(match.group()), query)
 
 
+def outer_clause_match(query, pattern):
+    """Return the last match of a LIMIT or OFFSET clause pattern that belongs
+    to the outer query, or None if the outer query has no such clause.
+
+    Matches inside parentheses (subqueries) or quoted literals are skipped.
+    """
+    masked_query = mask_literals(query)
+    depths = []
+    depth = 0
+    for char in masked_query:
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        depths.append(depth)
+    outer_matches = [
+        match for match in pattern.finditer(masked_query) if depths[match.start()] == 0
+    ]
+    return outer_matches[-1] if outer_matches else None
+
+
+def last_clause_value(query, pattern):
+    """Return the number in the outer query's LIMIT or OFFSET clause, or None."""
+    match = outer_clause_match(query, pattern)
+    if match is None:
+        return None
+    return int(re.search(r"\d+", match.group()).group(0))
+
+
 class RateLimitedException(Exception):
     """Notifies that Salesforce has begun rate limiting the current account"""
 
@@ -245,10 +272,10 @@ class SalesforceClient:
         if not FIELDS_FUNCTION_PATTERN.search(masked_query):
             return query
 
-        if not LIMIT_CLAUSE_PATTERN.search(masked_query):
+        if outer_clause_match(query, LIMIT_CLAUSE_PATTERN) is None:
             return query + " LIMIT 200 OFFSET 0"
 
-        if not OFFSET_CLAUSE_PATTERN.search(masked_query):
+        if outer_clause_match(query, OFFSET_CLAUSE_PATTERN) is None:
             return query + " OFFSET 0"
 
         return query
@@ -651,26 +678,31 @@ class SalesforceClient:
         """loops through SOQL query response pages and yields lists of records"""
 
         def modify_offset(query, new_offset):
-            offset_clause = OFFSET_CLAUSE_PATTERN.search(mask_literals(query))
+            offset_clause = outer_clause_match(query, OFFSET_CLAUSE_PATTERN)
             start, end = offset_clause.span()
             return f"{query[:start]}OFFSET {new_offset}{query[end:]}"
 
         url = f"{self.base_url}{QUERY_ENDPOINT}"
-        offset = OFFSET
+        # The first page starts at the query's OFFSET. Each page holds up to
+        # the query's LIMIT, but Salesforce returns at most one batch (2000
+        # records by default) per response, so the next page starts after the
+        # records actually returned.
+        offset = last_clause_value(soql_query, OFFSET_CLAUSE_PATTERN) or 0
 
         while True:
             response = await self._get_json(
                 url,
                 params={"q": soql_query},
             )
-            yield response.get("records", [])
+            records = response.get("records", [])
+            yield records
 
+            offset += len(records)
             # Note: we can't set offset more than 2000 if SOQL query contains `FIELDS` function
-            if not response.get("records") or offset > 2000:
+            if not records or offset > 2000:
                 break
 
             soql_query = modify_offset(soql_query, offset)
-            offset += OFFSET
 
     async def _yield_sosl_query_pages(self, sosl_query):
         """loops through SOSL query response pages and yields lists of records"""
