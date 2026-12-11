@@ -32,6 +32,7 @@ from connectors.sources.salesforce.client import (
 )
 from connectors.sources.salesforce.constants import (
     API_VERSION,
+    QUERY_ENDPOINT,
     RELEVANT_SOBJECT_FIELDS,
 )
 from connectors.sources.salesforce.datasource import (
@@ -1090,6 +1091,316 @@ async def test_get_accounts_when_paginated_yields_all_pages(mock_responses):
             yielded_account_ids.append(record["Id"])
 
         assert sorted(yielded_account_ids) == [1234, 5678]
+
+
+def _content_document_link(content_document_id):
+    return {"ContentDocument": {"Id": content_document_id}}
+
+
+@pytest.mark.asyncio
+async def test_get_accounts_follows_next_records_url_of_subquery(mock_responses):
+    async with create_salesforce_source() as source:
+        account_page = {
+            "totalSize": 1,
+            "done": True,
+            "records": [
+                {
+                    "Id": "account_1",
+                    "Owner": {"Id": "user_1", "Name": "Frodo"},
+                    "ContentDocumentLinks": {
+                        "totalSize": 3,
+                        "done": False,
+                        "nextRecordsUrl": "/links-2",
+                        "records": [_content_document_link("doc_1")],
+                    },
+                }
+            ],
+        }
+        links_page_2 = {
+            "totalSize": 3,
+            "done": False,
+            "nextRecordsUrl": "/links-3",
+            "records": [_content_document_link("doc_2")],
+        }
+        links_page_3 = {
+            "totalSize": 3,
+            "done": True,
+            "records": [_content_document_link("doc_3")],
+        }
+
+        mock_responses.get(TEST_QUERY_MATCH_URL, status=200, payload=account_page)
+        mock_responses.get(f"{TEST_BASE_URL}/links-2", status=200, payload=links_page_2)
+        mock_responses.get(f"{TEST_BASE_URL}/links-3", status=200, payload=links_page_3)
+
+        accounts = [
+            account async for account in source.salesforce_client.get_accounts()
+        ]
+
+        assert len(accounts) == 1
+        assert accounts[0]["ContentDocumentLinks"] == {
+            "totalSize": 3,
+            "done": True,
+            "records": [
+                _content_document_link("doc_1"),
+                _content_document_link("doc_2"),
+                _content_document_link("doc_3"),
+            ],
+        }
+        assert [
+            content_doc["Id"]
+            for content_doc in source._parse_content_documents(accounts[0])
+        ] == ["doc_1", "doc_2", "doc_3"]
+
+
+@pytest.mark.asyncio
+async def test_subquery_pages_are_fetched_before_the_next_page_of_parents():
+    async with create_salesforce_source() as source:
+        requested_urls = []
+        pages = {
+            f"{TEST_BASE_URL}{QUERY_ENDPOINT}": {
+                "done": False,
+                "nextRecordsUrl": "/accounts-2",
+                "records": [
+                    {
+                        "Id": "account_1",
+                        "ContentDocumentLinks": {
+                            "totalSize": 2,
+                            "done": False,
+                            "nextRecordsUrl": "/links-2",
+                            "records": [_content_document_link("doc_1")],
+                        },
+                    },
+                    {"Id": "account_2", "ContentDocumentLinks": None},
+                ],
+            },
+            f"{TEST_BASE_URL}/links-2": {
+                "totalSize": 2,
+                "done": True,
+                "records": [_content_document_link("doc_2")],
+            },
+            f"{TEST_BASE_URL}/accounts-2": {
+                "done": True,
+                "records": [{"Id": "account_3", "ContentDocumentLinks": None}],
+            },
+        }
+
+        async def get_json(url, params=None):
+            requested_urls.append(url)
+            return pages[url]
+
+        source.salesforce_client._get_json = get_json
+
+        accounts = [
+            account async for account in source.salesforce_client.get_accounts()
+        ]
+
+        assert [account["Id"] for account in accounts] == [
+            "account_1",
+            "account_2",
+            "account_3",
+        ]
+        assert [
+            link["ContentDocument"]["Id"]
+            for link in accounts[0]["ContentDocumentLinks"]["records"]
+        ] == ["doc_1", "doc_2"]
+        # the cursor of a subquery is only valid until the parent query moves on
+        assert requested_urls == [
+            f"{TEST_BASE_URL}{QUERY_ENDPOINT}",
+            f"{TEST_BASE_URL}/links-2",
+            f"{TEST_BASE_URL}/accounts-2",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_soql_rule_follows_next_records_url_of_nested_subqueries():
+    async with create_salesforce_source() as source:
+
+        def contact(contact_id, assets):
+            return {"Id": contact_id, "Assets": assets}
+
+        pages = {
+            f"{TEST_BASE_URL}{QUERY_ENDPOINT}": {
+                "done": True,
+                "records": [
+                    {
+                        "Id": "account_1",
+                        "Contacts": {
+                            "totalSize": 2,
+                            "done": False,
+                            "nextRecordsUrl": "/contacts-2",
+                            "records": [contact("contact_1", None)],
+                        },
+                    }
+                ],
+            },
+            f"{TEST_BASE_URL}/contacts-2": {
+                "totalSize": 2,
+                "done": True,
+                "records": [
+                    contact(
+                        "contact_2",
+                        {
+                            "totalSize": 2,
+                            "done": False,
+                            "nextRecordsUrl": "/assets-2",
+                            "records": [{"Id": "asset_1"}],
+                        },
+                    )
+                ],
+            },
+            f"{TEST_BASE_URL}/assets-2": {
+                "totalSize": 2,
+                "done": True,
+                "records": [{"Id": "asset_2"}],
+            },
+        }
+
+        async def get_json(url, params=None):
+            return pages[url]
+
+        source.salesforce_client._get_json = get_json
+        rule = {
+            "query": "SELECT Id, LastModifiedDate, (SELECT Id, (SELECT Id FROM Assets) FROM Contacts) FROM Account",
+            "language": "SOQL",
+        }
+
+        records = [
+            record
+            async for record in source.salesforce_client.get_sync_rules_results(rule)
+        ]
+
+        assert records == [
+            {
+                "Id": "account_1",
+                "Contacts": {
+                    "totalSize": 2,
+                    "done": True,
+                    "records": [
+                        contact("contact_1", None),
+                        contact(
+                            "contact_2",
+                            {
+                                "totalSize": 2,
+                                "done": True,
+                                "records": [{"Id": "asset_1"}, {"Id": "asset_2"}],
+                            },
+                        ),
+                    ],
+                },
+            }
+        ]
+
+
+@pytest.mark.asyncio
+async def test_soql_rule_with_fields_function_follows_next_records_url_of_subquery():
+    async with create_salesforce_source() as source:
+        requests = []
+        query = (
+            "SELECT FIELDS(STANDARD), (SELECT Id FROM Contacts) FROM Account LIMIT 200"
+        )
+        query_url = f"{TEST_BASE_URL}{QUERY_ENDPOINT}"
+        pages = {
+            (query_url, f"{query} OFFSET 0"): {
+                "done": True,
+                "records": [
+                    {
+                        "Id": "account_1",
+                        "Contacts": {
+                            "totalSize": 2,
+                            "done": False,
+                            "nextRecordsUrl": "/contacts-2",
+                            "records": [{"Id": "contact_1"}],
+                        },
+                    }
+                ],
+            },
+            (f"{TEST_BASE_URL}/contacts-2", None): {
+                "totalSize": 2,
+                "done": True,
+                "records": [{"Id": "contact_2"}],
+            },
+            (query_url, f"{query} OFFSET 200"): {
+                "done": True,
+                "records": [{"Id": "account_2", "Contacts": None}],
+            },
+            (query_url, f"{query} OFFSET 400"): {"done": True, "records": []},
+        }
+
+        async def get_json(url, params=None):
+            request = (url, params["q"] if params else None)
+            requests.append(request)
+            return pages[request]
+
+        source.salesforce_client._get_json = get_json
+        rule = {"query": query, "language": "SOQL"}
+
+        records = [
+            record
+            async for record in source.salesforce_client.get_sync_rules_results(rule)
+        ]
+
+        assert records == [
+            {
+                "Id": "account_1",
+                "Contacts": {
+                    "totalSize": 2,
+                    "done": True,
+                    "records": [{"Id": "contact_1"}, {"Id": "contact_2"}],
+                },
+            },
+            {"Id": "account_2", "Contacts": None},
+        ]
+        # the subquery is read to the end before the next page of parents
+        assert requests == list(pages)
+
+
+@pytest.mark.asyncio
+async def test_get_accounts_keeps_fetched_subquery_records_when_cursor_is_gone(
+    patch_sleep, mock_responses
+):
+    async with create_salesforce_source() as source:
+        first_links_page = {
+            "totalSize": 2,
+            "done": False,
+            "nextRecordsUrl": "/links-2",
+            "records": [_content_document_link("doc_1")],
+        }
+        mock_responses.get(
+            TEST_QUERY_MATCH_URL,
+            status=200,
+            payload={
+                "done": False,
+                "nextRecordsUrl": "/accounts-2",
+                "records": [
+                    {"Id": "account_1", "ContentDocumentLinks": first_links_page}
+                ],
+            },
+        )
+        mock_responses.get(
+            f"{TEST_BASE_URL}/links-2",
+            status=400,
+            payload=[
+                {
+                    "message": "invalid query locator",
+                    "errorCode": "INVALID_QUERY_LOCATOR",
+                }
+            ],
+            repeat=True,
+        )
+        mock_responses.get(
+            f"{TEST_BASE_URL}/accounts-2",
+            status=200,
+            payload={"done": True, "records": [{"Id": "account_2"}]},
+        )
+
+        accounts = [
+            account async for account in source.salesforce_client.get_accounts()
+        ]
+
+        assert accounts == [
+            {"Id": "account_1", "ContentDocumentLinks": first_links_page},
+            {"Id": "account_2"},
+        ]
 
 
 @pytest.mark.asyncio
