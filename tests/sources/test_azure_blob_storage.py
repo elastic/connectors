@@ -13,6 +13,7 @@ from datetime import datetime
 from unittest.mock import Mock, patch
 
 import pytest
+from azure.core.exceptions import HttpResponseError, ServiceRequestError
 from azure.storage.blob import BlobProperties
 from azure.storage.blob.aio import BlobServiceClient, ContainerClient
 
@@ -237,28 +238,133 @@ async def test_get_blob():
                 assert actual_document == expected_output
 
 
+def _http_error(status_code):
+    return HttpResponseError(
+        message=f"HTTP {status_code}",
+        response=Mock(status_code=status_code, reason=f"HTTP {status_code}"),
+    )
+
+
+def _listing_error(status_code):
+    """An error raised by the Azure SDK once its retries are used up: an HTTP
+    status, or None for a request that got no response at all."""
+    if status_code is None:
+        return ServiceRequestError("Connection reset by peer")
+    return _http_error(status_code)
+
+
+async def _list_then_fail(items, error):
+    for item in items:
+        yield item
+    raise error
+
+
+def _blob(container_name, blob_name):
+    return {
+        "container": container_name,
+        "name": blob_name,
+        "content_settings": {"content_type": "plain/text"},
+        "last_modified": datetime(2022, 4, 21, 12, 12, 30),
+        "creation_time": datetime(2022, 4, 21, 12, 12, 30),
+        "metadata": {},
+        "lease": {},
+        "blob_tier": "Hot",
+        "size": 1000,
+    }
+
+
 @pytest.mark.asyncio
-async def test_get_blob_negative():
-    """Test get_blob negative method of AzureBlobStorageDataSource Class"""
+@pytest.mark.parametrize("status_code", [403, 404])
+async def test_get_blob_skips_container_that_cannot_be_read(status_code):
+    async with create_abs_source() as source:
+        source.connection_string = source._configure_connection_string()
+        with patch.object(
+            ContainerClient,
+            "list_blobs",
+            return_value=_list_then_fail([], _http_error(status_code)),
+        ):
+            documents = [
+                document
+                async for document in source.get_blob(
+                    {"name": "container1", "metadata": {}}
+                )
+            ]
+
+    assert documents == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [429, 500, 503, None])
+async def test_get_blob_raises_when_listing_fails(status_code):
+    """A failed page must fail the sync: if the container were skipped, the sync
+    would end with part of its blobs and a full sync would delete the others."""
+    error = _listing_error(status_code)
 
     async with create_abs_source() as source:
         source.connection_string = source._configure_connection_string()
-        async for actual_document in source.get_blob(
-            {"name": "container1", "metadata": {"key1": "value1"}}
+        with patch.object(
+            ContainerClient,
+            "list_blobs",
+            return_value=_list_then_fail([_blob("container1", "blob1")], error),
         ):
-            assert actual_document is None
+            document_ids = []
+            with pytest.raises(type(error)):
+                async for document in source.get_blob(
+                    {"name": "container1", "metadata": {}}
+                ):
+                    document_ids.append(document["_id"])
+
+    assert document_ids == ["container1/blob1"]
 
 
 @pytest.mark.asyncio
-async def test_get_containr_negative():
-    """Test get_container negative method of AzureBlobStorageDataSource Class"""
+@pytest.mark.parametrize("status_code", [403, 429, 500, 503, None])
+async def test_get_container_raises_when_listing_fails(status_code):
+    """Without the full container list a full sync would delete the documents
+    of every container it did not list, so the sync must fail instead."""
+    error = _listing_error(status_code)
+    container = {"name": "container1", "metadata": {}}
 
     async with create_abs_source() as source:
         source.connection_string = source._configure_connection_string()
-        async for actual_document in source.get_container(
-            container_list=["container1"]
+        with patch.object(
+            BlobServiceClient,
+            "list_containers",
+            return_value=_list_then_fail([container], error),
         ):
-            assert actual_document is None
+            containers = []
+            with pytest.raises(type(error)):
+                async for container_data in source.get_container(container_list=["*"]):
+                    containers.append(container_data)
+
+    assert containers == [container]
+
+
+@pytest.mark.asyncio
+async def test_get_docs_skips_container_that_cannot_be_read():
+    async with create_abs_source() as source:
+        source.containers = ["*"]
+        source.get_container = Mock(
+            return_value=AsyncIterator(
+                [
+                    {"name": "private", "metadata": {}},
+                    {"name": "container2", "metadata": {}},
+                ]
+            )
+        )
+        listings = {
+            "private": _list_then_fail([], _http_error(403)),
+            "container2": AsyncIterator([_blob("container2", "blob1")]),
+        }
+        source._get_container_client = Mock(
+            side_effect=lambda container_name: Mock(
+                list_blobs=Mock(return_value=listings[container_name])
+            )
+        )
+
+        document_ids = [document["_id"] async for document, _ in source.get_docs()]
+
+    assert document_ids == ["container2/blob1"]
 
 
 @pytest.mark.asyncio
