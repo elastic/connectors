@@ -1872,12 +1872,17 @@ async def test_soql_rule_naming_a_fields_column_follows_next_records_url():
 @pytest.mark.asyncio
 async def test_soql_rule_with_lowercase_offset_advances_the_offset():
     async with create_salesforce_source() as source:
+        requested_offsets = []
 
         async def get_json(url, params=None):
             offset = int(re.search(r"(?i)offset (\d+)", params["q"]).group(1))
-            if offset > 200:
+            requested_offsets.append(offset)
+            if offset >= 400:
                 return {"done": True, "records": []}
-            return {"done": True, "records": [{"Id": str(offset)}]}
+            return {
+                "done": True,
+                "records": [{"Id": str(i)} for i in range(offset, offset + 200)],
+            }
 
         source.salesforce_client._get_json = get_json
         rule = {
@@ -1890,7 +1895,85 @@ async def test_soql_rule_with_lowercase_offset_advances_the_offset():
             async for record in source.salesforce_client.get_sync_rules_results(rule)
         ]
 
-        assert [record["Id"] for record in records] == ["0", "200"]
+        assert requested_offsets == [0, 200, 400]
+        assert [record["Id"] for record in records] == [str(i) for i in range(400)]
+
+
+@pytest.mark.parametrize(
+    "query, total_records, expected_offsets",
+    [
+        # The page size is the query's LIMIT, so no records are skipped
+        (
+            "SELECT FIELDS(ALL) FROM Account LIMIT 50",
+            160,
+            [0, 50, 100, 150, 160],
+        ),
+        # Paging starts at the query's OFFSET instead of jumping back to 200
+        (
+            "SELECT FIELDS(ALL) FROM Account LIMIT 100 OFFSET 30",
+            160,
+            [30, 130, 160],
+        ),
+        # A LIMIT inside a subquery is not the page size
+        (
+            "SELECT FIELDS(ALL), (SELECT Id FROM Contacts LIMIT 5) FROM Account LIMIT 100",
+            160,
+            [0, 100, 160],
+        ),
+        # Without a LIMIT the connector adds LIMIT 200 and pages by 200
+        (
+            "SELECT FIELDS(STANDARD) FROM Account",
+            300,
+            [0, 200, 300],
+        ),
+        # A subquery LIMIT doesn't stop the connector from adding the outer
+        # LIMIT 200, and is not taken as the page size
+        (
+            "SELECT FIELDS(STANDARD), (SELECT Id FROM Contacts LIMIT 1) FROM Account",
+            300,
+            [0, 200, 300],
+        ),
+        # Salesforce returns at most 2000 records per response, so with a
+        # larger LIMIT the next page starts after the records returned
+        (
+            "SELECT FIELDS(STANDARD) FROM Account LIMIT 2500",
+            2300,
+            [0, 2000],
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_soql_rule_with_fields_pages_by_the_query_limit(
+    query, total_records, expected_offsets
+):
+    async with create_salesforce_source() as source:
+        requested_offsets = []
+
+        async def get_json(url, params=None):
+            limit = int(re.findall(r"(?i)limit (\d+)", params["q"])[-1])
+            offset = int(re.findall(r"(?i)offset (\d+)", params["q"])[-1])
+            requested_offsets.append(offset)
+            end = min(offset + limit, total_records)
+            ids = range(offset, min(end, offset + 2000))
+            response = {"done": True, "records": [{"Id": str(i)} for i in ids]}
+            if offset + 2000 < end:
+                response["done"] = False
+                response["nextRecordsUrl"] = "/services/data/v60.0/query/next"
+            return response
+
+        source.salesforce_client._get_json = get_json
+        rule = {"query": query, "language": "SOQL"}
+
+        records = [
+            record
+            async for record in source.salesforce_client.get_sync_rules_results(rule)
+        ]
+
+        first = expected_offsets[0]
+        assert requested_offsets == expected_offsets
+        assert [record["Id"] for record in records] == [
+            str(i) for i in range(first, total_records)
+        ]
 
 
 @pytest.mark.asyncio
@@ -1903,7 +1986,7 @@ async def test_soql_rule_keeps_offset_text_inside_quoted_literal():
             offset = int(re.findall(r"OFFSET (\d+)", params["q"])[-1])
             if offset > 0:
                 return {"done": True, "records": []}
-            return {"done": True, "records": [{"Id": "1"}]}
+            return {"done": True, "records": [{"Id": str(i)} for i in range(200)]}
 
         source.salesforce_client._get_json = get_json
         rule = {
