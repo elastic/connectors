@@ -2342,6 +2342,13 @@ async def test_task_attachment_listing_error_on_later_page_raises(graph):
 TASK_FILE = "#microsoft.graph.taskFileAttachment"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page", [{}, {"value": None}, {"value": {}}])
+async def test_malformed_task_attachment_page_raises(graph, page):
+    with pytest.raises(ValueError, match="task attachments"):
+        await sync_task_with_attachments(graph, payload=page)
+
+
 @pytest.mark.parametrize(
     "attachment",
     [

@@ -577,7 +577,11 @@ class OutlookCloudClient:
     async def get_task_attachments(
         self, user_id, list_id, task_id
     ) -> AsyncIterator[dict]:
-        """Yield the attachment metadata of a task (taskFileAttachment, ...)."""
+        """Yield the attachment metadata of a task (taskFileAttachment, ...).
+
+        Raises:
+            ValueError: a page has no list in `value`.
+        """
         url = (
             f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists/{url_encode(list_id)}"
             f"/tasks/{url_encode(task_id)}/attachments"
@@ -594,7 +598,12 @@ class OutlookCloudClient:
                     return
                 raise
             first_page = False
-            for attachment in page.get("value") or []:
+            attachments = page.get("value")
+            if not isinstance(attachments, list):
+                # A page without a list must not look like "no attachments": a full sync would delete them.
+                msg = "unexpected task attachments response"
+                raise ValueError(msg)
+            for attachment in attachments:
                 yield attachment
             url = page.get("@odata.nextLink")
 
