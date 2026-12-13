@@ -98,7 +98,7 @@ class ESDocument:
             **kwargs,
         )
 
-    def _prefix(self):
+    def _prefix(self) -> str | None:
         """Return a string which will be prefixed to the log message when filebeat is not turned on"""
         return None
 

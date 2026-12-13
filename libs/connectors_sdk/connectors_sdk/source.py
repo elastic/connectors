@@ -12,6 +12,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
 from pydoc import locate
+from typing import Any
 
 import aiofiles
 from aiofiles.os import remove
@@ -129,7 +130,7 @@ class Field:
         self._value = value
 
     def _convert(self, value, field_type_):
-        cast_type = locate(field_type_)
+        cast_type: Any = locate(field_type_)
         if cast_type not in TYPE_DEFAULTS:
             # unsupported type
             return value
@@ -794,6 +795,7 @@ class BaseDataSource:
     @asynccontextmanager
     async def create_temp_file(self, file_extension):
         temp_filename = ""
+        async_buffer = None
         try:
             async with NamedTemporaryFile(
                 mode="wb", delete=False, suffix=file_extension, dir=self.download_dir
@@ -801,7 +803,8 @@ class BaseDataSource:
                 temp_filename = async_buffer.name
                 yield async_buffer
         finally:
-            await async_buffer.close()
+            if async_buffer is not None:
+                await async_buffer.close()
             await self.remove_temp_file(temp_filename)
 
     async def download_to_temp_file(

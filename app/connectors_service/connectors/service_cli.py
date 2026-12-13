@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import signal
+from typing import Any
 
 import click
 from click import ClickException, UsageError
@@ -122,7 +123,7 @@ def run(action, config_file, log_level, filebeat, service_type, uvloop):
     logger.info(f"Running connector service version {__version__}")
 
     # load config
-    config = {}
+    config: dict[str, Any] = {}
     try:
         config = load_config(config_file)
         ContentExtraction.set_extraction_config(

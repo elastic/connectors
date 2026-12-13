@@ -257,10 +257,10 @@ class ConnectorIndex(ESIndex):
         async for connector in self.get_all_docs(query=query):
             yield connector
 
-    def _create_object(self, doc_source):
+    def _create_object(self, doc):
         return Connector(
             self,
-            doc_source,
+            doc,
         )
 
     async def get_connector_by_index(self, index_name):
@@ -1005,16 +1005,16 @@ class SyncJobIndex(ESIndex):
     def __init__(self, elastic_config):
         super().__init__(index_name=JOBS_INDEX, elastic_config=elastic_config)
 
-    def _create_object(self, doc_source):
+    def _create_object(self, doc):
         """
         Args:
-            doc_source (dict): A raw Elasticsearch document
+            doc (dict): A raw Elasticsearch document
         Returns:
             SyncJob
         """
         return SyncJob(
             self,
-            doc_source=doc_source,
+            doc_source=doc,
         )
 
     async def create(self, connector, trigger_method, job_type):

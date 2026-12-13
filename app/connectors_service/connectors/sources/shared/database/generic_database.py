@@ -115,32 +115,32 @@ class Queries(ABC):
     """Class contains abstract methods for queries"""
 
     @abstractmethod
-    def ping(self):
+    def ping(self) -> str:
         """Query to ping source"""
         pass
 
     @abstractmethod
-    def all_tables(self, **kwargs):
+    def all_tables(self, **kwargs) -> str:
         """Query to get all tables"""
         pass
 
     @abstractmethod
-    def table_primary_key(self, **kwargs):
+    def table_primary_key(self, **kwargs) -> str:
         """Query to get the primary key"""
         pass
 
     @abstractmethod
-    def table_data(self, **kwargs):
+    def table_data(self, **kwargs) -> str:
         """Query to get the table data"""
         pass
 
     @abstractmethod
-    def table_last_update_time(self, **kwargs):
+    def table_last_update_time(self, **kwargs) -> str:
         """Query to get the last update time of the table"""
         pass
 
     @abstractmethod
-    def table_data_count(self, **kwargs):
+    def table_data_count(self, **kwargs) -> str:
         """Query to get the number of rows in the table"""
         pass
 

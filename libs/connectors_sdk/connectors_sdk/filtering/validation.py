@@ -327,8 +327,8 @@ class BasicRuleNoMatchAllRegexValidator(BasicRuleValidator):
     MATCH_ALL_REGEXPS = [".*", "(.*)"]
 
     @classmethod
-    def validate(cls, basic_rule_json):
-        basic_rule = BasicRule.from_json(basic_rule_json)
+    def validate(cls, rule):
+        basic_rule = BasicRule.from_json(rule)
         # default rule uses match all regex, which is intended
         if basic_rule.is_default_rule():
             return SyncRuleValidationResult.valid_result(rule_id=basic_rule.id_)
@@ -353,8 +353,8 @@ class BasicRuleValidRegexValidator(BasicRuleValidator):
     """
 
     @classmethod
-    def validate(cls, basic_rule_json):
-        basic_rule = BasicRule.from_json(basic_rule_json)
+    def validate(cls, rule):
+        basic_rule = BasicRule.from_json(rule)
 
         if basic_rule.rule == Rule.REGEX:
             try:

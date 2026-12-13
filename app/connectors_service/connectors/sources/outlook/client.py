@@ -166,7 +166,7 @@ class OutlookClient(ExchangeServerClient):
         self.is_cloud = self.configuration["data_source"] == OUTLOOK_CLOUD
 
     @cached_property
-    def _get_user_instance(self):
+    def _get_user_instance(self):  # pyright: ignore[reportIncompatibleVariableOverride]
         if self.is_cloud:
             return Office365Users(
                 client_id=self.configuration["client_id"],
