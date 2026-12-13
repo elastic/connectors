@@ -1355,7 +1355,7 @@ async def test_soql_rule_with_fields_function_follows_next_records_url_of_subque
 
 
 @pytest.mark.asyncio
-async def test_get_accounts_keeps_fetched_subquery_records_when_cursor_is_gone(
+async def test_get_accounts_fails_when_a_subquery_cursor_is_gone(
     patch_sleep, mock_responses
 ):
     async with create_salesforce_source() as source:
@@ -1393,14 +1393,13 @@ async def test_get_accounts_keeps_fetched_subquery_records_when_cursor_is_gone(
             payload={"done": True, "records": [{"Id": "account_2"}]},
         )
 
-        accounts = [
-            account async for account in source.salesforce_client.get_accounts()
-        ]
+        accounts = []
+        with pytest.raises(ConnectorRequestError):
+            async for account in source.salesforce_client.get_accounts():
+                accounts.append(account)
 
-        assert accounts == [
-            {"Id": "account_1", "ContentDocumentLinks": first_links_page},
-            {"Id": "account_2"},
-        ]
+        # account_1 isn't indexed with only some of its ContentDocumentLinks.
+        assert accounts == []
 
 
 @pytest.mark.asyncio

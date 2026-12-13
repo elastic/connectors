@@ -599,19 +599,13 @@ class SalesforceClient:
                 await self._fetch_remaining_subquery_records(child_records)
 
                 while subquery.get("nextRecordsUrl"):
-                    try:
-                        response = await self._get_json(
-                            f"{self.base_url}{subquery['nextRecordsUrl']}"
-                        )
-                    except ConnectorRequestError as e:
-                        # Salesforce keeps a limited number of cursors open per
-                        # user and releases the oldest ones. Index the record
-                        # with the children fetched so far in that case.
-                        self._logger.warning(
-                            f"Could not fetch the remaining records of a subquery of {record.get('Id')}, {len(child_records)} of {subquery.get('totalSize')} were fetched. Error: {e}"
-                        )
-                        break
-
+                    # An error here, such as INVALID_QUERY_LOCATOR for an
+                    # expired cursor, fails the sync: indexing the record with
+                    # only some of its children would replace the full
+                    # document from an earlier sync.
+                    response = await self._get_json(
+                        f"{self.base_url}{subquery['nextRecordsUrl']}"
+                    )
                     page = response.get("records") or []
                     await self._fetch_remaining_subquery_records(page)
                     child_records.extend(page)
