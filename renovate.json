@@ -32,6 +32,64 @@
         "minor"
       ],
       "enabled": false
+    },
+    {
+      "description": "Python dependencies (pyproject.toml pins): newest minor/patch within the current major that is at least 14 days old; one PR per package, at most 10 open, created in a daily window while there is room",
+      "matchManagers": [
+        "pep621"
+      ],
+      "enabled": true,
+      "schedule": [
+        "before 4am"
+      ],
+      "minimumReleaseAge": "14 days",
+      "internalChecksFilter": "strict",
+      "prConcurrentLimit": 10
+    },
+    {
+      "description": "Python dependencies: majors are bumped by hand",
+      "matchManagers": [
+        "pep621"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Python dependencies: a 0.x minor bump may break, so bump it by hand (patches stay automatic)",
+      "matchManagers": [
+        "pep621"
+      ],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "pytz: year-based versions, the pinned 2019.3 would jump to a new 'major'; bump by hand",
+      "matchManagers": [
+        "pep621"
+      ],
+      "matchPackageNames": [
+        "pytz"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "The python entry is requires-python, not a package",
+      "matchManagers": [
+        "pep621"
+      ],
+      "matchPackageNames": [
+        "python"
+      ],
+      "enabled": false
     }
-  ]
+  ],
+  "constraints": {
+    "python": "3.10.0"
+  },
+  "constraintsFiltering": "strict"
 }
