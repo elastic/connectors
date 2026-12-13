@@ -34,13 +34,13 @@
       "enabled": false
     },
     {
-      "description": "Python dependencies (pyproject.toml pins): newest minor/patch within the current major that is at least 14 days old; one PR per package, at most 10 open, created in a daily window while there is room",
+      "description": "Python dependencies (pyproject.toml pins): newest minor/patch within the current major that is at least 14 days old; one PR per package, at most 10 open, at any time (Renovate's default limit of 2 new PRs per hour applies)",
       "matchManagers": [
         "pep621"
       ],
       "enabled": true,
       "schedule": [
-        "before 4am"
+        "at any time"
       ],
       "minimumReleaseAge": "14 days",
       "internalChecksFilter": "strict",
