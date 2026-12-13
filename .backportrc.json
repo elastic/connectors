@@ -5,13 +5,11 @@
     "9.5",
     "8.19"
   ],
-  "maintenanceBranches": ["9.6", "9.5", "8.19"],
-  "renovateVersionLabels": ["v8.19.0", "v9.5.0", "v9.6.0", "v9.7.0"],
   "fork": false,
   "targetPRLabels": ["backport"],
   "branchLabelMapping": {
-    "^v9.7.0$": "main",
-    "^v(\\d+).(\\d+)(.\\d+)*$": "$1.$2"
+    "^v9\\.7(\\.\\d+)?$": "main",
+    "^v(\\d+)\\.(\\d+)(\\.\\d+)*$": "$1.$2"
   },
   "upstream": "elastic/connectors"
 }

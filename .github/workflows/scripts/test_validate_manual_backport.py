@@ -51,7 +51,13 @@ class TestPatchLabelRe(unittest.TestCase):
 
     def test_minor_is_not_prefix_matched(self):
         self.assertFalse(patch_label_re("9.1").match("v9.10.0"))
-        self.assertFalse(patch_label_re("9.5").match("v9.5"))
+        self.assertFalse(patch_label_re("9.5").match("v9.50"))
+        self.assertFalse(patch_label_re("9.5").match("v9.5."))
+
+    def test_minor_and_legacy_patch_labels_both_match(self):
+        regex = patch_label_re("9.5")
+        self.assertTrue(regex.match("v9.5"))
+        self.assertTrue(regex.match("v9.5.6"))
 
     def test_rejects_non_maintenance_base(self):
         for base in ("main", "", "feature/x", "9", "9.5.1"):
@@ -144,6 +150,9 @@ class TestMain(unittest.TestCase):
 
     def test_approves_matching_branch_and_label(self):
         self.assertTrue(self.run_main("9.5", "[9.5] fix (#99)", ["v9.5.6"]))
+
+    def test_minor_only_label_is_approved(self):
+        self.assertTrue(self.run_main("9.5", "[9.5] fix (#99)", ["v9.5"]))
         self.assertEqual(self.exit_code, 0)
 
     def test_rejects_label_of_other_branch(self):
