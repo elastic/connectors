@@ -23,6 +23,29 @@
       ]
     },
     {
+      "description": "GitHub Actions: monthly, newest version at least 14 days old, pinned to commit SHAs by the shared best-practices preset. Majors are allowed, that is how actions are versioned; review each PR.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "enabled": true,
+      "schedule": [
+        "on the first day of the month"
+      ],
+      "minimumReleaseAge": "14 days",
+      "internalChecksFilter": "strict"
+    },
+    {
+      "description": "GitHub Actions: skip the setup-python 'python-version' input and the runner label (ubuntu-latest); these are not actions",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchDepTypes": [
+        "uses-with",
+        "github-runner"
+      ],
+      "enabled": false
+    },
+    {
       "matchPackageNames": [
         "docker.elastic.co/wolfi/python"
       ],
