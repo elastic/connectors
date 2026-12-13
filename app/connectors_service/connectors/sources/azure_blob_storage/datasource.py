@@ -9,6 +9,7 @@ import base64
 import json
 from functools import partial
 
+from azure.core.exceptions import HttpResponseError
 from azure.storage.blob.aio import BlobServiceClient, ContainerClient
 from connectors_sdk.source import BaseDataSource, ConfigurableFieldValueError
 
@@ -23,6 +24,9 @@ MAX_CONCURRENT_DOWNLOADS = (
     100  # Max concurrent download supported by Azure Blob Storage
 )
 INITIAL_DOWNLOAD_SIZE = 100000
+# A container that cannot be read (403) or was deleted during the sync (404) is
+# skipped. Any other error while listing fails the sync.
+SKIPPED_CONTAINER_STATUS_CODES = (403, 404)
 
 
 def _to_json(properties):
@@ -307,9 +311,12 @@ class AzureBlobStorageDataSource(BaseDataSource):
                         f"Container(s) {','.join(container_set)} are configured but not found."
                     )
             except Exception as exception:
-                self._logger.warning(
+                # Without the container list there is nothing to sync, and a full
+                # sync that ends here deletes every document from the index.
+                self._logger.error(
                     f"Something went wrong while fetching containers. Error: {exception}"
                 )
+                raise
 
     async def get_blob(self, container):
         """Get blobs for a specific container from Azure Blob Storage via container client
@@ -326,9 +333,16 @@ class AzureBlobStorageDataSource(BaseDataSource):
                 yield self.prepare_blob_doc(
                     blob=blob, container_metadata=container["metadata"]
                 )
-        except Exception as exception:
+        except HttpResponseError as exception:
+            if exception.status_code not in SKIPPED_CONTAINER_STATUS_CODES:
+                # Skipping the rest of the container would end the sync with only part
+                # of its blobs, and a full sync then deletes the others from the index.
+                self._logger.error(
+                    f"Something went wrong while fetching blobs from {container['name']}. Error: {exception}"
+                )
+                raise
             self._logger.warning(
-                f"Something went wrong while fetching blobs from {container['name']}. Error: {exception}"
+                f"Skipping container {container['name']}: it cannot be read or no longer exists. Error: {exception}"
             )
 
     async def get_docs(self, filtering=None):

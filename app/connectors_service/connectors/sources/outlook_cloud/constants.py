@@ -82,3 +82,24 @@ EVENT_FIELDS = (
     "lastModifiedDateTime"
 )
 EVENTS_PAGE_SIZE = 100
+
+CONTACT_OBJECT = "Contact"
+DISTRIBUTION_LIST_OBJECT = "Distribution List"
+CONTACT_FIELDS = (
+    "id,displayName,emailAddresses,businessPhones,homePhones,mobilePhone,"
+    "companyName,birthday,lastModifiedDateTime"
+)
+CONTACTS_PAGE_SIZE = 100
+# Personal distribution lists are in Graph v1.0 (users/{id}/distributionLists, Contacts.Read).
+# `members` is not returned by $select, only by $expand.
+DISTRIBUTION_LIST_FIELDS = "id,displayName,lastModifiedDateTime"
+DISTRIBUTION_LIST_EXPAND = "members"
+
+TASK_OBJECT = "Task"
+# Legacy reads only the Tasks folder, which is To Do's default list (design #4346 section 2).
+DEFAULT_TASK_LIST = "defaultList"
+# The To Do endpoints reject `$select` (400 RequestBroker--ParseUri), so tasks are read with all fields.
+# To Do requests ask only for UTC dates; the formatter still converts IANA zone names as a fallback.
+TASK_REQUEST_HEADERS = {"Prefer": 'outlook.timezone="UTC"'}
+TASKS_PAGE_SIZE = 100
+TASK_LISTS_PAGE_SIZE = 100

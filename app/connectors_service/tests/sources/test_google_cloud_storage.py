@@ -250,8 +250,9 @@ async def test_fetch_blobs():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [403, 404])
 @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
-async def test_fetch_blobs_negative():
+async def test_fetch_blobs_negative(status_code):
     """Tests the method responsible to yield blobs(negative) from Google Cloud Storage bucket."""
 
     bucket_response = {
@@ -269,10 +270,60 @@ async def test_fetch_blobs_negative():
         with mock.patch.object(
             Aiogoogle,
             "discover",
-            side_effect=HTTPError("Something Went Wrong", res=mock.MagicMock()),
+            side_effect=HTTPError(
+                "Something Went Wrong", res=mock.MagicMock(status_code=status_code)
+            ),
         ):
             async for blob_result in source.fetch_blobs(buckets=bucket_response):
                 assert blob_result is None
+
+
+def _blob_page(blob_id):
+    return {"kind": "storage#objects", "items": [{"id": blob_id, "name": blob_id}]}
+
+
+def _http_error(status_code):
+    msg = f"HTTP {status_code}"
+    return HTTPError(msg, res=mock.MagicMock(status_code=status_code))
+
+
+@pytest.mark.asyncio
+async def test_fetch_blobs_skips_inaccessible_bucket_and_lists_the_next_one():
+    buckets = {
+        "items": [{"id": "private", "name": "private"}, {"id": "b2", "name": "b2"}]
+    }
+
+    async def api_call(**kwargs):
+        if kwargs["bucket"] == "private":
+            raise _http_error(403)
+        yield _blob_page("b2/blob_1")
+
+    async with create_gcs_source() as source:
+        with mock.patch.object(source._google_storage_client, "api_call", api_call):
+            pages = [page async for page in source.fetch_blobs(buckets=buckets)]
+
+    assert pages == [_blob_page("b2/blob_1")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [429, 500, 503])
+async def test_fetch_blobs_raises_when_a_page_fails_with_another_error(status_code):
+    """A failed page must fail the sync: if the bucket were skipped, the sync would
+    end with part of its blobs and a full sync would delete the others."""
+    buckets = {"items": [{"id": "b1", "name": "b1"}, {"id": "b2", "name": "b2"}]}
+
+    async def api_call(**kwargs):
+        yield _blob_page(f"{kwargs['bucket']}/blob_1")
+        raise _http_error(status_code)
+
+    async with create_gcs_source() as source:
+        with mock.patch.object(source._google_storage_client, "api_call", api_call):
+            pages = []
+            with pytest.raises(HTTPError):
+                async for page in source.fetch_blobs(buckets=buckets):
+                    pages.append(page)
+
+    assert pages == [_blob_page("b1/blob_1")]
 
 
 @pytest.mark.asyncio

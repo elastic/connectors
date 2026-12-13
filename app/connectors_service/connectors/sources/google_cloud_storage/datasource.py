@@ -215,13 +215,22 @@ class GoogleCloudStorageDataSource(BaseDataSource):
                     f"Total {blob_count} blobs fetched for bucket '{bucket.get('name')}'"
                 )
             except HTTPError as exception:
-                exception_log_msg = f"Permission denied for {bucket['name']} while fetching blobs. Exception: {exception}."
-                if exception.res.status_code == 403:
-                    self._logger.warning(exception_log_msg)
+                status_code = exception.res.status_code
+                if status_code == 403:
+                    self._logger.warning(
+                        f"Permission denied for {bucket['name']} while fetching blobs. Exception: {exception}."
+                    )
+                elif status_code == 404:
+                    self._logger.warning(
+                        f"Bucket {bucket['name']} was not found while fetching blobs. Exception: {exception}."
+                    )
                 else:
+                    # Skipping the rest of the bucket would end the sync with only part
+                    # of its blobs, and a full sync then deletes the others from the index.
                     self._logger.error(
                         f"Something went wrong while fetching blobs from {bucket['name']}. Error: {exception}"
                     )
+                    raise
 
     def prepare_blob_document(self, blob):
         """Apply key mappings to the blob document.

@@ -366,6 +366,18 @@ class DropboxClient:
         ):
             yield result
 
+    async def list_file_permission_continue(self, cursor):
+        """Yield the remaining member pages of a file, from the cursor of
+        `list_file_members` or `list_file_members/batch`."""
+        async for result in self._paginated_api_call(
+            continue_endpoint=EndpointName.FILE_MEMBERS_CONTINUE.value,
+            base_url=BASE_URLS["FILES_FOLDERS_BASE_URL"],
+            url_name=ENDPOINTS.get(EndpointName.FILE_MEMBERS_CONTINUE.value),
+            data={BreakingField.CURSOR.value: cursor},
+            breaking_field=BreakingField.CURSOR.value,
+        ):
+            yield result
+
     async def list_folder_permission(self, shared_folder_id):
         data = {
             "shared_folder_id": shared_folder_id,
