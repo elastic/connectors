@@ -402,7 +402,7 @@ class NASDataSource(BaseDataSource):
                 chunk = True
                 while chunk:
                     chunk = file.read(MAX_CHUNK_SIZE) or b""
-                    yield chunk
+                    yield chunk  # noqa: ASYNC119
         except SMBOSError as error:
             self._logger.error(
                 f"Cannot read the contents of file on path:{path}. Error {error}"

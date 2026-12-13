@@ -178,7 +178,7 @@ class OneDriveClient:
             headers |= header
         try:
             async with self.session.get(url=url, headers=headers) as response:
-                yield response
+                yield response  # noqa: ASYNC119
         except ServerConnectionError:
             await self.close_session()
             raise
@@ -199,7 +199,7 @@ class OneDriveClient:
         }
         try:
             async with self.session.post(url, headers=headers, data=payload) as resp:
-                yield resp
+                yield resp  # noqa: ASYNC119
 
         except ClientResponseError as e:
             await self._handle_client_side_errors(e)

@@ -125,7 +125,7 @@ class S3Client:
                     objects = bucket_obj.objects.page_size(page_size)
 
                 async for obj_summary in objects:
-                    yield obj_summary, s3_client
+                    yield obj_summary, s3_client  # noqa: ASYNC119
             except Exception as exception:
                 self._logger.warning(
                     f"Something went wrong while fetching documents from {bucket}. Error: {exception}"

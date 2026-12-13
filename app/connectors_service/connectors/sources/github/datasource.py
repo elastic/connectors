@@ -261,9 +261,9 @@ class GitHubDataSource(BaseDataSource):
         # so the repo must be configured in the format of 'OWNER/REPO', any other format will be rejected
         invalid_repos = set(
             filter(
-                lambda repo: repo
-                and repo.strip()
-                and len(repo.strip().split("/")) != 2,
+                lambda repo: (
+                    repo and repo.strip() and len(repo.strip().split("/")) != 2
+                ),
                 self.configured_repos,
             )
         )

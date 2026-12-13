@@ -82,7 +82,7 @@ class DirectoryDataSource(BaseDataSource):
         self._logger.debug(f"Reading {self.directory}...")
         root_directory = Path(self.directory)
 
-        for path_object in root_directory.glob(self.pattern):
+        for path_object in root_directory.glob(self.pattern):  # noqa: ASYNC240
             if not path_object.is_file():
                 continue
 

@@ -499,7 +499,7 @@ class SharepointServerDataSource(BaseDataSource):
         """
         document = {
             "type": document_type,
-            "_id": hash_id(f'{item.get("Id", "")}/{item.get("ParentWebUrl", "")}'),
+            "_id": hash_id(f"{item.get('Id', '')}/{item.get('ParentWebUrl', '')}"),
         }
 
         document["url"] = self.sharepoint_client.format_url(
@@ -524,7 +524,7 @@ class SharepointServerDataSource(BaseDataSource):
         """
         document = {
             "type": SITES,
-            "_id": hash_id(f'{item.get("Id", "")}/{item.get("Url", "")}'),
+            "_id": hash_id(f"{item.get('Id', '')}/{item.get('Url', '')}"),
             "author": item.get("Author", {}).get("LoginName", ""),
             "author_id": item.get("Author", {}).get("Id", ""),
         }
@@ -555,7 +555,7 @@ class SharepointServerDataSource(BaseDataSource):
         document.update(
             {  # pyright: ignore
                 "_id": hash_id(
-                    f'{item["GUID"]}/{item[item_type]["ServerRelativeUrl"]}'
+                    f"{item['GUID']}/{item[item_type]['ServerRelativeUrl']}"
                 ),
                 "size": int(item.get("File", {}).get("Length", 0)),
                 "url": self.sharepoint_client.format_url(
@@ -594,7 +594,7 @@ class SharepointServerDataSource(BaseDataSource):
         document.update(
             {  # pyright: ignore
                 "_id": hash_id(
-                    f'{item["_id"] if "_id" in item.keys() else item["GUID"]}/{item["url"]}'
+                    f"{item['_id'] if '_id' in item.keys() else item['GUID']}/{item['url']}"
                 ),
                 "file_name": item.get("file_name", ""),
                 "size": int(item.get("Length", 0)),
@@ -695,7 +695,7 @@ class SharepointServerDataSource(BaseDataSource):
                     site_access_control,
                     site_admin_access_control,
                 ) = await self._site_access_control(
-                    site_url=f'{self.sharepoint_client.host_url}{site_data.get("ServerRelativeUrl")}'
+                    site_url=f"{self.sharepoint_client.host_url}{site_data.get('ServerRelativeUrl')}"
                 )
                 site_document = self._decorate_with_access_control(
                     self.format_sites(item=site_data), site_access_control
@@ -709,7 +709,7 @@ class SharepointServerDataSource(BaseDataSource):
                     site_access_control,
                     site_admin_access_control,
                 ) = await self._site_access_control(
-                    site_url=f'{self.sharepoint_client.host_url}{site_data.get("ServerRelativeUrl")}'
+                    site_url=f"{self.sharepoint_client.host_url}{site_data.get('ServerRelativeUrl')}"
                 )
                 site_document = self._decorate_with_access_control(
                     self.format_sites(item=site_data), site_access_control

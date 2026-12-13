@@ -259,7 +259,7 @@ class MongoDataSource(BaseDataSource):
                     find_kwargs = advanced_rules.get("find", {})
 
                     async for doc in collection.find(**find_kwargs):
-                        yield self.serialize(doc), None
+                        yield self.serialize(doc), None  # noqa: ASYNC119
 
                 elif "aggregate" in advanced_rules:
                     aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
@@ -268,10 +268,10 @@ class MongoDataSource(BaseDataSource):
                     async for doc in collection.aggregate(
                         pipeline=pipeline, **aggregate_kwargs
                     ):
-                        yield self.serialize(doc), None
+                        yield self.serialize(doc), None  # noqa: ASYNC119
             else:
                 async for doc in collection.find():
-                    yield self.serialize(doc), None
+                    yield self.serialize(doc), None  # noqa: ASYNC119
 
     def check_conflicting_values(self, value):
         if value == "true":

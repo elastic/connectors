@@ -19,7 +19,7 @@ class MSSQLQueries(Queries):
 
     def all_tables(self, **kwargs):
         """Query to get all tables"""
-        return f"SELECT table_name FROM information_schema.tables WHERE TABLE_SCHEMA = '{ kwargs['schema'] }'"
+        return f"SELECT table_name FROM information_schema.tables WHERE TABLE_SCHEMA = '{kwargs['schema']}'"
 
     def table_primary_key(self, **kwargs):
         """Query to get the primary key"""

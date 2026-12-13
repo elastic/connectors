@@ -1751,7 +1751,7 @@ class SharepointOnlineDataSource(BaseDataSource):
 
         if not has_download_url:
             self._logger.debug(
-                f"Not downloading file {drive_item['name']}: field \"@microsoft.graph.downloadUrl\" is missing"
+                f'Not downloading file {drive_item["name"]}: field "@microsoft.graph.downloadUrl" is missing'
             )
             return None
 
@@ -1763,7 +1763,7 @@ class SharepointOnlineDataSource(BaseDataSource):
 
         if "lastModifiedDateTime" not in drive_item:
             self._logger.debug(
-                f"Not downloading file {drive_item['name']}: field \"lastModifiedDateTime\" is missing"
+                f'Not downloading file {drive_item["name"]}: field "lastModifiedDateTime" is missing'
             )
             return None
 

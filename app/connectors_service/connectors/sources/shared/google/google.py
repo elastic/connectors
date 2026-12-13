@@ -227,7 +227,7 @@ class GoogleServiceAccountClient:
                 method_object = getattr(resource_object, method)
 
                 async for item in call_api_func(google_client, method_object, kwargs):
-                    yield item
+                    yield item  # noqa: ASYNC119
 
         except AttributeError as exception:
             self._logger.error(

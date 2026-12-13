@@ -226,7 +226,7 @@ class MySqlDataSource(BaseDataSource):
             )
 
             async for doc in docs_generator:
-                yield self.serialize(doc=doc)
+                yield self.serialize(doc=doc)  # noqa: ASYNC119
 
     async def _yield_all_docs_from_tables(self, client, tables):
         for table in tables:

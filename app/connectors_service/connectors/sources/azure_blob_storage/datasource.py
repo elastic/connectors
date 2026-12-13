@@ -142,7 +142,7 @@ class AzureBlobStorageDataSource(BaseDataSource):
             str: Connection string with user input configuration fields
         """
 
-        return f'AccountName={self.configuration["account_name"]};AccountKey={self.configuration["account_key"]};BlobEndpoint={self.configuration["blob_endpoint"]}'
+        return f"AccountName={self.configuration['account_name']};AccountKey={self.configuration['account_key']};BlobEndpoint={self.configuration['blob_endpoint']}"
 
     async def validate_config(self):
         """Validate the configuration, including the format of the account key.
@@ -298,7 +298,7 @@ class AzureBlobStorageDataSource(BaseDataSource):
                     include_metadata=True
                 ):
                     if "*" in container_set or container["name"] in container_set:
-                        yield {
+                        yield {  # noqa: ASYNC119
                             "name": container["name"],
                             "metadata": container["metadata"],
                         }

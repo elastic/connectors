@@ -101,11 +101,11 @@ class GoogleCloudStorageClient:
                             )
                         )
                         async for page_items in first_page_with_next_attached:
-                            yield page_items
+                            yield page_items  # noqa: ASYNC119
                     else:
                         if sub_method:
                             method_object = getattr(method_object, sub_method)
-                        yield await google_client.as_service_account(
+                        yield await google_client.as_service_account(  # noqa: ASYNC119
                             method_object(**kwargs)
                         )
                     break

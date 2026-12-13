@@ -2530,9 +2530,9 @@ async def test_queryable_sobject_fields_performance_optimization(mock_responses)
 
         # Verify the optimization worked
         expected_optimized_calls = len(RELEVANT_SOBJECTS)  # O(14)
-        assert (
-            optimized_calls == expected_optimized_calls
-        ), f"Expected {expected_optimized_calls} API calls (O(14)), got {optimized_calls}"
+        assert optimized_calls == expected_optimized_calls, (
+            f"Expected {expected_optimized_calls} API calls (O(14)), got {optimized_calls}"
+        )
 
         # Calculate performance improvement
         old_behavior_calls = len(objects_to_sync) * len(RELEVANT_SOBJECTS)  # O(n*14)
@@ -2541,9 +2541,9 @@ async def test_queryable_sobject_fields_performance_optimization(mock_responses)
         ) * 100
 
         # Verify the improvement is substantial (should be ~85% as mentioned)
-        assert (
-            improvement_percentage >= 80
-        ), f"Expected at least 80% improvement, got {improvement_percentage:.1f}%"
+        assert improvement_percentage >= 80, (
+            f"Expected at least 80% improvement, got {improvement_percentage:.1f}%"
+        )
 
         # Verify cache is properly populated
         assert len(source.salesforce_client._queryable_sobject_fields) == len(
