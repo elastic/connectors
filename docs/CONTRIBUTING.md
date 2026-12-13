@@ -124,7 +124,7 @@ Be sure to read about our [unit tests](./DEVELOPING.md#unit-tests) and [integrat
 
 Make sure to include the appropriate backport labels, if your PR needs to be backported to a past version.
 
-New pull requests to `main` automatically receive `auto-backport`, `v<main VERSION>`, and `v<VERSION>` for each branch listed in `maintenanceBranches` in [`.backportrc.json`](../.backportrc.json) (VERSION read from that branch when the PR opens). On release rotation, update `maintenanceBranches`, `targetBranchChoices`, and `renovateVersionLabels` in [`.backportrc.json`](../.backportrc.json), then copy `renovateVersionLabels` into the `labels` array in `renovate.json` (must stay in sync; `test_backport_config.py` enforces this). Remove labels on a PR if a fix should not be backported to a given branch.
+New pull requests to `main` automatically receive `auto-backport`, `v<main VERSION>`, and `v<VERSION>` for each branch listed in `maintenanceBranches` in [`.backportrc.json`](../.backportrc.json) (VERSION read from that branch when the PR opens). On release rotation, update `maintenanceBranches` and `targetBranchChoices` in [`.backportrc.json`](../.backportrc.json). Renovate PRs get the same labels from this workflow, so `renovate.json` only sets `renovate`. Remove labels on a PR if a fix should not be backported to a given branch.
 
 Backport PRs created by the backport bot are approved automatically. Auto-merge is not enabled automatically: merge them manually (or enable auto-merge yourself) once the required checks pass. The ruleset requires branches to be up to date, so a backport that falls behind its base branch (for example after another backport to the same branch) needs "Update branch" until a merge queue is enabled there.
 

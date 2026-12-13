@@ -8,12 +8,7 @@
     "* * * * 0,6"
   ],
   "labels": [
-    "renovate",
-    "auto-backport",
-    "v8.19.0",
-    "v9.5.0",
-    "v9.6.0",
-    "v9.7.0"
+    "renovate"
   ],
   "packageRules": [
     {
