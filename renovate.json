@@ -4,8 +4,12 @@
     "local>elastic/renovate-config",
     "github>elastic/renovate-config:only-chainguard"
   ],
+  "timezone": "UTC",
   "schedule": [
-    "* * * * 0,6"
+    "before 4am on monday"
+  ],
+  "gitIgnoredAuthors": [
+    "elasticmachine@users.noreply.github.com"
   ],
   "labels": [
     "renovate",
