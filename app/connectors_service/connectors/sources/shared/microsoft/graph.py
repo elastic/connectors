@@ -393,7 +393,7 @@ class MicrosoftAPISession:
                     request_info=req_info,
                     headers=headers,
                     status=status,
-                    message=nested_get_from_dict(
+                    message=nested_get_from_dict(  # pyright: ignore[reportArgumentType]
                         response, ["body", "error", "message"]
                     ),
                     history=(batch_resp),

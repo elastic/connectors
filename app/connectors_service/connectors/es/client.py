@@ -116,7 +116,7 @@ class ESClient:
         es_logger = logging.getLogger("elastic_transport.node")
         set_extra_logger(
             es_logger,
-            log_level=logging.getLevelName(level),
+            log_level=logging.getLevelName(level),  # pyright: ignore[reportArgumentType]
             filebeat=logger.filebeat,  # pyright: ignore
         )
         self.max_wait_duration = config.get(
