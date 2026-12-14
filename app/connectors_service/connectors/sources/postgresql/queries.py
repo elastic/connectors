@@ -25,7 +25,7 @@ class PostgreSQLQueries(Queries):
             f"JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
             f"JOIN pg_class t ON t.oid = i.indrelid "
             f"JOIN pg_constraint c ON c.conindid = i.indexrelid "
-            f'WHERE i.indrelid = \'"{kwargs["schema"]}"."{kwargs["table"]}"\'::regclass '
+            f"""WHERE i.indrelid = '"{kwargs["schema"]}"."{kwargs["table"]}"'::regclass """
             f"AND t.relkind = 'r' "
             f"AND c.contype = 'p' "
             f"ORDER BY array_position(i.indkey, a.attnum)"
