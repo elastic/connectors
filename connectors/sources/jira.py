@@ -257,7 +257,7 @@ class JiraClient:
                     if response.content_length == 0:
                         msg = f"The response body is empty for url: {url}"
                         raise EmptyResponseError(msg)
-                    yield response
+                    yield response  # noqa: ASYNC119
                     break
             except ServerConnectionError:
                 await self.close_session()
@@ -808,7 +808,7 @@ class JiraDataSource(BaseDataSource):
                 return project_access_controls
         return list(access_control)
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Get access control documents for active Atlassian users.
 
         This method fetches access control documents for active Atlassian users when document level security (DLS)
@@ -1105,7 +1105,7 @@ class JiraDataSource(BaseDataSource):
             else:
                 yield item
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch jira objects in async manner
 
         Args:

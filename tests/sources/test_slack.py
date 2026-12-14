@@ -297,9 +297,9 @@ async def test_channels_and_messages_uses_integer_timestamps(slack_data_source):
         oldest = call_args[0][1]
         latest = call_args[0][2]
 
-        assert isinstance(
-            oldest, int
-        ), f"oldest timestamp should be int, got {type(oldest)}"
-        assert isinstance(
-            latest, int
-        ), f"latest timestamp should be int, got {type(latest)}"
+        assert isinstance(oldest, int), (
+            f"oldest timestamp should be int, got {type(oldest)}"
+        )
+        assert isinstance(latest, int), (
+            f"latest timestamp should be int, got {type(latest)}"
+        )

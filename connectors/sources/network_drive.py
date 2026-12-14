@@ -132,7 +132,7 @@ class NetworkDriveAdvancedRulesValidator(AdvancedRulesValidator):
 
     async def validate_pattern(self, advanced_rules):
         try:
-            NetworkDriveAdvancedRulesValidator.SCHEMA(advanced_rules)
+            NetworkDriveAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
         except fastjsonschema.JsonSchemaValueException as e:
             return SyncRuleValidationResult(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES,
@@ -665,7 +665,7 @@ class NASDataSource(BaseDataSource):
                 chunk = True
                 while chunk:
                     chunk = file.read(MAX_CHUNK_SIZE) or b""
-                    yield chunk
+                    yield chunk  # noqa: ASYNC119
         except SMBOSError as error:
             self._logger.error(
                 f"Cannot read the contents of file on path:{path}. Error {error}"
@@ -728,9 +728,10 @@ class NASDataSource(BaseDataSource):
                 connection_cache=self._connection_cache,
             ) as file:
                 descriptor = self.security_info.get_descriptor(
-                    file_descriptor=file.fd, info=SECURITY_INFO_DACL
+                    file_descriptor=file.fd,  # pyright: ignore[reportAttributeAccessIssue]
+                    info=SECURITY_INFO_DACL,
                 )
-                return descriptor.get_dacl()["aces"]
+                return descriptor.get_dacl()["aces"]  # pyright: ignore[reportOptionalSubscript]
         except SMBOSError as error:
             self._logger.error(
                 f"Cannot read the contents of file on path:{file_path}. Error {error}"
@@ -809,7 +810,7 @@ class NASDataSource(BaseDataSource):
 
         return groups_members
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         if not self._dls_enabled():
             self._logger.warning("DLS is not enabled. Skipping")
             return
@@ -908,7 +909,7 @@ class NASDataSource(BaseDataSource):
 
         return allow_permissions, deny_permissions
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch files and folders in async manner.
         Yields:
             dictionary: Dictionary containing the Network Drive files and folders as documents

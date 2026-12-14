@@ -159,7 +159,7 @@ class OneDriveAdvancedRulesValidator(AdvancedRulesValidator):
             )
 
         try:
-            OneDriveAdvancedRulesValidator.SCHEMA(advanced_rules)
+            OneDriveAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
         except fastjsonschema.JsonSchemaValueException as e:
             return SyncRuleValidationResult(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES,
@@ -287,7 +287,7 @@ class OneDriveClient:
             headers |= header
         try:
             async with self.session.get(url=url, headers=headers) as response:
-                yield response
+                yield response  # noqa: ASYNC119
         except ServerConnectionError:
             await self.close_session()
             raise
@@ -308,13 +308,13 @@ class OneDriveClient:
         }
         try:
             async with self.session.post(url, headers=headers, data=payload) as resp:
-                yield resp
+                yield resp  # noqa: ASYNC119
 
         except ClientResponseError as e:
             await self._handle_client_side_errors(e)
         except ClientPayloadError as e:
             retry_seconds = DEFAULT_RETRY_SECONDS
-            response_headers = e.headers or {}
+            response_headers = e.headers or {}  # pyright: ignore[reportAttributeAccessIssue]
             if "Retry-After" in response_headers:
                 try:
                     retry_seconds = int(response_headers["Retry-After"])
@@ -649,7 +649,7 @@ class OneDriveDataSource(BaseDataSource):
             "created_at": user.get("createdDateTime", iso_utc()),
         } | es_access_control_query(access_control)
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         if not self._dls_enabled():
             self._logger.warning("DLS is not enabled. Skipping")
             return
@@ -806,7 +806,7 @@ class OneDriveDataSource(BaseDataSource):
 
         return self._prepare_batch(request_id=user_id, url=files_uri)
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch OneDrive objects in async manner
 
         Args:

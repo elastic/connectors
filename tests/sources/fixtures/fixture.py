@@ -7,7 +7,6 @@
 # ruff: noqa: T203
 import asyncio
 import functools
-import importlib
 import importlib.util
 import logging
 import os
@@ -218,7 +217,7 @@ async def main(args=None):
                     print("3000")
         elif action == "description":
             logger.info(
-                f'Running an e2e test for {args.name} with a {os.environ.get("DATA_SIZE", "medium")} corpus.'
+                f"Running an e2e test for {args.name} with a {os.environ.get('DATA_SIZE', 'medium')} corpus."
             )
         elif action == "check_stack":
             # default behavior: we wait until elasticsearch is responding

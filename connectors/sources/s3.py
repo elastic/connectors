@@ -75,7 +75,7 @@ class S3Client:
         # these context manager will be stored in client_context list also client will be stored in clients dict with their region
         s3_context_stack = AsyncExitStack()
         s3_client = await s3_context_stack.enter_async_context(
-            self.session.client(
+            self.session.client(  # pyright: ignore[reportArgumentType]
                 service_name="s3",
                 config=self.config,
                 endpoint_url=AWS_ENDPOINT,
@@ -140,7 +140,7 @@ class S3Client:
                     objects = bucket_obj.objects.page_size(page_size)
 
                 async for obj_summary in objects:
-                    yield obj_summary, s3_client
+                    yield obj_summary, s3_client  # noqa: ASYNC119
             except Exception as exception:
                 self._logger.warning(
                     f"Something went wrong while fetching documents from {bucket}. Error: {exception}"
@@ -192,7 +192,7 @@ class S3AdvancedRulesValidator(AdvancedRulesValidator):
                 SyncRuleValidationResult.ADVANCED_RULES
             )
         try:
-            S3AdvancedRulesValidator.SCHEMA(advanced_rules)
+            S3AdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
             return SyncRuleValidationResult.valid_result(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES
             )
@@ -278,7 +278,7 @@ class S3DataSource(BaseDataSource):
             elif self.get_file_extension(obj_summary.key) in rule.get("extension", []):
                 yield await process_object(obj_summary, s3_client)
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Get documents from Amazon S3
 
         Returns:

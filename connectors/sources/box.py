@@ -459,7 +459,7 @@ class BoxDataSource(BaseDataSource):
             else:
                 yield item
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         already_processed_ids = set()
         root_folder = "0"
 

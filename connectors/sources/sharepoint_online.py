@@ -509,7 +509,7 @@ class MicrosoftAPISession:
                 if absolute_url.endswith("/$batch"):  # response code of $batch lies
                     await self._check_batch_items_for_errors(absolute_url, resp)
                 yield resp
-        except aiohttp.client_exceptions.ClientOSError:
+        except aiohttp.client_exceptions.ClientOSError:  # pyright: ignore[reportAttributeAccessIssue]
             self._logger.warning(
                 "The Microsoft Graph API dropped the connection. It might indicate that the connector is making too many requests. Decrease concurrency settings, otherwise the Graph API may block this app."
             )
@@ -539,7 +539,7 @@ class MicrosoftAPISession:
                     request_info=req_info,
                     headers=headers,
                     status=status,
-                    message=nested_get_from_dict(
+                    message=nested_get_from_dict(  # pyright: ignore[reportArgumentType]
                         response, ["body", "error", "message"]
                     ),
                     history=(batch_resp),
@@ -558,7 +558,7 @@ class MicrosoftAPISession:
                 headers=headers,
             ) as resp:
                 yield resp
-        except aiohttp.client_exceptions.ClientOSError:
+        except aiohttp.client_exceptions.ClientOSError:  # pyright: ignore[reportAttributeAccessIssue]
             self._logger.warning(
                 "Graph API dropped the connection. It might indicate, that connector makes too many requests - decrease concurrency settings, otherwise Graph API can block this app."
             )
@@ -1362,7 +1362,7 @@ class SharepointOnlineAdvancedRulesValidator(AdvancedRulesValidator):
 
     async def validate(self, advanced_rules):
         try:
-            SharepointOnlineAdvancedRulesValidator.SCHEMA(advanced_rules)
+            SharepointOnlineAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
 
             return SyncRuleValidationResult.valid_result(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES
@@ -1920,7 +1920,7 @@ class SharepointOnlineDataSource(BaseDataSource):
             "created_at": created_at,
         } | self.access_control_query(access_control)
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Yields an access control document for every user of a site.
         Note: this method will cache users and emails it has already and skip the ingestion for those.
 
@@ -2167,7 +2167,7 @@ class SharepointOnlineDataSource(BaseDataSource):
                     drive_item, permissions, site_web_url, site_id=site_id
                 )
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         max_drive_item_age = None
 
         self.init_sync_cursor()
@@ -2270,7 +2270,7 @@ class SharepointOnlineDataSource(BaseDataSource):
                     )
                     yield site_page, None
 
-    async def get_docs_incrementally(self, sync_cursor, filtering=None):
+    async def get_docs_incrementally(self, sync_cursor, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         self._sync_cursor = sync_cursor
         timestamp = iso_zulu()
 
@@ -3075,7 +3075,7 @@ class SharepointOnlineDataSource(BaseDataSource):
 
         if not has_download_url:
             self._logger.debug(
-                f"Not downloading file {drive_item['name']}: field \"@microsoft.graph.downloadUrl\" is missing"
+                f'Not downloading file {drive_item["name"]}: field "@microsoft.graph.downloadUrl" is missing'
             )
             return None
 
@@ -3087,7 +3087,7 @@ class SharepointOnlineDataSource(BaseDataSource):
 
         if "lastModifiedDateTime" not in drive_item:
             self._logger.debug(
-                f"Not downloading file {drive_item['name']}: field \"lastModifiedDateTime\" is missing"
+                f'Not downloading file {drive_item["name"]}: field "lastModifiedDateTime" is missing'
             )
             return None
 

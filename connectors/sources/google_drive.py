@@ -741,7 +741,7 @@ class GoogleDriveDataSource(BaseDataSource):
         for ac_doc in prepared_ac_docs:
             yield ac_doc
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Yields an access control document for every user of Google Workspace organization.
 
         Yields:
@@ -1121,7 +1121,7 @@ class GoogleDriveDataSource(BaseDataSource):
         for file in prepared_files:
             yield file
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch Google Drive objects in an async manner.
 
         Args:
@@ -1205,7 +1205,7 @@ class GoogleDriveDataSource(BaseDataSource):
                 ):
                     yield file, partial(self.get_content, google_drive_client, file)
 
-    async def get_docs_incrementally(self, sync_cursor, filtering=None):
+    async def get_docs_incrementally(self, sync_cursor, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch Google Drive objects incrementally in an async manner.
 
         Args:

@@ -118,7 +118,7 @@ class GoogleCloudStorageClient:
                             f"Using the storage emulator at {STORAGE_EMULATOR_HOST}"
                         )
                         # Redirecting calls to fake Google Cloud Storage server for e2e test.
-                        storage_client.discovery_document["rootUrl"] = (
+                        storage_client.discovery_document["rootUrl"] = (  # pyright: ignore[reportArgumentType, reportCallIssue]
                             STORAGE_EMULATOR_HOST + "/"
                         )
                     resource_object = getattr(storage_client, resource)
@@ -133,12 +133,12 @@ class GoogleCloudStorageClient:
                                 full_res=True,
                             )
                         )
-                        async for page_items in first_page_with_next_attached:
-                            yield page_items
+                        async for page_items in first_page_with_next_attached:  # pyright: ignore[reportGeneralTypeIssues]
+                            yield page_items  # noqa: ASYNC119
                     else:
                         if sub_method:
                             method_object = getattr(method_object, sub_method)
-                        yield await google_client.as_service_account(
+                        yield await google_client.as_service_account(  # noqa: ASYNC119
                             method_object(**kwargs)
                         )
                     break
@@ -414,7 +414,7 @@ class GoogleCloudStorageDataSource(BaseDataSource):
 
         return document
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Get buckets & blob documents from Google Cloud Storage.
 
         Yields:

@@ -75,7 +75,7 @@ class MySQLAdvancedRulesValidator(AdvancedRulesValidator):
     )
     async def _remote_validation(self, advanced_rules):
         try:
-            MySQLAdvancedRulesValidator.SCHEMA(advanced_rules)
+            MySQLAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
         except JsonSchemaValueException as e:
             return SyncRuleValidationResult(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES,
@@ -328,7 +328,7 @@ class MySQLClient:
                 pk_positions = [column_names.index(pk) for pk in primary_keys]
 
                 async for row in cursor:
-                    yield row
+                    yield row  # noqa: ASYNC119
                     # Update the cursor to this row's primary key values
                     # Since we SELECT * and order by primary keys first,
                     # we need to find the primary key values by column position
@@ -412,7 +412,7 @@ class MySQLClient:
                 rows = await cursor.fetchall()
 
                 for row in rows:
-                    yield row
+                    yield row  # noqa: ASYNC119
 
                 fetched_rows += len(rows)
                 successful_batches += 1
@@ -607,7 +607,7 @@ class MySqlDataSource(BaseDataSource):
         async with self.mysql_client() as client:
             await client.ping()
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Fetch documents by either fetching all documents from the configured tables or using custom queries provided in the advanced rules.
 
         Yields:
@@ -656,7 +656,7 @@ class MySqlDataSource(BaseDataSource):
             )
 
             async for doc in docs_generator:
-                yield self.serialize(doc=doc)
+                yield self.serialize(doc=doc)  # noqa: ASYNC119
 
     async def _yield_all_docs_from_tables(self, client, tables):
         for table in tables:

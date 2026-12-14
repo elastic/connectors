@@ -46,31 +46,31 @@ def _dictionary_name(identifier):
 class OracleQueries(Queries):
     """Class contains methods which return query"""
 
-    def ping(self):
+    def ping(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to ping source"""
         return "SELECT 1+1 FROM DUAL"
 
-    def all_tables(self, **kwargs):
+    def all_tables(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get all tables"""
         return (
             f"SELECT TABLE_NAME FROM all_tables where OWNER = UPPER('{kwargs['user']}')"
         )
 
-    def table_primary_key(self, **kwargs):
+    def table_primary_key(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get the primary key"""
         # The data queries use the configured name as written, so look the table
         # up under the name Oracle resolves that identifier to.
         return f"SELECT cols.column_name FROM all_constraints cons, all_cons_columns cols WHERE cols.table_name = '{_dictionary_name(kwargs['table'])}' AND cons.constraint_type = 'P' AND cons.constraint_name = cols.constraint_name AND cons.owner = UPPER('{kwargs['user']}') AND cons.owner = cols.owner ORDER BY cols.table_name, cols.position"
 
-    def table_data(self, **kwargs):
+    def table_data(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get the table data"""
         return f"SELECT * FROM {kwargs['table']}"
 
-    def table_last_update_time(self, **kwargs):
+    def table_last_update_time(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get the last update time of the table"""
         return f"SELECT SCN_TO_TIMESTAMP(MAX(ora_rowscn)) from {kwargs['table']}"
 
-    def table_data_count(self, **kwargs):
+    def table_data_count(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get the number of rows in the table"""
         return f"SELECT COUNT(*) FROM {kwargs['table']}"
 
@@ -502,7 +502,7 @@ class OracleDataSource(BaseDataSource):
                 f"Something went wrong while fetching records from table '{table}'; error: {exception}"
             )
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch databases, tables and rows in async manner.
 
         Yields:

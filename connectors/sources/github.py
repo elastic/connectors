@@ -742,9 +742,9 @@ class GitHubClient:
         try:
             access_token_response = await get_installation_access_token(
                 gh=self._get_client,
-                installation_id=self._installation_id,
-                app_id=self.app_id,
-                private_key=self.private_key,
+                installation_id=self._installation_id,  # pyright: ignore[reportArgumentType]
+                app_id=self.app_id,  # pyright: ignore[reportArgumentType]
+                private_key=self.private_key,  # pyright: ignore[reportArgumentType]
             )
             self._installation_access_token = access_token_response["token"]
         except gidgethub.RateLimitExceeded as exception:
@@ -971,7 +971,7 @@ class GitHubClient:
                 {},
                 b"",
                 sansio.accept_format(),
-                get_jwt(app_id=self.app_id, private_key=self.private_key),
+                get_jwt(app_id=self.app_id, private_key=self.private_key),  # pyright: ignore[reportArgumentType]
             )
         # we don't expect any 401 error as the jwt is freshly generated
         except gidgethub.RateLimitExceeded as exception:
@@ -992,9 +992,9 @@ class GitHubClient:
         async for installation in self._github_app_paginated_get(
             url="/app/installations"
         ):
-            if installation["suspended_at"]:
+            if installation["suspended_at"]:  # pyright: ignore[reportIndexIssue]
                 self._logger.debug(
-                    f"Skip installation '{installation['id']}' because it's suspended."
+                    f"Skip installation '{installation['id']}' because it's suspended."  # pyright: ignore[reportIndexIssue]
                 )
                 continue
             yield installation
@@ -1205,7 +1205,7 @@ class GitHubAdvancedRulesValidator(AdvancedRulesValidator):
 
     async def _remote_validation(self, advanced_rules):
         try:
-            GitHubAdvancedRulesValidator.SCHEMA(advanced_rules)
+            GitHubAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
         except fastjsonschema.JsonSchemaValueException as e:
             return SyncRuleValidationResult(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES,
@@ -1443,9 +1443,9 @@ class GitHubDataSource(BaseDataSource):
         # so the repo must be configured in the format of 'OWNER/REPO', any other format will be rejected
         invalid_repos = set(
             filter(
-                lambda repo: repo
-                and repo.strip()
-                and len(repo.strip().split("/")) != 2,
+                lambda repo: (
+                    repo and repo.strip() and len(repo.strip().split("/")) != 2
+                ),
                 self.configured_repos,
             )
         )
@@ -1611,7 +1611,7 @@ class GitHubDataSource(BaseDataSource):
             access_control=[_prefixed_user_id, _prefixed_user_name, _prefixed_email]
         )
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         if not self._dls_enabled():
             self._logger.warning("DLS is not enabled. Skipping")
             return
@@ -1744,12 +1744,12 @@ class GitHubDataSource(BaseDataSource):
         async for installation in self.github_client.get_installations():
             if (
                 self.configuration["repo_type"] == "organization"
-                and installation["account"]["type"] == "Organization"
+                and installation["account"]["type"] == "Organization"  # pyright: ignore[reportIndexIssue]
             ) or (
                 self.configuration["repo_type"] == "other"
-                and installation["account"]["type"] == "User"
+                and installation["account"]["type"] == "User"  # pyright: ignore[reportIndexIssue]
             ):
-                self._installations[installation["account"]["login"]] = installation[
+                self._installations[installation["account"]["login"]] = installation[  # pyright: ignore[reportIndexIssue]
                     "id"
                 ]
 
@@ -2257,7 +2257,7 @@ class GitHubDataSource(BaseDataSource):
                         access_control.append(_prefix_email(email=user_email))
         return access_control
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch GitHub objects in async manner.
 
         Args:

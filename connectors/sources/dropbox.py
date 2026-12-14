@@ -333,7 +333,7 @@ class DropboxClient:
                 async with self._get_session.post(
                     url=url, headers=headers, data=data
                 ) as response:
-                    yield response
+                    yield response  # noqa: ASYNC119
                     break
             # These errors are handled in `check_errors` method
             except (InvalidClientCredentialException, InvalidRefreshTokenException):
@@ -644,7 +644,7 @@ class DropBoxAdvancedRulesValidator(AdvancedRulesValidator):
     )
     async def _remote_validation(self, advanced_rules):
         try:
-            DropBoxAdvancedRulesValidator.SCHEMA(advanced_rules)
+            DropBoxAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
         except fastjsonschema.JsonSchemaValueException as e:
             return SyncRuleValidationResult(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES,
@@ -827,7 +827,7 @@ class DropboxDataSource(BaseDataSource):
             "created_at": profile.get("joined_on", iso_utc()),
         } | es_access_control_query(access_control)
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         if not self._dls_enabled():
             self._logger.warning("DLS is not enabled. Skipping")
             return
@@ -1255,7 +1255,7 @@ class DropboxDataSource(BaseDataSource):
         ):
             yield mapped_document
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch dropbox objects in async manner
 
         Args:

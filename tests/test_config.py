@@ -145,12 +145,12 @@ def test_retry_budgets_do_not_blow_up_into_hours():
     backoff_gaps = sum(retry_interval * i for i in range(1, max_retries))
     bulk_worst_case = max_request_time + backoff_gaps
 
-    assert (
-        bulk_worst_case <= one_hour
-    ), f"bulk retry worst-case {bulk_worst_case}s exceeds 1h ceiling"
-    assert (
-        max_wait_duration <= one_hour
-    ), f"ES preflight max_wait_duration {max_wait_duration}s exceeds 1h ceiling"
+    assert bulk_worst_case <= one_hour, (
+        f"bulk retry worst-case {bulk_worst_case}s exceeds 1h ceiling"
+    )
+    assert max_wait_duration <= one_hour, (
+        f"ES preflight max_wait_duration {max_wait_duration}s exceeds 1h ceiling"
+    )
 
 
 def test_service_lifecycle_intervals_are_consistent():
