@@ -489,29 +489,25 @@ async def test_close_does_not_create_a_client():
 def messages_url(user_id, folder_segment):
     return (
         f"{GRAPH_BASE_URL}/users/{user_id}/mailFolders/{folder_segment}/messages"
-        f"?$select={MESSAGE_FIELDS}&$expand={EXPAND_ATTACHMENTS}&$top=100"
+        f"?$select={','.join(MESSAGE_FIELDS)}&$expand={EXPAND_ATTACHMENTS}&$top=100"
     )
 
 
 def events_url(user_id, calendar_id=None):
     path = "calendar" if calendar_id is None else f"calendars/{calendar_id}"
-    return f"{GRAPH_BASE_URL}/users/{user_id}/{path}/events?$select={EVENT_FIELDS}&$expand={EXPAND_ATTACHMENTS}&$top=100"
+    return f"{GRAPH_BASE_URL}/users/{user_id}/{path}/events?$select={','.join(EVENT_FIELDS)}&$expand={EXPAND_ATTACHMENTS}&$top=100"
 
 
 def calendars_url(user_id):
-    return (
-        f"{GRAPH_BASE_URL}/users/{user_id}/calendars?$select={CALENDAR_FIELDS}&$top=100"
-    )
+    return f"{GRAPH_BASE_URL}/users/{user_id}/calendars?$select={','.join(CALENDAR_FIELDS)}&$top=100"
 
 
 def contacts_url(user_id):
-    return (
-        f"{GRAPH_BASE_URL}/users/{user_id}/contacts?$select={CONTACT_FIELDS}&$top=100"
-    )
+    return f"{GRAPH_BASE_URL}/users/{user_id}/contacts?$select={','.join(CONTACT_FIELDS)}&$top=100"
 
 
 def distribution_lists_url(user_id):
-    return f"{GRAPH_BASE_URL}/users/{user_id}/distributionLists?$select={DISTRIBUTION_LIST_FIELDS}&$expand={DISTRIBUTION_LIST_EXPAND}"
+    return f"{GRAPH_BASE_URL}/users/{user_id}/distributionLists?$select={','.join(DISTRIBUTION_LIST_FIELDS)}&$expand={DISTRIBUTION_LIST_EXPAND}"
 
 
 def todo_lists_url(user_id):
@@ -838,15 +834,13 @@ async def test_get_docs_does_not_list_folders_by_default(graph):
 
 # --- sync_all_mail_folders ---
 
-ROOTS_URL = (
-    f"{GRAPH_BASE_URL}/users/user-1/mailFolders?$select={FOLDER_FIELDS}&$top=100"
-)
+ROOTS_URL = f"{GRAPH_BASE_URL}/users/user-1/mailFolders?$select={','.join(FOLDER_FIELDS)}&$top=100"
 
 
 def children_url(folder_id):
     return (
         f"{GRAPH_BASE_URL}/users/user-1/mailFolders/{folder_id}"
-        f"/childFolders?$select={FOLDER_FIELDS}&$top=100"
+        f"/childFolders?$select={','.join(FOLDER_FIELDS)}&$top=100"
     )
 
 

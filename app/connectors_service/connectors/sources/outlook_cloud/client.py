@@ -189,7 +189,7 @@ class OutlookCloudClient:
     async def _get_user_pages(self):
         """Yield one list of enabled users per Graph page."""
         filter_ = url_encode("accountEnabled eq true")
-        url = f"{GRAPH_BASE_URL}/users?$filter={filter_}&$select={USER_FIELDS}&$top={USERS_PAGE_SIZE}"
+        url = f"{GRAPH_BASE_URL}/users?$filter={filter_}&$select={','.join(USER_FIELDS)}&$top={USERS_PAGE_SIZE}"
         while url:
             page = await self._get_users_page(url)
             yield page.get("value", [])  # pyright: ignore[reportAttributeAccessIssue]
@@ -338,7 +338,7 @@ class OutlookCloudClient:
         folder_label = mail_type.get("folder_name") or mail_type["constant"]
         url = (
             f"{GRAPH_BASE_URL}/users/{user_id}/mailFolders/{url_encode(folder_segment)}/messages"
-            f"?$select={MESSAGE_FIELDS}&$expand={EXPAND_ATTACHMENTS}&$top={MESSAGES_PAGE_SIZE}"
+            f"?$select={','.join(MESSAGE_FIELDS)}&$expand={EXPAND_ATTACHMENTS}&$top={MESSAGES_PAGE_SIZE}"
         )
         page = await self._get_page_or_skip(url, user_id, folder_label)
         if page is not None:
@@ -399,7 +399,7 @@ class OutlookCloudClient:
                 continue
             children = await self._list_folders(
                 f"{GRAPH_BASE_URL}/users/{user_id}/mailFolders/{url_encode(folder_id)}"
-                f"/childFolders?$select={FOLDER_FIELDS}&$top=100",
+                f"/childFolders?$select={','.join(FOLDER_FIELDS)}&$top=100",
                 user_id,
                 folder.get("displayName") or folder_id,
             )
@@ -430,7 +430,7 @@ class OutlookCloudClient:
             raise
 
         roots = await self._list_folders(
-            f"{GRAPH_BASE_URL}/users/{user_id}/mailFolders?$select={FOLDER_FIELDS}&$top=100",
+            f"{GRAPH_BASE_URL}/users/{user_id}/mailFolders?$select={','.join(FOLDER_FIELDS)}&$top=100",
             user_id,
             "mail folders",
         )
@@ -465,7 +465,7 @@ class OutlookCloudClient:
             label = f"calendar {calendar.get('name')!r}"
         url = (
             f"{GRAPH_BASE_URL}/users/{user_id}/{calendar_path}/events"
-            f"?$select={EVENT_FIELDS}&$expand={EXPAND_ATTACHMENTS}&$top={EVENTS_PAGE_SIZE}"
+            f"?$select={','.join(EVENT_FIELDS)}&$expand={EXPAND_ATTACHMENTS}&$top={EVENTS_PAGE_SIZE}"
         )
         async for page in self._get_calendar_pages(url, user_id, label):
             for event in page.get("value") or []:  # pyright: ignore[reportAttributeAccessIssue]
@@ -476,7 +476,7 @@ class OutlookCloudClient:
         mail = user["mail"].lower()
         url = (
             f"{GRAPH_BASE_URL}/users/{user['id']}/calendars"
-            f"?$select={CALENDAR_FIELDS}&$top={CALENDARS_PAGE_SIZE}"
+            f"?$select={','.join(CALENDAR_FIELDS)}&$top={CALENDARS_PAGE_SIZE}"
         )
         async for page in self._get_calendar_pages(url, user["id"], "calendars"):
             for calendar in page.get("value") or []:  # pyright: ignore[reportAttributeAccessIssue]
@@ -521,7 +521,7 @@ class OutlookCloudClient:
         """Yield the contacts of the default contacts folder. 403/404 is logged and skips them."""
         url = (
             f"{GRAPH_BASE_URL}/users/{user_id}/contacts"
-            f"?$select={CONTACT_FIELDS}&$top={CONTACTS_PAGE_SIZE}"
+            f"?$select={','.join(CONTACT_FIELDS)}&$top={CONTACTS_PAGE_SIZE}"
         )
         async for contact in self._get_user_listing(
             url, user_id, "contacts", self.contact_stats
@@ -532,7 +532,7 @@ class OutlookCloudClient:
         """Yield the personal distribution lists, members included. 403/404 on the first page skips them."""
         url = (
             f"{GRAPH_BASE_URL}/users/{user_id}/distributionLists"
-            f"?$select={DISTRIBUTION_LIST_FIELDS}&$expand={DISTRIBUTION_LIST_EXPAND}"
+            f"?$select={','.join(DISTRIBUTION_LIST_FIELDS)}&$expand={DISTRIBUTION_LIST_EXPAND}"
         )
         async for distribution_list in self._get_user_listing(
             url, user_id, "distribution lists", self.distribution_list_stats
