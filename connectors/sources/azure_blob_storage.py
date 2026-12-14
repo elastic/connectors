@@ -143,7 +143,7 @@ class AzureBlobStorageDataSource(BaseDataSource):
             str: Connection string with user input configuration fields
         """
 
-        return f'AccountName={self.configuration["account_name"]};AccountKey={self.configuration["account_key"]};BlobEndpoint={self.configuration["blob_endpoint"]}'
+        return f"AccountName={self.configuration['account_name']};AccountKey={self.configuration['account_key']};BlobEndpoint={self.configuration['blob_endpoint']}"
 
     async def validate_config(self):
         """Validate the configuration, including the format of the account key.
@@ -252,7 +252,7 @@ class AzureBlobStorageDataSource(BaseDataSource):
             try:
                 self.container_clients[container_name] = (
                     ContainerClient.from_connection_string(
-                        conn_str=self.connection_string,
+                        conn_str=self.connection_string,  # pyright: ignore[reportArgumentType]
                         container_name=container_name,
                         retry_total=self.retry_count,
                     )
@@ -292,14 +292,15 @@ class AzureBlobStorageDataSource(BaseDataSource):
         """
         container_set = set(container_list)
         async with BlobServiceClient.from_connection_string(
-            conn_str=self.connection_string, retry_total=self.retry_count
+            conn_str=self.connection_string,  # pyright: ignore[reportArgumentType]
+            retry_total=self.retry_count,
         ) as azure_base_client:
             try:
                 async for container in azure_base_client.list_containers(
                     include_metadata=True
                 ):
                     if "*" in container_set or container["name"] in container_set:
-                        yield {
+                        yield {  # noqa: ASYNC119
                             "name": container["name"],
                             "metadata": container["metadata"],
                         }
@@ -346,7 +347,7 @@ class AzureBlobStorageDataSource(BaseDataSource):
                 f"Skipping container {container['name']}: it cannot be read or no longer exists. Error: {exception}"
             )
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Get documents from Azure Blob Storage
 
         Yields:

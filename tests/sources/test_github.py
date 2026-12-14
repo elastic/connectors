@@ -1496,14 +1496,18 @@ async def test_fetch_repos_github_app(repo_type, repos, expected_repos):
             return_value=AsyncIterator(MOCK_INSTALLATIONS)
         )
         source.github_client.get_user_repos = Mock(
-            side_effect=lambda user: AsyncIterator([MOCK_REPO_3])
-            if user == "user_1"
-            else AsyncIterator([MOCK_REPO_4])
+            side_effect=lambda user: (
+                AsyncIterator([MOCK_REPO_3])
+                if user == "user_1"
+                else AsyncIterator([MOCK_REPO_4])
+            )
         )
         source.github_client.get_org_repos = Mock(
-            side_effect=lambda org_name: AsyncIterator([MOCK_REPO_1])
-            if org_name == "org_1"
-            else AsyncIterator([MOCK_REPO_2])
+            side_effect=lambda org_name: (
+                AsyncIterator([MOCK_REPO_1])
+                if org_name == "org_1"
+                else AsyncIterator([MOCK_REPO_2])
+            )
         )
         jwt_response = {"token": "changeme"}
         with patch(
@@ -2381,26 +2385,28 @@ async def test_get_access_control_github_app():
         source.github_client._installation_access_token = "changeme"
         source.github_client._fetch_all_members = Mock(
             side_effect=(
-                lambda org_name: AsyncIterator(
-                    [
-                        {
-                            "id": "#1",
-                            "login": "user_1",
-                            "email": "user_1@example.com",
-                            "updatedAt": "2023-04-17T12:55:01Z",
-                        },
-                    ]
-                )
-                if org_name == "org_1"
-                else AsyncIterator(
-                    [
-                        {
-                            "id": "#2",
-                            "login": "user_2",
-                            "email": "user_2@example.com",
-                            "updatedAt": "2023-04-17T12:55:01Z",
-                        },
-                    ]
+                lambda org_name: (
+                    AsyncIterator(
+                        [
+                            {
+                                "id": "#1",
+                                "login": "user_1",
+                                "email": "user_1@example.com",
+                                "updatedAt": "2023-04-17T12:55:01Z",
+                            },
+                        ]
+                    )
+                    if org_name == "org_1"
+                    else AsyncIterator(
+                        [
+                            {
+                                "id": "#2",
+                                "login": "user_2",
+                                "email": "user_2@example.com",
+                                "updatedAt": "2023-04-17T12:55:01Z",
+                            },
+                        ]
+                    )
                 )
             )
         )

@@ -47,27 +47,27 @@ TABLES_TO_SKIP = {"msdb": ["sysutility_ucp_configuration_internal"]}
 class MSSQLQueries(Queries):
     """Class contains methods which return query"""
 
-    def ping(self):
+    def ping(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to ping source"""
         return "SELECT 1+1"
 
-    def all_tables(self, **kwargs):
+    def all_tables(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get all tables"""
-        return f"SELECT table_name FROM information_schema.tables WHERE TABLE_SCHEMA = '{ kwargs['schema'] }'"
+        return f"SELECT table_name FROM information_schema.tables WHERE TABLE_SCHEMA = '{kwargs['schema']}'"
 
-    def table_primary_key(self, **kwargs):
+    def table_primary_key(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get the primary key"""
         return f"SELECT C.COLUMN_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS T JOIN INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE C ON C.CONSTRAINT_NAME=T.CONSTRAINT_NAME WHERE C.TABLE_NAME='{kwargs['table']}' and C.TABLE_SCHEMA='{kwargs['schema']}' and T.CONSTRAINT_TYPE='PRIMARY KEY'"
 
-    def table_data(self, **kwargs):
+    def table_data(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get the table data"""
         return f'SELECT * FROM {kwargs["schema"]}."{kwargs["table"]}"'
 
-    def table_last_update_time(self, **kwargs):
+    def table_last_update_time(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get the last update time of the table"""
         return f"SELECT MAX(last_user_update) FROM sys.dm_db_index_usage_stats WHERE database_id=DB_ID() AND object_id=object_id('{kwargs['schema']}.{kwargs['table']}')"
 
-    def table_data_count(self, **kwargs):
+    def table_data_count(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get the number of rows in the table"""
         return f'SELECT COUNT(*) FROM {kwargs["schema"]}."{kwargs["table"]}"'
 
@@ -110,7 +110,7 @@ class MSSQLAdvancedRulesValidator(AdvancedRulesValidator):
     )
     async def _remote_validation(self, advanced_rules):
         try:
-            MSSQLAdvancedRulesValidator.SCHEMA(advanced_rules)
+            MSSQLAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
         except JsonSchemaValueException as e:
             return SyncRuleValidationResult(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES,
@@ -705,7 +705,7 @@ class MSSQLDataSource(BaseDataSource):
         else:
             self._logger.warning(f'No rows found for table "{table}"')
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch databases, tables and rows in async manner.
 
         Args:

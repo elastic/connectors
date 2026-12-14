@@ -1405,7 +1405,7 @@ class SalesforceAdvancedRulesValidator(AdvancedRulesValidator):
     )
     async def _remote_validation(self, advanced_rules):
         try:
-            SalesforceAdvancedRulesValidator.SCHEMA(advanced_rules)
+            SalesforceAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
         except fastjsonschema.JsonSchemaValueException as e:
             return SyncRuleValidationResult(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES,
@@ -1556,7 +1556,7 @@ class SalesforceDataSource(BaseDataSource):
             "_timestamp": user.get("LastModifiedDate", iso_utc()),
         } | es_access_control_query(access_control)
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Get access control documents for Salesforce users.
 
         This method fetches access control documents for Salesforce users when document level security (DLS)
@@ -1637,7 +1637,7 @@ class SalesforceDataSource(BaseDataSource):
 
         self.permissions[sobject] = list(access_control)
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         # We collect all content documents and de-duplicate them before downloading and yielding
         content_docs = []
 

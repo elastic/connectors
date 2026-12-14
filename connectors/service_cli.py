@@ -128,7 +128,7 @@ def run(action, config_file, log_level, filebeat, service_type, uvloop):
 
     # Precedence: CLI args >> Config Setting >> INFO
     set_logger(
-        log_level or config["service"]["log_level"] or logging.INFO,
+        log_level or config["service"]["log_level"] or logging.INFO,  # pyright: ignore[reportArgumentType]
         filebeat=filebeat,
     )
 
@@ -150,7 +150,7 @@ def run(action, config_file, log_level, filebeat, service_type, uvloop):
             msg = f"Could not find a connector for service type {service_type}"
             raise UsageError(msg)
 
-        source_klass = get_source_klass(source_list[service_type])
+        source_klass = get_source_klass(source_list[service_type])  # pyright: ignore[reportArgumentType]
         print(  # noqa: T201
             json.dumps(source_klass.get_simple_configuration(), indent=2)
         )

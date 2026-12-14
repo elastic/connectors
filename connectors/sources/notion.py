@@ -98,7 +98,7 @@ class NotionClient:
         self._logger.debug(f"Fetching data from url {url}")
         try:
             async with self.session.get(url=url) as response:
-                yield response
+                yield response  # noqa: ASYNC119
         except ClientResponseError as e:
             if e.status == 429:
                 retry_seconds = _retry_after_seconds(e.headers.get("Retry-After"))
@@ -304,7 +304,7 @@ class NotionAdvancedRulesValidator(AdvancedRulesValidator):
 
     async def _remote_validation(self, advanced_rules):
         try:
-            NotionAdvancedRulesValidator.SCHEMA(advanced_rules)
+            NotionAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
         except fastjsonschema.JsonSchemaValueException as e:
             return SyncRuleValidationResult(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES,
@@ -654,7 +654,7 @@ class NotionDataSource(BaseDataSource):
                 ):
                     yield self._format_doc(comment), None
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch following Notion objects: Users, Pages, Databases, Files,
            Comments, Blocks, Child Blocks in async manner.
         Args:

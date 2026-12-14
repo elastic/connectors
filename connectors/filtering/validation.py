@@ -292,7 +292,7 @@ class BasicRuleNoMatchAllRegexValidator(BasicRuleValidator):
     MATCH_ALL_REGEXPS = [".*", "(.*)"]
 
     @classmethod
-    def validate(cls, basic_rule_json):
+    def validate(cls, basic_rule_json):  # pyright: ignore[reportIncompatibleMethodOverride]
         basic_rule = BasicRule.from_json(basic_rule_json)
         # default rule uses match all regex, which is intended
         if basic_rule.is_default_rule():
@@ -318,7 +318,7 @@ class BasicRuleValidRegexValidator(BasicRuleValidator):
     """
 
     @classmethod
-    def validate(cls, basic_rule_json):
+    def validate(cls, basic_rule_json):  # pyright: ignore[reportIncompatibleMethodOverride]
         basic_rule = BasicRule.from_json(basic_rule_json)
 
         if basic_rule.rule == Rule.REGEX:
@@ -364,7 +364,7 @@ class BasicRuleAgainstSchemaValidator(BasicRuleValidator):
     @classmethod
     def validate(cls, rule):
         try:
-            BasicRuleAgainstSchemaValidator.SCHEMA(rule)
+            BasicRuleAgainstSchemaValidator.SCHEMA(rule)  # pyright: ignore[reportCallIssue]
 
             return SyncRuleValidationResult.valid_result(rule["id"])
         except fastjsonschema.JsonSchemaValueException as e:

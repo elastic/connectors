@@ -458,7 +458,7 @@ class ZoomDataSource(BaseDataSource):
         previous_meeting["participants"] = participants
         return previous_meeting
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         async for user in self.client.get_users():
             yield self._format_doc(doc=user, doc_time=iso_utc()), None
 

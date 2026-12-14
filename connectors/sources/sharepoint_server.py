@@ -579,7 +579,7 @@ class SharepointServerClient:
                 site_list_name=site_list_name,
             )
         )
-        return role.get("value", False)
+        return role.get("value", False)  # pyright: ignore[reportAttributeAccessIssue]
 
     async def site_list_item_has_unique_role_assignments(
         self, site_url, site_list_name, list_item_id
@@ -593,7 +593,7 @@ class SharepointServerClient:
                 list_item_id=list_item_id,
             )
         )
-        return role.get("value", False)
+        return role.get("value", False)  # pyright: ignore[reportAttributeAccessIssue]
 
     async def site_list_item_role_assignments(
         self, site_url, site_list_name, list_item_id
@@ -841,7 +841,7 @@ class SharepointServerDataSource(BaseDataSource):
                 user_access_control.append(self._prefix_email(email))
         return user_access_control
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Yields an access control document for every user of a site.
         Note: this method will cache users and emails it has already and skip the ingestion for those.
 
@@ -1072,7 +1072,7 @@ class SharepointServerDataSource(BaseDataSource):
         """
         document = {
             "type": document_type,
-            "_id": hash_id(f'{item.get("Id", "")}/{item.get("ParentWebUrl", "")}'),
+            "_id": hash_id(f"{item.get('Id', '')}/{item.get('ParentWebUrl', '')}"),
         }
 
         document["url"] = self.sharepoint_client.format_url(
@@ -1097,7 +1097,7 @@ class SharepointServerDataSource(BaseDataSource):
         """
         document = {
             "type": SITES,
-            "_id": hash_id(f'{item.get("Id", "")}/{item.get("Url", "")}'),
+            "_id": hash_id(f"{item.get('Id', '')}/{item.get('Url', '')}"),
             "author": item.get("Author", {}).get("LoginName", ""),
             "author_id": item.get("Author", {}).get("Id", ""),
         }
@@ -1128,7 +1128,7 @@ class SharepointServerDataSource(BaseDataSource):
         document.update(
             {  # pyright: ignore
                 "_id": hash_id(
-                    f'{item["GUID"]}/{item[item_type]["ServerRelativeUrl"]}'
+                    f"{item['GUID']}/{item[item_type]['ServerRelativeUrl']}"
                 ),
                 "size": int(item.get("File", {}).get("Length", 0)),
                 "url": self.sharepoint_client.format_url(
@@ -1167,7 +1167,7 @@ class SharepointServerDataSource(BaseDataSource):
         document.update(
             {  # pyright: ignore
                 "_id": hash_id(
-                    f'{item["_id"] if "_id" in item.keys() else item["GUID"]}/{item["url"]}'
+                    f"{item['_id'] if '_id' in item.keys() else item['GUID']}/{item['url']}"
                 ),
                 "file_name": item.get("file_name", ""),
                 "size": int(item.get("Length", 0)),
@@ -1252,7 +1252,7 @@ class SharepointServerDataSource(BaseDataSource):
             list_item_access_control.extend(site_access_control)
         return list_item_access_control
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch SharePoint objects in an async manner.
 
         Yields:
@@ -1268,7 +1268,7 @@ class SharepointServerDataSource(BaseDataSource):
                     site_access_control,
                     site_admin_access_control,
                 ) = await self._site_access_control(
-                    site_url=f'{self.sharepoint_client.host_url}{site_data.get("ServerRelativeUrl")}'
+                    site_url=f"{self.sharepoint_client.host_url}{site_data.get('ServerRelativeUrl')}"  # pyright: ignore[reportAttributeAccessIssue]
                 )
                 site_document = self._decorate_with_access_control(
                     self.format_sites(item=site_data), site_access_control
@@ -1282,7 +1282,7 @@ class SharepointServerDataSource(BaseDataSource):
                     site_access_control,
                     site_admin_access_control,
                 ) = await self._site_access_control(
-                    site_url=f'{self.sharepoint_client.host_url}{site_data.get("ServerRelativeUrl")}'
+                    site_url=f"{self.sharepoint_client.host_url}{site_data.get('ServerRelativeUrl')}"
                 )
                 site_document = self._decorate_with_access_control(
                     self.format_sites(item=site_data), site_access_control
