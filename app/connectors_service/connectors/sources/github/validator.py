@@ -53,7 +53,7 @@ class GitHubAdvancedRulesValidator(AdvancedRulesValidator):
 
     async def _remote_validation(self, advanced_rules):
         try:
-            GitHubAdvancedRulesValidator.SCHEMA(advanced_rules)
+            GitHubAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
         except fastjsonschema.JsonSchemaValueException as e:
             return SyncRuleValidationResult(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES,

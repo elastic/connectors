@@ -157,7 +157,7 @@ def shorten_str(string, shorten_by):
         return f"{string[:keep]}...{string[-keep:]}"
     else:
         # keep one more at the front
-        return f"{string[:keep + 1]}...{string[-keep:]}"
+        return f"{string[: keep + 1]}...{string[-keep:]}"
 
 
 class Features:
