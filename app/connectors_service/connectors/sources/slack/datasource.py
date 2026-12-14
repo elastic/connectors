@@ -84,7 +84,7 @@ class SlackDataSource(BaseDataSource):
     async def close(self):
         await self.slack_client.close()
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         self._logger.info("Fetching all users")
         async for user in self.slack_client.list_users():
             self.usernames[user["id"]] = self.get_username(user)

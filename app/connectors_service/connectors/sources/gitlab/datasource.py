@@ -590,7 +590,7 @@ class GitLabDataSource(BaseDataSource):
         ) as e:
             self._logger.warning(f"Failed to fetch epics for group {group_path}: {e}")
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Main method to fetch documents from GitLab using Work Items API.
 
         Args:

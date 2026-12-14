@@ -272,7 +272,7 @@ class OneDriveDataSource(BaseDataSource):
             "created_at": user.get("createdDateTime", iso_utc()),
         } | es_access_control_query(access_control)
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         if not self._dls_enabled():
             self._logger.warning("DLS is not enabled. Skipping")
             return
@@ -429,7 +429,7 @@ class OneDriveDataSource(BaseDataSource):
 
         return self._prepare_batch(request_id=user_id, url=files_uri)
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch OneDrive objects in async manner
 
         Args:

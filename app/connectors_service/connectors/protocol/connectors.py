@@ -257,7 +257,7 @@ class ConnectorIndex(ESIndex):
         async for connector in self.get_all_docs(query=query):
             yield connector
 
-    def _create_object(self, doc_source):
+    def _create_object(self, doc_source):  # pyright: ignore[reportIncompatibleMethodOverride]
         return Connector(
             self,
             doc_source,
@@ -482,7 +482,7 @@ class SyncJob(ESDocument):
             doc["metadata"] = connector_metadata
         await self.index.update(doc_id=self.id, doc=doc)
 
-    def _prefix(self):
+    def _prefix(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         return f"[Connector id: {self.connector_id}, index name: {self.index_name}, Sync job id: {self.id}]"
 
     def _extra(self):
@@ -980,7 +980,7 @@ class Connector(ESDocument):
         )
         return result["count"]
 
-    def _prefix(self):
+    def _prefix(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         return f"[Connector id: {self.id}, index name: {self.index_name}]"
 
     def _extra(self):
@@ -1005,7 +1005,7 @@ class SyncJobIndex(ESIndex):
     def __init__(self, elastic_config):
         super().__init__(index_name=JOBS_INDEX, elastic_config=elastic_config)
 
-    def _create_object(self, doc_source):
+    def _create_object(self, doc_source):  # pyright: ignore[reportIncompatibleMethodOverride]
         """
         Args:
             doc_source (dict): A raw Elasticsearch document

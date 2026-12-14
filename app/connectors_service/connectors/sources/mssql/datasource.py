@@ -321,7 +321,7 @@ class MSSQLDataSource(BaseDataSource):
         else:
             self._logger.warning(f'No rows found for table "{table}"')
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch databases, tables and rows in async manner.
 
         Args:

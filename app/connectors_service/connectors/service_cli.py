@@ -135,14 +135,14 @@ def run(action, config_file, log_level, filebeat, service_type, uvloop):
 
     # Initialize FIPS mode from config
     fips_enabled = config.get("service", {}).get("fips_mode", False)
-    FIPSConfig.set_fips_mode(fips_enabled)
+    FIPSConfig.set_fips_mode(fips_enabled)  # pyright: ignore[reportArgumentType]
 
     # Enable FIPS mode if configured (validates OpenSSL)
     try:
         validate_fips_mode()
         if fips_enabled:
             # Filter out non-FIPS-compliant connectors
-            config["sources"] = filter_fips_compliant_sources(config.get("sources", {}))
+            config["sources"] = filter_fips_compliant_sources(config.get("sources", {}))  # pyright: ignore[reportArgumentType]
     except FIPSModeError as e:
         set_logger(logging.ERROR, filebeat=filebeat)
         msg = f"FIPS validation failed: {e}"
@@ -151,7 +151,7 @@ def run(action, config_file, log_level, filebeat, service_type, uvloop):
 
     # Precedence: CLI args >> Config Setting >> INFO
     set_logger(
-        log_level or config["service"]["log_level"] or logging.INFO,
+        log_level or config["service"]["log_level"] or logging.INFO,  # pyright: ignore[reportArgumentType]
         filebeat=filebeat,
     )
 
@@ -173,7 +173,7 @@ def run(action, config_file, log_level, filebeat, service_type, uvloop):
             msg = f"Could not find a connector for service type {service_type}"
             raise UsageError(msg)
 
-        source_klass = get_source_klass(source_list[service_type])
+        source_klass = get_source_klass(source_list[service_type])  # pyright: ignore[reportArgumentType]
         print(  # noqa: T201
             json.dumps(source_klass.get_simple_configuration(), indent=2)
         )

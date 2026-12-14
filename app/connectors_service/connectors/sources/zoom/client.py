@@ -23,6 +23,9 @@ RETRIES = 3
 RETRY_INTERVAL = 2
 CHAT_PAGE_SIZE = 50
 MEETING_PAGE_SIZE = 300
+# First-page failures with these statuses (or 404) skip the listing: missing scope
+# (Zoom answers 400) or deleted user. All other errors fail the sync.
+SKIPPED_LISTING_STATUS_CODES = (400, 403)
 
 if "OVERRIDE_URL" in os.environ:
     override_url = os.environ["OVERRIDE_URL"]
@@ -60,6 +63,15 @@ class TokenError(Exception):
 
 class ZoomResourceNotFound(Exception):
     pass
+
+
+def is_unavailable_listing(exception):
+    if isinstance(exception, ZoomResourceNotFound):
+        return True
+    return (
+        isinstance(exception, ClientResponseError)
+        and exception.status in SKIPPED_LISTING_STATUS_CODES
+    )
 
 
 class ZoomAPIToken:
@@ -181,7 +193,21 @@ class ZoomAPISession:
         scroll_url = url
 
         while True:
-            response = await self.fetch(url=scroll_url)
+            try:
+                async with self._get(absolute_url=scroll_url) as page:
+                    response = await page.json()
+            except Exception as exception:
+                is_first_page = scroll_url == url
+                if not (is_first_page and is_unavailable_listing(exception)):
+                    # A partial listing would make a full sync delete the rest.
+                    self._logger.error(
+                        f"Something went wrong while fetching {scroll_url}. Error: {exception}"
+                    )
+                    raise
+                self._logger.warning(
+                    f"Data for {url} is being skipped. Error: {exception}."
+                )
+                break
 
             if not response:
                 break
