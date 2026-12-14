@@ -7,13 +7,11 @@
 
 import asyncio
 import re
-from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
 from pydoc import locate
-from typing import Any
 
 import aiofiles
 from aiofiles.os import remove
@@ -131,12 +129,12 @@ class Field:
         self._value = value
 
     def _convert(self, value, field_type_):
-        cast_type: Any = locate(field_type_)
+        cast_type = locate(field_type_)
         if cast_type not in TYPE_DEFAULTS:
             # unsupported type
             return value
 
-        if isinstance(value, cast_type):
+        if isinstance(value, cast_type):  # pyright: ignore[reportArgumentType]
             return value
 
         # list requires special type casting
@@ -165,7 +163,7 @@ class Field:
         if value is None or value == "":
             return TYPE_DEFAULTS[cast_type]
 
-        return cast_type(value)
+        return cast_type(value)  # pyright: ignore[reportCallIssue]
 
     def is_value_empty(self):
         """Checks if the `value` field is empty or not.
@@ -586,14 +584,14 @@ class BaseDataSource:
     def access_control_query(self, access_control):
         raise NotImplementedError
 
-    def get_access_control(self) -> AsyncIterator[Any]:
+    async def get_access_control(self):
         """Returns an asynchronous iterator on the permission documents present in the backend.
 
         Each document is a dictionary containing permission data indexed into a corresponding permissions index.
         """
         raise NotImplementedError
 
-    def get_docs(self, filtering=None) -> AsyncIterator[Any]:
+    async def get_docs(self, filtering=None):
         """Returns an iterator on all documents present in the backend
 
         Each document is a tuple with:
@@ -620,7 +618,7 @@ class BaseDataSource:
         """
         raise NotImplementedError
 
-    def get_docs_incrementally(self, sync_cursor, filtering=None) -> AsyncIterator[Any]:
+    async def get_docs_incrementally(self, sync_cursor, filtering=None):
         """Returns an iterator on all documents changed since the sync_cursor
 
         Each document is a tuple with:
@@ -796,7 +794,6 @@ class BaseDataSource:
     @asynccontextmanager
     async def create_temp_file(self, file_extension):
         temp_filename = ""
-        async_buffer = None
         try:
             async with NamedTemporaryFile(
                 mode="wb", delete=False, suffix=file_extension, dir=self.download_dir
@@ -804,8 +801,7 @@ class BaseDataSource:
                 temp_filename = async_buffer.name
                 yield async_buffer
         finally:
-            if async_buffer is not None:
-                await async_buffer.close()
+            await async_buffer.close()  # pyright: ignore[reportPossiblyUnboundVariable]
             await self.remove_temp_file(temp_filename)
 
     async def download_to_temp_file(

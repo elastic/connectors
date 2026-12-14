@@ -177,7 +177,7 @@ class MySqlDataSource(BaseDataSource):
         async with self.mysql_client() as client:
             await client.ping()
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Fetch documents by either fetching all documents from the configured tables or using custom queries provided in the advanced rules.
 
         Yields:

@@ -469,7 +469,7 @@ class ExchangeServerDataSource(BaseDataSource):
 
         return self.configuration["use_document_level_security"]
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         if not self._dls_enabled():
             self._logger.warning("DLS is not enabled. Skipping")
             return
@@ -771,7 +771,7 @@ class ExchangeServerDataSource(BaseDataSource):
         await self.client.ping()
         self._logger.info(f"Successfully connected to {self.name}")
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch outlook objects in async manner
 
         Args:

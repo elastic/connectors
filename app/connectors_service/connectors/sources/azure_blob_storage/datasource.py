@@ -346,7 +346,7 @@ class AzureBlobStorageDataSource(BaseDataSource):
                 f"Skipping container {container['name']}: it cannot be read or no longer exists. Error: {exception}"
             )
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Get documents from Azure Blob Storage
 
         Yields:

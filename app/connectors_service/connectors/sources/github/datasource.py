@@ -429,7 +429,7 @@ class GitHubDataSource(BaseDataSource):
             access_control=[_prefixed_user_id, _prefixed_user_name, _prefixed_email]
         )
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         if not self._dls_enabled():
             self._logger.warning("DLS is not enabled. Skipping")
             return
@@ -1075,7 +1075,7 @@ class GitHubDataSource(BaseDataSource):
                         access_control.append(_prefix_email(email=user_email))
         return access_control
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch GitHub objects in async manner.
 
         Args:

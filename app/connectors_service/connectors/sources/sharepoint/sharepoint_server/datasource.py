@@ -268,7 +268,7 @@ class SharepointServerDataSource(BaseDataSource):
                 user_access_control.append(self._prefix_email(email))
         return user_access_control
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Yields an access control document for every user of a site.
         Note: this method will cache users and emails it has already and skip the ingestion for those.
 
@@ -679,7 +679,7 @@ class SharepointServerDataSource(BaseDataSource):
             list_item_access_control.extend(site_access_control)
         return list_item_access_control
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch SharePoint objects in an async manner.
 
         Yields:
