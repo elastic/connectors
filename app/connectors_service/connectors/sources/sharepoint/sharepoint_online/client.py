@@ -7,7 +7,7 @@
 import os
 import re
 from collections.abc import Iterable, Sized
-from datetime import datetime, timedelta
+from datetime import timedelta
 from urllib.parse import quote, unquote, urlparse
 
 import aiohttp
@@ -47,6 +47,7 @@ from connectors.sources.sharepoint.sharepoint_online.utils import (
     _is_excluded_sharepoint_url,
 )
 from connectors.utils import (
+    naive_utcnow,
     retryable,
     url_encode,
 )
@@ -80,7 +81,7 @@ class SharepointRestAPIToken(SecretAPIToken):
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
 
         # We measure now before request to be on a pessimistic side
-        now = datetime.utcnow()
+        now = naive_utcnow()
         async with self._http_session.post(url, headers=headers, data=data) as resp:
             json_response = await resp.json()
             access_token = json_response["access_token"]

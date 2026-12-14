@@ -7,7 +7,7 @@
 import json
 import socket
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import aiohttp
 from aiohttp.client_exceptions import (
@@ -19,6 +19,7 @@ from connectors.utils import (
     CacheWithTimeout,
     CancellableSleeps,
     RetryStrategy,
+    naive_utcnow,
     retryable,
 )
 
@@ -54,7 +55,7 @@ class SandflyAccessToken:
         if cached_value:
             return cached_value
 
-        now = datetime.utcnow()
+        now = naive_utcnow()
         access_token, expires_in = await self._fetch_token()
         self._token_cache.set_value(access_token, now + timedelta(seconds=expires_in))
 

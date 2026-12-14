@@ -30,6 +30,7 @@ from connectors.sources.sandfly.datasource import (
     extract_sandfly_date,
     format_sandfly_date,
 )
+from connectors.utils import naive_utcnow
 from tests.sources.support import create_source
 
 SANDFLY_SERVER_URL = "https://blackbird.sandflysecurity.com/v4"
@@ -217,7 +218,7 @@ async def test_sandfly_date(sandfly_client, mock_responses):
     expiry_date = extract_sandfly_date(expiry)
     assert type(expiry_date) is datetime
 
-    now = datetime.utcnow()
+    now = naive_utcnow()
     date_str1 = format_sandfly_date(now, True)
     assert type(date_str1) is str and len(date_str1) == 20
     date_str2 = format_sandfly_date(now, False)

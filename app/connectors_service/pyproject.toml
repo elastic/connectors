@@ -15,17 +15,18 @@ license-files = ["LICENSE"]
 classifiers = [
     "Programming Language :: Python",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3 :: Only",
 ]
-requires-python = ">=3.11,<3.12"
+requires-python = ">=3.11"
 dependencies = [
-    "SQLAlchemy==2.0.1",
+    "SQLAlchemy==2.0.58",
     "aioboto3==12.4.0",
     "aiofiles==23.2.1",
     "aiogoogle==5.3.0",
     "aiohttp==3.14.4",
     "aiomysql==0.3.2",
-    "asyncpg==0.29.0",
+    "asyncpg==0.32.0",
     "azure-identity==1.19.0",
     "azure-storage-blob==12.19.1",
     "beautifulsoup4==4.12.2",
@@ -33,7 +34,6 @@ dependencies = [
     "cffi==2.0.0",
     "click==8.3.3",
     "colorama==0.4.6",
-    "cron-schedule-triggers==0.0.11",
     "ecs-logging==2.0.0",
     "elastic-agent-client==0.0.2",
     "elastic-transport==8.17.1",
@@ -51,7 +51,7 @@ dependencies = [
     "msal==1.37.0",
     "notion-client==2.2.1",
     "oauthlib==4.0.0",
-    "oracledb==2.3.0",
+    "oracledb==3.4.2",
     "pip-licenses==5.5.5",
     "protobuf==5.29.6",
     "pymongo==4.18.3; platform_machine=='x86_64'",
@@ -70,18 +70,18 @@ dependencies = [
     "pympler==1.0.1",
     "python-dateutil==2.8.2",
     "python-tds==1.15.0",
-    "pytz==2019.3",
+    "pytz==2026.6",
     "pywinrm==0.4.3",
-    "pyyaml==6.0.1",
+    "pyyaml==6.0.4",
     "redis==5.0.1",
     "requests==2.33.0",
     "simple-term-menu==1.6.4",
     "sqlalchemy-pytds==0.3.5",
-    "SQLAlchemy[asyncio]==2.0.1; platform_machine=='arm64'",
+    "SQLAlchemy[asyncio]==2.0.58; platform_machine=='arm64'",
     "tabulate==0.9.0",
     "tzcron==1.0.0",
     "urllib3==2.8.0",
-    "uvloop==0.20.0; sys_platform != 'win32'",
+    "uvloop==0.23.0; sys_platform != 'win32'",
     "wcmatch==8.4.1",
     "elasticsearch-connectors-sdk @ file:../../libs/connectors_sdk"
 ]
@@ -93,7 +93,7 @@ kerberos = [
 tests = [
     "aioresponses==0.7.6",
     "faker==18.11.2",
-    "freezegun==1.2.2",
+    "freezegun==1.5.5",
     "ruff==0.6.3",
     "perf8@git+https://github.com/elastic/perf8#egg=perf8",
     "pytest==7.4.0",
@@ -107,7 +107,7 @@ tests = [
 ]
 
 ftest= [
-    "asyncpg==0.29.0",
+    "asyncpg==0.32.0",
     "boto3==1.34.69",
     "faker==18.11.2",
     "flask==2.3.2",
@@ -115,7 +115,7 @@ ftest= [
     "google-auth==2.40.3",
     "google-cloud-storage==2.10.0",
     "mysql-connector-python==9.0.0",
-    "oracledb==2.3.0",
+    "oracledb==3.4.2",
     "smbprotocol==1.10.1",
     "yattag==1.16.0",
 ]
@@ -164,6 +164,10 @@ filterwarnings = [
     # is benign. Needed to allow pyasn1>=0.6.4 (CVE-2026-30922 fix).
     "ignore:tagMap is deprecated:DeprecationWarning",
     "ignore:typeMap is deprecated:DeprecationWarning",
+    # pytest-asyncio 0.21.1 uses asyncio APIs deprecated in Python 3.14 (removal in 3.16)
+    "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning",
+    "ignore:'asyncio.get_event_loop_policy' is deprecated:DeprecationWarning",
+    "ignore:'asyncio.set_event_loop_policy' is deprecated:DeprecationWarning",
 ]
 
 [tool.pyright]

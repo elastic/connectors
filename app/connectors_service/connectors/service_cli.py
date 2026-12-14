@@ -87,24 +87,23 @@ def _get_uvloop():
 
 
 def get_event_loop(uvloop=False):
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+
+    loop = None
     if uvloop:
         # activate uvloop if lib is present
         try:
-            import uvloop
-
-            asyncio.set_event_loop_policy(_get_uvloop().EventLoopPolicy())
+            loop = _get_uvloop().new_event_loop()
         except Exception as e:
             logger.warning(
                 f"Unable to enable uvloop: {e}. Running with default event loop"
             )
-            pass
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = asyncio.get_event_loop_policy().get_event_loop()
-        if loop is None:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
+    if loop is None:
+        loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     return loop
 
 
@@ -196,6 +195,7 @@ def run(action, config_file, log_level, filebeat, service_type, uvloop):
     except asyncio.CancelledError:
         return 0
     finally:
+        loop.close()
         logger.info("Bye")
 
 

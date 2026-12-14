@@ -7,7 +7,7 @@
 """Module to responsible to generate Sandfly documents using the Flask framework."""
 
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from flask import Flask
 
@@ -80,7 +80,7 @@ class SandflyAPI:
         def _format_date(date):
             return date.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        current_date = datetime.utcnow()
+        current_date = datetime.now(timezone.utc).replace(tzinfo=None)
 
         return {
             "version": 3,
@@ -121,7 +121,7 @@ class SandflyAPI:
         def _external_date(date):
             return date.strftime("%Y%m%d%H%M%SZ")
 
-        current_date = datetime.utcnow()
+        current_date = datetime.now(timezone.utc).replace(tzinfo=None)
 
         more_results = True
 

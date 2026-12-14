@@ -5,14 +5,13 @@
 #
 
 from contextlib import asynccontextmanager
-from datetime import datetime
 from urllib.parse import quote
 
 import aiohttp
 from aiohttp import ClientResponseError
 from connectors_sdk.logger import logger
 
-from connectors.utils import CancellableSleeps, retryable
+from connectors.utils import CancellableSleeps, naive_utcfromtimestamp, retryable
 
 BASE_URL = "https://slack.com/api"
 CURSOR = "cursor"
@@ -93,7 +92,7 @@ class SlackClient:
         channel_id = channel["id"]
 
         self._logger.info(
-            f"Fetching messages between {datetime.utcfromtimestamp(oldest)} and {datetime.utcfromtimestamp(latest)} from channel: '{channel['name']}'"
+            f"Fetching messages between {naive_utcfromtimestamp(oldest)} and {naive_utcfromtimestamp(latest)} from channel: '{channel['name']}'"
         )
         while True:
             url = f"{BASE_URL}/conversations.history?channel={channel_id}&limit={PAGE_SIZE}&oldest={oldest}&latest={latest}"

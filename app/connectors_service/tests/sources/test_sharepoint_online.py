@@ -65,6 +65,7 @@ from connectors.sources.sharepoint.sharepoint_online.utils import (
     _prefix_user,
     _prefix_user_id,
 )
+from connectors.utils import naive_utcfromtimestamp, naive_utcnow
 from tests.commons import AsyncIterator
 from tests.sources.support import create_source
 
@@ -372,7 +373,7 @@ class TestMicrosoftSecurityToken:
     async def test_get_returns_cached_value_when_token_did_not_expire(self):
         original_bearer = "something"
         updated_bearer = "another"
-        expires_at = datetime.utcnow() + timedelta(seconds=1)
+        expires_at = naive_utcnow() + timedelta(seconds=1)
 
         token = TestMicrosoftSecurityToken.StubMicrosoftSecurityToken(
             original_bearer, expires_at
@@ -390,7 +391,7 @@ class TestMicrosoftSecurityToken:
     async def test_get_returns_new_value_when_token_expired(self):
         original_bearer = "something"
         updated_bearer = "another"
-        expires_at = datetime.utcnow() + timedelta(seconds=-1)
+        expires_at = naive_utcnow() + timedelta(seconds=-1)
 
         token = TestMicrosoftSecurityToken.StubMicrosoftSecurityToken(
             original_bearer, expires_at
@@ -455,7 +456,7 @@ class TestGraphAPIToken:
     @freeze_time()
     async def test_fetch_token(self, token, mock_responses):
         bearer = "hello"
-        now = datetime.utcnow()
+        now = naive_utcnow()
         expires_in = 15
 
         mock_responses.post(
@@ -473,7 +474,7 @@ class TestGraphAPIToken:
     async def test_fetch_token_retries(self, token, mock_responses, patch_sleep):
         bearer = "hello"
         expires_in = 15
-        now = datetime.utcnow()
+        now = naive_utcnow()
         first_request_error = ClientResponseError(None, None)
         first_request_error.status = 500
         first_request_error.message = "Something went wrong"
@@ -505,7 +506,7 @@ class TestSharepointRestAPIToken:
     async def test_fetch_token(self, token, mock_responses):
         bearer = "hello"
         expires_in = 15
-        now = datetime.utcnow()
+        now = naive_utcnow()
 
         mock_responses.post(
             re.compile(".*"),
@@ -525,7 +526,7 @@ class TestSharepointRestAPIToken:
     async def test_fetch_token_retries(self, token, mock_responses, patch_sleep):
         bearer = "hello"
         expires_in = 15
-        now = datetime.utcnow()
+        now = naive_utcnow()
 
         first_request_error = ClientResponseError(None, None)
         first_request_error.status = 500
@@ -564,7 +565,7 @@ class TestEntraAPIToken:
     @pytest.mark.asyncio
     async def test_fetch_token(self, token, mock_responses):
         bearer = "hello"
-        expires_at = datetime.utcnow().timestamp() + 30
+        expires_at = naive_utcnow().timestamp() + 30
 
         entra_token = MagicMock()
         type(entra_token).token = PropertyMock(return_value=bearer)
@@ -583,12 +584,12 @@ class TestEntraAPIToken:
         certificate_credential_mock.close.assert_called_once()
 
         assert actual_token == bearer
-        assert actual_expires_at == datetime.utcfromtimestamp(expires_at)
+        assert actual_expires_at == naive_utcfromtimestamp(expires_at)
 
     @pytest.mark.asyncio
     async def test_fetch_token_retries(self, token, mock_responses, patch_sleep):
         bearer = "hello"
-        expires_at = datetime.utcnow().timestamp() + 30
+        expires_at = naive_utcnow().timestamp() + 30
 
         entra_token = MagicMock()
         type(entra_token).token = PropertyMock(return_value=bearer)
@@ -610,7 +611,7 @@ class TestEntraAPIToken:
             actual_token, actual_expires_at = await token._fetch_token()
 
         assert actual_token == bearer
-        assert actual_expires_at == datetime.utcfromtimestamp(expires_at)
+        assert actual_expires_at == naive_utcfromtimestamp(expires_at)
 
 
 class TestMicrosoftAPISession:
@@ -3718,7 +3719,7 @@ class TestSharepointOnlineDataSource:
                 "name": "test.txt",
                 "@microsoft.graph.downloadUrl": "http://localhost/filename",
                 "lastModifiedDateTime": (
-                    datetime.utcnow() - timedelta(days=max_drive_item_age + 1)
+                    naive_utcnow() - timedelta(days=max_drive_item_age + 1)
                 ).strftime(ISO_ZULU_TIMESTAMP_FORMAT),
             }
 

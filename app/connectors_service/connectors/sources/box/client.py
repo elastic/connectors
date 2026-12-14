@@ -5,7 +5,7 @@
 #
 
 import logging
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import aiohttp
 from aiohttp.client_exceptions import ClientResponseError
@@ -24,6 +24,7 @@ from connectors.utils import (
     CacheWithTimeout,
     CancellableSleeps,
     RetryStrategy,
+    naive_utcnow,
     retryable,
 )
 
@@ -73,7 +74,7 @@ class AccessToken:
                     tokens = await response.json()
                     self.access_token = tokens.get("access_token")
                     refresh_token = tokens.get("refresh_token")
-                    self.expired_at = datetime.utcnow() + timedelta(
+                    self.expired_at = naive_utcnow() + timedelta(
                         seconds=int(tokens.get("expires_in", 3599))
                     )
                     self._token_cache.set_value(
@@ -93,7 +94,7 @@ class AccessToken:
                 ) as response:
                     tokens = await response.json()
                     self.access_token = tokens.get("access_token")
-                    self.expired_at = datetime.utcnow() + timedelta(
+                    self.expired_at = naive_utcnow() + timedelta(
                         seconds=int(tokens.get("expires_in", 3599))
                     )
                     self._token_cache.set_value(

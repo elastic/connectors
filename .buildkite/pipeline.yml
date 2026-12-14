@@ -75,6 +75,7 @@ steps:
     timeout_in_minutes: 5
     matrix:
       - "3.11"
+      - "3.14"
 
   - label: ":shipit: Smoke test"
     <<: *retries

@@ -13,7 +13,7 @@ management, pagination, throttling and retry behavior are implemented once.
 
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import timedelta
 from functools import wraps
 
 import aiohttp
@@ -26,6 +26,8 @@ from connectors_sdk.utils import nested_get_from_dict
 from connectors.utils import (
     CacheWithTimeout,
     CancellableSleeps,
+    naive_utcfromtimestamp,
+    naive_utcnow,
     retryable,
 )
 
@@ -213,7 +215,7 @@ class GraphAPIToken(SecretAPIToken):
         data = f"client_id={self._client_id}&scope=https://graph.microsoft.com/.default&client_secret={self._client_secret}&grant_type=client_credentials"
 
         # We measure now before request to be on a pessimistic side
-        now = datetime.utcnow()
+        now = naive_utcnow()
         async with self._http_session.post(url, headers=headers, data=data) as resp:
             json_response = await resp.json()
             access_token = json_response["access_token"]
@@ -258,7 +260,7 @@ class EntraAPIToken(MicrosoftSecurityToken):
 
         await credentials.close()
 
-        return token.token, datetime.utcfromtimestamp(token.expires_on)
+        return token.token, naive_utcfromtimestamp(token.expires_on)
 
 
 def retryable_aiohttp_call(retries):

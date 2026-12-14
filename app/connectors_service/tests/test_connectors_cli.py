@@ -212,7 +212,7 @@ def test_login_when_credentials_file_exists(mocked_confirm, tmp_path):
             login, input="http://localhost:9200/\ncorrect_username\ncorrect_password\n"
         )
         assert result.exit_code == 0
-        assert mocked_confirm.called_once()
+        mocked_confirm.assert_called_once()
 
 
 def test_connector_help_page():

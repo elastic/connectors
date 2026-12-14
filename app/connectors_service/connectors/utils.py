@@ -15,7 +15,7 @@ import string
 import time
 import urllib.parse
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import cache
 
@@ -550,6 +550,20 @@ def url_encode(original_string):
     return urllib.parse.quote(original_string, safe="'")
 
 
+def naive_utcnow():
+    """Current UTC time as a naive datetime.
+
+    Replaces the deprecated `datetime.utcnow()` (removed in a future Python) while keeping
+    the same naive result, since callers compare against naive timestamps.
+    """
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def naive_utcfromtimestamp(timestamp):
+    """UTC time of a POSIX timestamp as a naive datetime (replaces `datetime.utcfromtimestamp`)."""
+    return datetime.fromtimestamp(timestamp, timezone.utc).replace(tzinfo=None)
+
+
 def evaluate_timedelta(seconds, time_skew=0):
     """Adds seconds to the current utc time.
 
@@ -557,7 +571,7 @@ def evaluate_timedelta(seconds, time_skew=0):
         seconds (int): Number of seconds to add in current time
         time_skew (int): Time of clock skew. Defaults to 0
     """
-    modified_time = datetime.utcnow() + timedelta(seconds=seconds)
+    modified_time = naive_utcnow() + timedelta(seconds=seconds)
     # account for clock skew
     modified_time -= timedelta(seconds=time_skew)
     return iso_utc(when=modified_time)
@@ -572,7 +586,7 @@ def is_expired(expires_at):
     # Recreate in case there's no expires_at present
     if expires_at is None:
         return True
-    return datetime.utcnow() >= expires_at
+    return naive_utcnow() >= expires_at
 
 
 def get_pem_format(key, postfix="-----END CERTIFICATE-----"):

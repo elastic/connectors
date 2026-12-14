@@ -642,7 +642,7 @@ class Extractor:
         self.client = client
         self.queue = queue
         self.index = index
-        self.loop = asyncio.get_event_loop()
+        self.loop = asyncio.get_running_loop()
         self.counters = Counters()
         self.error = None
         self.filter_ = filter_
@@ -1038,7 +1038,7 @@ class SyncOrchestrator:
         self._logger = logger_ or logger
         self._logger.debug(f"SyncOrchestrator connecting to {elastic_config['host']}")
         self.es_management_client = ESManagementClient(elastic_config)
-        self.loop = asyncio.get_event_loop()
+        self.loop = asyncio.get_running_loop()
         self._extractor = None
         self._extractor_task = None
         self._sink = None
