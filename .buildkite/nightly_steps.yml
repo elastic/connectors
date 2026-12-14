@@ -25,7 +25,6 @@ definitions:
     artifact_paths:
       - "perf8-report-*/**/*"
     matrix:
-      - "3.10"
       - "3.11"
 
 notify:
@@ -177,7 +176,6 @@ steps:
 #       CONNECTOR: "mongodb_serverless"
 #       DATA_SIZE: "small"
 #     matrix:
-#       - "3.10"
 #       - "3.11"
 #     artifact_paths:
 #       - "perf8-report-*/**/*"
