@@ -67,8 +67,8 @@ _DAY_GROUPS = {
 def graph_datetime_to_iso_utc(value):
     """Convert a Graph timestamp to ``YYYY-MM-DDTHH:MM:SSZ`` (UTC).
 
-    Python 3.10's ``datetime.fromisoformat`` rejects ``Z`` and fractions that are not 3
-    or 6 digits long (Graph can send 7), so the string is normalized first.
+    Graph can send a trailing ``Z`` and fractions that are not 3 or 6 digits long
+    (it can send 7), so the string is normalized first.
     Empty values are returned unchanged. A string that is not a timestamp raises
     ValueError.
     """

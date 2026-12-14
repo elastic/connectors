@@ -192,8 +192,8 @@ class OutlookCloudClient:
         url = f"{GRAPH_BASE_URL}/users?$filter={filter_}&$select={USER_FIELDS}&$top={USERS_PAGE_SIZE}"
         while url:
             page = await self._get_users_page(url)
-            yield page.get("value", [])
-            url = page.get("@odata.nextLink")
+            yield page.get("value", [])  # pyright: ignore[reportAttributeAccessIssue]
+            url = page.get("@odata.nextLink")  # pyright: ignore[reportAttributeAccessIssue]
 
     async def get_users(self):
         """Yield every enabled user (id, displayName, mail, jobTitle)."""
@@ -297,7 +297,7 @@ class OutlookCloudClient:
             if error.status == 404:
                 return None
             raise
-        folder_id = payload.get("id")
+        folder_id = payload.get("id")  # pyright: ignore[reportAttributeAccessIssue]
         return folder_id if isinstance(folder_id, str) and folder_id else None
 
     async def _resolve_well_known_folder_ids(self, user_id, well_known_names):
@@ -344,9 +344,9 @@ class OutlookCloudClient:
         if page is not None:
             self.mail_folder_stats["read"] += 1
         while page is not None:
-            for message in page.get("value") or []:
+            for message in page.get("value") or []:  # pyright: ignore[reportAttributeAccessIssue]
                 yield message
-            url = page.get("@odata.nextLink")
+            url = page.get("@odata.nextLink")  # pyright: ignore[reportAttributeAccessIssue]
             if not url:
                 return
             page = await self._get_page_or_skip(url, user_id, folder_label)
@@ -365,8 +365,8 @@ class OutlookCloudClient:
             page = await self._get_page_or_skip(url, user_id, folder_label)
             if page is None:
                 break
-            folders.extend(page.get("value") or [])
-            url = page.get("@odata.nextLink")
+            folders.extend(page.get("value") or [])  # pyright: ignore[reportAttributeAccessIssue]
+            url = page.get("@odata.nextLink")  # pyright: ignore[reportAttributeAccessIssue]
         return folders
 
     async def _walk_folders(
@@ -454,7 +454,7 @@ class OutlookCloudClient:
                 )
                 return
             yield page
-            url = page.get("@odata.nextLink")
+            url = page.get("@odata.nextLink")  # pyright: ignore[reportAttributeAccessIssue]
 
     async def get_events(self, user_id, calendar=None) -> AsyncIterator[dict]:
         """Yield events of the default calendar, or of `calendar`. Series are not expanded."""
@@ -468,7 +468,7 @@ class OutlookCloudClient:
             f"?$select={EVENT_FIELDS}&$expand={EXPAND_ATTACHMENTS}&$top={EVENTS_PAGE_SIZE}"
         )
         async for page in self._get_calendar_pages(url, user_id, label):
-            for event in page.get("value") or []:
+            for event in page.get("value") or []:  # pyright: ignore[reportAttributeAccessIssue]
                 yield event
 
     async def get_child_calendars(self, user) -> AsyncIterator[dict]:
@@ -479,7 +479,7 @@ class OutlookCloudClient:
             f"?$select={CALENDAR_FIELDS}&$top={CALENDARS_PAGE_SIZE}"
         )
         async for page in self._get_calendar_pages(url, user["id"], "calendars"):
-            for calendar in page.get("value") or []:
+            for calendar in page.get("value") or []:  # pyright: ignore[reportAttributeAccessIssue]
                 owner = ((calendar.get("owner") or {}).get("address") or "").lower()
                 if not calendar.get("isDefaultCalendar") and owner == mail:
                     yield calendar
@@ -509,13 +509,13 @@ class OutlookCloudClient:
                 )
                 return
             first_page = False
-            items = page.get("value")
+            items = page.get("value")  # pyright: ignore[reportAttributeAccessIssue]
             if not isinstance(items, list):
                 msg = f"unexpected {name} response"
                 raise ValueError(msg)
             for item in items:
                 yield item
-            url = page.get("@odata.nextLink")
+            url = page.get("@odata.nextLink")  # pyright: ignore[reportAttributeAccessIssue]
 
     async def get_contacts(self, user_id) -> AsyncIterator[dict]:
         """Yield the contacts of the default contacts folder. 403/404 is logged and skips them."""
@@ -598,14 +598,14 @@ class OutlookCloudClient:
                     return
                 raise
             first_page = False
-            attachments = page.get("value")
+            attachments = page.get("value")  # pyright: ignore[reportAttributeAccessIssue]
             if not isinstance(attachments, list):
                 # A page without a list must not look like "no attachments": a full sync would delete them.
                 msg = "unexpected task attachments response"
                 raise ValueError(msg)
             for attachment in attachments:
                 yield attachment
-            url = page.get("@odata.nextLink")
+            url = page.get("@odata.nextLink")  # pyright: ignore[reportAttributeAccessIssue]
 
     async def get_attachment_content(self, url):
         """The raw bytes of an attachment. None if it is gone (404)."""

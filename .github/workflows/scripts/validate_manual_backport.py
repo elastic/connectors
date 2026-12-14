@@ -17,11 +17,14 @@ ACTIVE_MEMBERSHIP = "active"
 
 
 def patch_label_re(base_branch: str) -> re.Pattern[str] | None:
-    """Return the patch-label regex for a maintenance branch, e.g. 9.5 -> v9.5.N."""
+    """Return the version-label regex for a maintenance branch, e.g. 9.5 -> v9.5.
+
+    The legacy patch form (v9.5.N) is still accepted while old PRs carry it.
+    """
     match = BRANCH_RE.match(base_branch or "")
     if not match:
         return None
-    return re.compile(rf"^v{match.group(1)}\.{match.group(2)}\.\d+$")
+    return re.compile(rf"^v{match.group(1)}\.{match.group(2)}(\.\d+)?$")
 
 
 def parse_backported_from_pr(body: str) -> int | None:
@@ -166,8 +169,7 @@ def main() -> int:
 
     if not any(label_re.match(label) for label in _label_names(source)):
         _deny(
-            f"Source PR #{source_number} must have a {base_branch} patch label "
-            f"(v{base_branch}.x)."
+            f"Source PR #{source_number} must have the v{base_branch} label."
         )
         return 0
 

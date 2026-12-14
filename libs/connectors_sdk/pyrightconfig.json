@@ -1,5 +1,5 @@
 {
-  "pythonVersion": "3.10",
+  "pythonVersion": "3.11",
   "include": [
     "connectors_sdk"
   ],
@@ -10,10 +10,6 @@
     "**/tests",
     "**/__pycache__"
   ],
-  "executionEnvironments": [
-    {
-      "root": "./",
-      "venv": "./"
-    }
-  ]
+  "venvPath": ".",
+  "venv": ".venv"
 }

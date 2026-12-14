@@ -241,7 +241,7 @@ class OracleDataSource(BaseDataSource):
                 f"Something went wrong while fetching records from table '{table}'; error: {exception}"
             )
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch databases, tables and rows in async manner.
 
         Yields:

@@ -91,7 +91,7 @@ class S3DataSource(BaseDataSource):
             elif self.get_file_extension(obj_summary.key) in rule.get("extension", []):
                 yield await process_object(obj_summary, s3_client)
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Get documents from Amazon S3
 
         Returns:
