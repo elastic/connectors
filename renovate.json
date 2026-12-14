@@ -35,7 +35,7 @@
       "internalChecksFilter": "strict"
     },
     {
-      "description": "GitHub Actions: skip the setup-python 'python-version' input and the runner label (ubuntu-latest); these are not actions",
+      "description": "GitHub Actions: do not update action inputs ('python-version') or runner labels ('runs-on'); Renovate extracts them as dependencies, but they are not versioned actions.",
       "matchManagers": [
         "github-actions"
       ],
