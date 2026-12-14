@@ -23,10 +23,8 @@ RETRIES = 3
 RETRY_INTERVAL = 2
 CHAT_PAGE_SIZE = 50
 MEETING_PAGE_SIZE = 300
-# A listing whose first page fails with one of these statuses, or with a 404, is
-# skipped: the app is not allowed to read it for this user (Zoom answers a missing
-# scope with a 400) or the user no longer exists. Any other error, or any error
-# after the first page, fails the sync.
+# First-page failures with these statuses (or 404) skip the listing: missing scope
+# (Zoom answers 400) or deleted user. All other errors fail the sync.
 SKIPPED_LISTING_STATUS_CODES = (400, 403)
 
 if "OVERRIDE_URL" in os.environ:
@@ -201,8 +199,7 @@ class ZoomAPISession:
             except Exception as exception:
                 is_first_page = scroll_url == url
                 if not (is_first_page and is_unavailable_listing(exception)):
-                    # Ending the listing here would end the sync with only part of
-                    # it, and a full sync then deletes the rest from the index.
+                    # A partial listing would make a full sync delete the rest.
                     self._logger.error(
                         f"Something went wrong while fetching {scroll_url}. Error: {exception}"
                     )
