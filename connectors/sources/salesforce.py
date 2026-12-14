@@ -272,10 +272,16 @@ class SalesforceClient:
         if not FIELDS_FUNCTION_PATTERN.search(masked_query):
             return query
 
-        if outer_clause_match(query, LIMIT_CLAUSE_PATTERN) is None:
-            return query + " LIMIT 200 OFFSET 0"
+        offset_clause = outer_clause_match(query, OFFSET_CLAUSE_PATTERN)
 
-        if outer_clause_match(query, OFFSET_CLAUSE_PATTERN) is None:
+        if outer_clause_match(query, LIMIT_CLAUSE_PATTERN) is None:
+            if offset_clause is None:
+                return query + " LIMIT 200 OFFSET 0"
+            # LIMIT must come before the query's own OFFSET
+            start = offset_clause.start()
+            return f"{query[:start]}LIMIT 200 {query[start:]}"
+
+        if offset_clause is None:
             return query + " OFFSET 0"
 
         return query
