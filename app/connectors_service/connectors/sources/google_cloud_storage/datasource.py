@@ -318,7 +318,7 @@ class GoogleCloudStorageDataSource(BaseDataSource):
 
         return document
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Get buckets & blob documents from Google Cloud Storage.
 
         Yields:

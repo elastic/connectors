@@ -78,11 +78,11 @@ class DirectoryDataSource(BaseDataSource):
                 "_attachment": get_base64_value(content),
             }
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         self._logger.debug(f"Reading {self.directory}...")
         root_directory = Path(self.directory)
 
-        for path_object in root_directory.glob(self.pattern):
+        for path_object in root_directory.glob(self.pattern):  # noqa: ASYNC240
             if not path_object.is_file():
                 continue
 
