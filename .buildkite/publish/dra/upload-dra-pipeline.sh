@@ -18,7 +18,10 @@ emit_dra_pair() {
       PROJECT_ROOT: "."
     agents:
       provider: "gcp"
-      image: family/core-ubuntu-2204
+      diskType: "hyperdisk-balanced"
+      machineType: "n4d-standard-8"
+      useVault: true
+      image: family/enterprise-search-ubuntu-2204-connectors-py
     plugins:
       - elastic/dra-prep#v0.1.5:
           product_id: "connectors"
