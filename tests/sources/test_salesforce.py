@@ -1990,6 +1990,18 @@ async def test_get_all_with_content_docs_and_extraction_service(mock_responses):
             "SELECT FIELDS(ALL) FROM Account WHERE Name = 'offset 0' LIMIT 200",
             "SELECT FIELDS(ALL) FROM Account WHERE Name = 'offset 0' LIMIT 200 OFFSET 0",
         ),
+        (
+            "SELECT FIELDS(STANDARD) FROM Account OFFSET 30",
+            "SELECT FIELDS(STANDARD) FROM Account LIMIT 200 OFFSET 30",
+        ),
+        (
+            "select fields(standard) from account offset 30",
+            "select fields(standard) from account LIMIT 200 offset 30",
+        ),
+        (
+            "SELECT FIELDS(STANDARD), (SELECT Id FROM Contacts LIMIT 1) FROM Account OFFSET 30",
+            "SELECT FIELDS(STANDARD), (SELECT Id FROM Contacts LIMIT 1) FROM Account LIMIT 200 OFFSET 30",
+        ),
     ],
 )
 async def test_modify_query(soql_query, modified_query):
