@@ -7,7 +7,8 @@ CHECK_UNSUPPORTED_PYTHON_VERSION := $(shell $(PYTHON) -c "import sys; print(0 if
 ifeq ($(CHECK_UNSUPPORTED_PYTHON_VERSION),1)
   ifneq ($(shell command -v python3.11 2>/dev/null),)
     PYTHON = python3.11
-  else
+  else ifneq ($(MAKECMDGOALS),clean)
+    # `make clean` only removes files, so it must work without Python 3.11 (e.g. on the DRA prep agent).
     $(error "Unsupported python version: $(PYTHON) (version $(PYTHON_VERSION)) is not 3.11 and python3.11 is not available.")
   endif
 endif
