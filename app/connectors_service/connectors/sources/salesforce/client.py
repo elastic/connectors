@@ -570,12 +570,51 @@ class SalesforceClient:
                 url,
                 params=params,
             )
-            yield response.get("records")
+            records = response.get("records")
+            # Fetching the next page of this query invalidates the cursors of
+            # the subqueries in this page, so they are read to the end first.
+            await self._fetch_remaining_subquery_records(records)
+            yield records
             if not response.get("nextRecordsUrl"):
                 break
 
             url = f"{self.base_url}{response.get('nextRecordsUrl')}"
             params = None
+
+    async def _fetch_remaining_subquery_records(self, records):
+        """Completes the subquery results nested in records.
+
+        A subquery result is paged like a top-level one: when a record has more
+        children than the response holds, the nested result has `done: false`
+        and a `nextRecordsUrl` for the rest.
+        """
+        for record in records or []:
+            for subquery in record.values():
+                if not isinstance(subquery, dict) or not isinstance(
+                    subquery.get("records"), list
+                ):
+                    continue
+
+                child_records = subquery["records"]
+                await self._fetch_remaining_subquery_records(child_records)
+
+                while subquery.get("nextRecordsUrl"):
+                    # An error here, such as INVALID_QUERY_LOCATOR for an
+                    # expired cursor, fails the sync: indexing the record with
+                    # only some of its children would replace the full
+                    # document from an earlier sync.
+                    response = await self._get_json(
+                        f"{self.base_url}{subquery['nextRecordsUrl']}"
+                    )
+                    page = response.get("records") or []
+                    await self._fetch_remaining_subquery_records(page)
+                    child_records.extend(page)
+                    next_records_url = response.get("nextRecordsUrl")
+                    if next_records_url:
+                        subquery["nextRecordsUrl"] = next_records_url
+                    else:
+                        del subquery["nextRecordsUrl"]
+                        subquery["done"] = True
 
     async def _yield_soql_query_pages_with_fields_function(self, soql_query):
         """loops through SOQL query response pages and yields lists of records"""
@@ -598,6 +637,9 @@ class SalesforceClient:
                 params={"q": soql_query},
             )
             records = response.get("records", [])
+            # As in _yield_non_bulk_query_pages, the subqueries in this page
+            # are read to the end before the next page is requested.
+            await self._fetch_remaining_subquery_records(records)
             yield records
 
             offset += len(records)
