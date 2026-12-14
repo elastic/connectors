@@ -205,7 +205,7 @@ class JiraClient:
                     if response.content_length == 0:
                         msg = f"The response body is empty for url: {url}"
                         raise EmptyResponseError(msg)
-                    yield response
+                    yield response  # noqa: ASYNC119
                     break
             except ServerConnectionError:
                 await self.close_session()

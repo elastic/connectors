@@ -246,7 +246,7 @@ class MySQLClient:
                 pk_positions = [column_names.index(pk) for pk in primary_keys]
 
                 async for row in cursor:
-                    yield row
+                    yield row  # noqa: ASYNC119
                     # Update the cursor to this row's primary key values
                     # Since we SELECT * and order by primary keys first,
                     # we need to find the primary key values by column position
@@ -330,7 +330,7 @@ class MySQLClient:
                 rows = await cursor.fetchall()
 
                 for row in rows:
-                    yield row
+                    yield row  # noqa: ASYNC119
 
                 fetched_rows += len(rows)
                 successful_batches += 1

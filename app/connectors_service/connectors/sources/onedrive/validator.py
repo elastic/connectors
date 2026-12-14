@@ -45,7 +45,7 @@ class OneDriveAdvancedRulesValidator(AdvancedRulesValidator):
             )
 
         try:
-            OneDriveAdvancedRulesValidator.SCHEMA(advanced_rules)
+            OneDriveAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
         except fastjsonschema.JsonSchemaValueException as e:
             return SyncRuleValidationResult(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES,

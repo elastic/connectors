@@ -2451,9 +2451,9 @@ class TestGitLabDataSourceIntegration:
         )
 
         # Verify all notes were collected
-        assert (
-            len(notes) == 6
-        ), "Should have 6 total notes (2+2 from disc1 + 1+1 from disc2)"
+        assert len(notes) == 6, (
+            "Should have 6 total notes (2+2 from disc1 + 1+1 from disc2)"
+        )
 
         # Verify notes from Discussion 1 (initial + paginated)
         disc1_notes = [n for n in notes if "Discussion 1" in n["body"]]

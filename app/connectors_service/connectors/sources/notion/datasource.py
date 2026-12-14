@@ -313,7 +313,7 @@ class NotionDataSource(BaseDataSource):
                 ):
                     yield self._format_doc(comment), None
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch following Notion objects: Users, Pages, Databases, Files,
            Comments, Blocks, Child Blocks in async manner.
         Args:

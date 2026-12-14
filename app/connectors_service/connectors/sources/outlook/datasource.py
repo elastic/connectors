@@ -465,7 +465,7 @@ class OutlookDataSource(BaseDataSource):
 
         return self.configuration["use_document_level_security"]
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         if not self._dls_enabled():
             self._logger.warning("DLS is not enabled. Skipping")
             return
@@ -561,13 +561,13 @@ class OutlookDataSource(BaseDataSource):
 
         # `size` is optional in EWS and may be None.
         file_size = attachment.size
-        if not (doit and file_size and file_size > 0):
+        if not (doit and file_size and file_size > 0):  # pyright: ignore[reportOperatorIssue]
             return
 
         filename = attachment.name
         if not filename:
             self._logger.debug(
-                f"Skipping attachment {attachment.attachment_id.id} without a filename"
+                f"Skipping attachment {attachment.attachment_id.id} without a filename"  # pyright: ignore[reportAttributeAccessIssue]
             )
             return
         file_extension = self.get_file_extension(filename)
@@ -579,7 +579,7 @@ class OutlookDataSource(BaseDataSource):
             return
 
         document = {
-            "_id": attachment.attachment_id.id,
+            "_id": attachment.attachment_id.id,  # pyright: ignore[reportAttributeAccessIssue]
             "_timestamp": ews_format_to_datetime(
                 source_datetime=attachment.last_modified_time, timezone=timezone
             ),
@@ -786,7 +786,7 @@ class OutlookDataSource(BaseDataSource):
         await self.client.ping()
         self._logger.info("Successfully connected to Outlook")
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch outlook objects in async manner
 
         Args:

@@ -244,8 +244,7 @@ async def _iter_folder_items(folder, fields, batch_size=FOLDER_ITEMS_BATCH_SIZE)
         if retry >= RETRIES:
             raise error
         logger.warning(
-            "Mailbox store unavailable while reading folder %s; "
-            "retrying (%s of %s).",
+            "Mailbox store unavailable while reading folder %s; retrying (%s of %s).",
             getattr(folder, "name", "unknown"),
             retry,
             RETRIES,
@@ -311,7 +310,7 @@ def _tolerant_item_model_from_tag(cls, tag):
         return Item
 
 
-BaseFolder.item_model_from_tag = _tolerant_item_model_from_tag
+BaseFolder.item_model_from_tag = _tolerant_item_model_from_tag  # pyright: ignore[reportAttributeAccessIssue]
 
 
 class TokenFetchFailed(Exception):
@@ -666,7 +665,7 @@ class OutlookClient:
         self._logger = logger_
 
     @cached_property
-    def _get_user_instance(self):
+    def _get_user_instance(self):  # pyright: ignore[reportIncompatibleVariableOverride]
         if self.is_cloud:
             return Office365Users(
                 client_id=self.configuration["client_id"],
@@ -781,7 +780,7 @@ class OutlookClient:
                             f"of the folder: {error.__class__.__name__}."
                         )
                         break
-                    yield mail, mail_type
+                    yield mail, mail_type  # noqa: ASYNC119
 
     async def get_calendars(self, account):
         # Resolve the folder off the event loop (blocking call); skip if absent.
