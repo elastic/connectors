@@ -473,7 +473,7 @@ class MicrosoftTeamsDataSource(BaseDataSource):
                 )
         await self.queue.put(EndSignal.CALENDAR_TASK_FINISHED)
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch Microsoft Teams objects in async manner
 
         Args:

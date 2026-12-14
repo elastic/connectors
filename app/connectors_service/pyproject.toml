@@ -92,7 +92,7 @@ tests = [
     "aioresponses==0.7.6",
     "faker==18.11.2",
     "freezegun==1.2.2",
-    "ruff==0.6.3",
+    "ruff==0.17.7",
     "perf8@git+https://github.com/elastic/perf8#egg=perf8",
     "pytest==7.4.0",
     "pytest-cov==4.1.0",
@@ -100,7 +100,7 @@ tests = [
     "pytest-mock==3.11.1",
     "pytest-randomly==3.13.0",
     "pytest-fail-slow==0.3.0",
-    "pyright==1.1.317",
+    "pyright==1.1.414",
     "requests==2.33.0",
 ]
 
@@ -171,9 +171,8 @@ reportMissingImports = false
 reportMissingModuleSource = false
 reportOptionalMemberAccess = false
 exclude = ["**/tests", "**/__pycache__"]
-executionEnvironments = [
-    { root = "./", venv = ".venv" }
-]
+venvPath = "."
+venv = ".venv"
 
 [tool.ruff]
 target-version = "py310"

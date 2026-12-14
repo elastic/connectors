@@ -232,7 +232,7 @@ class DropboxClient:
                 async with self._get_session.post(
                     url=url, headers=headers, data=data
                 ) as response:
-                    yield response
+                    yield response  # noqa: ASYNC119
                     break
             # These errors are handled in `check_errors` method
             except (InvalidClientCredentialException, InvalidRefreshTokenException):

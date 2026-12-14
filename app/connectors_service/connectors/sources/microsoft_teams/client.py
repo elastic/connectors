@@ -426,13 +426,13 @@ class MicrosoftTeamsClient:
                     url=absolute_url,
                     headers={"authorization": f"Bearer {token}"},
                 ) as resp:
-                    yield resp
+                    yield resp  # noqa: ASYNC119
             else:
                 async with self._http_session.get(
                     url=absolute_url,
                 ) as resp:
-                    yield resp
-        except aiohttp.client_exceptions.ClientOSError:
+                    yield resp  # noqa: ASYNC119
+        except aiohttp.client_exceptions.ClientOSError:  # pyright: ignore[reportAttributeAccessIssue]
             self._logger.error(
                 "Graph API dropped the connection. It might indicate, that connector makes too many requests - decrease concurrency settings, otherwise Graph API can block this app."
             )
