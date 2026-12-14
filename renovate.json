@@ -10,10 +10,10 @@
   "labels": [
     "renovate",
     "auto-backport",
-    "v8.19.0",
-    "v9.5.0",
-    "v9.6.0",
-    "v9.7.0"
+    "v8.19",
+    "v9.5",
+    "v9.6",
+    "v9.7"
   ],
   "packageRules": [
     {
