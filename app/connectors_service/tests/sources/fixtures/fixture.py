@@ -7,7 +7,6 @@
 # ruff: noqa: T203
 import asyncio
 import functools
-import importlib
 import importlib.util
 import logging
 import os

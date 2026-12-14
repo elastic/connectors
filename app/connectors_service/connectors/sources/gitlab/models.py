@@ -387,7 +387,7 @@ class GitLabWorkItem(BaseModel):
             description = work_item.get_widget(WorkItemWidgetDescription)
             assignees = work_item.get_widget(WorkItemWidgetAssignees)
         """
-        return self._widgets_by_type.get(widget_type)
+        return self._widgets_by_type.get(widget_type)  # pyright: ignore[reportArgumentType, reportReturnType]
 
     @property
     def type_name(self) -> str:

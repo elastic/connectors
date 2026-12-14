@@ -7,7 +7,8 @@ on:
     types:
       - opened
 
-# Reads maintenance branch list from .backportrc.json (maintenanceBranches).
+# Labels are minor-only (vX.Y). Reads the maintenance branch list from
+# .backportrc.json (maintenanceBranches).
 permissions:
   contents: read
   pull-requests: write
@@ -25,31 +26,21 @@ jobs:
         run: |
           set -euo pipefail
 
-          version_file_for_branch() {
-            case "$1" in
-              8.*|9.0|9.1|9.2|9.3) echo "connectors/VERSION" ;;
-              *) echo "app/connectors_service/connectors/VERSION" ;;
-            esac
-          }
-
           mapfile -t maintenance_branches < <(jq -r '.maintenanceBranches[]' .backportrc.json)
           if [ "${#maintenance_branches[@]}" -eq 0 ]; then
             echo "maintenanceBranches is empty in .backportrc.json" >&2
             exit 1
           fi
 
-          git fetch --no-tags --depth=1 origin main "${maintenance_branches[@]}"
-
           main_version=$(tr -d '[:space:]' < app/connectors_service/connectors/VERSION)
+          main_minor="${main_version%.*}"
 
           {
             echo 'labels<<EOF'
             echo 'auto-backport'
-            echo "v${main_version}"
+            echo "v${main_minor}"
             for branch in "${maintenance_branches[@]}"; do
-              version_file=$(version_file_for_branch "${branch}")
-              branch_version=$(git show "origin/${branch}:${version_file}" | tr -d '[:space:]')
-              echo "v${branch_version}"
+              echo "v${branch}"
             done
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
