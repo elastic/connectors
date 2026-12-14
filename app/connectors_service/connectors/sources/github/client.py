@@ -122,9 +122,9 @@ class GitHubClient:
         try:
             access_token_response = await get_installation_access_token(
                 gh=self._get_client,
-                installation_id=self._installation_id,
-                app_id=self.app_id,
-                private_key=self.private_key,
+                installation_id=self._installation_id,  # pyright: ignore[reportArgumentType]
+                app_id=self.app_id,  # pyright: ignore[reportArgumentType]
+                private_key=self.private_key,  # pyright: ignore[reportArgumentType]
             )
             self._installation_access_token = access_token_response["token"]
         except gidgethub.RateLimitExceeded as exception:
@@ -354,7 +354,7 @@ class GitHubClient:
                 {},
                 b"",
                 sansio.accept_format(),
-                get_jwt(app_id=self.app_id, private_key=self.private_key),
+                get_jwt(app_id=self.app_id, private_key=self.private_key),  # pyright: ignore[reportArgumentType]
             )
         # we don't expect any 401 error as the jwt is freshly generated
         except gidgethub.RateLimitExceeded as exception:
@@ -375,9 +375,9 @@ class GitHubClient:
         async for installation in self._github_app_paginated_get(
             url="/app/installations"
         ):
-            if installation["suspended_at"]:
+            if installation["suspended_at"]:  # pyright: ignore[reportIndexIssue]
                 self._logger.debug(
-                    f"Skip installation '{installation['id']}' because it's suspended."
+                    f"Skip installation '{installation['id']}' because it's suspended."  # pyright: ignore[reportIndexIssue]
                 )
                 continue
             yield installation

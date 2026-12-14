@@ -21,7 +21,7 @@ items that may help during the review.-->
 - [ ] this PR has a thorough description
 - [ ] Covered the changes with automated tests
 - [ ] Tested the changes locally
-- [ ] Added a label for each target release version (example: `v7.13.2`, `v7.14.0`, `v8.0.0`)
+- [ ] Added a label for each target release line (minor only, example: `v9.5`, `v9.6`, `v8.19`)
 - [ ] For bugfixes: backport safely to all minor branches still receiving patch releases
 - [ ] Considered corresponding documentation changes
 - [ ] Contributed any configuration settings changes to the configuration reference

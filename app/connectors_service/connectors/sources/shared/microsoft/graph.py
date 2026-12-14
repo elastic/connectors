@@ -365,7 +365,7 @@ class MicrosoftAPISession:
                 if absolute_url.endswith("/$batch"):  # response code of $batch lies
                     await self._check_batch_items_for_errors(absolute_url, resp)
                 yield resp
-        except aiohttp.client_exceptions.ClientOSError:
+        except aiohttp.client_exceptions.ClientOSError:  # pyright: ignore[reportAttributeAccessIssue]
             self._logger.warning(
                 "The Microsoft Graph API dropped the connection. It might indicate that the connector is making too many requests. Decrease concurrency settings, otherwise the Graph API may block this app."
             )
@@ -395,7 +395,7 @@ class MicrosoftAPISession:
                     request_info=req_info,
                     headers=headers,
                     status=status,
-                    message=nested_get_from_dict(
+                    message=nested_get_from_dict(  # pyright: ignore[reportArgumentType]
                         response, ["body", "error", "message"]
                     ),
                     history=(batch_resp),
@@ -414,7 +414,7 @@ class MicrosoftAPISession:
                 headers=headers,
             ) as resp:
                 yield resp
-        except aiohttp.client_exceptions.ClientOSError:
+        except aiohttp.client_exceptions.ClientOSError:  # pyright: ignore[reportAttributeAccessIssue]
             self._logger.warning(
                 "Graph API dropped the connection. It might indicate, that connector makes too many requests - decrease concurrency settings, otherwise Graph API can block this app."
             )

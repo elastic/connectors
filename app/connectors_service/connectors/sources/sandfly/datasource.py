@@ -221,7 +221,7 @@ class SandflyDataSource(BaseDataSource):
             msg = f"Sandfly Server [{self.server_url}] is not licensed for Elasticsearch Replication"
             raise SandflyNotLicensed(msg)
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         self.init_sync_cursor()
 
         async for license_data in self.client.get_license():
@@ -317,7 +317,7 @@ class SandflyDataSource(BaseDataSource):
             if last_sequence_id is not None:
                 self._sync_cursor[CURSOR_SEQUENCE_ID_KEY] = last_sequence_id
 
-    async def get_docs_incrementally(self, sync_cursor, filtering=None):
+    async def get_docs_incrementally(self, sync_cursor, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         self._sync_cursor = sync_cursor
         timestamp = iso_utc()
 

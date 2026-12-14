@@ -32,7 +32,7 @@ def get_num_docs():
 
 
 async def load():
-    if os.path.exists(SYSTEM_DIR):
+    if os.path.exists(SYSTEM_DIR):  # noqa: ASYNC240
         teardown()
     print(f"Working in {SYSTEM_DIR}")
     os.makedirs(SYSTEM_DIR)

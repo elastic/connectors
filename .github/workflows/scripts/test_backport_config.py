@@ -24,7 +24,7 @@ class TestBackportConfig(unittest.TestCase):
 
         for branch in backportrc["maintenanceBranches"]:
             self.assertIn(
-                f"v{branch}.0",
+                f"v{branch}",
                 renovate_labels,
                 f"missing Renovate label for maintenance branch {branch}",
             )

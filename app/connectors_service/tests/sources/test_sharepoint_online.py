@@ -4504,9 +4504,9 @@ class TestSharepointOnlineDataSource:
             docs = await collect_task
 
             assert len(docs) == 20
-            assert (
-                peak_concurrency >= DEFAULT_PARALLEL_CONNECTION_COUNT
-            ), f"Expected concurrent processing but peak concurrency was {peak_concurrency}"
+            assert peak_concurrency >= DEFAULT_PARALLEL_CONNECTION_COUNT, (
+                f"Expected concurrent processing but peak concurrency was {peak_concurrency}"
+            )
 
     async def test_get_access_control_concurrent_deduplicates_overlapping_users(
         self, patch_sharepoint_client
