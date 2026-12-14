@@ -17,7 +17,7 @@ from connectors_sdk.source import ConfigurableFieldValueError
 from freezegun import freeze_time
 
 from connectors.sources.zoom import ZoomDataSource
-from connectors.sources.zoom.client import TokenError
+from connectors.sources.zoom.client import TokenError, ZoomResourceNotFound
 from tests.commons import AsyncIterator
 from tests.sources.support import create_source
 
@@ -718,6 +718,119 @@ async def test_scroll_for_empty_response():
                 ):
                     response.append(res)
                 assert response == []
+
+
+USERS_URL = "https://api.zoom.us/v2/users?page_size=300"
+
+
+def _listing_error(status_code):
+    """An error raised by a Zoom request once its retries are used up: an HTTP
+    status, or None for a request that got no response at all."""
+    if status_code is None:
+        return aiohttp.ServerDisconnectedError()
+    return ClientResponseError(
+        status=status_code,
+        request_info=aiohttp.RequestInfo(
+            real_url="", method=None, headers=None, url=""
+        ),
+        history=None,
+    )
+
+
+def _expected_error(status_code):
+    if status_code == 404:
+        return ZoomResourceNotFound
+    return type(_listing_error(status_code))
+
+
+def _fail_on(failing_url, status_code):
+    def get(url, headers):
+        if url == failing_url:
+            raise _listing_error(status_code)
+        return mock_zoom_apis(url=url, headers=headers)
+
+    return get
+
+
+async def _scroll_users(source, pages):
+    with mock.patch(
+        "aiohttp.ClientSession.post",
+        return_value=mock_token_response(),
+    ):
+        async for page in source.client.api_client.scroll(url=USERS_URL):
+            pages.append(page)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [400, 403, 404])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_scroll_skips_listing_that_cannot_be_read(status_code):
+    async with create_zoom_source() as source:
+        with mock.patch(
+            "aiohttp.ClientSession.get",
+            side_effect=_fail_on(USERS_URL, status_code),
+        ):
+            pages = []
+            await _scroll_users(source, pages)
+
+    assert pages == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [401, 429, 500, 503, None])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_scroll_raises_when_the_first_page_fails(status_code):
+    """Ending the listing would end the sync without it, and a full sync would
+    then delete every document it did not list."""
+    async with create_zoom_source() as source:
+        with mock.patch(
+            "aiohttp.ClientSession.get",
+            side_effect=_fail_on(USERS_URL, status_code),
+        ):
+            pages = []
+            with pytest.raises(_expected_error(status_code)):
+                await _scroll_users(source, pages)
+
+    assert pages == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [400, 403, 404, 429, 500, 503, None])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_scroll_raises_when_a_later_page_fails(status_code):
+    """A listing that fails after its first page is never skipped: the sync would
+    end with part of it and a full sync would delete the rest."""
+    async with create_zoom_source() as source:
+        with mock.patch(
+            "aiohttp.ClientSession.get",
+            side_effect=_fail_on(f"{USERS_URL}&next_page_token=page2", status_code),
+        ):
+            pages = []
+            with pytest.raises(_expected_error(status_code)):
+                await _scroll_users(source, pages)
+
+    assert pages == [SAMPLE_USER_PAGE1]
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_docs_raises_when_listing_users_fails():
+    async with create_zoom_source() as source:
+        with mock.patch(
+            "aiohttp.ClientSession.post",
+            return_value=mock_token_response(),
+        ):
+            with mock.patch(
+                "aiohttp.ClientSession.get",
+                side_effect=_fail_on(f"{USERS_URL}&next_page_token=page2", 503),
+            ):
+                doc_ids = []
+                with pytest.raises(ClientResponseError):
+                    async for doc, _ in source.get_docs():
+                        doc_ids.append(doc["_id"])
+
+    # user1 came from the first page and was fully listed before the failure.
+    assert "user1" in doc_ids
 
 
 @pytest.mark.asyncio
