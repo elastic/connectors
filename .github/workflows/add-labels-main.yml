@@ -7,8 +7,8 @@ on:
     types:
       - opened
 
-# Labels are minor-only (vX.Y). The maintained branches come from the DRA
-# branch list in .buildkite/pipeline.yml (see scripts/maintained_branches.py).
+# Labels are minor-only (vX.Y). Reads the maintenance branch list from
+# .backportrc.json (maintenanceBranches).
 permissions:
   contents: read
   pull-requests: write
@@ -25,15 +25,20 @@ jobs:
         id: labels
         run: |
           set -euo pipefail
-          cd .github/workflows/scripts
 
-          mapfile -t maintenance_branches < <(python3 maintained_branches.py)
-          main_version=$(tr -d '[:space:]' < ../../../app/connectors_service/connectors/VERSION)
+          mapfile -t maintenance_branches < <(jq -r '.maintenanceBranches[]' .backportrc.json)
+          if [ "${#maintenance_branches[@]}" -eq 0 ]; then
+            echo "maintenanceBranches is empty in .backportrc.json" >&2
+            exit 1
+          fi
+
+          main_version=$(tr -d '[:space:]' < app/connectors_service/connectors/VERSION)
+          main_minor="${main_version%.*}"
 
           {
             echo 'labels<<EOF'
             echo 'auto-backport'
-            python3 -c 'import sys; from maintained_branches import minor_label; print(minor_label(sys.argv[1]))' "${main_version}"
+            echo "v${main_minor}"
             for branch in "${maintenance_branches[@]}"; do
               echo "v${branch}"
             done

@@ -5,7 +5,6 @@ on:
     paths:
       - .backportrc.json
       - renovate.json
-      - .buildkite/pipeline.yml
       - .github/workflows/**
   push:
     branches:
@@ -13,7 +12,6 @@ on:
     paths:
       - .backportrc.json
       - renovate.json
-      - .buildkite/pipeline.yml
       - .github/workflows/**
 
 jobs:
