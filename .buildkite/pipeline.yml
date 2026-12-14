@@ -1290,3 +1290,25 @@ steps:
         agents:
           provider: "gcp"
           image: family/core-ubuntu-2204
+
+      # TEMPORARY, NOT FOR MERGE: runs the real stage_artifacts.sh on the new agent image
+      - label: ":test_tube: TEMP DRA prep dry run on connectors-py image"
+        key: "temp-dra-prep-dry-run"
+        timeout_in_minutes: 30
+        depends_on:
+          - build_python_packages
+          - build_docker_image_amd64
+          - build_docker_image_arm64
+        env:
+          DRA_WORKFLOW: "snapshot"
+          PROJECT_ROOT: "."
+        command: |-
+          python3 --version
+          command -v zip
+          .buildkite/publish/dra/stage_artifacts.sh
+        agents:
+          provider: "gcp"
+          diskType: "hyperdisk-balanced"
+          machineType: "n4d-standard-8"
+          useVault: true
+          image: family/enterprise-search-ubuntu-2204-connectors-py
