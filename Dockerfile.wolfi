@@ -1,4 +1,4 @@
-FROM docker.elastic.co/wolfi/python:3.11-dev@sha256:9ccf6ee2a8fbcd8fadab83ef6bee6bf4a1f2f1b377c5887d9500e215475caee8
+FROM docker.elastic.co/wolfi/python:3.11-dev@sha256:cf0b486b30e8db54a4671dcdfefc5b6a5f04f5219812453b9398cce1ae1be1c2
 USER root
 COPY . /app
 WORKDIR /app
