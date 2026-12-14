@@ -399,7 +399,7 @@ class BasicRuleAgainstSchemaValidator(BasicRuleValidator):
     @classmethod
     def validate(cls, rule):
         try:
-            BasicRuleAgainstSchemaValidator.SCHEMA(rule)
+            BasicRuleAgainstSchemaValidator.SCHEMA(rule)  # pyright: ignore[reportCallIssue]
 
             return SyncRuleValidationResult.valid_result(rule["id"])
         except fastjsonschema.JsonSchemaValueException as e:

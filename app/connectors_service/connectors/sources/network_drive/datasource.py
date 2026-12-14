@@ -465,9 +465,10 @@ class NASDataSource(BaseDataSource):
                 connection_cache=self._connection_cache,
             ) as file:
                 descriptor = self.security_info.get_descriptor(
-                    file_descriptor=file.fd, info=SECURITY_INFO_DACL
+                    file_descriptor=file.fd,  # pyright: ignore[reportAttributeAccessIssue]
+                    info=SECURITY_INFO_DACL,
                 )
-                return descriptor.get_dacl()["aces"]
+                return descriptor.get_dacl()["aces"]  # pyright: ignore[reportOptionalSubscript]
         except SMBOSError as error:
             self._logger.error(
                 f"Cannot read the contents of file on path:{file_path}. Error {error}"

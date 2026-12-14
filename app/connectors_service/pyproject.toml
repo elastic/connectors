@@ -174,9 +174,8 @@ reportMissingImports = false
 reportMissingModuleSource = false
 reportOptionalMemberAccess = false
 exclude = ["**/tests", "**/__pycache__"]
-executionEnvironments = [
-    { root = "./", venv = ".venv" }
-]
+venvPath = "."
+venv = ".venv"
 
 [tool.ruff]
 target-version = "py310"

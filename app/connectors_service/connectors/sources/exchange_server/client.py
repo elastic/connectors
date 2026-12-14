@@ -312,7 +312,7 @@ def _tolerant_item_model_from_tag(cls, tag):
         return Item
 
 
-BaseFolder.item_model_from_tag = _tolerant_item_model_from_tag
+BaseFolder.item_model_from_tag = _tolerant_item_model_from_tag  # pyright: ignore[reportAttributeAccessIssue]
 
 
 class UsersFetchFailed(Exception):

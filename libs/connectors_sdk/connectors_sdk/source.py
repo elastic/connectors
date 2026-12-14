@@ -7,6 +7,7 @@
 
 import asyncio
 import re
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -585,14 +586,14 @@ class BaseDataSource:
     def access_control_query(self, access_control):
         raise NotImplementedError
 
-    async def get_access_control(self):
+    def get_access_control(self) -> AsyncIterator[Any]:
         """Returns an asynchronous iterator on the permission documents present in the backend.
 
         Each document is a dictionary containing permission data indexed into a corresponding permissions index.
         """
         raise NotImplementedError
 
-    async def get_docs(self, filtering=None):
+    def get_docs(self, filtering=None) -> AsyncIterator[Any]:
         """Returns an iterator on all documents present in the backend
 
         Each document is a tuple with:
@@ -619,7 +620,7 @@ class BaseDataSource:
         """
         raise NotImplementedError
 
-    async def get_docs_incrementally(self, sync_cursor, filtering=None):
+    def get_docs_incrementally(self, sync_cursor, filtering=None) -> AsyncIterator[Any]:
         """Returns an iterator on all documents changed since the sync_cursor
 
         Each document is a tuple with:
