@@ -84,6 +84,14 @@
       "enabled": false
     },
     {
+      "description": "Python dependencies, 0.x: look up minor and patch candidates separately, so an eligible patch is still proposed when a newer (disabled) minor exists",
+      "matchManagers": [
+        "pep621"
+      ],
+      "matchCurrentVersion": "/^0\\./",
+      "separateMinorPatch": true
+    },
+    {
       "description": "Python dependencies: a 0.x minor bump may break, so bump it by hand (patches stay automatic)",
       "matchManagers": [
         "pep621"
