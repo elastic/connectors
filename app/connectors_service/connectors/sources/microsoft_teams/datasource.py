@@ -389,7 +389,7 @@ class MicrosoftTeamsDataSource(BaseDataSource):
             "created_at": iso_zulu(),
         } | self.access_control_query(access_control)
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Yields an access control document for every directory user."""
         if not self._dls_enabled():
             self._logger.warning("DLS is not enabled. Skipping access control sync.")
@@ -913,7 +913,7 @@ class MicrosoftTeamsDataSource(BaseDataSource):
         finally:
             await self.queue.put(EndSignal.ENUMERATION_FINISHED)
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch Microsoft Teams objects in an async manner.
 
         Args:

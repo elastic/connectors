@@ -182,7 +182,7 @@ class ContentExtraction:
         async with aiofiles.open(filepath, "rb") as f:
             chunk = await f.read(self.chunk_size)
             while chunk:
-                yield chunk
+                yield chunk  # noqa: ASYNC119
                 chunk = await f.read(self.chunk_size)
 
     async def parse_extraction_resp(self, filename, response):

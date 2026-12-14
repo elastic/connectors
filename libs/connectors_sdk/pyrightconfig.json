@@ -10,10 +10,6 @@
     "**/tests",
     "**/__pycache__"
   ],
-  "executionEnvironments": [
-    {
-      "root": "./",
-      "venv": "./"
-    }
-  ]
+  "venvPath": ".",
+  "venv": ".venv"
 }

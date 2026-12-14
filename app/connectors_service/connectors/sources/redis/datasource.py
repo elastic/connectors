@@ -170,7 +170,7 @@ class RedisDataSource(BaseDataSource):
                 db=db,
             )
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Get documents from Redis
 
         Returns:
