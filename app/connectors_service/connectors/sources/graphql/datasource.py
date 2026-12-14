@@ -310,7 +310,7 @@ class GraphQLDataSource(BaseDataSource):
                 for document in self.yield_dict(data):
                     yield document
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch GraphQL response in async manner.
 
         Args:

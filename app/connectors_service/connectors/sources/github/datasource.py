@@ -261,9 +261,9 @@ class GitHubDataSource(BaseDataSource):
         # so the repo must be configured in the format of 'OWNER/REPO', any other format will be rejected
         invalid_repos = set(
             filter(
-                lambda repo: repo
-                and repo.strip()
-                and len(repo.strip().split("/")) != 2,
+                lambda repo: (
+                    repo and repo.strip() and len(repo.strip().split("/")) != 2
+                ),
                 self.configured_repos,
             )
         )
@@ -429,7 +429,7 @@ class GitHubDataSource(BaseDataSource):
             access_control=[_prefixed_user_id, _prefixed_user_name, _prefixed_email]
         )
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         if not self._dls_enabled():
             self._logger.warning("DLS is not enabled. Skipping")
             return
@@ -562,12 +562,12 @@ class GitHubDataSource(BaseDataSource):
         async for installation in self.github_client.get_installations():
             if (
                 self.configuration["repo_type"] == "organization"
-                and installation["account"]["type"] == "Organization"
+                and installation["account"]["type"] == "Organization"  # pyright: ignore[reportIndexIssue]
             ) or (
                 self.configuration["repo_type"] == "other"
-                and installation["account"]["type"] == "User"
+                and installation["account"]["type"] == "User"  # pyright: ignore[reportIndexIssue]
             ):
-                self._installations[installation["account"]["login"]] = installation[
+                self._installations[installation["account"]["login"]] = installation[  # pyright: ignore[reportIndexIssue]
                     "id"
                 ]
 
@@ -1075,7 +1075,7 @@ class GitHubDataSource(BaseDataSource):
                         access_control.append(_prefix_email(email=user_email))
         return access_control
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch GitHub objects in async manner.
 
         Args:

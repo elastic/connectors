@@ -416,7 +416,7 @@ class PostgreSQLDataSource(BaseDataSource):
                 f"Skipping query {query} for tables {', '.join(tables)} as primary key column or unique ID column name is not present in query."
             )
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch databases, tables and rows in async manner.
 
         Yields:

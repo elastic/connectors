@@ -86,7 +86,7 @@ class NotionClient:
         self._logger.debug(f"Fetching data from url {url}")
         try:
             async with self.session.get(url=url) as response:
-                yield response
+                yield response  # noqa: ASYNC119
         except ClientResponseError as e:
             if e.status == 429:
                 retry_seconds = _retry_after_seconds(e.headers.get("Retry-After"))

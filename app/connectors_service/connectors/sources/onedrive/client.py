@@ -178,7 +178,7 @@ class OneDriveClient:
             headers |= header
         try:
             async with self.session.get(url=url, headers=headers) as response:
-                yield response
+                yield response  # noqa: ASYNC119
         except ServerConnectionError:
             await self.close_session()
             raise
@@ -199,13 +199,13 @@ class OneDriveClient:
         }
         try:
             async with self.session.post(url, headers=headers, data=payload) as resp:
-                yield resp
+                yield resp  # noqa: ASYNC119
 
         except ClientResponseError as e:
             await self._handle_client_side_errors(e)
         except ClientPayloadError as e:
             retry_seconds = DEFAULT_RETRY_SECONDS
-            response_headers = e.headers or {}
+            response_headers = e.headers or {}  # pyright: ignore[reportAttributeAccessIssue]
             if "Retry-After" in response_headers:
                 try:
                     retry_seconds = int(response_headers["Retry-After"])

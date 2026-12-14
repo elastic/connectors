@@ -174,7 +174,7 @@ class OutlookCloudDataSource(BaseDataSource):
                 None,
             )
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         self.client.mail_folder_stats.clear()
         self.client.calendar_stats.clear()
         self.client.contact_stats.clear()

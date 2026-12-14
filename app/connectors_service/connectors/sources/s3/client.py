@@ -60,7 +60,7 @@ class S3Client:
         # these context manager will be stored in client_context list also client will be stored in clients dict with their region
         s3_context_stack = AsyncExitStack()
         s3_client = await s3_context_stack.enter_async_context(
-            self.session.client(
+            self.session.client(  # pyright: ignore[reportArgumentType]
                 service_name="s3",
                 config=self.config,
                 endpoint_url=AWS_ENDPOINT,
@@ -125,7 +125,7 @@ class S3Client:
                     objects = bucket_obj.objects.page_size(page_size)
 
                 async for obj_summary in objects:
-                    yield obj_summary, s3_client
+                    yield obj_summary, s3_client  # noqa: ASYNC119
             except Exception as exception:
                 self._logger.warning(
                     f"Something went wrong while fetching documents from {bucket}. Error: {exception}"
