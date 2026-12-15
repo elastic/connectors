@@ -1028,6 +1028,29 @@ async def test_paginated_api_call_raises_when_a_later_page_fails(status_code):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fail_on_page", [1, 2])
+@pytest.mark.parametrize("status_code", [403, 404])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_list_users_raises_when_the_users_listing_is_unavailable(
+    status_code, fail_on_page
+):
+    """Every sync starts from the users list, so a 403 or 404 there must not read
+    as a tenant without users: a full sync would then delete the whole index."""
+    async with create_onedrive_source() as source:
+        users = []
+        with patch.object(AccessToken, "get", return_value="abc"):
+            with patch(
+                "aiohttp.ClientSession.get",
+                side_effect=_users_listing(fail_on_page, _listing_error(status_code)),
+            ):
+                with pytest.raises(_expected_error(status_code)):
+                    async for user in source.client.list_users():
+                        users.append(user)
+
+    assert users == ([] if fail_on_page == 1 else [USER_1])
+
+
+@pytest.mark.asyncio
 async def test_paginated_api_call_raises_when_a_page_body_is_incomplete():
     class IncompletePage(JSONAsyncMock):
         async def json(self):

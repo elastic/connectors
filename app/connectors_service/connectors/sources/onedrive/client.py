@@ -251,8 +251,18 @@ class OneDriveClient:
             raise
 
     async def paginated_api_call(
-        self, url, params=None, fetch_size=FETCH_SIZE, header=None
+        self,
+        url,
+        params=None,
+        fetch_size=FETCH_SIZE,
+        header=None,
+        skip_unavailable=True,
     ):
+        """Yield the pages of a Graph listing.
+
+        With `skip_unavailable`, a listing whose first page returns 403 or 404 is
+        skipped as empty. Any other error, or an error on a later page, is raised.
+        """
         if params is None:
             params = {}
         params["$top"] = fetch_size
@@ -276,7 +286,11 @@ class OneDriveClient:
                         return
                     is_first_page = False
             except Exception as exception:
-                if not (is_first_page and is_unavailable_listing(exception)):
+                if not (
+                    skip_unavailable
+                    and is_first_page
+                    and is_unavailable_listing(exception)
+                ):
                     # A partial listing would make a full sync delete the rest.
                     self._logger.error(
                         f"Something went wrong while fetching {url}. Error: {exception}"
@@ -303,7 +317,11 @@ class OneDriveClient:
             header = {"ConsistencyLevel": "eventual"}
         url = parse.urljoin(BASE_URL, ENDPOINTS[USERS])
 
-        async for response in self.paginated_api_call(url, params, header=header):
+        # Every sync starts from this list, so a 403 or 404 here (for example,
+        # User.Read.All revoked) must fail the sync instead of listing no users.
+        async for response in self.paginated_api_call(
+            url, params, header=header, skip_unavailable=False
+        ):
             for user_detail in response:
                 yield user_detail
 
