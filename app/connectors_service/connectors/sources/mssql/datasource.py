@@ -217,6 +217,7 @@ class MSSQLDataSource(BaseDataSource):
             self._logger.warning(
                 f'Something went wrong while fetching document for table "{table}". Error: {exception}'
             )
+            raise
 
     async def fetch_documents_from_query(self, tables, query, id_columns):
         """Fetches all the data from the given query and format them in Elasticsearch documents
@@ -241,6 +242,7 @@ class MSSQLDataSource(BaseDataSource):
             self._logger.warning(
                 f"Something went wrong while fetching document for query {query} and tables {', '.join(tables)}. Error: {exception}"
             )
+            raise
 
     async def _yield_docs_custom_query(self, tables, query, id_columns=None):
         primary_key_columns = await self.get_primary_key(tables=tables)
