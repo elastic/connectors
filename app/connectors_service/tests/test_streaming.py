@@ -38,6 +38,7 @@ class FakeStreamingSource(FakeCheckpointingSource):
     streaming_sync_enabled = True
 
     fails_with = None
+    hangs = False
     started_from = []
 
     async def get_docs_streaming(self, filtering=None):
@@ -54,6 +55,8 @@ class FakeStreamingSource(FakeCheckpointingSource):
             yield Checkpoint(STREAM, {"offset": offset}, complete=True)
             if self.fails_with is not None:
                 raise self.fails_with
+            while self.hangs:
+                await real_sleep(0)
             await real_sleep(0)
 
 
@@ -95,6 +98,7 @@ def fake_source(monkeypatch):
         ("tables", {}),
         ("changes", []),
         ("fails_with", None),
+        ("hangs", False),
         ("started_from", []),
     ):
         monkeypatch.setattr(FakeStreamingSource, attribute, value)
@@ -432,3 +436,20 @@ async def test_streaming_goes_on_when_only_the_dates_of_a_rule_are_formatted_dif
     await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 1})
     assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
     await stop(task)
+
+
+async def test_streaming_makes_way_when_its_source_reaches_no_checkpoint(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "one"})]
+    source.hangs = True
+    _, job_index, task = start(connector_index)
+    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 1})
+
+    with patch("connectors.sync_job_runner.STREAMING_STOP_TIMEOUT", 0):
+        job_index.content_sync_waiting_or_running.return_value = True
+        await task
+
+    assert job_index.source["status"] == JobStatus.SUSPENDED.value
+    assert streams(connector_index)[STREAM]["state"] == {"offset": 1}

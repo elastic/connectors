@@ -57,6 +57,8 @@ from connectors.utils import truncate_id
 UTF_8 = "utf-8"
 
 BASIC_RULE_FIELDS = ("id", "policy", "field", "rule", "value", "order")
+# How long a streaming job that has to make way for a content sync waits for the next checkpoint of its source.
+STREAMING_STOP_TIMEOUT = 30
 JOB_REPORTING_INTERVAL = 10
 JOB_CHECK_INTERVAL = 5
 ES_ID_SIZE_LIMIT = 512
@@ -109,6 +111,10 @@ class StreamingSettingsChangedError(Exception):
     pass
 
 
+class StreamingStopTimeoutError(Exception):
+    pass
+
+
 class ConnectorJobNotRunningError(Exception):
     def __init__(self, job_id, status):
         super().__init__(
@@ -154,6 +160,7 @@ class SyncJobRunner:
         # The stream positions of a streaming job as they are stored on the connector.
         self._saved_streams = []
         self._stopping = False
+        self._stopping_since = 0.0
         # Tells this run of a streaming job apart from a worker that takes the job over.
         self._worker_id = uuid.uuid4().hex
         self.running = False
@@ -325,6 +332,11 @@ class SyncJobRunner:
                 "Another job moved the stream positions, suspending to continue from there."
             )
             await self._sync_done(sync_status=JobStatus.SUSPENDED)
+        except StreamingStopTimeoutError:
+            self.sync_job.log_warning(
+                f"The source did not reach a checkpoint within {STREAMING_STOP_TIMEOUT} seconds, suspending the streaming sync at its last one."
+            )
+            await self._sync_done(sync_status=JobStatus.SUSPENDED)
         except asyncio.CancelledError:
             self.sync_job.log_warning("Caught signal to suspend the job.")
             self.sync_job.log_debug("with stack:", exc_info=True)
@@ -449,6 +461,13 @@ class SyncJobRunner:
         if self._stored_streams() != self._saved_streams:
             raise StreamPositionMovedError
 
+        # A source that waits for its server yields no checkpoint to stop at.
+        if (
+            self._stopping
+            and time.monotonic() - self._stopping_since >= STREAMING_STOP_TIMEOUT
+        ):
+            raise StreamingStopTimeoutError
+
         try:
             await self._save_streaming_checkpoints()
             if not self._stopping and await self._content_sync_waiting_or_running():
@@ -456,6 +475,7 @@ class SyncJobRunner:
                     "A content sync is waiting, stopping at the next checkpoint"
                 )
                 self._stopping = True
+                self._stopping_since = time.monotonic()
         except _RETRIABLE_INGESTION_STATS_ERRORS as e:
             self.sync_job.log_warning(
                 f"Failed to save stream positions; will retry. Error: {e}",
