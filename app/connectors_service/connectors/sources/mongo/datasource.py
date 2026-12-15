@@ -4,12 +4,15 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import base64
+import math
 import os
 import time
 import urllib.parse
 from copy import deepcopy
 from datetime import datetime
+from decimal import Decimal
 from tempfile import NamedTemporaryFile
+from uuid import UUID
 
 from bson import (
     OLD_UUID_SUBTYPE,
@@ -18,7 +21,10 @@ from bson import (
     DatetimeMS,
     DBRef,
     Decimal128,
+    MaxKey,
+    MinKey,
     ObjectId,
+    Regex,
     Timestamp,
 )
 from bson.binary import UUID_SUBTYPE
@@ -54,6 +60,11 @@ CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS = 2
 # ChangeStreamFatalError and ChangeStreamHistoryLost
 CHANGE_STREAM_UNRESUMABLE_CODES = (280, 286)
 CHANGE_STREAM_WRITES = ("insert", "update", "replace")
+# An update event carries the changed fields next to the document, which can push it over the 16 MB an event may have.
+CHANGE_STREAM_PIPELINE = [
+    {"$project": {"operationType": 1, "documentKey": 1, "fullDocument": 1}}
+]
+JSON_TYPES = (str, int, float, bool, type(None), Decimal, UUID)
 CHANGE_STREAM_INVALIDATIONS = ("drop", "rename", "dropDatabase", "invalidate")
 DISCOVER_SAMPLE_DOCUMENTS = 100
 # The order matters: `bool` is an `int`, `Int64` is an `int` and `Binary` is `bytes`.
@@ -278,6 +289,16 @@ class MongoDataSource(BaseDataSource):
                 value = value.isoformat()
             elif isinstance(value, Decimal128):
                 value = value.to_decimal()
+                # Elasticsearch indexes it as a double and rejects a document with NaN or Infinity.
+                if not math.isfinite(float(value)):
+                    value = None
+            elif isinstance(value, float):
+                if not math.isfinite(value):
+                    value = None
+            elif isinstance(value, Regex):
+                value = value.pattern
+            elif isinstance(value, (MinKey, MaxKey)):
+                value = None
             elif isinstance(value, DBRef):
                 value = _serialize(value.as_doc().to_dict())
             elif isinstance(value, DatetimeMS):
@@ -301,6 +322,9 @@ class MongoDataSource(BaseDataSource):
                 value = base64.b64encode(value).decode("ascii")
             elif isinstance(value, Timestamp):
                 value = value.as_datetime().isoformat()
+            elif not isinstance(value, JSON_TYPES):
+                # One value the bulk request can't serialize would fail the whole sync.
+                value = str(value)
             return value
 
         for key, value in doc.items():
@@ -313,15 +337,33 @@ class MongoDataSource(BaseDataSource):
 
     def _stream_doc(self, doc):
         doc = self.serialize(doc)
+        if "_id" in doc:
+            # The framework skips documents with a falsy id, such as 0.
+            doc["_id"] = str(doc["_id"])
         doc[STREAM_FIELD] = self._stream_name()
         return doc
 
-    async def _change_stream_start(self):
+    async def _is_collection(self):
+        """Views and time series collections have no change stream."""
+        db = self.get_client()[self.configuration["database"]]
+        try:
+            found = await db.list_collections(
+                filter={"name": self.configuration["collection"]},
+                authorizedCollections=True,
+                nameOnly=True,
+            )
+            return all(
+                [info.get("type", "collection") == "collection" async for info in found]
+            )
+        except OperationFailure:
+            return True
+
+    async def _change_stream_start(self, session=None):
         """The position a change stream has to start from to see every write that a read started now can miss."""
-        response = await self.get_client().admin.command("ping")
+        response = await self.get_client().admin.command("ping", session=session)
         operation_time = response.get("operationTime")
         # Only replica set members report an operation time.
-        if operation_time is None:
+        if operation_time is None or not await self._is_collection():
             return None
         return {"cluster_time": [operation_time.time, operation_time.inc]}
 
@@ -329,28 +371,34 @@ class MongoDataSource(BaseDataSource):
         client = self.get_client()
         db = client[self.configuration["database"]]
         collection = db[self.configuration["collection"]]
-        change_stream_start = await self._change_stream_start()
 
-        if filtering and filtering.has_advanced_rules():
-            advanced_rules = filtering.get_advanced_rules()
+        # In a causally consistent session a secondary that is behind waits until it has caught up with the start position.
+        session = await client.start_session(causal_consistency=True)
+        try:
+            change_stream_start = await self._change_stream_start(session)
 
-            if "find" in advanced_rules:
-                find_kwargs = advanced_rules.get("find", {})
+            if filtering and filtering.has_advanced_rules():
+                advanced_rules = filtering.get_advanced_rules()
 
-                async for doc in collection.find(**find_kwargs):
+                if "find" in advanced_rules:
+                    find_kwargs = advanced_rules.get("find", {})
+
+                    async for doc in collection.find(**find_kwargs, session=session):
+                        yield self._stream_doc(doc), None
+
+                elif "aggregate" in advanced_rules:
+                    aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
+                    pipeline = aggregate_kwargs.pop("pipeline", [])
+
+                    async for doc in collection.aggregate(
+                        pipeline=pipeline, **aggregate_kwargs, session=session
+                    ):
+                        yield self._stream_doc(doc), None
+            else:
+                async for doc in collection.find(session=session):
                     yield self._stream_doc(doc), None
-
-            elif "aggregate" in advanced_rules:
-                aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
-                pipeline = aggregate_kwargs.pop("pipeline", [])
-
-                async for doc in collection.aggregate(
-                    pipeline=pipeline, **aggregate_kwargs
-                ):
-                    yield self._stream_doc(doc), None
-        else:
-            async for doc in collection.find():
-                yield self._stream_doc(doc), None
+        finally:
+            await session.end_session()
 
         yield Checkpoint(self._stream_name(), change_stream_start, complete=True)
 
@@ -360,6 +408,12 @@ class MongoDataSource(BaseDataSource):
         collection = client[self.configuration["database"]][
             self.configuration["collection"]
         ]
+        # Only the types are read, so a date the configured conversion refuses must not fail the discovery.
+        collection = collection.with_options(
+            codec_options=collection.codec_options.with_options(
+                datetime_conversion=DatetimeConversion.DATETIME_AUTO
+            )
+        )
         types = {}
         async for doc in collection.find(limit=DISCOVER_SAMPLE_DOCUMENTS):
             for name, value in doc.items():
@@ -431,12 +485,13 @@ class MongoDataSource(BaseDataSource):
         if not state:
             raise StreamingResyncRequired(
                 stream,
-                "no full sync stored a change stream position, which needs a replica set",
+                "no full sync stored a change stream position, which needs a collection on a replica set or a sharded cluster",
             )
         cluster_time = state.get("cluster_time")
         db = self.get_client()[self.configuration["database"]]
         collection = db[self.configuration["collection"]]
         changes = collection.watch(
+            CHANGE_STREAM_PIPELINE,
             full_document="updateLookup",
             max_await_time_ms=CHANGE_STREAM_MAX_AWAIT_MS,
             resume_after=state.get("resume_token"),
