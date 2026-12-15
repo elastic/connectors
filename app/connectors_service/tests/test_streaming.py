@@ -397,3 +397,38 @@ async def test_streaming_job_with_outdated_settings_does_not_start(
 
     assert job_index.source["status"] == JobStatus.CANCELED.value
     assert source.started_from == []
+
+
+async def test_streaming_goes_on_when_only_the_dates_of_a_rule_are_formatted_differently(
+    es, connector_index, source
+):
+    def rule(date):
+        return {
+            "id": "DEFAULT",
+            "policy": "include",
+            "field": "_",
+            "rule": "regex",
+            "value": ".*",
+            "order": 0,
+            "created_at": date,
+            "updated_at": date,
+        }
+
+    stored_position(connector_index, 0)
+    connector_index.source["filtering"] = [
+        {"domain": "DEFAULT", "active": {"rules": [rule("2024-01-01T00:00:00Z")]}}
+    ]
+    runner, job_index = create_job(
+        connector_index,
+        job_type=JobType.STREAMING,
+        source_klass=FakeStreamingSource,
+        filtering={"rules": [rule("2024-01-01T00:00:00.000Z")]},
+    )
+    job_index.content_sync_waiting_or_running = AsyncMock(return_value=False)
+    job_index.api = Mock(connector_sync_job_checkpoint=AsyncMock())
+    source.changes = [(1, OP_INDEX, {"title": "one"})]
+    task = asyncio.create_task(runner.execute())
+
+    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 1})
+    assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
+    await stop(task)

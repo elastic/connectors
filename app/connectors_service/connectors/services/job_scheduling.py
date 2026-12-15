@@ -23,7 +23,6 @@ from connectors.es.index import DocumentNotFoundError
 from connectors.protocol import (
     ConnectorIndex,
     DataSourceError,
-    JobStatus,
     JobTriggerMethod,
     JobType,
     ServiceTypeNotConfiguredError,
@@ -183,7 +182,8 @@ class JobSchedulingService(BaseService):
             for stream in checkpoint.get("streams") or []
             if stream.get("state") is not None
         ]
-        if connector.last_sync_status != JobStatus.COMPLETED or not positions:
+        # A position is only stored by a completed full sync, and a later one that fails leaves it valid.
+        if not positions:
             connector.log_debug("Streaming sync waits for a completed full sync")
             return
 

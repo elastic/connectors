@@ -56,6 +56,7 @@ from connectors.utils import truncate_id
 
 UTF_8 = "utf-8"
 
+BASIC_RULE_FIELDS = ("id", "policy", "field", "rule", "value", "order")
 JOB_REPORTING_INTERVAL = 10
 JOB_CHECK_INTERVAL = 5
 ES_ID_SIZE_LIMIT = 512
@@ -417,11 +418,19 @@ class SyncJobRunner:
         """A job is created with a copy of the connector's settings, which a streaming job would use forever."""
 
         def settings(configuration, filtering, pipeline):
-            return (
-                {key: configuration[key] for key in configuration.to_dict()},
-                filtering.basic_rules,
-                filtering.get_advanced_rules(),
-                dict(pipeline),
+            # Elasticsearch formats the dates of a rule its own way in the copy, so only what a rule does is compared.
+            return json.dumps(
+                [
+                    {key: configuration[key] for key in configuration.to_dict()},
+                    [
+                        [rule.get(field) for field in BASIC_RULE_FIELDS]
+                        for rule in filtering.basic_rules
+                    ],
+                    filtering.get_advanced_rules(),
+                    dict(pipeline),
+                ],
+                sort_keys=True,
+                default=str,
             )
 
         return settings(

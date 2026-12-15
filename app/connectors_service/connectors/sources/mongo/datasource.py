@@ -530,6 +530,8 @@ class MongoDataSource(BaseDataSource):
                     token = changes.resume_token
                     if token is None:
                         continue
+                    # Everything up to this token was yielded, a stream that is opened again continues after it.
+                    position = {"resume_after": token}
                     idle = change is None and (
                         unsaved_changes > 0
                         or time.monotonic() - last_checkpoint
@@ -553,9 +555,6 @@ class MongoDataSource(BaseDataSource):
                 failing_since = failing_since or now
                 if now - failing_since >= CHANGE_STREAM_RETRY_SECONDS:
                     raise
-                # Everything up to this token was yielded.
-                if changes.resume_token is not None:
-                    position = {"resume_after": changes.resume_token}
                 self._logger.warning(
                     f"The change stream of '{stream}' failed, opening it again: {e}"
                 )

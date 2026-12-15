@@ -690,7 +690,6 @@ async def test_streaming_sync_is_only_created_for_a_selection_with_a_streaming_s
     "position, last_sync_status, streaming_job_exists",
     [
         (None, JobStatus.COMPLETED, False),
-        ({"offset": 1}, JobStatus.ERROR, False),
         ({"offset": 1}, JobStatus.COMPLETED, True),
     ],
 )
@@ -701,6 +700,17 @@ async def test_streaming_sync_is_not_created(
     await keep_streaming_alive(connector, sync_job_index_mock, streaming_job_exists)
 
     sync_job_index_mock.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_streaming_sync_is_created_again_after_a_full_sync_failed(
+    sync_job_index_mock, set_env
+):
+    """The position of the last completed full sync is still stored."""
+    connector = streaming_connector({"offset": 1}, JobStatus.ERROR)
+    await keep_streaming_alive(connector, sync_job_index_mock, False)
+
+    sync_job_index_mock.create.assert_awaited_once()
 
 
 @pytest.mark.asyncio
