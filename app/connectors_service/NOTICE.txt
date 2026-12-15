@@ -2711,7 +2711,7 @@ Apache Software License
 
 
 bracex
-3.2.4
+3.3
 MIT
 MIT License
 
@@ -4241,7 +4241,7 @@ Apache Software License
 
 
 google-auth
-2.63.5
+2.63.7
 Apache Software License
                                  Apache License
                            Version 2.0, January 2004
@@ -7829,8 +7829,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-sqlalchemy-pytds
-0.3.5
+sqlalchemy_pytds
+1.0.3
 MIT
 The MIT License (MIT)
 
