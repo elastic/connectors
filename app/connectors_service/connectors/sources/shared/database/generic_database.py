@@ -87,7 +87,17 @@ async def fetch(
     fetch_columns=False,
     fetch_size=DEFAULT_FETCH_SIZE,
     retry_count=DEFAULT_RETRY_COUNT,
+    blocking=False,
 ):
+    """Yields the rows of the cursor that `cursor_func` opens.
+
+    Args:
+        blocking (bool): The cursor reads from the network when it fetches, so fetch in a thread.
+    """
+
+    def _fetchmany(cursor):
+        return cursor.fetchmany(size=fetch_size)  # pyright: ignore
+
     @retryable(
         retries=retry_count,
         interval=DEFAULT_WAIT_MULTIPLIER,
@@ -101,7 +111,12 @@ async def fetch(
             yield cursor.keys()
 
         while True:
-            rows = cursor.fetchmany(size=fetch_size)  # pyright: ignore
+            if blocking:
+                rows = await asyncio.get_running_loop().run_in_executor(
+                    None, _fetchmany, cursor
+                )
+            else:
+                rows = _fetchmany(cursor)
             rows_length = len(rows)
 
             if not rows_length:

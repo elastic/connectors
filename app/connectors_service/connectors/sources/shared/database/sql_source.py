@@ -1,0 +1,413 @@
+#
+# Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+# or more contributor license agreements. Licensed under the Elastic License 2.0;
+# you may not use this file except in compliance with the Elastic License 2.0.
+#
+"""Checkpointed full syncs and cursor column incremental syncs of SQL sources.
+
+A source extends `CheckpointedSqlSource` and hands it a client with:
+
+- `queries`: a `SqlQueries` of its dialect
+- `table_columns(table)`: the `Column`s of a table in table order
+- `cursor_high_water(table, column)`: the highest value of a column as position text
+- `table_pages(table, order_by, where, parameters)`: pages of `(column names, rows)`,
+  the last value of a row is its position, the text of its `order_by` values
+- `existing_tables()`: every table whatever the privileges of the user, or `None`
+  when the database does not tell
+"""
+
+import hashlib
+import json
+from dataclasses import dataclass
+
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    BaseDataSource,
+    Checkpoint,
+    ConfigurableFieldValueError,
+)
+
+from connectors.es.sink import OP_INDEX
+
+TABLE_STREAM_PREFIX = "table:"
+QUERY_STREAM_PREFIX = "query:"
+POSITION_COLUMN = "_sync_position"
+CHECKPOINT_ROWS = 1000
+DEFAULT_CURSOR_OVERLAP = 300
+# State of a stream whose documents a full sync deleted, the next one forgets the stream.
+RETIRED = {"retired": True}
+
+DATETIME = "datetime"
+NUMERIC = "numeric"
+OTHER = "other"
+
+
+@dataclass(frozen=True)
+class Column:
+    name: str
+    # What the dialect needs to turn position text back into a value of the column.
+    type: str | None
+    category: str
+    key_position: int | None
+
+
+class TableNotReadableError(Exception):
+    pass
+
+
+class UnknownTableVisibilityError(Exception):
+    pass
+
+
+def primary_key(columns):
+    key = [column for column in columns if column.key_position is not None]
+    return sorted(key, key=lambda column: column.key_position)
+
+
+def cursor_configuration(order):
+    """The configuration fields of cursor column incremental syncs, placed from `order` on."""
+    return {
+        "cursor_column": {
+            "label": "Cursor column for incremental syncs",
+            "order": order,
+            "required": False,
+            "tooltip": "Name of a column that increases whenever a row is inserted or updated, such as updated_at. An incremental sync reads the rows above the last synced value in every table that has this column. Tables without it are only read by full syncs.",
+            "type": "str",
+            "value": "",
+        },
+        "table_cursor_columns": {
+            "display": "textarea",
+            "label": "Cursor columns per table",
+            "order": order + 1,
+            "required": False,
+            "tooltip": "Comma-separated list of table:column entries for tables whose cursor column has another name.",
+            "type": "list",
+            "value": "",
+        },
+        "cursor_overlap": {
+            "default_value": DEFAULT_CURSOR_OVERLAP,
+            "display": "numeric",
+            "label": "Cursor overlap",
+            "order": order + 2,
+            "required": False,
+            "tooltip": "An incremental sync reads again from this far below the last synced cursor value, to find rows that were committed late. In seconds for date and time columns, in units of the column for numeric columns.",
+            "type": "int",
+            "ui_restrictions": ["advanced"],
+        },
+    }
+
+
+class SqlQueries:
+    """Conditions on the position of a row. A dialect says how it quotes a name and how
+    a value becomes text and a value again, the database does every conversion."""
+
+    def quote(self, name):
+        raise NotImplementedError
+
+    def position_text(self, column):
+        """Expression for the value of a column as text that `position_value` reads back"""
+        raise NotImplementedError
+
+    def position_value(self, column, index):
+        """Expression for parameter `index` as a value of the column"""
+        raise NotImplementedError
+
+    def minus(self, value, column, overlap):
+        """Expression for `value` minus the overlap, for the categories that have one"""
+        raise NotImplementedError
+
+    def parameter(self, index):
+        return f":key_{index}"
+
+    def position_parameters(self, position):
+        return {f"key_{index}": value for index, value in enumerate(position)}
+
+    def position_columns(self, order_by):
+        return ", ".join(
+            f"{self.position_text(column)} AS {self.quote(f'{POSITION_COLUMN}_{index}')}"
+            for index, column in enumerate(order_by)
+        )
+
+    def order(self, columns, descending=False):
+        direction = " DESC" if descending else ""
+        return ", ".join(f"{self.quote(column.name)}{direction}" for column in columns)
+
+    def after(self, columns):
+        """Condition for the rows after a position, `(a, b) > (x, y)` written out"""
+        terms = [
+            (self.quote(column.name), self.position_value(column, index))
+            for index, column in enumerate(columns)
+        ]
+        name, value = terms[-1]
+        condition = f"{name} > {value}"
+        for name, value in reversed(terms[:-1]):
+            condition = f"{name} > {value} OR ({name} = {value} AND ({condition}))"
+        if len(terms) > 1:
+            # A bound on the first column alone lets the database seek in an index.
+            name, value = terms[0]
+            condition = f"{name} >= {value} AND ({condition})"
+        return condition
+
+    def from_cursor(self, column, overlap=0):
+        """Condition for the rows at or after a cursor value, or `overlap` before it"""
+        value = self.position_value(column, 0)
+        if overlap and column.category in (DATETIME, NUMERIC):
+            value = self.minus(value, column, int(overlap))
+        return f"{self.quote(column.name)} >= {value}"
+
+    def has_cursor(self, column):
+        return f"{self.quote(column.name)} IS NOT NULL"
+
+
+async def keyset_pages(
+    queries, run, select, order_by, fetch_size, where=None, parameters=None
+):
+    """Reads a table in the order of the columns `order_by`, which have to identify a row.
+
+    Args:
+        run: Coroutine function that runs a statement and returns its column names and rows.
+        select: Function that returns the statement for one page under the condition `where`.
+
+    Yields:
+        tuple: The column names and the rows of one page. The last value of a row is its position.
+    """
+    width = len(order_by)
+    while True:
+        column_names, rows = await run(select(where=where), parameters)
+        rows = [(*row[:-width], list(row[-width:])) for row in rows]
+        yield list(column_names)[:-width], rows
+
+        if len(rows) < fetch_size:
+            break
+        where = queries.after(order_by)
+        parameters = queries.position_parameters(rows[-1][-1])
+
+
+class CheckpointedSqlSource(BaseDataSource):
+    """A data source that reads tables as streams."""
+
+    overlap_categories = (DATETIME, NUMERIC)
+
+    def _table_stream(self, table):
+        return f"{TABLE_STREAM_PREFIX}{table}"
+
+    def _query_stream(self, rule):
+        digest = hashlib.sha256(json.dumps(rule, sort_keys=True).encode()).hexdigest()
+        return f"{QUERY_STREAM_PREFIX}{digest[:16]}"
+
+    async def _doc_factory(self, client, table, columns):
+        """Returns the function that makes the document of a row from its column names and values."""
+        raise NotImplementedError
+
+    def _table_cursor_columns(self):
+        cursor_columns = {}
+        for entry in self.configuration["table_cursor_columns"]:
+            table, separator, column = entry.rpartition(":")
+            if not separator or not table.strip() or not column.strip():
+                msg = f"'{entry}' in the cursor columns per table is not of the form 'table:column'."
+                raise ConfigurableFieldValueError(msg)
+            cursor_columns[table.strip()] = column.strip()
+        return cursor_columns
+
+    def _cursor_column(self, table, columns):
+        # Unquoted names are folded to another case by some databases, so an exact match wins and any case is accepted.
+        per_table = self._table_cursor_columns()
+        folded = {name.lower(): column for name, column in per_table.items()}
+        name = per_table.get(
+            table, folded.get(table.lower(), self.configuration["cursor_column"])
+        )
+        if not name:
+            return None
+        by_name = {column.name: column for column in columns}
+        if name in by_name:
+            return by_name[name]
+        folded = [column for column in columns if column.name.lower() == name.lower()]
+        return folded[0] if len(folded) == 1 else None
+
+    async def _table_docs(
+        self, client, table, columns, order_by, where=None, parameters=None
+    ):
+        """Yields the document and the position of every row of a table, in the order of the columns `order_by`."""
+        stream = self._table_stream(table)
+        make_doc = await self._doc_factory(client, table, columns)
+        try:
+            async for column_names, rows in client.table_pages(
+                table, order_by, where, parameters
+            ):
+                for *values, position in rows:
+                    doc = self.serialize(doc=make_doc(column_names, values))
+                    doc[STREAM_FIELD] = stream
+                    yield doc, position
+        except Exception as exception:
+            self._logger.warning(
+                f"Something went wrong while fetching documents of table '{table}'. Error: {exception}"
+            )
+            raise
+
+    async def _readable_columns(self, client, table):
+        columns = await client.table_columns(table)
+        if not columns:
+            msg = f"Table '{table}' does not exist or user '{client.user}' may not read it."
+            raise TableNotReadableError(msg)
+        return columns
+
+    async def _snapshot_table(self, client, table):
+        """Reads a table in primary key order, from the position an interrupted full sync saved."""
+        stream = self._table_stream(table)
+        checkpoint = self.checkpoint(stream)
+        if checkpoint is not None and checkpoint.complete:
+            self._logger.info(
+                f"Skipping table '{table}', the interrupted sync read all of it"
+            )
+            return
+
+        self._logger.info(f"Fetching records for table '{table}'")
+        columns = await self._readable_columns(client, table)
+        key = primary_key(columns)
+        if not key:
+            self._logger.warning(
+                f"Skipping table '{table}' since no primary key is associated with it. Assign primary key to the table to index it in the next sync interval."
+            )
+            if stream in self.synced_streams():
+                # The table was synced when it had a primary key, an incomplete stream keeps those documents.
+                yield Checkpoint(stream, None)
+            return
+
+        state = (checkpoint.state if checkpoint is not None else None) or {}
+        position = state.get("pk")
+        if "cursor" in state:
+            cursor_state = state["cursor"]
+        else:
+            # Rows that change while the table is read get a cursor value above this one, so the first incremental sync starts here.
+            cursor_state = await self._cursor_high_water(client, table, columns)
+
+        where, parameters = None, None
+        if position is not None:
+            where = client.queries.after(key)
+            parameters = client.queries.position_parameters(position)
+
+        unsaved = 0
+        async for doc, position in self._table_docs(
+            client, table, columns, key, where, parameters
+        ):
+            yield doc, None
+            unsaved += 1
+            if unsaved == CHECKPOINT_ROWS:
+                yield Checkpoint(stream, {"pk": position, "cursor": cursor_state})
+                unsaved = 0
+        yield Checkpoint(
+            stream, {"pk": position, "cursor": cursor_state}, complete=True
+        )
+
+    async def _cursor_high_water(self, client, table, columns):
+        cursor = self._cursor_column(table, columns)
+        if cursor is None:
+            return None
+        value = await client.cursor_high_water(table, cursor)
+        return {"column": cursor.name, "value": value, "pk": None}
+
+    async def _snapshot_query(self, stream, docs):
+        """Reads the documents of an advanced rule query from start to end, a query cannot be resumed."""
+        checkpoint = self.checkpoint(stream)
+        if checkpoint is not None and checkpoint.complete:
+            self._logger.info(
+                f"Skipping '{stream}', the interrupted sync read all of it"
+            )
+            await docs.aclose()
+            return
+
+        async for doc in docs:
+            doc[STREAM_FIELD] = stream
+            yield doc, None
+        yield Checkpoint(stream, None, complete=True)
+
+    async def _streams_not_read(self, client, read_streams, tables_can_be_hidden):
+        """Decides for every stream of an earlier sync that this sync did not read whether its documents are deleted."""
+        synced = self.synced_streams() | self._checkpoints
+        not_read = {
+            stream
+            for stream in set(synced) - read_streams
+            if synced[stream].state != RETIRED
+        }
+        if not not_read:
+            return
+
+        hidden = set()
+        if tables_can_be_hidden and any(
+            stream.startswith(TABLE_STREAM_PREFIX) for stream in not_read
+        ):
+            existing = await client.existing_tables()
+            if existing is None:
+                msg = (
+                    f"{', '.join(sorted(not_read))} were synced before and are no longer listed for user '{client.user}', "
+                    "who cannot see tables it has no privilege on. The tables were dropped or the user lost its privileges, "
+                    "so no documents are deleted. Let the user see all tables or list the tables to sync in the configuration."
+                )
+                raise UnknownTableVisibilityError(msg)
+            hidden = {self._table_stream(table) for table in existing}
+
+        for stream in sorted(not_read):
+            if stream in hidden:
+                self._logger.warning(
+                    f"'{stream}' still exists but user '{client.user}' has no privilege on it anymore. Its documents are kept and no longer updated."
+                )
+                yield Checkpoint(stream, None)
+            else:
+                self._logger.info(
+                    f"'{stream}' does not exist anymore or is no longer configured, its documents are deleted"
+                )
+                yield Checkpoint(stream, RETIRED, complete=True)
+
+    async def _incremental_table(self, client, table):
+        """Reads the rows of a table whose cursor column is above the last synced value."""
+        stream = self._table_stream(table)
+        columns = await self._readable_columns(client, table)
+        key = primary_key(columns)
+        cursor = self._cursor_column(table, columns)
+        if not key or cursor is None:
+            missing = "primary key" if not key else "cursor column"
+            self._logger.info(
+                f"Skipping table '{table}' since it has no {missing}. Changes are picked up by the next full sync."
+            )
+            return
+
+        checkpoint = self.checkpoint(stream)
+        state = (checkpoint.state if checkpoint is not None else None) or {}
+        last = state.get("cursor") or {}
+        if last.get("column") != cursor.name:
+            last = {}
+
+        queries = client.queries
+        order_by = [cursor, *(column for column in key if column != cursor)]
+        overlap = self.configuration["cursor_overlap"]
+        can_overlap = overlap and cursor.category in self.overlap_categories
+        if last.get("value") is None:
+            self._logger.info(
+                f"Reading all of table '{table}', it has no position for cursor column '{cursor.name}' yet"
+            )
+            where, parameters = queries.has_cursor(cursor), None
+        elif last["pk"] is None or can_overlap:
+            where = queries.from_cursor(cursor, overlap)
+            parameters = queries.position_parameters([last["value"]])
+        else:
+            where = queries.after(order_by)
+            parameters = queries.position_parameters([last["value"], *last["pk"]])
+
+        unsaved = 0
+        position = None
+        async for doc, position in self._table_docs(
+            client, table, columns, order_by, where, parameters
+        ):
+            yield doc, None, OP_INDEX
+            unsaved += 1
+            if unsaved == CHECKPOINT_ROWS:
+                yield self._cursor_checkpoint(stream, cursor, position)
+                unsaved = 0
+        if unsaved:
+            yield self._cursor_checkpoint(stream, cursor, position)
+
+    def _cursor_checkpoint(self, stream, cursor, position):
+        value, *pk = position
+        return Checkpoint(
+            stream, {"cursor": {"column": cursor.name, "value": value, "pk": pk}}
+        )
