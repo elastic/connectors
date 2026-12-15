@@ -5,6 +5,7 @@
 #
 import asyncio
 import ssl
+from dataclasses import dataclass
 from functools import cached_property, partial
 from urllib.parse import quote
 
@@ -24,6 +25,14 @@ from connectors.sources.shared.database.generic_database import (
     is_wildcard,
 )
 from connectors.utils import RetryStrategy, get_pem_format, retryable
+
+
+@dataclass(frozen=True)
+class Column:
+    name: str
+    type: str
+    category: str
+    key_position: int | None
 
 
 class PostgreSQLClient:
@@ -158,26 +167,92 @@ class PostgreSQLClient:
             ],
         )(func)
 
-    async def data_streamer(self, table=None, query=None, order_by_columns=None):
-        """Streams a table in primary key order, or the result of a query.
+    async def existing_tables(self):
+        return {
+            table
+            async for [table] in fetch(
+                cursor_func=partial(
+                    self.get_cursor, self.queries.existing_tables(schema=self.schema)
+                ),
+                fetch_size=self.fetch_size,
+                retry_count=self.retry_count,
+            )
+        }
+
+    async def table_columns(self, table):
+        return [
+            Column(*row)
+            async for row in fetch(
+                cursor_func=partial(
+                    self.get_cursor,
+                    self.queries.table_columns(schema=self.schema, table=table),
+                ),
+                fetch_size=self.fetch_size,
+                retry_count=self.retry_count,
+            )
+        ]
+
+    async def cursor_high_water(self, table, column):
+        query = self.queries.cursor_high_water(
+            schema=self.schema, table=table, column=column
+        )
+        _, rows = await self._page(query)  # pyright: ignore
+        return rows[0][0] if rows else None
+
+    async def table_pages(self, table, order_by, where=None, parameters=None):
+        """Reads a table in the order of the columns `order_by`, which have to identify a row.
 
         Args:
             table (str): Table.
+            order_by (list): Columns to order by.
+            where (str): Condition for the first page, built by the queries.
+            parameters (dict): Parameters of `where`.
+
+        Yields:
+            tuple: The column names and the rows of one page. The last value of a row is its position.
+        """
+        self._logger.debug(f"Streaming records from database for table '{table}'")
+        record_count = 0
+        while True:
+            query = self.queries.table_data(
+                schema=self.schema,
+                table=table,
+                order_by=order_by,
+                limit=self.fetch_size,
+                where=where,
+            )
+            column_names, rows = await self._page(query, parameters)  # pyright: ignore
+            record_count += len(rows)
+            yield column_names[:-1], rows
+
+            if len(rows) < self.fetch_size:
+                break
+            where = self.queries.after(order_by)
+            parameters = self.queries.position_parameters(rows[-1][-1])
+            await asyncio.sleep(0)
+        self._logger.info(f"Found {record_count} records from table '{table}'")
+
+    async def _page(self, query, parameters=None):
+        async def _execute():
+            async with self.engine.connect() as connection:  # pyright: ignore
+                # A single statement needs no transaction, and skipping it saves two round trips per page.
+                await connection.execution_options(isolation_level="AUTOCOMMIT")
+                result = await connection.execute(text(query), parameters or {})
+                return list(result.keys()), result.fetchall()
+
+        return await self._retryable(_execute)()  # pyright: ignore
+
+    async def data_streamer(self, query):
+        """Streams the result of a query.
+
+        Args:
             query (str): Query.
-            order_by_columns (list): Primary key columns of the table.
 
         Yields:
             list: It will first yield the column names, then data in each row
         """
-        if query is None:
-            self._logger.debug(f"Streaming records from database for table '{table}'")
-            rows = self._table_rows(table, order_by_columns)
-            source = f"from table '{table}'"
-        else:
-            self._logger.debug(f"Streaming records from database using query: {query}")
-            rows = self._query_rows(query)
-            source = f"for '{query}' query"
-
+        self._logger.debug(f"Streaming records from database using query: {query}")
+        rows = self._query_rows(query)
         record_count = 0
         try:
             yield await anext(rows)
@@ -186,45 +261,7 @@ class PostgreSQLClient:
                 yield row
         finally:
             await rows.aclose()
-        self._logger.info(f"Found {record_count} records {source}")
-
-    async def _table_rows(self, table, primary_key_columns):
-        last_key = None
-        while True:
-            column_names, rows = await self._table_page(  # pyright: ignore
-                table, primary_key_columns, last_key
-            )
-            if last_key is None:
-                yield column_names
-            for row in rows:
-                yield row
-
-            if not rows or len(rows) < self.fetch_size:
-                return
-            key_positions = [column_names.index(key) for key in primary_key_columns]
-            last_key = [rows[-1][position] for position in key_positions]
-            await asyncio.sleep(0)
-
-    async def _table_page(self, table, primary_key_columns, last_key):
-        query = text(
-            self.queries.table_data(
-                schema=self.schema,
-                table=table,
-                columns=primary_key_columns,
-                limit=self.fetch_size,
-                after_key=last_key is not None,
-            )
-        )
-        parameters = self.queries.table_data_parameters(last_key or [])
-
-        async def _execute():
-            async with self.engine.connect() as connection:  # pyright: ignore
-                # A single statement needs no transaction, and skipping it saves two round trips per page.
-                await connection.execution_options(isolation_level="AUTOCOMMIT")
-                result = await connection.execute(query, parameters)
-                return list(result.keys()), result.fetchall()
-
-        return await self._retryable(_execute)()  # pyright: ignore
+        self._logger.info(f"Found {record_count} records for '{query}' query")
 
     async def _query_rows(self, query):
         async def _open():

@@ -6,7 +6,7 @@
 """Tests the PostgreSQL database source class methods"""
 
 import ssl
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from datetime import datetime
 from decimal import Decimal
 from ipaddress import (
@@ -22,7 +22,6 @@ from uuid import UUID
 
 import pytest
 from asyncpg.exceptions import QueryCanceledError, ReadOnlySQLTransactionError
-from asyncpg.exceptions._base import InternalClientError
 from asyncpg.types import (
     BitString,
     Box,
@@ -34,22 +33,26 @@ from asyncpg.types import (
     Polygon,
 )
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    Checkpoint,
+    ConfigurableFieldValueError,
+)
 from connectors_sdk.utils import iso_utc
 from freezegun import freeze_time
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.ext.asyncio.engine import AsyncEngine
 
-from connectors.es.management_client import ESManagementClient
-from connectors.es.sink import DELETES_QUEUED, OP_DELETE, OP_INDEX, Extractor
-from connectors.protocol import JobType
 from connectors.sources.postgresql import (
     PostgreSQLAdvancedRulesValidator,
     PostgreSQLClient,
     PostgreSQLDataSource,
     PostgreSQLQueries,
 )
-from tests.commons import AsyncIterator
+from connectors.sources.postgresql.client import Column
+from connectors.sources.postgresql.datasource import primary_key
+from connectors.sources.postgresql.queries import POSITION_COLUMN
 from tests.sources.support import create_source
 
 ADVANCED_SNIPPET = "advanced_snippet"
@@ -78,6 +81,10 @@ async def create_postgresql_source():
         schema=SCHEMA,
     ) as source:
         yield source
+
+
+def documents(items):
+    return [item[0] for item in items if not isinstance(item, Checkpoint)]
 
 
 class MockSsl:
@@ -139,6 +146,8 @@ class CursorAsync:
         Returns:
             list: List of columns
         """
+        if str(self.query).startswith("SELECT *, ARRAY"):
+            return ["ids", "names", POSITION_COLUMN]
         return ["ids", "names"]
 
     def fetchmany(self, size):
@@ -165,6 +174,12 @@ class CursorAsync:
                 schema=SCHEMA, table=CUSTOMER_TABLE
             ):
                 return [("ids",)]
+            elif self.query == query_object.existing_tables(schema=SCHEMA):
+                return [(TABLE,), (CUSTOMER_TABLE,)]
+            elif self.query == query_object.table_columns(schema=SCHEMA, table=TABLE):
+                return [("ids", "integer", "N", 0), ("names", "text", "S", None)]
+            elif self.query.startswith("SELECT *, ARRAY"):
+                return [(1, "abcd", ["1"]), (2, "xyz", ["2"])]
             elif self.query.lower() == "select * from customer":
                 return [(1, "customer_1"), (2, "customer_2")]
             elif self.query == query_object.ping():
@@ -487,11 +502,17 @@ async def test_get_docs():
             ]
 
             # Execute
-            async for doc in source.get_docs():
-                actual_response.append(doc[0])
+            async for item in source.get_docs():
+                actual_response.append(item)
 
             # Assert
-            assert actual_response == expected_response
+            assert documents(actual_response) == [
+                doc | {STREAM_FIELD: "table:public.emp_table"}
+                for doc in expected_response
+            ]
+            assert actual_response[-1] == Checkpoint(
+                "table:public.emp_table", {"pk": ["2"], "cursor": None}, complete=True
+            )
 
 
 @freeze_time(TIME)
@@ -637,12 +658,22 @@ async def test_get_docs_with_advanced_rules(filtering, expected_response):
         port=5432,
     ) as source:
         with patch.object(AsyncEngine, "connect", return_value=ConnectionAsync()):
-            actual_response = []
+            actual_response = [
+                item async for item in source.get_docs(filtering=filtering)
+            ]
 
-            async for doc in source.get_docs(filtering=filtering):
-                actual_response.append(doc[0])
-
-            assert actual_response == expected_response
+            streams = [
+                item.stream for item in actual_response if isinstance(item, Checkpoint)
+            ]
+            assert len(streams) == len(filtering.get_advanced_rules())
+            assert all(item.complete for item in actual_response[-1:])
+            assert [
+                {key: value for key, value in doc.items() if key != STREAM_FIELD}
+                for doc in documents(actual_response)
+            ] == expected_response
+            assert {doc[STREAM_FIELD] for doc in documents(actual_response)} == set(
+                streams
+            )
 
 
 def test_table_primary_key_query():
@@ -1162,190 +1193,6 @@ PERMISSION_DENIED = ProgrammingError(
 )
 
 
-@contextmanager
-def mock_tables(source, tables):
-    """Serve `tables` ({name: rows}) from the client. An exception in place of the
-    rows fails the first page; an exception among the rows fails the read there."""
-
-    async def get_tables_to_fetch():
-        for table in tables:
-            yield table
-
-    async def data_streamer(table=None, query=None, **kwargs):
-        if table is None:
-            table = next(name for name in tables if name in query)
-        if isinstance(tables[table], Exception):
-            raise tables[table]
-        yield ["ids", "names"]
-        for row in tables[table]:
-            if isinstance(row, Exception):
-                raise row
-            yield row
-
-    client = source.postgresql_client
-    with (
-        patch.object(client, "get_tables_to_fetch", get_tables_to_fetch),
-        patch.object(client, "get_table_primary_key", AsyncMock(return_value=["ids"])),
-        patch.object(client, "data_streamer", data_streamer),
-    ):
-        yield
-
-
-@pytest.mark.parametrize(
-    "unreadable_table, expected_ids",
-    [
-        pytest.param(
-            PERMISSION_DENIED,
-            ["xe_public_emp_table_1", "xe_public_emp_table_2"],
-            id="first-page-fails",
-        ),
-        pytest.param(
-            [(1, "customer_1"), PERMISSION_DENIED, (2, "customer_2")],
-            ["xe_public_emp_table_1", "xe_public_emp_table_2", "xe_public_customer_1"],
-            id="read-fails-partway",
-        ),
-        pytest.param(
-            [(1, "customer_1"), InternalClientError("connection lost")],
-            ["xe_public_emp_table_1", "xe_public_emp_table_2", "xe_public_customer_1"],
-            id="client-error-partway",
-        ),
-    ],
-)
-@pytest.mark.asyncio
-async def test_get_docs_raises_when_a_table_read_fails(unreadable_table, expected_ids):
-    tables = {TABLE: [(1, "abcd"), (2, "xyz")], CUSTOMER_TABLE: unreadable_table}
-    async with create_postgresql_source() as source:
-        with mock_tables(source, tables):
-            ids = []
-            with pytest.raises((ProgrammingError, InternalClientError)):
-                async for doc, _ in source.get_docs():
-                    ids.append(doc["_id"])
-
-    assert ids == expected_ids
-
-
-@pytest.mark.asyncio
-async def test_get_docs_reads_an_empty_table_without_error():
-    tables = {TABLE: [(1, "abcd"), (2, "xyz")], CUSTOMER_TABLE: []}
-    async with create_postgresql_source() as source:
-        with mock_tables(source, tables):
-            ids = [doc["_id"] async for doc, _ in source.get_docs()]
-
-    assert ids == ["xe_public_emp_table_1", "xe_public_emp_table_2"]
-
-
-@pytest.mark.asyncio
-async def test_get_docs_with_advanced_rules_raises_when_a_query_fails():
-    tables = {
-        TABLE: [(1, "abcd"), (2, "xyz")],
-        CUSTOMER_TABLE: [(1, "customer_1"), PERMISSION_DENIED],
-    }
-    filtering = Filter(
-        {
-            ADVANCED_SNIPPET: {
-                "value": [
-                    {"tables": [TABLE], "query": f"select * from {TABLE}"},
-                    {
-                        "tables": [CUSTOMER_TABLE],
-                        "query": f"select * from {CUSTOMER_TABLE}",
-                    },
-                ]
-            }
-        }
-    )
-    async with create_postgresql_source() as source:
-        with mock_tables(source, tables):
-            ids = []
-            with pytest.raises(ProgrammingError):
-                async for doc, _ in source.get_docs(filtering=filtering):
-                    ids.append(doc["_id"])
-
-    assert ids == [
-        "xe_public_emp_table_1",
-        "xe_public_emp_table_2",
-        "xe_public_customer_1",
-    ]
-
-
-async def run_full_sync(source, indexed_ids):
-    """Runs the source through the Extractor against an index holding `indexed_ids`
-    and returns the Extractor and the ids it queued for deletion."""
-    extractor, operations = await full_sync_operations(source, indexed_ids)
-    return extractor, [
-        doc_id for operation, doc_id in operations if operation == OP_DELETE
-    ]
-
-
-async def full_sync_operations(source, indexed_ids):
-    """Runs the source through the Extractor against an index holding `indexed_ids`
-    and returns the Extractor and the (operation, id) pairs it queued."""
-    queue = Mock()
-    queue.put = AsyncMock()
-
-    async def docs():
-        async for doc, lazy_download in source.get_docs():
-            yield doc, lazy_download, "index"
-
-    with patch.object(
-        ESManagementClient,
-        "yield_existing_documents_metadata",
-        return_value=AsyncIterator([(doc_id, "2023-01-01") for doc_id in indexed_ids]),
-    ):
-        extractor = Extractor(
-            ESManagementClient(
-                {
-                    "username": "elastic",
-                    "password": "changeme",
-                    "host": "http://nowhere.com:9200",
-                }
-            ),
-            queue,
-            "some-index",
-        )
-        await extractor.run(docs(), JobType.FULL)
-
-    operations = [
-        (operation["_op_type"], operation["_id"])
-        for [operation], _ in queue.put.call_args_list
-        if isinstance(operation, dict)
-    ]
-    return extractor, operations
-
-
-INDEXED_IDS = [
-    "xe_public_emp_table_1",
-    "xe_public_emp_table_2",
-    "xe_public_customer_1",
-    "xe_public_customer_2",
-]
-
-
-@pytest.mark.asyncio
-async def test_full_sync_deletes_nothing_when_a_table_read_fails():
-    tables = {
-        TABLE: [(1, "abcd"), (2, "xyz")],
-        CUSTOMER_TABLE: [(1, "customer_1"), PERMISSION_DENIED],
-    }
-    async with create_postgresql_source() as source:
-        with mock_tables(source, tables):
-            extractor, deleted_ids = await run_full_sync(source, INDEXED_IDS)
-
-    assert extractor.error is PERMISSION_DENIED
-    assert deleted_ids == []
-    assert extractor.counters.get(DELETES_QUEUED) == 0
-
-
-@pytest.mark.asyncio
-async def test_full_sync_deletes_the_rows_of_a_table_that_was_emptied():
-    tables = {TABLE: [(1, "abcd"), (2, "xyz")], CUSTOMER_TABLE: []}
-    async with create_postgresql_source() as source:
-        with mock_tables(source, tables):
-            extractor, deleted_ids = await run_full_sync(source, INDEXED_IDS)
-
-    assert extractor.error is None
-    assert deleted_ids == ["xe_public_customer_1", "xe_public_customer_2"]
-
-
 class FakeResult:
     def __init__(self, columns, rows):
         self.columns = columns
@@ -1445,114 +1292,238 @@ def create_client(engine=None, fetch_size=2, retry_count=1, statement_timeout=0)
     return client
 
 
+ID = Column("id", "integer", "N", 0)
+TENANT = Column("tenant", "character varying(20)", "S", 0)
+SEQ = Column("Seq No", "bigint", "N", 1)
+UPDATED_AT = Column("updated_at", "timestamp with time zone", "D", None)
+LABEL = Column("label", "text", "S", None)
+
+
 @pytest.mark.parametrize(
-    "columns, after_key, expected_query",
+    "order_by, where, expected_query",
     [
         (
-            ["id"],
-            False,
-            'SELECT * FROM "public"."emp_table" ORDER BY "id" LIMIT 50',
+            [ID],
+            None,
+            'SELECT *, ARRAY[CAST("id" AS text)] AS "_sync_position" FROM "public"."emp_table" ORDER BY "id" LIMIT 50',
         ),
         (
-            ["id"],
-            True,
-            'SELECT * FROM "public"."emp_table" WHERE ("id") > (:key_0) ORDER BY "id" LIMIT 50',
-        ),
-        (
-            ["tenant", "Seq No"],
-            True,
-            'SELECT * FROM "public"."emp_table" WHERE ("tenant", "Seq No") > (:key_0, :key_1) ORDER BY "tenant", "Seq No" LIMIT 50',
+            [TENANT, SEQ],
+            PostgreSQLQueries().after([TENANT, SEQ]),
+            (
+                'SELECT *, ARRAY[CAST("tenant" AS text), CAST("Seq No" AS text)] AS "_sync_position" FROM "public"."emp_table" '
+                'WHERE ("tenant", "Seq No") > (CAST(CAST(:key_0 AS text) AS character varying(20)), CAST(CAST(:key_1 AS text) AS bigint)) '
+                'ORDER BY "tenant", "Seq No" LIMIT 50'
+            ),
         ),
     ],
 )
-def test_table_data_query(columns, after_key, expected_query):
+def test_table_data_query(order_by, where, expected_query):
     query = PostgreSQLQueries().table_data(
-        schema=SCHEMA, table=TABLE, columns=columns, limit=50, after_key=after_key
+        schema=SCHEMA, table=TABLE, order_by=order_by, limit=50, where=where
     )
 
     assert query == expected_query
 
 
-FIRST_PAGE_QUERY = 'SELECT * FROM "public"."emp_table" ORDER BY "tenant", "seq" LIMIT 2'
-NEXT_PAGE_QUERY = 'SELECT * FROM "public"."emp_table" WHERE ("tenant", "seq") > (:key_0, :key_1) ORDER BY "tenant", "seq" LIMIT 2'
+@pytest.mark.parametrize(
+    "column, overlap, expected_condition",
+    [
+        (ID, 0, '"id" >= CAST(CAST(:key_0 AS text) AS integer)'),
+        (ID, 300, '"id" >= CAST(CAST(:key_0 AS text) AS integer) - 300'),
+        (
+            UPDATED_AT,
+            300,
+            '"updated_at" >= CAST(CAST(:key_0 AS text) AS timestamp with time zone) - make_interval(secs => 300)',
+        ),
+        (LABEL, 300, '"label" >= CAST(CAST(:key_0 AS text) AS text)'),
+    ],
+)
+def test_from_cursor_condition(column, overlap, expected_condition):
+    assert PostgreSQLQueries().from_cursor(column, overlap) == expected_condition
+
+
+def test_cursor_high_water_query():
+    query = PostgreSQLQueries().cursor_high_water(
+        schema=SCHEMA, table=TABLE, column=UPDATED_AT
+    )
+
+    assert query == (
+        'SELECT CAST("updated_at" AS text) AS "_sync_position" FROM "public"."emp_table" '
+        'WHERE "updated_at" IS NOT NULL ORDER BY "updated_at" DESC LIMIT 1'
+    )
+
+
+KEY = [Column("tenant", "text", "S", 0), Column("seq", "integer", "N", 1)]
+FIRST_PAGE_QUERY = PostgreSQLQueries().table_data(
+    schema=SCHEMA, table=TABLE, order_by=KEY, limit=2
+)
+NEXT_PAGE_QUERY = PostgreSQLQueries().table_data(
+    schema=SCHEMA,
+    table=TABLE,
+    order_by=KEY,
+    limit=2,
+    where=PostgreSQLQueries().after(KEY),
+)
 COLUMNS = ["seq", "names", "tenant"]
+PAGE_COLUMNS = COLUMNS + [POSITION_COLUMN]
+
+
+def page(*rows):
+    return [(seq, name, tenant, [tenant, str(seq)]) for seq, name, tenant in rows]
 
 
 @pytest.mark.parametrize(
     "pages",
     [
         pytest.param(
-            [[(1, "a", "x"), (2, "b", "x")], [(1, "c", "y")]], id="short-last-page"
+            [page((1, "a", "x"), (2, "b", "x")), page((1, "c", "y"))],
+            id="short-last-page",
         ),
         pytest.param(
-            [[(1, "a", "x"), (2, "b", "x")], [(1, "c", "y"), (2, "d", "y")], []],
+            [
+                page((1, "a", "x"), (2, "b", "x")),
+                page((1, "c", "y"), (2, "d", "y")),
+                [],
+            ],
             id="empty-page-after-a-full-one",
         ),
         pytest.param([[]], id="empty-table"),
     ],
 )
 @pytest.mark.asyncio
-async def test_data_streamer_pages_a_table_by_primary_key(pages):
-    engine = FakeEngine(COLUMNS, pages)
+async def test_table_pages_continues_after_the_position_of_the_last_row(pages):
+    engine = FakeEngine(PAGE_COLUMNS, pages)
     client = create_client(engine)
 
-    rows = [
-        row
-        async for row in client.data_streamer(
-            table=TABLE, order_by_columns=["tenant", "seq"]
+    read = [item async for item in client.table_pages(TABLE, KEY)]
+
+    assert read == [(COLUMNS, rows) for rows in pages]
+    assert engine.executed == [(FIRST_PAGE_QUERY, {})] + [
+        (NEXT_PAGE_QUERY, {"key_0": rows[-1][2], "key_1": str(rows[-1][0])})
+        for rows in pages[:-1]
+    ]
+    assert engine.execution_options == [{"isolation_level": "AUTOCOMMIT"}] * len(pages)
+    assert engine.open_connections == 0
+
+
+@pytest.mark.asyncio
+async def test_table_pages_starts_at_a_given_position():
+    engine = FakeEngine(PAGE_COLUMNS, [page((1, "c", "y"))])
+    client = create_client(engine)
+    queries = client.queries
+
+    read = [
+        item
+        async for item in client.table_pages(
+            TABLE, KEY, queries.after(KEY), queries.position_parameters(["x", "2"])
         )
     ]
 
-    assert rows == [COLUMNS] + [row for page in pages for row in page]
-    assert engine.executed == [(FIRST_PAGE_QUERY, {})] + [
-        (NEXT_PAGE_QUERY, {"key_0": page[-1][2], "key_1": page[-1][0]})
-        for page in pages[:-1]
-    ]
-    assert engine.open_connections == 0
+    assert read == [(COLUMNS, page((1, "c", "y")))]
+    assert engine.executed == [(NEXT_PAGE_QUERY, {"key_0": "x", "key_1": "2"})]
 
 
 @pytest.mark.asyncio
 @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
-async def test_data_streamer_retries_a_failed_page_without_repeating_rows():
+async def test_table_pages_retries_a_failed_page_without_repeating_rows():
     engine = FakeEngine(
-        COLUMNS,
+        PAGE_COLUMNS,
         [
-            [(1, "a", "x"), (2, "b", "x")],
+            page((1, "a", "x"), (2, "b", "x")),
             Exception("connection reset"),
-            [(1, "c", "y")],
+            page((1, "c", "y")),
         ],
     )
     client = create_client(engine, retry_count=2)
 
-    rows = [
-        row
-        async for row in client.data_streamer(
-            table=TABLE, order_by_columns=["tenant", "seq"]
-        )
-    ]
+    read = [rows async for _, rows in client.table_pages(TABLE, KEY)]
 
-    assert rows == [COLUMNS, (1, "a", "x"), (2, "b", "x"), (1, "c", "y")]
+    assert read == [page((1, "a", "x"), (2, "b", "x")), page((1, "c", "y"))]
     assert engine.executed == [
         (FIRST_PAGE_QUERY, {}),
-        (NEXT_PAGE_QUERY, {"key_0": "x", "key_1": 2}),
-        (NEXT_PAGE_QUERY, {"key_0": "x", "key_1": 2}),
+        (NEXT_PAGE_QUERY, {"key_0": "x", "key_1": "2"}),
+        (NEXT_PAGE_QUERY, {"key_0": "x", "key_1": "2"}),
     ]
 
 
 @pytest.mark.asyncio
-async def test_data_streamer_raises_when_a_page_keeps_failing():
-    engine = FakeEngine(COLUMNS, [[(1, "a", "x"), (2, "b", "x")], PERMISSION_DENIED])
+async def test_table_pages_raises_when_a_page_keeps_failing():
+    engine = FakeEngine(
+        PAGE_COLUMNS, [page((1, "a", "x"), (2, "b", "x")), PERMISSION_DENIED]
+    )
     client = create_client(engine, retry_count=3)
 
-    rows = []
+    read = []
     with pytest.raises(ProgrammingError):
-        async for row in client.data_streamer(
-            table=TABLE, order_by_columns=["tenant", "seq"]
-        ):
-            rows.append(row)
+        async for _, rows in client.table_pages(TABLE, KEY):
+            read.append(rows)
 
-    assert rows == [COLUMNS, (1, "a", "x"), (2, "b", "x")]
+    assert read == [page((1, "a", "x"), (2, "b", "x"))]
     assert engine.open_connections == 0
+
+
+@pytest.mark.parametrize(
+    "rows, expected", [([("2024-05-01",)], "2024-05-01"), ([], None)]
+)
+@pytest.mark.asyncio
+async def test_cursor_high_water(rows, expected):
+    engine = FakeEngine([POSITION_COLUMN], [rows])
+    client = create_client(engine)
+
+    assert await client.cursor_high_water(TABLE, UPDATED_AT) == expected
+
+
+@pytest.mark.asyncio
+async def test_table_columns():
+    connection = ConnectionAsync()
+    async with create_postgresql_source() as source:
+        with patch.object(AsyncEngine, "connect", return_value=connection):
+            columns = await source.postgresql_client.table_columns(TABLE)
+
+    assert columns == [
+        Column("ids", "integer", "N", 0),
+        Column("names", "text", "S", None),
+    ]
+    assert primary_key(columns) == [Column("ids", "integer", "N", 0)]
+
+
+def test_table_columns_query():
+    query = PostgreSQLQueries().table_columns(schema=SCHEMA, table=TABLE)
+
+    assert query == (
+        "SELECT a.attname, format_type(a.atttypid, a.atttypmod), CAST(t.typcategory AS text), array_position(i.indkey, a.attnum) "
+        "FROM pg_attribute a "
+        "JOIN pg_type t ON t.oid = a.atttypid "
+        "JOIN pg_class c ON c.oid = a.attrelid "
+        "LEFT JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY(i.indkey) AND c.relkind = 'r' "
+        """WHERE a.attrelid = '"public"."emp_table"'::regclass """
+        "AND a.attnum > 0 AND NOT a.attisdropped "
+        "ORDER BY a.attnum"
+    )
+
+
+@pytest.mark.asyncio
+async def test_existing_tables():
+    connection = ConnectionAsync()
+    async with create_postgresql_source() as source:
+        with patch.object(AsyncEngine, "connect", return_value=connection):
+            tables = await source.postgresql_client.existing_tables()
+
+    assert tables == {TABLE, CUSTOMER_TABLE}
+    assert connection.queries == [
+        (
+            "SELECT c.relname FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public'"
+        )
+    ]
+
+
+def test_primary_key_is_in_key_order():
+    columns = [Column("b", "integer", "N", 1), LABEL, Column("a", "integer", "N", 0)]
+
+    assert [column.name for column in primary_key(columns)] == ["a", "b"]
 
 
 QUERY = "select * from emp_table"
@@ -1646,33 +1617,33 @@ async def test_get_docs_reads_tables_without_counting_or_scanning_them():
     connection = ConnectionAsync()
     async with create_postgresql_source() as source:
         with patch.object(AsyncEngine, "connect", return_value=connection):
-            docs = [doc async for doc, _ in source.get_docs()]
+            docs = documents([item async for item in source.get_docs()])
 
     queries = PostgreSQLQueries()
     assert connection.queries == [
         queries.all_tables(database="xe", schema=SCHEMA),
-        queries.table_primary_key(schema=SCHEMA, table=TABLE),
-        'SELECT * FROM "public"."emp_table" ORDER BY "ids" LIMIT 50',
+        queries.table_columns(schema=SCHEMA, table=TABLE),
+        'SELECT *, ARRAY[CAST("ids" AS text)] AS "_sync_position" FROM "public"."emp_table" ORDER BY "ids" LIMIT 50',
     ]
     assert [doc["_timestamp"] for doc in docs] == [TIME, TIME]
 
 
 @pytest.mark.asyncio
-async def test_yield_rows_for_query_closes_the_stream_when_the_id_column_is_missing():
+async def test_get_docs_closes_the_query_when_the_id_column_is_missing():
     engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    rule = {"tables": [TABLE], "query": QUERY, "id_columns": ["ids"]}
     async with create_postgresql_source() as source:
         source.postgresql_client.engine = engine
+        source.postgresql_client.get_table_primary_key = AsyncMock(return_value=[])
 
-        rows = [
-            row
-            async for row in source.yield_rows_for_query(
-                primary_key_columns=["public_emp_table_ids"],
-                tables=[TABLE],
-                query=QUERY,
+        items = [
+            item
+            async for item in source.get_docs(
+                filtering=Filter({ADVANCED_SNIPPET: {"value": [rule]}})
             )
         ]
 
-    assert rows == []
+    assert [(item.state, item.complete) for item in items] == [(None, False)]
     assert engine.open_connections == 0
 
 
@@ -1703,19 +1674,13 @@ async def test_data_streamer_sets_the_statement_timeout_for_a_query():
 
 
 @pytest.mark.asyncio
-async def test_data_streamer_sets_no_statement_timeout_for_a_table():
-    engine = FakeEngine(COLUMNS, [[(1, "a", "x")]])
+async def test_table_pages_sets_no_statement_timeout():
+    engine = FakeEngine(PAGE_COLUMNS, [page((1, "a", "x"))])
     client = create_client(engine, statement_timeout=30)
 
-    rows = [
-        row
-        async for row in client.data_streamer(
-            table=TABLE, order_by_columns=["tenant", "seq"]
-        )
-    ]
+    read = [rows async for _, rows in client.table_pages(TABLE, KEY)]
 
-    assert rows == [COLUMNS, (1, "a", "x")]
-    assert engine.execution_options == [{"isolation_level": "AUTOCOMMIT"}]
+    assert read == [page((1, "a", "x"))]
     assert engine.executed == [(FIRST_PAGE_QUERY, {})]
 
 
@@ -1755,43 +1720,38 @@ async def test_advanced_rules_statement_timeout_configuration(configured, expect
         assert source.postgresql_client.advanced_rules_statement_timeout == expected
 
 
+@pytest.mark.parametrize("configured, expected", [(None, 300), (0, 0), (60, 60)])
 @pytest.mark.asyncio
-async def test_full_sync_replaces_the_documents_of_rows_whose_id_changed():
-    rows = [(7, "plain"), (1, "2_3"), ("1_2", 3), ("a_b", "c")]
-    ids_before_escaping = [
-        "xe_public_emp_table_7_plain",
-        # (1, "2_3") and ("1_2", 3) shared this document
-        "xe_public_emp_table_1_2_3",
-        "xe_public_emp_table_a_b_c",
-    ]
-    async with create_postgresql_source() as source:
-        with (
-            mock_tables(source, {TABLE: rows}),
-            patch.object(
-                source.postgresql_client,
-                "get_table_primary_key",
-                AsyncMock(return_value=["ids", "names"]),
-            ),
-        ):
-            extractor, operations = await full_sync_operations(
-                source, ids_before_escaping
-            )
+async def test_cursor_overlap_configuration(configured, expected):
+    async with create_source(
+        PostgreSQLDataSource,
+        host="127.0.0.1",
+        port="9090",
+        database="xe",
+        tables="*",
+        schema=SCHEMA,
+        cursor_overlap=configured,
+    ) as source:
+        assert source.configuration["cursor_overlap"] == expected
 
-    assert extractor.error is None
-    assert operations == [
-        (OP_INDEX, "xe_public_emp_table_7_plain"),
-        (OP_INDEX, "xe_public_emp_table_1_2%5F3"),
-        (OP_INDEX, "xe_public_emp_table_1%5F2_3"),
-        (OP_INDEX, "xe_public_emp_table_a%5Fb_c"),
-        (OP_DELETE, "xe_public_emp_table_1_2_3"),
-        (OP_DELETE, "xe_public_emp_table_a_b_c"),
-    ]
 
-    ids_after_sync = set(ids_before_escaping)
-    for operation, doc_id in operations:
-        if operation == OP_DELETE:
-            ids_after_sync.remove(doc_id)
-        else:
-            ids_after_sync.add(doc_id)
-    assert len(ids_after_sync) == len(rows)
-    assert extractor.counters.get(DELETES_QUEUED) == 2
+@pytest.mark.parametrize(
+    "table_cursor_columns", ["orders", "orders:", ":modified", "orders:modified, x"]
+)
+@pytest.mark.asyncio
+async def test_validate_config_rejects_malformed_table_cursor_columns(
+    table_cursor_columns,
+):
+    async with create_source(
+        PostgreSQLDataSource,
+        host="127.0.0.1",
+        port=9090,
+        username="admin",
+        password="changeme",
+        database="xe",
+        tables="*",
+        schema=SCHEMA,
+        table_cursor_columns=table_cursor_columns,
+    ) as source:
+        with pytest.raises(ConfigurableFieldValueError, match="table:column"):
+            await source.validate_config()
