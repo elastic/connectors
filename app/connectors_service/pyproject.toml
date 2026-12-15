@@ -82,7 +82,7 @@ dependencies = [
     "tzcron==1.0.0",
     "urllib3==2.8.0",
     "uvloop==0.20.0; sys_platform != 'win32'",
-    "wcmatch==8.4.1",
+    "wcmatch==12.0.4",
     "elasticsearch-connectors-sdk @ file:../../libs/connectors_sdk"
 ]
 
