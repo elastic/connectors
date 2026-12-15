@@ -63,6 +63,14 @@ class NotFound(Exception):
     pass
 
 
+def is_unavailable_listing(exception):
+    """A listing that cannot be read (403) or no longer exists (404), such as the
+    drive of a user without OneDrive or a file deleted during the sync."""
+    if isinstance(exception, NotFound):
+        return True
+    return isinstance(exception, ClientResponseError) and exception.status == 403
+
+
 class AccessToken:
     """Class for handling access token for Microsoft Graph APIs"""
 
@@ -243,14 +251,25 @@ class OneDriveClient:
             raise
 
     async def paginated_api_call(
-        self, url, params=None, fetch_size=FETCH_SIZE, header=None
+        self,
+        url,
+        params=None,
+        fetch_size=FETCH_SIZE,
+        header=None,
+        skip_unavailable=True,
     ):
+        """Yield the pages of a Graph listing.
+
+        With `skip_unavailable`, a listing whose first page returns 403 or 404 is
+        skipped as empty. Any other error, or an error on a later page, is raised.
+        """
         if params is None:
             params = {}
         params["$top"] = fetch_size
         params = "&".join(f"{key}={val}" for key, val in params.items())
 
         url = f"{url}?{params}"
+        is_first_page = True
         while True:
             try:
                 async for response in self.get(url=url, header=header):
@@ -265,7 +284,18 @@ class OneDriveClient:
                     url = response_json.get("@odata.nextLink")
                     if not url:
                         return
+                    is_first_page = False
             except Exception as exception:
+                if not (
+                    skip_unavailable
+                    and is_first_page
+                    and is_unavailable_listing(exception)
+                ):
+                    # A partial listing would make a full sync delete the rest.
+                    self._logger.error(
+                        f"Something went wrong while fetching {url}. Error: {exception}"
+                    )
+                    raise
                 self._logger.warning(
                     f"Skipping data for {url}. Exception: {exception}."
                 )
@@ -287,7 +317,11 @@ class OneDriveClient:
             header = {"ConsistencyLevel": "eventual"}
         url = parse.urljoin(BASE_URL, ENDPOINTS[USERS])
 
-        async for response in self.paginated_api_call(url, params, header=header):
+        # Every sync starts from this list, so a 403 or 404 here (for example,
+        # User.Read.All revoked) must fail the sync instead of listing no users.
+        async for response in self.paginated_api_call(
+            url, params, header=header, skip_unavailable=False
+        ):
             for user_detail in response:
                 yield user_detail
 
