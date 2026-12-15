@@ -21,6 +21,7 @@ from unittest.mock import ANY, AsyncMock, Mock, patch
 from uuid import UUID
 
 import pytest
+from asyncpg.exceptions import QueryCanceledError, ReadOnlySQLTransactionError
 from asyncpg.exceptions._base import InternalClientError
 from asyncpg.types import (
     BitString,
@@ -1376,6 +1377,7 @@ class FakeConnection:
         self.engine.open_connections -= 1
 
     async def execution_options(self, **kwargs):
+        self.engine.execution_options.append(kwargs)
         return self
 
     async def execute(self, query, parameters=None):
@@ -1387,6 +1389,8 @@ class FakeConnection:
         return self._next_result()
 
     def _next_result(self):
+        if str(self.engine.executed[-1][0]).startswith("SET LOCAL"):
+            return None
         outcome = self.engine.outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
@@ -1402,6 +1406,7 @@ class FakeEngine:
         self.columns = columns
         self.outcomes = list(outcomes)
         self.executed = []
+        self.execution_options = []
         self.results = []
         self.open_connections = 0
         self.dispose = AsyncMock()
@@ -1410,7 +1415,7 @@ class FakeEngine:
         return FakeConnection(self)
 
 
-def create_client(engine=None, fetch_size=2, retry_count=1):
+def create_client(engine=None, fetch_size=2, retry_count=1, statement_timeout=0):
     client = PostgreSQLClient(
         host="127.0.0.1",
         port=5432,
@@ -1424,6 +1429,7 @@ def create_client(engine=None, fetch_size=2, retry_count=1):
         logger_=Mock(),
         retry_count=retry_count,
         fetch_size=fetch_size,
+        advanced_rules_statement_timeout=statement_timeout,
     )
     if engine is not None:
         client.engine = engine
@@ -1659,3 +1665,82 @@ async def test_yield_rows_for_query_closes_the_stream_when_the_id_column_is_miss
 
     assert rows == []
     assert engine.open_connections == 0
+
+
+@pytest.mark.asyncio
+async def test_data_streamer_runs_a_query_in_a_read_only_transaction():
+    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    client = create_client(engine)
+
+    rows = [row async for row in client.data_streamer(query=QUERY)]
+
+    assert rows == [COLUMNS] + QUERY_ROWS
+    assert engine.execution_options == [{"postgresql_readonly": True}]
+    assert engine.executed == [(QUERY, None)]
+
+
+@pytest.mark.asyncio
+async def test_data_streamer_sets_the_statement_timeout_for_a_query():
+    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    client = create_client(engine, statement_timeout=30)
+
+    rows = [row async for row in client.data_streamer(query=QUERY)]
+
+    assert rows == [COLUMNS] + QUERY_ROWS
+    assert engine.executed == [
+        ("SET LOCAL statement_timeout = 30000", None),
+        (QUERY, None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_data_streamer_sets_no_statement_timeout_for_a_table():
+    engine = FakeEngine(COLUMNS, [[(1, "a", "x")]])
+    client = create_client(engine, statement_timeout=30)
+
+    rows = [
+        row
+        async for row in client.data_streamer(
+            table=TABLE, order_by_columns=["tenant", "seq"]
+        )
+    ]
+
+    assert rows == [COLUMNS, (1, "a", "x")]
+    assert engine.execution_options == [{"isolation_level": "AUTOCOMMIT"}]
+    assert engine.executed == [(FIRST_PAGE_QUERY, {})]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ReadOnlySQLTransactionError("cannot execute DELETE in a read-only transaction"),
+        QueryCanceledError("canceling statement due to statement timeout"),
+    ],
+)
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_data_streamer_does_not_retry_a_rejected_or_cancelled_query(error):
+    engine = FakeEngine(COLUMNS, [error, QUERY_ROWS])
+    client = create_client(engine, retry_count=3)
+
+    with pytest.raises(type(error)):
+        async for _ in client.data_streamer(query=QUERY):
+            pass
+
+    assert engine.executed == [(QUERY, None)]
+    assert engine.open_connections == 0
+
+
+@pytest.mark.parametrize("configured, expected", [(None, 0), (0, 0), (120, 120)])
+@pytest.mark.asyncio
+async def test_advanced_rules_statement_timeout_configuration(configured, expected):
+    async with create_source(
+        PostgreSQLDataSource,
+        host="127.0.0.1",
+        port="9090",
+        database="xe",
+        tables="*",
+        schema=SCHEMA,
+        advanced_rules_statement_timeout=configured,
+    ) as source:
+        assert source.postgresql_client.advanced_rules_statement_timeout == expected

@@ -88,6 +88,19 @@
             "order": 11,
             "type": "str",
             "value": ""
+        },
+        "advanced_rules_statement_timeout": {
+            "default_value": 0,
+            "display": "numeric",
+            "label": "Advanced sync rule statement timeout (seconds)",
+            "order": 12,
+            "required": false,
+            "tooltip": "The database cancels an advanced sync rule query when it needs longer than this to return the next batch of rows. 0 means no limit.",
+            "type": "int",
+            "ui_restrictions": [
+                "advanced"
+            ],
+            "value": null
         }
     }
 }
