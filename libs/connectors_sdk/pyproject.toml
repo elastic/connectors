@@ -29,7 +29,7 @@ dependencies = [
 [project.optional-dependencies]
 tests = [
     "aioresponses==0.7.6",
-    "faker==18.11.2",
+    "faker==40.63.0",
     "freezegun==1.2.2",
     "ruff==0.17.7",
     "pytest==7.4.0",
