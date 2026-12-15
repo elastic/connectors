@@ -401,14 +401,30 @@ class Checkpoint:
     complete: bool = False
 
 
+@dataclass(frozen=True)
+class StreamTruncated:
+    """Yielded by `get_docs_streaming` when the backend emptied a stream.
+
+    Every document of the stream is deleted, after the operations yielded before it were applied.
+    """
+
+    stream: str
+
+
 class StreamingResyncRequired(Exception):
-    """Raised by `get_docs_streaming` when the stored position of `stream` can't be continued and a full sync is needed."""
+    """Raised by `get_docs_streaming` when the stored position of `stream` can't be continued and a full sync is needed.
+
+    `stream` is one stream name or a list of them.
+    """
 
     def __init__(self, stream, reason):
+        self.streams = [stream] if isinstance(stream, str) else list(stream)
+        self.stream = self.streams[0]
+        names = ", ".join(f"'{name}'" for name in self.streams)
+        label = "Stream" if len(self.streams) == 1 else "Streams"
         super().__init__(
-            f"Stream '{stream}' can't continue from its stored position: {reason}. Run a full sync."
+            f"{label} {names} can't continue from the stored position: {reason}. Run a full sync."
         )
-        self.stream = stream
 
 
 class BaseDataSource:
@@ -439,6 +455,7 @@ class BaseDataSource:
         self._checkpoints = {}
         self._synced_streams = {}
         self._selected_streams = {}
+        self.connector_id = None
 
         if self.configuration.get("use_text_extraction_service"):
             self.extraction_service = ContentExtraction()
@@ -742,6 +759,26 @@ class BaseDataSource:
         Requires `streaming_sync_enabled` and `checkpointing_enabled`.
         """
         raise NotImplementedError
+
+    def set_connector_id(self, connector_id):
+        """Receives the id of the connector, for sources that keep state per connector on the backend."""
+        self.connector_id = connector_id
+
+    async def checkpoints_saved(self, checkpoints):
+        """Called during a streaming sync whenever the positions of its streams were saved.
+
+        `checkpoints` are the saved `Checkpoint`s. Every operation yielded before them has a
+        final outcome in Elasticsearch and the sync never asks for anything before them again,
+        so a source can let the backend discard its history up to these positions.
+        """
+
+    async def release_streaming_resources(self):
+        """Removes what streaming syncs of this connector left on the backend, such as a replication slot.
+
+        Called when streaming was turned off for the connector and when the connector was
+        deleted while one of its jobs ran. It may be called more than once, also when there is
+        nothing to remove.
+        """
 
     def sync_cursor(self):
         """Returns the sync cursor of the current sync"""
