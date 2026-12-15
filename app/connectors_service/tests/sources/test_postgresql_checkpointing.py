@@ -112,6 +112,13 @@ class FakeDatabase:
     async def table_columns(self, table):
         return self.data[table].columns
 
+    async def schema_columns(self):
+        return {
+            name: table.columns
+            for name, table in self.data.items()
+            if name not in self.hidden
+        }
+
     async def get_table_primary_key(self, table):
         return [
             column.name

@@ -26,6 +26,13 @@ from asyncpg.types import (
     Point,
     Polygon,
 )
+from connectors_sdk.catalog import (
+    SYNC_MODE_FULL,
+    SYNC_MODE_INCREMENTAL,
+    Catalog,
+    Field,
+    Stream,
+)
 from connectors_sdk.source import (
     STREAM_FIELD,
     BaseDataSource,
@@ -58,11 +65,72 @@ DEFAULT_CURSOR_OVERLAP = 300
 OVERLAP_CATEGORIES = (DATETIME_CATEGORY, NUMERIC_CATEGORY)
 # State of a stream whose documents a full sync deleted, the next one forgets the stream.
 RETIRED = {"retired": True}
+CURSOR_NAMES = (
+    "updated_at",
+    "modified_at",
+    "last_modified",
+    "last_updated",
+    "changed_at",
+    "updated",
+    "modified",
+)
+CURSOR_NAME_PARTS = ("updat", "modif")
+INTEGER_TYPES = ("smallint", "integer", "bigint")
+FLOAT_TYPES = ("real", "double precision", "numeric")
 
 
 def primary_key(columns):
     key = [column for column in columns if column.key_position is not None]
     return sorted(key, key=lambda column: column.key_position)
+
+
+def is_timestamp(column):
+    return column.category == DATETIME_CATEGORY and column.type.startswith(
+        ("timestamp", "date")
+    )
+
+
+def is_cursor_candidate(column):
+    return is_timestamp(column) or (
+        column.category == NUMERIC_CATEGORY
+        and column.type.startswith(INTEGER_TYPES + FLOAT_TYPES)
+    )
+
+
+def guess_cursor_column(columns):
+    """The timestamp column that looks most like a modification time, if any."""
+    timestamps = {
+        column.name.lower(): column for column in columns if is_timestamp(column)
+    }
+    for name in CURSOR_NAMES:
+        if name in timestamps:
+            return timestamps[name]
+    return next(
+        (
+            column
+            for name, column in timestamps.items()
+            if any(part in name for part in CURSOR_NAME_PARTS)
+        ),
+        None,
+    )
+
+
+def field_mapping(column):
+    """The Elasticsearch mapping of a column, `None` to leave it to the dynamic mapping of the index."""
+    type_ = column.type
+    if type_.endswith("[]"):
+        return None
+    if type_ in INTEGER_TYPES:
+        return {"type": "long"}
+    if type_.startswith(FLOAT_TYPES):
+        return {"type": "double"}
+    if type_ == "boolean":
+        return {"type": "boolean"}
+    if is_timestamp(column):
+        return {"type": "date"}
+    if type_ == "uuid":
+        return {"type": "keyword"}
+    return None
 
 
 class PostgreSQLDataSource(BaseDataSource):
@@ -347,11 +415,105 @@ class PostgreSQLDataSource(BaseDataSource):
             cursor_columns[table.strip()] = column.strip()
         return cursor_columns
 
-    def _cursor_column(self, table, columns):
+    def _configured_cursor_column(self, table, columns):
         name = self._table_cursor_columns().get(
             table, self.configuration["cursor_column"]
         )
         return next((column for column in columns if column.name == name), None)
+
+    def _cursor_column(self, table, columns):
+        selected = self._selected_tables()
+        if selected is None:
+            return self._configured_cursor_column(table, columns)
+
+        stream = selected.get(table)
+        if stream is None or stream.sync_mode != SYNC_MODE_INCREMENTAL:
+            return None
+        return next(
+            (column for column in columns if column.name == stream.cursor_field), None
+        )
+
+    def _selected_tables(self):
+        """The selected streams of this schema by table, `None` when the configuration decides what to sync."""
+        selected = self.selected_streams()
+        if not selected:
+            return None
+        prefix = self._table_stream("")
+        return {
+            name.removeprefix(prefix): stream
+            for name, stream in selected.items()
+            if name.startswith(prefix)
+        }
+
+    async def _tables(self):
+        selected = self._selected_tables()
+        if selected is None:
+            async for table in self.postgresql_client.get_tables_to_fetch():
+                yield table
+            return
+
+        if not selected:
+            self._logger.warning(
+                f"None of the selected streams is a table of schema '{self.schema}'"
+            )
+            return
+        readable = await self.postgresql_client.schema_columns()
+        for table in selected:
+            if table in readable:
+                yield table
+            else:
+                self._logger.warning(
+                    f"Skipping the selected table '{table}', it does not exist or user '{self.postgresql_client.user}' may not read it"
+                )
+
+    async def discover(self):
+        """Every table of the schema the user may read and that has a primary key is a stream."""
+        streams = []
+        tables = await self.postgresql_client.schema_columns()
+        for table, columns in tables.items():
+            key = primary_key(columns)
+            if not key:
+                self._logger.debug(
+                    f"Table '{table}' is not in the catalog, it has no primary key"
+                )
+                continue
+
+            modes = [SYNC_MODE_FULL]
+            if any(is_cursor_candidate(column) for column in columns):
+                modes.append(SYNC_MODE_INCREMENTAL)
+            cursor = self._configured_cursor_column(
+                table, columns
+            ) or guess_cursor_column(columns)
+            streams.append(
+                Stream(
+                    name=self._table_stream(table),
+                    fields=[Field(column.name, column.type) for column in columns],
+                    primary_key=[column.name for column in key],
+                    supported_sync_modes=modes,
+                    default_cursor_field=cursor.name if cursor else None,
+                )
+            )
+        return Catalog(streams)
+
+    async def stream_mappings(self):
+        selected = self._selected_tables()
+        if not selected:
+            return {}
+
+        mappings = {}
+        tables = await self.postgresql_client.schema_columns()
+        for table in selected:
+            columns = tables.get(table, [])
+            fields = map_column_names(
+                column_names=[column.name for column in columns],
+                schema=self.schema,
+                tables=[table],
+            )
+            for field, column in zip(fields, columns, strict=True):
+                mapping = field_mapping(column)
+                if mapping is not None:
+                    mappings[field] = mapping
+        return mappings
 
     async def validate_config(self):
         await super().validate_config()
@@ -504,6 +666,10 @@ class PostgreSQLDataSource(BaseDataSource):
                 self._table_stream(table)
                 for table in await self.postgresql_client.existing_tables()
             }
+            selected = self._selected_tables()
+            if selected is not None:
+                # A table that is not selected anymore is retired like one that is no longer configured.
+                hidden &= {self._table_stream(table) for table in selected}
         for stream in sorted(not_read):
             if stream in hidden:
                 self._logger.warning(
@@ -512,7 +678,7 @@ class PostgreSQLDataSource(BaseDataSource):
                 yield Checkpoint(stream, None)
             elif synced[stream].state != RETIRED:
                 self._logger.info(
-                    f"'{stream}' does not exist anymore or is no longer configured, its documents are deleted"
+                    f"'{stream}' does not exist anymore or is no longer configured or selected, its documents are deleted"
                 )
                 yield Checkpoint(stream, RETIRED, complete=True)
 
@@ -536,10 +702,10 @@ class PostgreSQLDataSource(BaseDataSource):
                     yield item
         else:
             # Without a privilege on a table the user no longer sees it in information_schema.
-            tables_can_be_hidden = is_wildcard(
+            tables_can_be_hidden = self._selected_tables() is not None or is_wildcard(
                 configured_tables(self.postgresql_client.tables)
             )
-            async for table in self.postgresql_client.get_tables_to_fetch():
+            async for table in self._tables():
                 read_streams.add(self._table_stream(table))
                 async for item in self._snapshot_table(table):
                     yield item
@@ -566,12 +732,19 @@ class PostgreSQLDataSource(BaseDataSource):
             )
             return
 
-        async for table in self.postgresql_client.get_tables_to_fetch():
+        async for table in self._tables():
             async for item in self._incremental_table(table):
                 yield item
 
     async def _incremental_table(self, table):
         stream = self._table_stream(table)
+        selected = self.selected_stream(stream)
+        if selected is not None and selected.sync_mode != SYNC_MODE_INCREMENTAL:
+            self._logger.info(
+                f"Skipping table '{table}', it is selected with sync mode '{selected.sync_mode}'. Changes are picked up by the next full sync."
+            )
+            return
+
         columns = await self.postgresql_client.table_columns(table)
         key = primary_key(columns)
         cursor = self._cursor_column(table, columns)
