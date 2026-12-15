@@ -667,6 +667,14 @@ async def test_streaming_sync_is_created_after_a_full_sync_stored_a_position(
     [
         ([{"name": "t", "sync_mode": "streaming"}], True),
         ([{"name": "t", "sync_mode": "full"}], False),
+        # The position of a stream that is not streamed starts nothing.
+        (
+            [
+                {"name": "t", "sync_mode": "full"},
+                {"name": "other", "sync_mode": "streaming"},
+            ],
+            False,
+        ),
     ],
 )
 async def test_streaming_sync_is_only_created_for_a_selection_with_a_streaming_stream(
@@ -696,3 +704,115 @@ async def test_streaming_sync_is_not_created(
     await keep_streaming_alive(connector, sync_job_index_mock, streaming_job_exists)
 
     sync_job_index_mock.create.assert_not_awaited()
+
+
+async def release_streaming(
+    connector, sync_job_index_mock, streaming_job_exists=False, service=None
+):
+    sync_job_index_mock.streaming_sync_exists = AsyncMock(
+        return_value=streaming_job_exists
+    )
+    service = service or JobSchedulingService(load_config(CONFIG_FILE))
+    service.sync_job_index = sync_job_index_mock
+    data_source = Mock(
+        streaming_sync_enabled=True, release_streaming_resources=AsyncMock()
+    )
+    await service._release_streaming_resources(connector, data_source)
+    return service, data_source.release_streaming_resources
+
+
+def streaming_off(connector, selected_streams=None):
+    connector.streaming_sync_scheduling = {"enabled": False}
+    connector.selected_streams = selected_streams or []
+    return connector
+
+
+@pytest.mark.asyncio
+async def test_streaming_resources_are_released_when_streaming_is_off(
+    sync_job_index_mock, set_env
+):
+    connector = streaming_off(streaming_connector())
+
+    service, released = await release_streaming(connector, sync_job_index_mock)
+    released.assert_awaited_once()
+
+    # Once per connector, the data source needs no reminder on every pass.
+    _, released = await release_streaming(
+        connector, sync_job_index_mock, service=service
+    )
+    released.assert_not_awaited()
+
+    connector.streaming_sync_scheduling = {"enabled": True}
+    _, released = await release_streaming(
+        connector, sync_job_index_mock, service=service
+    )
+    released.assert_not_awaited()
+
+    streaming_off(connector)
+    _, released = await release_streaming(
+        connector, sync_job_index_mock, service=service
+    )
+    released.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "enabled, selected_streams, streaming_job_exists, released",
+    [
+        (True, [], False, False),
+        (False, [], True, False),
+        (False, [{"name": "t", "sync_mode": "streaming"}], False, False),
+        (True, [{"name": "t", "sync_mode": "full"}], False, True),
+        (True, [{"name": "t", "sync_mode": "full"}], True, False),
+    ],
+)
+async def test_streaming_resources_are_kept_while_streaming_can_continue(
+    sync_job_index_mock,
+    enabled,
+    selected_streams,
+    streaming_job_exists,
+    released,
+    set_env,
+):
+    connector = streaming_connector(selected_streams=selected_streams)
+    connector.streaming_sync_scheduling = {"enabled": enabled}
+
+    _, release = await release_streaming(
+        connector, sync_job_index_mock, streaming_job_exists
+    )
+
+    assert release.await_count == int(released)
+
+
+@pytest.mark.asyncio
+async def test_failing_release_of_streaming_resources_is_tried_again(
+    sync_job_index_mock, set_env
+):
+    connector = streaming_off(streaming_connector())
+    service = JobSchedulingService(load_config(CONFIG_FILE))
+    service.sync_job_index = sync_job_index_mock
+    sync_job_index_mock.streaming_sync_exists = AsyncMock(return_value=False)
+    data_source = Mock(
+        streaming_sync_enabled=True,
+        release_streaming_resources=AsyncMock(side_effect=[ConnectionError, None]),
+    )
+
+    await service._release_streaming_resources(connector, data_source)
+    await service._release_streaming_resources(connector, data_source)
+    await service._release_streaming_resources(connector, data_source)
+
+    assert data_source.release_streaming_resources.await_count == 2
+    connector.log_warning.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_sources_without_streaming_are_not_asked_to_release_anything(
+    sync_job_index_mock, set_env
+):
+    connector = streaming_off(streaming_connector())
+    service = JobSchedulingService(load_config(CONFIG_FILE))
+    data_source = Mock(release_streaming_resources=AsyncMock())
+
+    await service._release_streaming_resources(connector, data_source)
+
+    data_source.release_streaming_resources.assert_not_awaited()

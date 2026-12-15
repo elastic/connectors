@@ -16,6 +16,8 @@ class StreamingSyncJobExecutionService(JobExecutionService):
 
     def __init__(self, config):
         super().__init__(config, "streaming_sync_job_execution_service")
+        # The tasks of the jobs this service started, by job id.
+        self._job_tasks = {}
 
     @cached_property
     def display_name(self):
@@ -41,6 +43,13 @@ class StreamingSyncJobExecutionService(JobExecutionService):
             yield sync_job
         # These jobs were in progress when their worker died.
         async for sync_job in self.sync_job_index.stale_streaming_jobs(connector_ids):
+            task = self._job_tasks.get(sync_job.id)
+            if task is not None and not task.done():
+                # A job this service runs could not report, for example while Elasticsearch was down.
+                sync_job.log_debug(
+                    "The streaming sync stopped reporting and is still run by this service"
+                )
+                continue
             sync_job.log_info("Taking over a streaming sync that stopped reporting")
             yield sync_job
 
@@ -50,4 +59,10 @@ class StreamingSyncJobExecutionService(JobExecutionService):
         ):
             sync_job.log_debug("A content sync is waiting or running, skip the job...")
             return
+        running = set(self.sync_job_pool.tasks)
         await super()._sync(sync_job)
+        self._job_tasks = {
+            job_id: task for job_id, task in self._job_tasks.items() if not task.done()
+        }
+        for task in set(self.sync_job_pool.tasks) - running:
+            self._job_tasks[sync_job.id] = task

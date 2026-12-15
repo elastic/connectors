@@ -15,6 +15,7 @@ from connectors_sdk.source import (
     BaseDataSource,
     Checkpoint,
     StreamingResyncRequired,
+    StreamTruncated,
 )
 from elastic_transport import ConnectionError as ElasticTransportConnectionError
 from elasticsearch import (
@@ -143,6 +144,7 @@ class SyncJobRunner:
         self._start_time = None
         # The stream positions of a streaming job as they are stored on the connector.
         self._saved_streams = []
+        self._selection = None
         self._stopping = False
         self.running = False
         self._enable_bulk_operations_logging = self.bulk_options.get(
@@ -188,6 +190,7 @@ class SyncJobRunner:
                 configuration=self.sync_job.configuration
             )
             self.data_provider.set_logger(self.sync_job.logger)
+            self.data_provider.set_connector_id(self.connector.id)
             self.data_provider.set_framework_config(
                 self._data_source_framework_config()
             )
@@ -195,7 +198,8 @@ class SyncJobRunner:
             self.sync_job.log_debug("Instantiated data provider for the sync job.")
 
             if self.sync_job.is_content_sync():
-                self.data_provider.set_selected_streams(self.connector.selected_streams)
+                self._selection = self.connector.selected_streams
+                self.data_provider.set_selected_streams(self._selection)
 
             self.checkpoints = self._load_checkpoints()
             if self.checkpoints is not None:
@@ -286,6 +290,10 @@ class SyncJobRunner:
             self.sync_job.log_warning("Caught signal to cancel the job.")
             self.sync_job.log_debug("with stack:", exc_info=True)
             await self._sync_done(sync_status=JobStatus.CANCELED)
+        except ConnectorNotFoundError as e:
+            self.sync_job.log_error(e, exc_info=True)
+            await self._sync_done(sync_status=JobStatus.ERROR, sync_error=e)
+            await self._release_streaming_resources()
         except ElasticAuthorizationException as e:
             error_msg = f"Connector is not authorized to access index [{self.sync_job.index_name}]. API key may need to be regenerated. Status code: [{e.status_code}]."
             self.sync_job.log_error(error_msg, exc_info=True)
@@ -367,6 +375,36 @@ class SyncJobRunner:
             self.connector.id
         )
 
+    async def _release_streaming_resources(self):
+        """The connector is gone, so nothing will continue its streams from what they left on the backend."""
+        if (
+            self.data_provider is None
+            or not self.sync_job.is_content_sync()
+            or getattr(self.source_klass, "streaming_sync_enabled", False) is not True
+        ):
+            return
+        try:
+            await self.data_provider.release_streaming_resources()
+        except Exception as e:
+            self.sync_job.log_warning(
+                f"Failed to release the streaming resources of the deleted connector: {e}",
+                exc_info=True,
+            )
+
+    async def _checkpoints_saved(self):
+        try:
+            await self.data_provider.checkpoints_saved(
+                [
+                    Checkpoint(stream["stream"], stream["state"], stream["complete"])
+                    for stream in self._saved_streams
+                ]
+            )
+        except Exception as e:
+            self.sync_job.log_warning(
+                f"The data source failed to handle the saved stream positions: {e}",
+                exc_info=True,
+            )
+
     async def _streaming_tick(self):
         """Saves the acknowledged positions and makes way for a content sync."""
         if self._stored_streams() != self._saved_streams:
@@ -374,6 +412,14 @@ class SyncJobRunner:
 
         try:
             await self._save_streaming_checkpoints()
+            if (
+                not self._stopping
+                and self.connector.selected_streams != self._selection
+            ):
+                self.sync_job.log_info(
+                    "The selected streams changed, stopping at the next checkpoint to continue with the new selection"
+                )
+                self._stopping = True
             if not self._stopping and await self._content_sync_waiting_or_running():
                 self.sync_job.log_info(
                     "A content sync is waiting, stopping at the next checkpoint"
@@ -403,6 +449,7 @@ class SyncJobRunner:
                 self.checkpoints.acknowledged_operations,
                 time.monotonic(),
             )
+            await self._checkpoints_saved()
         elif not force:
             return
 
@@ -432,10 +479,11 @@ class SyncJobRunner:
 
         if isinstance(sync_error, StreamingResyncRequired):
             # Without a position the job is not started again before a full sync stored a new one.
-            self.checkpoints.acknowledge(
-                Checkpoint(sync_error.stream, None),
-                self.checkpoints.acknowledged_operations,
-            )
+            for stream in sync_error.streams:
+                self.checkpoints.acknowledge(
+                    Checkpoint(stream, None),
+                    self.checkpoints.acknowledged_operations,
+                )
 
         if not await self.reload_connector():
             return
@@ -729,7 +777,7 @@ class SyncJobRunner:
         self.sync_job.log_debug(f"Using pipeline {self.sync_job.pipeline}")
 
         async for item in self.generator():
-            if isinstance(item, Checkpoint):
+            if isinstance(item, (Checkpoint, StreamTruncated)):
                 yield item
                 continue
 

@@ -28,7 +28,7 @@ from collections import deque
 from connectors_sdk.filtering.basic_rule import BasicRuleEngine, parse
 from connectors_sdk.filtering.validation import Filter
 from connectors_sdk.logger import logger, tracer
-from connectors_sdk.source import Checkpoint
+from connectors_sdk.source import STREAM_FIELD, Checkpoint, StreamTruncated
 from connectors_sdk.utils import (
     iso_utc,
 )
@@ -784,7 +784,7 @@ class Extractor:
 
     async def _sanitize(self, generator):
         async for item in generator:
-            if isinstance(item, Checkpoint):
+            if isinstance(item, (Checkpoint, StreamTruncated)):
                 yield item
             else:
                 doc, *other = item
@@ -979,6 +979,11 @@ class Extractor:
                     await self.put_doc(doc)
                     continue
 
+                if isinstance(doc, StreamTruncated):
+                    await lazy_downloads.join()
+                    await self._delete_stream_docs(doc.stream)
+                    continue
+
                 self.counters.increment(DOCS_EXTRACTED)
                 doc, lazy_download, operation = doc
                 if count % self.display_every == 0:
@@ -1049,13 +1054,30 @@ class Extractor:
             await self._delete_stale_snapshot_docs()
         await self.put_doc(END_DOCS)
 
-    async def _delete_stale_snapshot_docs(self):
-        """Deletes what a finished snapshot did not see: documents of completely
-        enumerated streams that were not written during the snapshot."""
+    async def _settled(self):
         # The sink resolves the future when everything queued so far has a final outcome.
         settled = asyncio.get_running_loop().create_future()
         await self.put_doc(settled)
         await settled
+
+    async def _delete_stream_docs(self, stream):
+        """Deletes every document of a stream the source reported as emptied."""
+        await self._settled()
+        # Without a refresh the search does not return the documents that were just written.
+        await self.client.refresh(self.index)
+        self._logger.info(f"Deleting the documents of stream '{stream}'")
+        async for doc_id in self.client.yield_document_ids(
+            self.index, {"term": {STREAM_FIELD: stream}}
+        ):
+            await self.put_doc(
+                {"_op_type": OP_DELETE, "_index": self.index, "_id": doc_id}
+            )
+            self.counters.increment(DELETES_QUEUED)
+
+    async def _delete_stale_snapshot_docs(self):
+        """Deletes what a finished snapshot did not see: documents of completely
+        enumerated streams that were not written during the snapshot."""
+        await self._settled()
 
         query = self.checkpoints.sweep_query()
         if query is None:

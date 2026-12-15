@@ -36,6 +36,32 @@ async def test_runs_waiting_jobs_and_jobs_whose_worker_is_gone(service):
 
 
 @pytest.mark.asyncio
+async def test_does_not_take_over_a_job_it_still_runs(service):
+    stalled, abandoned = Mock(id="stalled"), Mock(id="abandoned")
+    service.sync_job_index.pending_jobs = AsyncIterator([])
+    service.sync_job_index.stale_streaming_jobs = AsyncIterator([stalled, abandoned])
+    service.sync_job_index.content_sync_waiting_or_running = AsyncMock(
+        return_value=False
+    )
+    finished, running = Mock(done=Mock(return_value=True)), Mock()
+    running.done.return_value = False
+
+    def _start(task):
+        async def _sync(self, sync_job):
+            service.sync_job_pool.tasks = {task}
+
+        return patch.object(JobExecutionService, "_sync", _sync)
+
+    with _start(finished):
+        await service._sync(abandoned)
+    with _start(running):
+        await service._sync(stalled)
+
+    assert [job async for job in service._jobs_to_run(["1"])] == [abandoned]
+    assert service._job_tasks == {"stalled": running}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("content_sync_waiting", [True, False])
 async def test_does_not_start_while_a_content_sync_waits(service, content_sync_waiting):
     service.sync_job_index.content_sync_waiting_or_running = AsyncMock(

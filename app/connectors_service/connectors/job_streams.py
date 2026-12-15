@@ -5,7 +5,7 @@
 #
 """Mirrors the position, status and counters of every stream of a sync job to its sync job document."""
 
-from connectors_sdk.source import STREAM_FIELD, Checkpoint
+from connectors_sdk.source import STREAM_FIELD
 
 from connectors.es.sink import OP_DELETE
 from connectors.protocol import JobStatus, JobType
@@ -38,7 +38,7 @@ class JobStreamReporter:
 
     def count(self, item):
         """Counts an operation the source yielded, which Elasticsearch may still reject."""
-        if isinstance(item, Checkpoint):
+        if not isinstance(item, tuple):
             return
         doc, _, operation = item
         stream = doc.get(STREAM_FIELD)

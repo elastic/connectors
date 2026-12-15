@@ -5,7 +5,7 @@
 #
 from unittest.mock import AsyncMock, Mock
 
-from connectors_sdk.source import STREAM_FIELD, Checkpoint
+from connectors_sdk.source import STREAM_FIELD, Checkpoint, StreamTruncated
 from elasticsearch import ApiError
 
 from connectors.es.sink import OP_DELETE, OP_INDEX
@@ -198,3 +198,15 @@ async def test_rejections_are_not_reported_for_several_streams():
     )
 
     assert all("rejected_document_count" not in body for body in reported(job))
+
+
+async def test_markers_between_operations_are_not_counted():
+    job = sync_job(JobType.STREAMING)
+    reporter = JobStreamReporter(job)
+
+    reporter.count(Checkpoint("a", {}))
+    reporter.count(StreamTruncated("a"))
+    reporter.count(({STREAM_FIELD: "a"}, None, OP_INDEX))
+    await reporter.report([Checkpoint("a", {})], JobStatus.IN_PROGRESS)
+
+    assert reported(job)[0]["indexed_document_count"] == 1

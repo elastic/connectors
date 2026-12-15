@@ -54,6 +54,8 @@ class JobSchedulingService(BaseService):
                 "catalog_discovery_interval", DEFAULT_CATALOG_DISCOVERY_INTERVAL
             )
         )
+        # Connectors whose data source was told that streaming is off, so it is told once.
+        self._streaming_released = set()
 
     def stop(self):
         super().stop()
@@ -114,6 +116,7 @@ class JobSchedulingService(BaseService):
         source_klass = get_source_klass(self.source_list[connector.service_type])
         data_source = source_klass(connector.configuration)
         data_source.set_logger(connector.logger)
+        data_source.set_connector_id(connector.id)
 
         try:
             connector.log_debug("Validating configuration")
@@ -131,6 +134,7 @@ class JobSchedulingService(BaseService):
             )
             await connector.connected()
             await self.catalog_publisher.publish(connector, data_source)
+            await self._release_streaming_resources(connector, data_source)
         except Exception as e:
             connector.log_error(e, exc_info=True)
             await connector.error(e)
@@ -166,6 +170,37 @@ class JobSchedulingService(BaseService):
         ):
             await self._keep_streaming_sync_alive(connector)
 
+    def _streaming_wanted(self, connector):
+        selected = connector.selected_streams
+        if selected:
+            return any(
+                stream.get("sync_mode") == SYNC_MODE_STREAMING for stream in selected
+            )
+        return connector.streaming_sync_scheduling.get("enabled", False)
+
+    async def _release_streaming_resources(self, connector, data_source):
+        """Lets the data source remove what streaming left on the backend once streaming is off and no streaming job is left."""
+        if getattr(data_source, "streaming_sync_enabled", False) is not True:
+            return
+        if self._streaming_wanted(connector):
+            self._streaming_released.discard(connector.id)
+            return
+        if connector.id in self._streaming_released:
+            return
+
+        try:
+            if await self.sync_job_index.streaming_sync_exists(  # pyright: ignore
+                connector.id
+            ):
+                return
+            await data_source.release_streaming_resources()
+            self._streaming_released.add(connector.id)
+        except Exception as e:
+            connector.log_warning(
+                f"Failed to release the streaming resources of the data source: {e}",
+                exc_info=True,
+            )
+
     async def _keep_streaming_sync_alive(self, connector):
         """Creates a streaming job if the connector has none and a full sync left a position to start from."""
         try:
@@ -173,23 +208,28 @@ class JobSchedulingService(BaseService):
         except DocumentNotFoundError:
             return
 
+        selected = connector.selected_streams
+        streaming = {
+            stream.get("name")
+            for stream in selected
+            if stream.get("sync_mode") == SYNC_MODE_STREAMING
+        }
+        if selected and not streaming:
+            connector.log_debug(
+                "Streaming sync waits for a stream that is selected with the sync mode 'streaming'"
+            )
+            return
+
         checkpoint = (connector.sync_cursor or {}).get("checkpoint") or {}
+        # With a selection, only the positions of the streams it streams can start a job.
         positions = [
             stream
             for stream in checkpoint.get("streams") or []
             if stream.get("state") is not None
+            and (not selected or stream.get("stream") in streaming)
         ]
         if connector.last_sync_status != JobStatus.COMPLETED or not positions:
             connector.log_debug("Streaming sync waits for a completed full sync")
-            return
-
-        selected = connector.selected_streams
-        if selected and not any(
-            stream.get("sync_mode") == SYNC_MODE_STREAMING for stream in selected
-        ):
-            connector.log_debug(
-                "Streaming sync waits for a stream that is selected with the sync mode 'streaming'"
-            )
             return
 
         if await self.sync_job_index.streaming_sync_exists(  # pyright: ignore
