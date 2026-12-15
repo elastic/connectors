@@ -2534,8 +2534,7 @@ async def get_dls_documents(graph, mail):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mail", ["alex.wilber@example.com", "Alex.Wilber@EXAMPLE.com"])
 async def test_every_document_type_is_reachable_by_its_owner(graph, mail):
-    # Whatever casing Graph reports for `mail`, both sides go through the same
-    # lowercasing, so the terms query matches.
+    # The content ACL is the Graph user id, so the casing of `mail` cannot matter.
     identities, content = await get_dls_documents(graph, mail)
 
     assert {d["type"] for d in content} == {
@@ -2550,7 +2549,7 @@ async def test_every_document_type_is_reachable_by_its_owner(graph, mail):
     }
     for document in content:
         assert_conforms(document)
-        assert document[ACCESS_CONTROL] == ["email:alex.wilber@example.com"]
+        assert document[ACCESS_CONTROL] == ["user_id:user-1"]
     assert_identity_document(identities[0])
     assert_reachable_by_owner(identities[0], content)
     assert "email:alex.wilber@example.com" in granted_identities(identities[0])
@@ -2562,10 +2561,10 @@ async def test_decorate_with_access_control_drops_unknown_identities():
         source._dls_enabled = MagicMock(return_value=True)
 
         document = source._decorate_with_access_control(
-            {"_id": "1"}, [None, "email:alex.wilber@example.com"]
+            {"_id": "1"}, [None, "user_id:user-1"]
         )
 
-    assert document[ACCESS_CONTROL] == ["email:alex.wilber@example.com"]
+    assert document[ACCESS_CONTROL] == ["user_id:user-1"]
 
 
 @pytest.mark.asyncio
@@ -2575,3 +2574,67 @@ async def test_users_outside_the_mailbox_scope_still_get_an_identity_document(gr
     documents = await get_identity_documents(graph, [user("u1"), user("u2")])
 
     assert [d["_id"] for d in documents] == ["u1", "u2"]
+
+
+@pytest.mark.asyncio
+async def test_a_user_without_mail_property_gets_no_email_identity(graph):
+    documents = await get_identity_documents(
+        graph, [{"id": "u1", "displayName": "Bob"}]
+    )
+
+    assert documents[0]["identity"]["email"] is None
+    assert granted_identities(documents[0]) == {"user_id:u1", "name:Bob"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page", [{}, {"value": None}, {"value": {"id": "u1"}}])
+async def test_get_access_control_fails_when_a_users_page_is_malformed(graph, page):
+    # A partial user list would make the access-control sync delete identities.
+    graph.get(USERS_URL, payload=page)
+
+    async with create_outlook_cloud_source() as source:
+        source._dls_enabled = MagicMock(return_value=True)
+        with pytest.raises(ValueError, match="unexpected users response"):
+            [document async for document in source.get_access_control()]
+
+
+@pytest.mark.asyncio
+async def test_an_empty_users_page_is_not_malformed(graph):
+    assert await get_identity_documents(graph, []) == []
+
+
+@pytest.mark.asyncio
+async def test_each_mailbox_is_reachable_only_by_its_own_identity(graph):
+    owners = [
+        user("user-1", mail="one@example.com"),
+        user("user-2", mail="two@example.com"),
+    ]
+    graph.get(USERS_URL, payload={"value": owners})
+    for owner in owners:
+        user_id = owner["id"]
+        graph.get(mailbox_url(user_id), payload={"id": "inbox-id"})
+        graph.get(contacts_url(user_id), payload={"value": []})
+        graph.get(distribution_lists_url(user_id), payload={"value": []})
+        graph.get(todo_lists_url(user_id), payload={"value": []})
+        graph.get(events_url(user_id), payload={"value": []})
+        graph.get(calendars_url(user_id), payload={"value": []})
+        for folder in ("sentitems", "junkemail", "archive"):
+            graph.get(messages_url(user_id, folder), payload={"value": []})
+        graph.get(
+            messages_url(user_id, "inbox"),
+            payload={"value": [graph_message(id=f"msg-{user_id}")]},
+        )
+
+    async with create_outlook_cloud_source() as source:
+        source._dls_enabled = MagicMock(return_value=True)
+        graph.get(USERS_URL, payload={"value": owners})
+        content = [document async for document, _ in source.get_docs()]
+        identities = {d["_id"]: d async for d in source.get_access_control()}
+
+    assert sorted(d["_id"] for d in content) == ["msg-user-1", "msg-user-2"]
+    for owner in owners:
+        own = [d for d in content if d["_id"] == f"msg-{owner['id']}"]
+        other = [d for d in content if d not in own]
+        granted = granted_identities(identities[owner["id"]])
+        assert_reachable_by_owner(identities[owner["id"]], own)
+        assert not [d for d in other if granted & set(d[ACCESS_CONTROL])]

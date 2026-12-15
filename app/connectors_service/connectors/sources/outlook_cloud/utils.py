@@ -178,7 +178,7 @@ def graph_recurrence_to_legacy(pattern):
 
 def prefix_email(email):
     """DLS compares identities with a case-sensitive terms query, so the address is lowercased here, the one place both sides share."""
-    return prefix_identity("email", email.lower() if email else email)
+    return prefix_identity("email", email.lower() if email else None)
 
 
 def prefix_display_name(name):
@@ -194,5 +194,9 @@ def prefix_job(job_title):
 
 
 def mailbox_access_control(user):
-    """Identities allowed to read everything in a mailbox, in the dialect of the identity documents."""
-    return [prefix_email(user.get("mail"))]
+    """Identities allowed to read everything in a mailbox, in the dialect of the identity documents.
+
+    The Graph user id is used, not the email: it never changes, so a reassigned or renamed
+    address cannot hand the previous owner's documents to another account.
+    """
+    return [prefix_user_id(user["id"])]
