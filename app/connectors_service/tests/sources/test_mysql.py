@@ -12,7 +12,11 @@ import aiomysql
 import pytest
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
 from connectors_sdk.logger import logger
-from connectors_sdk.source import ConfigurableFieldValueError
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    Checkpoint,
+    ConfigurableFieldValueError,
+)
 from freezegun import freeze_time
 from pymysql.constants import SERVER_STATUS
 
@@ -22,6 +26,13 @@ from connectors.sources.mysql import (
     MySqlDataSource,
     generate_id,
     row2doc,
+)
+from connectors.sources.mysql.queries import MySQLQueries
+from connectors.sources.shared.database.sql_source import (
+    DATETIME,
+    NUMERIC,
+    OTHER,
+    Column,
 )
 from connectors.utils import iso_utc
 from tests.commons import AsyncIterator
@@ -458,24 +469,64 @@ async def test_client_get_last_update_time(patch_connection_pool):
 
 
 @pytest.mark.asyncio
-async def test_client_yield_rows_for_table(patch_connection_pool):
-    expected_rows = [
-        (1, "some text 1"),  # Expected row data as tuples
-        (2, "some text 2"),
-    ]
-    mock_cursor = mock_cursor_async_iter()
-    patch_connection_pool.acquire.return_value = await mock_connection(mock_cursor)
-
+async def test_client_table_pages_reads_a_table_in_key_order():
     client = await setup_mysql_client()
-    client.fetch_size = 3
+    client.database = "db"
+    client.fetch_size = 2
+    client._sleeps = Mock(sleep=AsyncMock())
+    key = [Column("tenant", None, OTHER, 1), Column("id", "SIGNED", NUMERIC, 2)]
+    names = ["tenant", "id", "text", "_sync_position_0", "_sync_position_1"]
+    client._page = AsyncMock(
+        side_effect=[
+            (names, [("a", 1, "one", "a", "1"), ("a", 2, "two", "a", "2")]),
+            (names, [("b", 1, "three", "b", "1")]),
+        ]
+    )
 
-    async with client:
-        yielded_docs = []
+    pages = [page async for page in client.table_pages("table", key)]
 
-        async for doc in client.yield_rows_for_table("table", primary_keys=["id"]):
-            yielded_docs.append(doc)
+    assert pages == [
+        (
+            ["tenant", "id", "text"],
+            [("a", 1, "one", ["a", "1"]), ("a", 2, "two", ["a", "2"])],
+        ),
+        (["tenant", "id", "text"], [("b", 1, "three", ["b", "1"])]),
+    ]
+    select = (
+        "SELECT t.*, CAST(`tenant` AS CHAR) AS `_sync_position_0`, CAST(`id` AS CHAR) AS `_sync_position_1` "
+        "FROM `db`.`table` t"
+    )
+    order = " ORDER BY `tenant`, `id` LIMIT 2"
+    after = (
+        " WHERE `tenant` >= %(key_0)s AND (`tenant` > %(key_0)s OR "
+        "(`tenant` = %(key_0)s AND (`id` > CAST(%(key_1)s AS SIGNED))))"
+    )
+    assert [call.args for call in client._page.await_args_list] == [
+        (select + order, None),
+        (select + after + order, {"key_0": "a", "key_1": "2"}),
+    ]
 
-        assert len(yielded_docs) == len(expected_rows)
+
+@pytest.mark.parametrize(
+    "row, expected",
+    [
+        (("c", "bigint", "bigint unsigned", 20, 0, 1), ("UNSIGNED", NUMERIC, 1)),
+        (("c", "int", "int", 10, 0, None), ("SIGNED", NUMERIC, None)),
+        (
+            ("c", "decimal", "decimal(12,4)", 12, 4, None),
+            ("DECIMAL(12,4)", NUMERIC, None),
+        ),
+        (
+            ("c", "timestamp", "timestamp(3)", None, None, None),
+            ("DATETIME(6)", DATETIME, None),
+        ),
+        (("c", "date", "date", None, None, None), ("DATE", DATETIME, None)),
+        (("c", "varbinary", "varbinary(16)", None, None, 1), ("BINARY", OTHER, 1)),
+        (("c", "varchar", "varchar(20)", None, None, 1), (None, OTHER, 1)),
+    ],
+)
+def test_queries_column_knows_how_to_read_a_position_back(row, expected):
+    assert MySQLQueries().column(*row) == Column("c", *expected)
 
 
 @pytest.mark.asyncio
@@ -594,31 +645,6 @@ async def test_client_ping_negative(patch_logger):
 
 @freeze_time(TIME)
 @pytest.mark.asyncio
-async def test_fetch_documents(patch_connection_pool):
-    primary_key_col = "pk"
-    column = "column"
-    document = ["table1"]
-
-    async with create_source(MySqlDataSource) as source:
-        await setup_mysql_source(source, DATABASE)
-        source.mysql_client = as_async_context_manager_mock(
-            mocked_mysql_client(
-                pk_cols=[primary_key_col],
-                table_cols=[column],
-                last_update_times=[TIME],
-                documents=[document],
-            )
-        )
-
-        document_list = []
-        async for document in source.fetch_documents(tables=[TABLE_ONE]):
-            document_list.append(document)
-
-        assert document in document_list
-
-
-@freeze_time(TIME)
-@pytest.mark.asyncio
 async def test_fetch_documents_when_used_custom_query_then_sort_pk_cols(
     patch_connection_pool, patch_row2doc
 ):
@@ -725,19 +751,6 @@ async def test_fetch_documents_when_custom_query_used_and_update_time_none(
             }
 
 
-@pytest.mark.asyncio
-async def test_get_docs(patch_connection_pool):
-    async with create_source(MySqlDataSource) as source:
-        await setup_mysql_source(source, DATABASE)
-        source.mysql_client = MagicMock()
-
-        source.get_tables_to_fetch = AsyncMock(return_value=["table"])
-        source.fetch_documents = AsyncIterator([{"a": 1, "b": 2}])
-
-        async for doc, _ in source.get_docs():
-            assert doc == {"a": 1, "b": 2}
-
-
 async def setup_mysql_client():
     client = MySQLClient(
         host="host",
@@ -824,11 +837,13 @@ async def test_get_docs_with_advanced_rules(filtering, expected_docs):
     async with create_source(MySqlDataSource) as source:
         await setup_mysql_source(source)
         docs_in_db = setup_available_docs(filtering.get_advanced_rules())
-        source.fetch_documents = AsyncIterator(docs_in_db)
+        source.fetch_documents = AsyncIterator([dict(doc) for doc in docs_in_db])
 
         yielded_docs = set()
-        async for doc, _ in source.get_docs(filtering):
-            yielded_docs.add(doc)
+        async for item in source.get_docs(filtering):
+            if not isinstance(item, Checkpoint):
+                assert item[0].pop(STREAM_FIELD).startswith("query:")
+                yielded_docs.add(immutable_doc(**item[0]))
 
         assert yielded_docs == expected_docs
 

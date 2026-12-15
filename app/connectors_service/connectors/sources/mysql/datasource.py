@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import aiomysql
-from connectors_sdk.source import BaseDataSource, ConfigurableFieldValueError
+from connectors_sdk.source import ConfigurableFieldValueError
 
 from connectors.sources.mysql.client import MySQLClient, row2doc
 from connectors.sources.mysql.common import (
@@ -18,6 +18,10 @@ from connectors.sources.shared.database.generic_database import (
     configured_tables,
     is_wildcard,
 )
+from connectors.sources.shared.database.sql_source import (
+    CheckpointedSqlSource,
+    cursor_configuration,
+)
 from connectors.utils import (
     CancellableSleeps,
     RetryStrategy,
@@ -25,12 +29,14 @@ from connectors.utils import (
 )
 
 
-class MySqlDataSource(BaseDataSource):
+class MySqlDataSource(CheckpointedSqlSource):
     """MySQL"""
 
     name = "MySQL"
     service_type = "mysql"
     advanced_rules_enabled = True
+    incremental_sync_enabled = True
+    checkpointing_enabled = True
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
@@ -109,6 +115,7 @@ class MySqlDataSource(BaseDataSource):
                 "type": "int",
                 "ui_restrictions": ["advanced"],
             },
+            **cursor_configuration(order=11),
         }
 
     def mysql_client(self):
@@ -139,6 +146,7 @@ class MySqlDataSource(BaseDataSource):
             ConfigurableFieldDependencyError: A inter-field dependency is not met
         """
         await super().validate_config()
+        self._table_cursor_columns()
         await self._remote_validation()
 
     @retryable(
@@ -178,35 +186,85 @@ class MySqlDataSource(BaseDataSource):
             await client.ping()
 
     async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
-        """Fetch documents by either fetching all documents from the configured tables or using custom queries provided in the advanced rules.
+        """Reads every table, or every advanced rule query, as one stream.
 
         Yields:
-            Dict: Document representing a row and its metadata
+            The document of every row, and checkpoints from which an interrupted sync continues.
+        """
+        read_streams = set()
+        tables_can_be_hidden = False
+        async with self.mysql_client() as client:
+            if filtering and filtering.has_advanced_rules():
+                for rule in filtering.get_advanced_rules():
+                    tables = rule.get("tables", [])
+                    query = rule.get("query", "")
+                    id_columns = rule.get("id_columns", [])
+                    self._logger.debug(
+                        f"Fetching rows from table '{format_list(tables)}' in database '{self.database}' with a custom query and given ID column '{id_columns}'."
+                    )
+                    stream = self._query_stream(rule)
+                    read_streams.add(stream)
+                    async for item in self._snapshot_query(
+                        stream, self.fetch_documents(tables, query, id_columns)
+                    ):
+                        yield item  # noqa: ASYNC119
+
+                    await self._sleeps.sleep(0)
+            else:
+                tables = configured_tables(self.tables)
+                # INFORMATION_SCHEMA only lists the tables the user has a privilege on.
+                tables_can_be_hidden = is_wildcard(tables)
+                if tables_can_be_hidden:
+                    tables = await client.get_all_table_names()
+                for table in tables:
+                    read_streams.add(self._table_stream(table))
+                    async for item in self._snapshot_table(client, table):
+                        yield item  # noqa: ASYNC119
+
+            async for checkpoint in self._streams_not_read(
+                client, read_streams, tables_can_be_hidden
+            ):
+                yield checkpoint  # noqa: ASYNC119
+
+    async def get_docs_incrementally(self, sync_cursor, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
+        """Reads the rows of every table whose cursor column is above the last synced value.
+
+        Yields:
+            The document of every such row, and checkpoints from which the next incremental sync continues.
         """
         if filtering and filtering.has_advanced_rules():
-            advanced_rules = filtering.get_advanced_rules()
+            self._logger.warning(
+                "Incremental syncs do not run advanced sync rules. Changes are picked up by the next full sync."
+            )
+            return
 
-            for query_info in advanced_rules:
-                tables = query_info.get("tables", [])
-                query = query_info.get("query", "")
-                id_columns = query_info.get("id_columns", [])
-                self._logger.debug(
-                    f"Fetching rows from table '{format_list(tables)}' in database '{self.database}' with a custom query and given ID column '{id_columns}'."
-                )
+        async with self.mysql_client() as client:
+            tables = configured_tables(self.tables)
+            if is_wildcard(tables):
+                tables = await client.get_all_table_names()
+            for table in tables:
+                async for item in self._incremental_table(client, table):
+                    yield item  # noqa: ASYNC119
 
-                async for row in self.fetch_documents(tables, query, id_columns):
-                    yield row, None
+    async def _doc_factory(self, client, table, columns):
+        id_columns = [
+            column.name for column in columns if column.key_position is not None
+        ]
+        last_update_time = await client.get_last_update_time(table)
 
-                await self._sleeps.sleep(0)
-        else:
-            tables = await self.get_tables_to_fetch()
+        def make_doc(column_names, values):
+            return row2doc(
+                row=values,
+                column_names=column_names,
+                primary_key_columns=id_columns,
+                table=table,
+                timestamp=last_update_time,
+            )
 
-            async for row in self.fetch_documents(tables):
-                yield row, None
+        return make_doc
 
-    async def fetch_documents(self, tables, query=None, id_columns=None):
-        """If query is not present it fetches all rows from all tables.
-        Otherwise, the custom query is executed.
+    async def fetch_documents(self, tables, query, id_columns=None):
+        """Runs the query of an advanced sync rule.
 
         Args:
             tables (str): Name of tables
@@ -219,36 +277,10 @@ class MySqlDataSource(BaseDataSource):
             tables = [tables]
 
         async with self.mysql_client() as client:
-            docs_generator = (
-                self._yield_docs_custom_query(client, tables, query, id_columns)
-                if query is not None
-                else self._yield_all_docs_from_tables(client, tables)
-            )
-
-            async for doc in docs_generator:
+            async for doc in self._yield_docs_custom_query(
+                client, tables, query, id_columns
+            ):
                 yield self.serialize(doc=doc)  # noqa: ASYNC119
-
-    async def _yield_all_docs_from_tables(self, client, tables):
-        for table in tables:
-            primary_key_columns = await client.get_primary_key_column_names(table)
-
-            if not primary_key_columns:
-                self._logger.warning(
-                    f"Skipping table {table} from database {self.database} since no primary key is associated with it. Assign primary key to the table to index it in the next sync interval."
-                )
-                continue
-
-            last_update_time = await client.get_last_update_time(table)
-            column_names = await client.get_column_names_for_table(table)
-
-            async for row in client.yield_rows_for_table(table, primary_key_columns):
-                yield row2doc(
-                    row=row,
-                    column_names=column_names,
-                    primary_key_columns=primary_key_columns,
-                    table=table,
-                    timestamp=last_update_time,
-                )
 
     async def _yield_docs_custom_query(self, client, tables, query, id_columns):
         primary_key_columns = [
