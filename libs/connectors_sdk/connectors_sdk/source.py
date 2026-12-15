@@ -19,6 +19,7 @@ import aiofiles
 from aiofiles.os import remove
 from aiofiles.tempfile import NamedTemporaryFile
 
+from connectors_sdk.catalog import SelectedStream
 from connectors_sdk.content_extraction import (
     TIKA_SUPPORTED_FILETYPES,
     ContentExtraction,
@@ -426,6 +427,7 @@ class BaseDataSource:
         self._sync_cursor = None
         self._checkpoints = {}
         self._synced_streams = {}
+        self._selected_streams = {}
 
         if self.configuration.get("use_text_extraction_service"):
             self.extraction_service = ContentExtraction()
@@ -731,6 +733,47 @@ class BaseDataSource:
 
     def synced_streams(self):
         return self._synced_streams
+
+    async def discover(self):
+        """Returns the `connectors_sdk.catalog.Catalog` of the streams the source can sync.
+
+        Stream names are the ones the source uses in its `Checkpoint`s and in `STREAM_FIELD`.
+        Called on a configured source that answered `ping`. A source that does not
+        override it has no catalog and no stream selection.
+        """
+        raise NotImplementedError
+
+    def set_selected_streams(self, selected_streams):
+        """Receives the streams the user selected before a content sync starts.
+
+        `selected_streams` are `SelectedStream`s or their dictionaries. Without a
+        selection the source decides from its configuration what to sync.
+        """
+        selected = {}
+        for stream in selected_streams or []:
+            if not isinstance(stream, SelectedStream):
+                if not stream.get("name"):
+                    self._logger.warning(
+                        f"Ignoring a selected stream without a name: {stream}"
+                    )
+                    continue
+                stream = SelectedStream.from_dict(stream)
+            selected[stream.name] = stream
+        self._selected_streams = selected
+
+    def selected_streams(self):
+        """The selected streams by name, empty when the user selected none."""
+        return self._selected_streams
+
+    def selected_stream(self, name):
+        return self._selected_streams.get(name)
+
+    async def stream_mappings(self):
+        """Returns Elasticsearch field mappings for the documents of the selected streams, by document field.
+
+        They are added to the content index before a content sync, for fields the index does not map yet.
+        """
+        return {}
 
     @staticmethod
     def is_premium():
