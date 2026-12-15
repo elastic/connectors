@@ -125,6 +125,43 @@ class TestESManagementClient:
         es_management_client.client.indices.put_mapping.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_ensure_field_mappings_adds_the_fields_that_are_not_mapped(
+        self, es_management_client
+    ):
+        index_name = "search-postgresql"
+        es_management_client.client.indices.get_mapping = AsyncMock(
+            return_value={
+                index_name: {"mappings": {"properties": {"total": {"type": "float"}}}}
+            }
+        )
+
+        added = await es_management_client.ensure_field_mappings(
+            index_name, {"total": {"type": "double"}, "paid_at": {"type": "date"}}
+        )
+
+        assert added == ["paid_at"]
+        es_management_client.client.indices.put_mapping.assert_awaited_once_with(
+            index=index_name, properties={"paid_at": {"type": "date"}}
+        )
+
+    @pytest.mark.asyncio
+    async def test_ensure_field_mappings_when_every_field_is_mapped(
+        self, es_management_client
+    ):
+        index_name = "search-postgresql"
+        es_management_client.client.indices.get_mapping = AsyncMock(
+            return_value={
+                index_name: {"mappings": {"properties": {"total": {"type": "float"}}}}
+            }
+        )
+
+        assert not await es_management_client.ensure_field_mappings(
+            index_name, {"total": {"type": "double"}}
+        )
+
+        es_management_client.client.indices.put_mapping.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_ensure_ingest_pipeline_exists_when_pipeline_do_not_exist(
         self, es_management_client
     ):

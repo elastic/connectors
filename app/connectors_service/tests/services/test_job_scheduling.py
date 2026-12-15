@@ -11,6 +11,7 @@ import pytest
 from connectors_sdk.source import ConfigurableFieldValueError, DataSourceConfiguration
 from elasticsearch import ConflictError
 
+from connectors.catalog import CatalogPublisher
 from connectors.es.client import License
 from connectors.es.index import DocumentNotFoundError
 from connectors.protocol import (
@@ -138,6 +139,36 @@ async def test_connector_ready_to_sync(
         )
 
     assert sync_job_index_mock.create.await_count == len(JOB_TYPES)
+
+
+@pytest.mark.asyncio
+async def test_catalog_is_published_once_the_connector_is_connected(
+    connector_index_mock, set_env
+):
+    connector = mock_connector()
+    connector_index_mock.supported_connectors.return_value = AsyncIterator([connector])
+    with patch.object(CatalogPublisher, "publish", AsyncMock()) as publish:
+        await create_and_run_service(JobSchedulingService)
+
+    connector.connected.assert_awaited()
+    publish.assert_awaited_once()
+    assert publish.await_args[0][0] is connector
+
+
+@pytest.mark.asyncio
+async def test_catalog_is_not_published_when_the_source_cannot_be_reached(
+    connector_index_mock, set_env
+):
+    connector = mock_connector()
+    connector_index_mock.supported_connectors.return_value = AsyncIterator([connector])
+    with (
+        patch("tests.fake_sources.FakeSource.ping", side_effect=Exception("down")),
+        patch.object(CatalogPublisher, "publish", AsyncMock()) as publish,
+    ):
+        await create_and_run_service(JobSchedulingService)
+
+    connector.error.assert_awaited()
+    publish.assert_not_awaited()
 
 
 @pytest.mark.asyncio

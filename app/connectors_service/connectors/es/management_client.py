@@ -104,6 +104,28 @@ class ESManagementClient(ESClient):
             )
         )
 
+    async def ensure_field_mappings(self, index_name, properties):
+        """Adds the mappings of the fields the index does not map yet, returns the names of the added fields."""
+        response = await self._retrier.execute_with_retry(
+            partial(self.client.indices.get_mapping, index=index_name)
+        )
+        mapped = set()
+        for index_definition in response.values():
+            mapped |= index_definition.get("mappings", {}).get("properties", {}).keys()
+
+        missing = {
+            name: mapping for name, mapping in properties.items() if name not in mapped
+        }
+        if missing:
+            await self._retrier.execute_with_retry(
+                partial(
+                    self.client.indices.put_mapping,
+                    index=index_name,
+                    properties=missing,
+                )
+            )
+        return sorted(missing)
+
     async def ensure_ingest_pipeline_exists(
         self, pipeline_id, version, description, processors
     ):

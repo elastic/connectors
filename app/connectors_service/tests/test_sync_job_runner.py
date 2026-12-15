@@ -96,6 +96,7 @@ def create_runner(
         data_provider.ping.side_effect = Exception()
     data_provider.sync_cursor = Mock(return_value=sync_cursor)
     data_provider.close = AsyncMock()
+    data_provider.stream_mappings = AsyncMock(return_value={})
 
     # mock get_docs_incrementally to not rely on a call to `execute`
     data_provider.get_docs_incrementally = Mock()

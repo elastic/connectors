@@ -14,6 +14,7 @@ Event loop
 import functools
 from datetime import datetime, timezone
 
+from connectors.catalog import DEFAULT_DISCOVERY_INTERVAL, CatalogPublisher
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
 from connectors.protocol import (
@@ -44,6 +45,11 @@ class JobSchedulingService(BaseService):
             "max_concurrent_scheduling_tasks"
         )
         self.schedule_tasks_pool = ConcurrentTasks(max_concurrency=self.max_concurrency)
+        self.catalog_publisher = CatalogPublisher(
+            self.service_config.get(
+                "catalog_discovery_interval", DEFAULT_DISCOVERY_INTERVAL
+            )
+        )
 
     def stop(self):
         super().stop()
@@ -120,6 +126,7 @@ class JobSchedulingService(BaseService):
                 "Connector is configured correctly and can reach the data source"
             )
             await connector.connected()
+            await self.catalog_publisher.publish(connector, data_source)
         except Exception as e:
             connector.log_error(e, exc_info=True)
             await connector.error(e)

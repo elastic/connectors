@@ -20,6 +20,7 @@ from elasticsearch import (
     AuthorizationException as ElasticAuthorizationException,
 )
 
+from connectors.catalog import selection_fingerprint
 from connectors.checkpoints import SyncCheckpoints
 from connectors.config import (
     DEFAULT_CHECKPOINT_INTERVAL,
@@ -167,6 +168,9 @@ class SyncJobRunner:
 
             self.sync_job.log_debug("Instantiated data provider for the sync job.")
 
+            if self.sync_job.is_content_sync():
+                self.data_provider.set_selected_streams(self.connector.selected_streams)
+
             self.checkpoints = self._load_checkpoints()
             if self.checkpoints is not None:
                 if self.checkpoints.resumed:
@@ -279,6 +283,9 @@ class SyncJobRunner:
             dict(self.sync_job.filtering),
             dict(self.sync_job.pipeline),
         ]
+        selected_streams = self.data_provider.selected_streams()
+        if selected_streams:
+            settings.append(selection_fingerprint(selected_streams))
         return hashlib.sha256(
             json.dumps(settings, sort_keys=True, default=str).encode(UTF_8)
         ).hexdigest()
@@ -315,6 +322,26 @@ class SyncJobRunner:
         return DataSourceFrameworkConfig(
             self.service_config.get("max_file_download_size")
         )
+
+    async def _prepare_stream_mappings(self):
+        mappings = await self.data_provider.stream_mappings()
+        if not mappings:
+            return
+        try:
+            added = (
+                await self.sync_orchestrator.es_management_client.ensure_field_mappings(
+                    self.sync_job.index_name, mappings
+                )
+            )
+        except ApiError as e:
+            self.sync_job.log_warning(
+                f"Could not add the field mappings of the selected streams, they are mapped dynamically: {e}"
+            )
+            return
+        if added:
+            self.sync_job.log_info(
+                f"Mapped {len(added)} fields of the selected streams: {', '.join(added)}"
+            )
 
     async def _execute_access_control_sync_job(self, job_type, bulk_options):
         if requires_platinum_license(self.sync_job, self.connector, self.source_klass):
@@ -382,6 +409,7 @@ class SyncJobRunner:
             await self.sync_orchestrator.prepare_checkpoint_fields(
                 self.sync_job.index_name
             )
+        await self._prepare_stream_mappings()
 
         await self.sync_orchestrator.async_bulk(
             self.sync_job.index_name,

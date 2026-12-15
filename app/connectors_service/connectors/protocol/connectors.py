@@ -638,6 +638,14 @@ class Connector(ESDocument):
     def sync_cursor(self):
         return self.get("sync_cursor")
 
+    @property
+    def catalog(self):
+        return self.get("catalog")
+
+    @property
+    def selected_streams(self):
+        return self.get("selected_streams", default=[]) or []
+
     async def heartbeat(self, interval, force=False):
         if (
             force
