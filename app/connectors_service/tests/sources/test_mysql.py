@@ -5,6 +5,7 @@
 #
 import asyncio
 import datetime
+import re
 from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import aiomysql
@@ -481,11 +482,10 @@ async def test_client_yield_rows_for_table(patch_connection_pool):
 async def test_client_yield_rows_for_query(patch_connection_pool):
     rows = [DOC_ONE, DOC_TWO, DOC_THREE]
     mock_cursor = mock_cursor_fetchall()
-    mock_cursor.fetchone = AsyncMock(return_value=(3, None))
     patch_connection_pool.acquire.return_value = await mock_connection(mock_cursor)
 
     client = await setup_mysql_client()
-    client.fetch_size = 3
+    client.fetch_size = 5
 
     async with client:
         yielded_docs = []
@@ -496,6 +496,78 @@ async def test_client_yield_rows_for_query(patch_connection_pool):
             yielded_docs.append(doc)
 
         assert len(yielded_docs) == len(rows)
+
+
+def mock_cursor_paging(rows, first_group_size=1):
+    """Cursor that serves `rows` by the LIMIT/OFFSET of the executed query. A
+    COUNT(*) over a GROUP BY query returns one count per group, so `fetchone`
+    returns the size of the first group."""
+    mock_cursor = MagicMock(spec=aiomysql.Cursor)
+    mock_cursor.__aenter__.return_value = mock_cursor
+    mock_cursor.fetchone = AsyncMock(return_value=(first_group_size,))
+
+    async def fetchall():
+        query = mock_cursor.execute.call_args.args[0]
+        limit, offset = re.search(r"LIMIT (\d+) OFFSET (\d+)", query).groups()
+        return rows[int(offset) : int(offset) + int(limit)]
+
+    mock_cursor.fetchall = fetchall
+
+    return mock_cursor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row_count", [0, 1, 3, 6, 7])
+async def test_client_yield_rows_for_query_reads_every_page_of_a_group_by_query(
+    patch_connection_pool, row_count
+):
+    rows = [(f"group {i}", 1) for i in range(row_count)]
+    mock_cursor = mock_cursor_paging(rows)
+    patch_connection_pool.acquire.return_value = await mock_connection(mock_cursor)
+
+    client = await setup_mysql_client()
+    client.fetch_size = 3
+
+    async with client:
+        yielded_rows = [
+            row
+            async for row in client.yield_rows_for_query(
+                "SELECT name, COUNT(*) FROM db.table GROUP BY name",
+                primary_key_columns=["name"],
+            )
+        ]
+
+    assert yielded_rows == rows
+
+
+@pytest.mark.asyncio
+async def test_client_yield_rows_for_query_raises_when_a_page_fails(
+    patch_connection_pool,
+):
+    mock_cursor = mock_cursor_paging([(f"group {i}", 1) for i in range(7)])
+    read_page = mock_cursor.fetchall
+
+    async def fetchall():
+        if "OFFSET 3" in mock_cursor.execute.call_args.args[0]:
+            raise IndexError
+        return await read_page()
+
+    mock_cursor.fetchall = fetchall
+    patch_connection_pool.acquire.return_value = await mock_connection(mock_cursor)
+
+    client = await setup_mysql_client()
+    client.fetch_size = 3
+
+    async with client:
+        with (
+            patch("connectors.utils.time_to_sleep_between_retries", return_value=0),
+            pytest.raises(IndexError),
+        ):
+            async for _ in client.yield_rows_for_query(
+                "SELECT name, COUNT(*) FROM db.table GROUP BY name",
+                primary_key_columns=["name"],
+            ):
+                pass
 
 
 @pytest.mark.asyncio
@@ -1434,25 +1506,6 @@ async def test_update_query_with_pagination_attributes_no_backslash_escapes(
         )
         == updated_query
     )
-
-
-@pytest.mark.asyncio
-async def test_get_table_row_count_for_query(patch_connection_pool):
-    table_row_count_for_query = 100
-    custom_query = "SELECT id, name FROM my_table WHERE marks > 100;"
-    mock_cursor = MagicMock(spec=aiomysql.Cursor)
-    mock_cursor.fetchone = AsyncMock(return_value=(table_row_count_for_query, None))
-    mock_cursor.__aenter__.return_value = mock_cursor
-
-    patch_connection_pool.acquire.return_value = await mock_connection(mock_cursor)
-
-    client = await setup_mysql_client()
-
-    async with client:
-        assert (
-            await client._get_table_row_count_for_query(query=custom_query)
-            == table_row_count_for_query
-        )
 
 
 @pytest.mark.asyncio

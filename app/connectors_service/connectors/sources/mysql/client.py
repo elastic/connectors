@@ -260,18 +260,6 @@ class MySQLClient:
                 )
                 break
 
-    async def _get_table_row_count_for_query(self, query):
-        table_row_count_query = re.sub(
-            r"SELECT\s.*?\sFROM",
-            "SELECT COUNT(*) FROM",
-            query,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-        async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-            await cursor.execute(table_row_count_query)
-            table_row_count = await cursor.fetchone()
-            return int(table_row_count[0])
-
     def _backslash_escapes(self):
         """Whether a backslash escapes a quote in string literals. The server
         reports the NO_BACKSLASH_ESCAPES SQL mode in the status of every reply,
@@ -303,20 +291,19 @@ class MySQLClient:
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
     async def yield_rows_for_query(self, query, primary_key_columns):
-        table_row_count_for_query = await self._get_table_row_count_for_query(
-            query=query
-        )
         offset = 0
-        while offset < table_row_count_for_query:
+        while True:
+            page_row_count = 0
             async for row in self._fetchmany_in_batches(
                 query=self._update_query_with_pagination_attributes(
                     query=query, offset=offset, primary_key_columns=primary_key_columns
                 )
             ):
-                if row:
-                    yield row
-                else:
-                    break
+                yield row
+                page_row_count += 1
+
+            if page_row_count < self.fetch_size:
+                break
             offset += self.fetch_size
 
     async def _fetchmany_in_batches(self, query):
@@ -340,6 +327,7 @@ class MySQLClient:
                 self._logger.exception(
                     f"Fetched {fetched_rows} rows in {successful_batches} batches. Encountered exception {e} in batch {successful_batches + 1}."
                 )
+                raise
 
 
 def row2doc(row, column_names, primary_key_columns, table, timestamp):
