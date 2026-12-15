@@ -83,3 +83,18 @@ With a selection:
 - Advanced sync rules ignore the selection.
 - An empty selection means no selection: the `tables` field decides again.
 - Columns of selected tables are mapped before the sync: `smallint`, `integer`, `bigint` as `long`, `real`, `double precision`, `numeric` as `double`, `boolean` as `boolean`, `date` and `timestamp` as `date`, `uuid` as `keyword`. Other types are mapped dynamically.
+
+## MySQL
+
+Every table of the configured database that the user may read and that has a primary key is a stream named `table:<table>`. `incremental` is offered when the table has a date, time stamp or numeric column, and `default_cursor_field` is chosen as for PostgreSQL.
+
+A selection is followed as for PostgreSQL, with these differences:
+
+- A user who cannot see every table of the database gets a failed full sync when a selected table disappears, because a dropped table and a hidden one look the same. Deselecting a table always works.
+- No field mappings are added for the selected streams.
+
+## MongoDB
+
+The configured collection is one stream named `<database>.<collection>`, with `_id` as primary key. Its fields are the top-level fields of the first 100 documents with their BSON types. `streaming` is offered when the deployment is a replica set.
+
+Full syncs read the collection whatever is selected. The selection only decides about streaming: with a selection, a streaming sync runs and is kept alive only if the stream is selected with the sync mode `streaming`.

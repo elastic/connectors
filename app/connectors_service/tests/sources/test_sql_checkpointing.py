@@ -9,11 +9,13 @@ Elasticsearch index in memory."""
 
 import asyncio
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from connectors_sdk.source import STREAM_FIELD
+from connectors_sdk.catalog import Field, Stream
+from connectors_sdk.source import STREAM_FIELD, DataSourceConfiguration
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.protocol import Connector, JobStatus, JobType, SyncJob
@@ -30,6 +32,7 @@ from connectors.sources.shared.database.sql_source import (
     NUMERIC,
     OTHER,
     Column,
+    guess_cursor_column,
     keyset_pages,
 )
 from connectors.sync_job_runner import SyncJobRunner
@@ -401,9 +404,8 @@ def es():
         yield fake
 
 
-@pytest.fixture(params=[MYSQL, MSSQL, ORACLE], ids=lambda dialect: dialect.name)
-def sync(request):
-    dialect = request.param
+@contextmanager
+def connector(dialect):
     database = FakeDatabase(dialect)
     connector_index = FakeIndex(
         {
@@ -423,6 +425,18 @@ def sync(request):
         patch.object(MySqlDataSource, "_remote_validation", AsyncMock()),
     ):
         yield Sync(dialect, database, connector_index)
+
+
+@pytest.fixture(params=[MYSQL, MSSQL, ORACLE], ids=lambda dialect: dialect.name)
+def sync(request):
+    with connector(request.param) as sync:
+        yield sync
+
+
+@pytest.fixture
+def mysql():
+    with connector(MYSQL) as sync:
+        yield sync
 
 
 @pytest.fixture
@@ -947,3 +961,151 @@ async def test_keyset_pages_continue_after_the_position_of_the_last_row():
         (["id", "name"], [(3, "c", ["3"])]),
     ]
     assert statements == [(None, None), (queries.after(order_by), {"key_0": "2"})]
+
+
+def select(sync, *selected):
+    sync.connector_index.source["selected_streams"] = [
+        {"name": sync.stream(table_name), "sync_mode": mode, "cursor_field": cursor_}
+        for table_name, mode, cursor_ in selected
+    ]
+
+
+async def test_mysql_discovers_the_tables_with_a_primary_key_as_streams(mysql):
+    mysql.database.data = {
+        "a": table(1),
+        "b": FakeTable(key=(), columns={"name": str}),
+        "c": FakeTable(key=("name",), columns={"name": str}),
+        "hidden": table(1),
+    }
+    mysql.database.hidden = {"hidden"}
+    source = MySqlDataSource(
+        configuration=DataSourceConfiguration(mysql.configuration(cursor_column="id"))
+    )
+
+    catalog = await source.discover()
+
+    assert catalog.streams == [
+        Stream(
+            name="table:a",
+            fields=[
+                Field("id", "SIGNED"),
+                Field("name", ""),
+                Field("updated_at", "SIGNED"),
+            ],
+            primary_key=["id"],
+            supported_sync_modes=["full", "incremental"],
+            default_cursor_field="id",
+        ),
+        Stream(
+            name="table:c",
+            fields=[Field("name", "")],
+            primary_key=["name"],
+            supported_sync_modes=["full"],
+        ),
+    ]
+
+
+def test_cursor_column_is_guessed_from_the_date_and_time_columns():
+    def columns(*names, category=DATETIME):
+        return [Column(name, None, category, None) for name in names]
+
+    assert guess_cursor_column(columns("created_at", "Updated_At")).name == "Updated_At"
+    assert guess_cursor_column(columns("modified", "updated_at")).name == "updated_at"
+    assert guess_cursor_column(columns("created", "last_modification")).name == (
+        "last_modification"
+    )
+    assert guess_cursor_column(columns("created_at")) is None
+    assert guess_cursor_column(columns("updated_at", category=NUMERIC)) is None
+
+
+async def test_mysql_syncs_the_selected_streams(es, mysql):
+    database = mysql.database
+    database.data = {"a": table(1, 2), "b": table(1), "c": table(1)}
+    select(mysql, ("a", "incremental", "updated_at"), ("b", "full", None))
+
+    await mysql.full()
+
+    assert set(es.docs) == mysql.ids("a", 1, 2) | mysql.ids("b", 1)
+    assert mysql.streams()[mysql.stream("a")]["state"]["cursor"] == cursor("1")
+    assert mysql.streams()[mysql.stream("b")]["state"]["cursor"] is None
+
+    database.data["a"].rows.append(row(3, updated_at=5))
+    database.data["b"].rows.append(row(2, updated_at=5))
+    database.read_ids.clear()
+    await mysql.incremental()
+
+    assert "a_3" in database.read_ids
+    assert not any(read.startswith("b_") for read in database.read_ids)
+    assert set(es.docs) == mysql.ids("a", 1, 2, 3) | mysql.ids("b", 1)
+
+
+async def test_mysql_selection_replaces_the_configured_tables_and_cursor_column(
+    es, mysql
+):
+    mysql.database.data = {"a": table(1), "b": table(1)}
+    select(mysql, ("b", "incremental", "id"))
+
+    await mysql.full(tables=["a"], cursor_column="updated_at")
+
+    assert set(es.docs) == mysql.ids("b", 1)
+    assert mysql.streams()[mysql.stream("b")]["state"]["cursor"] == {
+        "column": "id",
+        "value": "1",
+        "pk": None,
+    }
+
+
+async def test_mysql_deletes_the_documents_of_a_deselected_stream(es, mysql):
+    database = mysql.database
+    database.data = {"a": table(1), "b": table(1)}
+    # A user who cannot see every table can still deselect one.
+    database.sees_every_table = False
+    select(mysql, ("a", "full", None), ("b", "full", None))
+    await mysql.full()
+
+    select(mysql, ("a", "full", None))
+    await mysql.incremental()
+
+    assert set(es.docs) == mysql.ids("a", 1) | mysql.ids("b", 1)
+
+    await mysql.full()
+
+    assert set(es.docs) == mysql.ids("a", 1)
+    assert mysql.streams()[mysql.stream("b")]["state"] == {"retired": True}
+
+
+async def test_mysql_keeps_the_documents_of_a_selected_table_it_can_no_longer_see(
+    es, mysql
+):
+    database = mysql.database
+    database.data = {"a": table(1), "b": table(1)}
+    select(mysql, ("a", "full", None), ("b", "full", None))
+    await mysql.full()
+
+    database.hidden = {"b"}
+    await mysql.full()
+
+    assert set(es.docs) == mysql.ids("a", 1) | mysql.ids("b", 1)
+
+    del database.data["b"]
+    await mysql.full()
+
+    assert set(es.docs) == mysql.ids("a", 1)
+
+
+async def test_mysql_advanced_rules_ignore_the_selection(es, mysql):
+    database = mysql.database
+    database.data = {"a": table(1), "b": table(1)}
+    database.query_results = {"SELECT * FROM a": (["id", "name"], [(1, "row 1")])}
+    select(mysql, ("b", "full", None))
+
+    await mysql.full(
+        filtering={
+            "advanced_snippet": {
+                "value": [{"tables": ["a"], "query": "SELECT * FROM a"}]
+            },
+            "rules": [],
+        }
+    )
+
+    assert set(es.docs) == mysql.ids("a", 1)

@@ -22,6 +22,14 @@ from bson import (
     Timestamp,
 )
 from bson.binary import UUID_SUBTYPE
+from bson.int64 import Int64
+from connectors_sdk.catalog import (
+    SYNC_MODE_FULL,
+    SYNC_MODE_STREAMING,
+    Catalog,
+    Field,
+    Stream,
+)
 from connectors_sdk.source import (
     STREAM_FIELD,
     BaseDataSource,
@@ -47,6 +55,34 @@ CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS = 2
 CHANGE_STREAM_UNRESUMABLE_CODES = (280, 286)
 CHANGE_STREAM_WRITES = ("insert", "update", "replace")
 CHANGE_STREAM_INVALIDATIONS = ("drop", "rename", "dropDatabase", "invalidate")
+DISCOVER_SAMPLE_DOCUMENTS = 100
+# The order matters: `bool` is an `int`, `Int64` is an `int` and `Binary` is `bytes`.
+BSON_TYPE_NAMES = (
+    (bool, "bool"),
+    (Int64, "long"),
+    (int, "int"),
+    (float, "double"),
+    (str, "string"),
+    (ObjectId, "objectId"),
+    ((datetime, DatetimeMS), "date"),
+    (Decimal128, "decimal"),
+    (Timestamp, "timestamp"),
+    ((Binary, bytes), "binData"),
+    (dict, "object"),
+    (list, "array"),
+    (type(None), "null"),
+)
+
+
+class StreamNotSelectedError(Exception):
+    pass
+
+
+def bson_type_name(value):
+    return next(
+        (name for types, name in BSON_TYPE_NAMES if isinstance(value, types)),
+        type(value).__name__,
+    )
 
 
 class MongoDataSource(BaseDataSource):
@@ -318,6 +354,43 @@ class MongoDataSource(BaseDataSource):
 
         yield Checkpoint(self._stream_name(), change_stream_start, complete=True)
 
+    async def discover(self):
+        """The configured collection is the one stream, with the top-level fields of its first documents."""
+        client = self.get_client()
+        collection = client[self.configuration["database"]][
+            self.configuration["collection"]
+        ]
+        types = {}
+        async for doc in collection.find(limit=DISCOVER_SAMPLE_DOCUMENTS):
+            for name, value in doc.items():
+                types.setdefault(name, set()).add(bson_type_name(value))
+
+        modes = [SYNC_MODE_FULL]
+        # Change streams need a replica set.
+        if await self._change_stream_start() is not None:
+            modes.append(SYNC_MODE_STREAMING)
+        return Catalog(
+            [
+                Stream(
+                    name=self._stream_name(),
+                    fields=[
+                        Field(name, " | ".join(sorted(names)))
+                        for name, names in types.items()
+                    ],
+                    primary_key=["_id"],
+                    supported_sync_modes=modes,
+                )
+            ]
+        )
+
+    def _streaming_selected(self):
+        """Full syncs read the collection whatever is selected, a selection only decides whether it is streamed."""
+        selected = self.selected_streams()
+        if not selected:
+            return True
+        stream = selected.get(self._stream_name())
+        return stream is not None and stream.sync_mode == SYNC_MODE_STREAMING
+
     def _change_operation(self, change):
         """Maps a change event to the operation on its document, `None` if there is nothing to do."""
         stream = self._stream_name()
@@ -350,6 +423,9 @@ class MongoDataSource(BaseDataSource):
             raise NotImplementedError(msg)
 
         stream = self._stream_name()
+        if not self._streaming_selected():
+            msg = f"Stream '{stream}' is not selected with the sync mode 'streaming'."
+            raise StreamNotSelectedError(msg)
         checkpoint = self.checkpoint(stream)
         state = checkpoint.state if checkpoint is not None else None
         if not state:

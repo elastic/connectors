@@ -23,6 +23,8 @@ from bson import (
 from bson.codec_options import CodecOptions
 from bson.decimal128 import Decimal128
 from bson.errors import InvalidBSON
+from bson.int64 import Int64
+from connectors_sdk.catalog import Field, Stream
 from connectors_sdk.filtering.validation import Filter
 from connectors_sdk.source import (
     Checkpoint,
@@ -33,6 +35,11 @@ from elastic_transport import JsonSerializer
 from pymongo.errors import OperationFailure
 
 from connectors.sources.mongo import MongoAdvancedRulesValidator, MongoDataSource
+from connectors.sources.mongo.datasource import (
+    DISCOVER_SAMPLE_DOCUMENTS,
+    StreamNotSelectedError,
+    bson_type_name,
+)
 from tests.commons import AsyncIterator
 from tests.sources.support import create_source
 
@@ -1040,3 +1047,87 @@ async def test_full_sync_ends_with_the_position_it_started_at(ping_response, pos
         Checkpoint(STREAM, position, complete=True),
     ]
     assert MongoDataSource.features()["streaming_sync"] == {"enabled": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ping_response, modes",
+    [
+        ({"operationTime": Timestamp(1700000000, 7)}, ["full", "streaming"]),
+        ({"ok": 1}, ["full"]),
+    ],
+)
+async def test_discover_returns_the_collection_as_one_stream(ping_response, modes):
+    client = MagicMock()
+    client.admin.command = AsyncMock(return_value=ping_response)
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.find = AsyncIterator(
+        items=[
+            {"_id": ObjectId(), "title": "a", "views": 1, "tags": ["x"]},
+            {"_id": ObjectId(), "title": None, "views": 1.5, "meta": {"a": True}},
+        ]
+    )
+
+    async with create_mongo_source() as source:
+        source.client = client
+        catalog = await source.discover()
+
+    assert catalog.streams == [
+        Stream(
+            name=STREAM,
+            fields=[
+                Field("_id", "objectId"),
+                Field("title", "null | string"),
+                Field("views", "double | int"),
+                Field("tags", "array"),
+                Field("meta", "object"),
+            ],
+            primary_key=["_id"],
+            supported_sync_modes=modes,
+        )
+    ]
+    assert collection.find.call_kwargs == [{"limit": DISCOVER_SAMPLE_DOCUMENTS}]
+
+
+@pytest.mark.parametrize(
+    "value, name",
+    [
+        (True, "bool"),
+        (Int64(1), "long"),
+        (datetime(2026, 1, 1), "date"),
+        (Decimal128("1.5"), "decimal"),
+        (b"raw", "binData"),
+        (DBRef("col", 1), "DBRef"),
+    ],
+)
+def test_bson_type_name(value, name):
+    assert bson_type_name(value) == name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selected, streamed",
+    [
+        ([], True),
+        ([{"name": STREAM, "sync_mode": "streaming"}], True),
+        ([{"name": STREAM, "sync_mode": "full"}], False),
+        ([{"name": "other.col", "sync_mode": "streaming"}], False),
+    ],
+)
+async def test_selection_decides_whether_the_collection_is_streamed(selected, streamed):
+    polls = [change("insert", 1, {"a": 1})]
+    async with streaming_source(polls, {"resume_token": {"_data": "start"}}) as (
+        source,
+        collection,
+        _,
+    ):
+        source.set_selected_streams(selected)
+        if streamed:
+            docs = source.get_docs_streaming()
+            assert (await anext(docs))[2] == "index"
+            await docs.aclose()
+        else:
+            with pytest.raises(StreamNotSelectedError):
+                async for _ in source.get_docs_streaming():
+                    pass
+            collection.watch.assert_not_called()

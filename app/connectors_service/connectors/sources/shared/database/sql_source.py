@@ -20,6 +20,13 @@ import hashlib
 import json
 from dataclasses import dataclass
 
+from connectors_sdk.catalog import (
+    SYNC_MODE_FULL,
+    SYNC_MODE_INCREMENTAL,
+    Catalog,
+    Field,
+    Stream,
+)
 from connectors_sdk.source import (
     STREAM_FIELD,
     BaseDataSource,
@@ -40,6 +47,16 @@ RETIRED = {"retired": True}
 DATETIME = "datetime"
 NUMERIC = "numeric"
 OTHER = "other"
+CURSOR_NAMES = (
+    "updated_at",
+    "modified_at",
+    "last_modified",
+    "last_updated",
+    "changed_at",
+    "updated",
+    "modified",
+)
+CURSOR_NAME_PARTS = ("updat", "modif")
 
 
 @dataclass(frozen=True)
@@ -49,6 +66,8 @@ class Column:
     type: str | None
     category: str
     key_position: int | None
+    # The type as the database names it, for the catalog.
+    source_type: str | None = None
 
 
 class TableNotReadableError(Exception):
@@ -62,6 +81,24 @@ class UnknownTableVisibilityError(Exception):
 def primary_key(columns):
     key = [column for column in columns if column.key_position is not None]
     return sorted(key, key=lambda column: column.key_position)
+
+
+def guess_cursor_column(columns):
+    """The date and time column that looks most like a modification time, if any."""
+    candidates = {
+        column.name.lower(): column for column in columns if column.category == DATETIME
+    }
+    for name in CURSOR_NAMES:
+        if name in candidates:
+            return candidates[name]
+    return next(
+        (
+            column
+            for name, column in candidates.items()
+            if any(part in name for part in CURSOR_NAME_PARTS)
+        ),
+        None,
+    )
 
 
 def cursor_configuration(order):
@@ -209,7 +246,23 @@ class CheckpointedSqlSource(BaseDataSource):
             cursor_columns[table.strip()] = column.strip()
         return cursor_columns
 
+    def _selected_tables(self) -> dict | None:
+        """The selected streams by table, `None` when the configuration decides what to sync."""
+        return None
+
     def _cursor_column(self, table, columns):
+        selected = self._selected_tables()
+        if selected is None:
+            return self._configured_cursor_column(table, columns)
+
+        stream = selected.get(table)
+        if stream is None or stream.sync_mode != SYNC_MODE_INCREMENTAL:
+            return None
+        return next(
+            (column for column in columns if column.name == stream.cursor_field), None
+        )
+
+    def _configured_cursor_column(self, table, columns):
         # Unquoted names are folded to another case by some databases, so an exact match wins and any case is accepted.
         per_table = self._table_cursor_columns()
         folded = {name.lower(): column for name, column in per_table.items()}
@@ -223,6 +276,38 @@ class CheckpointedSqlSource(BaseDataSource):
             return by_name[name]
         folded = [column for column in columns if column.name.lower() == name.lower()]
         return folded[0] if len(folded) == 1 else None
+
+    async def _table_streams(self, client, tables):
+        """The catalog of the tables that have a primary key, one stream per table."""
+        streams = []
+        for table in tables:
+            columns = await client.table_columns(table)
+            key = primary_key(columns)
+            if not key:
+                self._logger.debug(
+                    f"Table '{table}' is not in the catalog, it has no primary key or user '{client.user}' may not read it"
+                )
+                continue
+
+            modes = [SYNC_MODE_FULL]
+            if any(column.category in (DATETIME, NUMERIC) for column in columns):
+                modes.append(SYNC_MODE_INCREMENTAL)
+            cursor = self._configured_cursor_column(
+                table, columns
+            ) or guess_cursor_column(columns)
+            streams.append(
+                Stream(
+                    name=self._table_stream(table),
+                    fields=[
+                        Field(column.name, column.source_type or column.type or "")
+                        for column in columns
+                    ],
+                    primary_key=[column.name for column in key],
+                    supported_sync_modes=modes,
+                    default_cursor_field=cursor.name if cursor else None,
+                )
+            )
+        return Catalog(streams)
 
     async def _table_docs(
         self, client, table, columns, order_by, where=None, parameters=None
@@ -332,19 +417,25 @@ class CheckpointedSqlSource(BaseDataSource):
         if not not_read:
             return
 
+        can_be_hidden = not_read
+        selected = self._selected_tables()
+        if selected is not None:
+            # A table that is not selected anymore is retired like one that is no longer configured.
+            can_be_hidden = not_read & {self._table_stream(table) for table in selected}
+
         hidden = set()
         if tables_can_be_hidden and any(
-            stream.startswith(TABLE_STREAM_PREFIX) for stream in not_read
+            stream.startswith(TABLE_STREAM_PREFIX) for stream in can_be_hidden
         ):
             existing = await client.existing_tables()
             if existing is None:
                 msg = (
-                    f"{', '.join(sorted(not_read))} were synced before and are no longer listed for user '{client.user}', "
+                    f"{', '.join(sorted(can_be_hidden))} were synced before and are no longer listed for user '{client.user}', "
                     "who cannot see tables it has no privilege on. The tables were dropped or the user lost its privileges, "
                     "so no documents are deleted. Let the user see all tables or list the tables to sync in the configuration."
                 )
                 raise UnknownTableVisibilityError(msg)
-            hidden = {self._table_stream(table) for table in existing}
+            hidden = {self._table_stream(table) for table in existing} & can_be_hidden
 
         for stream in sorted(not_read):
             if stream in hidden:
@@ -354,7 +445,7 @@ class CheckpointedSqlSource(BaseDataSource):
                 yield Checkpoint(stream, None)
             else:
                 self._logger.info(
-                    f"'{stream}' does not exist anymore or is no longer configured, its documents are deleted"
+                    f"'{stream}' does not exist anymore or is no longer configured or selected, its documents are deleted"
                 )
                 yield Checkpoint(stream, RETIRED, complete=True)
 

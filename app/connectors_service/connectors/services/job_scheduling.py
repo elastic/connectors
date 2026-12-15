@@ -14,6 +14,8 @@ Event loop
 import functools
 from datetime import datetime, timezone
 
+from connectors_sdk.catalog import SYNC_MODE_STREAMING
+
 from connectors.catalog import DEFAULT_DISCOVERY_INTERVAL, CatalogPublisher
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
@@ -178,6 +180,15 @@ class JobSchedulingService(BaseService):
         ]
         if connector.last_sync_status != JobStatus.COMPLETED or not positions:
             connector.log_debug("Streaming sync waits for a completed full sync")
+            return
+
+        selected = connector.selected_streams
+        if selected and not any(
+            stream.get("sync_mode") == SYNC_MODE_STREAMING for stream in selected
+        ):
+            connector.log_debug(
+                "Streaming sync waits for a stream that is selected with the sync mode 'streaming'"
+            )
             return
 
         if await self.sync_job_index.streaming_sync_exists(  # pyright: ignore

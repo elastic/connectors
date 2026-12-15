@@ -526,7 +526,7 @@ async def test_client_table_pages_reads_a_table_in_key_order():
     ],
 )
 def test_queries_column_knows_how_to_read_a_position_back(row, expected):
-    assert MySQLQueries().column(*row) == Column("c", *expected)
+    assert MySQLQueries().column(*row) == Column("c", *expected, source_type=row[2])
 
 
 @pytest.mark.asyncio

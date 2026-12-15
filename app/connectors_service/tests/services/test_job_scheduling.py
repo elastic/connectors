@@ -621,9 +621,12 @@ async def test_run_when_validation_is_very_slow(
     data_source_mock.close.assert_awaited_once()
 
 
-def streaming_connector(position=None, last_sync_status=JobStatus.COMPLETED):
+def streaming_connector(
+    position=None, last_sync_status=JobStatus.COMPLETED, selected_streams=None
+):
     connector = mock_connector(service_type="fake_streaming")
     connector.id = "1"
+    connector.selected_streams = selected_streams or []
     connector.streaming_sync_scheduling = {"enabled": True}
     connector.last_sync_status = last_sync_status
     connector.sync_cursor = {
@@ -656,6 +659,25 @@ async def test_streaming_sync_is_created_after_a_full_sync_stored_a_position(
         trigger_method=JobTriggerMethod.SCHEDULED,
         job_type=JobType.STREAMING,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selected_streams, created",
+    [
+        ([{"name": "t", "sync_mode": "streaming"}], True),
+        ([{"name": "t", "sync_mode": "full"}], False),
+    ],
+)
+async def test_streaming_sync_is_only_created_for_a_selection_with_a_streaming_stream(
+    sync_job_index_mock, selected_streams, created, set_env
+):
+    connector = streaming_connector(
+        position={"offset": 1}, selected_streams=selected_streams
+    )
+    await keep_streaming_alive(connector, sync_job_index_mock, False)
+
+    assert sync_job_index_mock.create.await_count == int(created)
 
 
 @pytest.mark.asyncio

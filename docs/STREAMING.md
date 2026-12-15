@@ -14,7 +14,7 @@ A streaming sync is a sync job that does not end. It applies the changes of the 
 
 Start one with `POST _connector/_sync_job {"id": "<connector id>", "job_type": "streaming", "trigger_method": "on_demand"}`. An Elasticsearch without the job type rejects this, see below.
 
-With `scheduling.streaming.enabled: true` on the connector document, the scheduler creates a streaming job whenever the connector has none, its last content sync completed and a position is stored. Disable the flag before canceling a job, otherwise the scheduler starts a new one.
+With `scheduling.streaming.enabled: true` on the connector document, the scheduler creates a streaming job whenever the connector has none, its last content sync completed and a position is stored. If the connector has selected streams, one of them has to be selected with the sync mode `streaming`. Disable the flag before canceling a job, otherwise the scheduler starts a new one.
 
 ## Positions
 
