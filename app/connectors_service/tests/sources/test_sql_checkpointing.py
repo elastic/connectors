@@ -1,0 +1,949 @@
+#
+# Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+# or more contributor license agreements. Licensed under the Elastic License 2.0;
+# you may not use this file except in compliance with the Elastic License 2.0.
+#
+"""Runs full and incremental sync jobs of the MySQL, Microsoft SQL Server and Oracle
+sources through the real job runner, extractor and sink, against tables and an
+Elasticsearch index in memory."""
+
+import asyncio
+import re
+from dataclasses import dataclass
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from connectors_sdk.source import STREAM_FIELD
+from sqlalchemy.exc import ProgrammingError
+
+from connectors.protocol import Connector, JobStatus, JobType, SyncJob
+from connectors.sources.mssql import MSSQLDataSource, MSSQLQueries
+from connectors.sources.mysql import MySqlDataSource
+from connectors.sources.mysql.queries import MySQLQueries
+from connectors.sources.oracle import OracleDataSource, OracleQueries
+from connectors.sources.shared.database.generic_database import (
+    configured_tables,
+    is_wildcard,
+)
+from connectors.sources.shared.database.sql_source import (
+    DATETIME,
+    NUMERIC,
+    OTHER,
+    Column,
+    keyset_pages,
+)
+from connectors.sync_job_runner import SyncJobRunner
+from tests.test_checkpointing import (
+    BULK_OPTIONS,
+    INDEX,
+    FakeElasticsearch,
+    FakeIndex,
+    checkpoint_state,
+    crash,
+    real_sleep,
+    snapshot_streams,
+    streams,
+    until,
+)
+
+PERMISSION_DENIED = ProgrammingError(
+    statement="SELECT", params=None, orig=Exception("permission denied for table")
+)
+COLUMNS = {"id": int, "name": str, "updated_at": int}
+COMPOSITE = {"area": str, "id": int, "name": str, "updated_at": int}
+
+
+@dataclass(frozen=True)
+class Dialect:
+    name: str
+    source: type
+    client: str
+    queries: object
+    int_type: str | None
+    text_type: str | None
+    configuration: dict
+    id_format: str
+    stream_format: str
+    field_format: str
+    tables_can_be_hidden: bool = True
+    advanced_rules: bool = True
+
+
+MYSQL = Dialect(
+    name="mysql",
+    source=MySqlDataSource,
+    client="connectors.sources.mysql.datasource.MySQLClient",
+    queries=MySQLQueries(),
+    int_type="SIGNED",
+    text_type=None,
+    configuration={"port": 3306, "user": "admin", "database": "xe"},
+    id_format="{table}_{key}",
+    stream_format="table:{table}",
+    field_format="{column}",
+)
+MSSQL = Dialect(
+    name="mssql",
+    source=MSSQLDataSource,
+    client="connectors.sources.mssql.datasource.MSSQLClient",
+    queries=MSSQLQueries(),
+    int_type="int",
+    text_type="nvarchar(50)",
+    configuration={
+        "port": 1433,
+        "username": "admin",
+        "database": "xe",
+        "schema": "dbo",
+    },
+    id_format="xe_dbo_{table}_{key}",
+    stream_format="table:dbo.{table}",
+    field_format="dbo_{table}_{column}",
+)
+ORACLE = Dialect(
+    name="oracle",
+    source=OracleDataSource,
+    client="connectors.sources.oracle.datasource.OracleClient",
+    queries=OracleQueries(),
+    int_type="NUMBER",
+    text_type="VARCHAR2",
+    configuration={"port": 1521, "username": "admin", "sid": "xe"},
+    id_format="xe_{table}_{key}_",
+    stream_format="table:{table}",
+    field_format="{table}_{column}",
+    tables_can_be_hidden=False,
+    advanced_rules=False,
+)
+
+
+class FakeTable:
+    def __init__(self, *rows, key=("id",), columns=None):
+        self.rows = list(rows)
+        self.key = key
+        self.column_types = columns or COLUMNS
+
+    def columns(self, dialect):
+        return [
+            Column(
+                name,
+                dialect.int_type if type_ is int else dialect.text_type,
+                NUMERIC if type_ is int else OTHER,
+                self.key.index(name) + 1 if name in self.key else None,
+            )
+            for name, type_ in self.column_types.items()
+        ]
+
+
+def row(id_, updated_at=1, name=None):
+    return {"id": id_, "name": name or f"row {id_}", "updated_at": updated_at}
+
+
+def table(*ids, **kwargs):
+    return FakeTable(*(row(id_) for id_ in ids), **kwargs)
+
+
+class FakeDatabase:
+    """Stands in for the client of a source with tables in memory.
+
+    A condition is recognised by comparing it with the ones the queries of the
+    dialect build, so these tests tell that the source asks for the right rows and
+    the tests against a database tell that the SQL says the same.
+    """
+
+    def __init__(self, dialect):
+        self.dialect = dialect
+        self.queries = dialect.queries
+        self.data = {}
+        self.hidden = set()
+        self.sees_every_table = True
+        self.failing = {}
+        self.query_results = {}
+        self.read_ids = []
+        self.statements = []
+        self.user = "admin"
+        self.tables = "*"
+        self.fetch_size = None
+
+    def client(self, **kwargs):
+        self.tables = kwargs.get("tables", "*")
+        self.fetch_size = kwargs["fetch_size"]
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        pass
+
+    def set_logger(self, logger_):
+        pass
+
+    def close(self):
+        pass
+
+    async def ping(self):
+        pass
+
+    def _visible(self):
+        return [table for table in self.data if table not in self.hidden]
+
+    async def get_all_table_names(self):
+        return self._visible()
+
+    async def get_tables_to_fetch(self, is_filtering=False):
+        tables = configured_tables(self.tables)
+        if is_wildcard(tables) or is_filtering:
+            tables = self._visible()
+        for table_name in tables:
+            yield table_name
+
+    async def existing_tables(self):
+        return set(self.data) if self.sees_every_table else None
+
+    async def get_last_update_time(self, table):
+        return None
+
+    get_table_last_update_time = get_last_update_time
+
+    async def table_columns(self, table):
+        if table in self.failing:
+            raise self.failing[table]
+        if table not in self.data or table in self.hidden:
+            return []
+        return self.data[table].columns(self.dialect)
+
+    async def cursor_high_water(self, table, column):
+        values = [
+            row[column.name]
+            for row in self.data[table].rows
+            if row[column.name] is not None
+        ]
+        return str(max(values)) if values else None
+
+    async def table_pages(self, table, order_by, where=None, parameters=None):
+        names = [column.name for column in order_by]
+        column_names = list(self.data[table].column_types)
+
+        async def run(statement, parameters):
+            where = statement
+            self.statements.append(where)
+            rows = sorted(
+                (
+                    row
+                    for row in self.data[table].rows
+                    if self._selected(row, order_by, where, parameters)
+                ),
+                key=lambda row: [row[name] for name in names],
+            )[: self.fetch_size]
+            self.read_ids += [
+                f"{table}_{'_'.join(str(row[name]) for name in self.data[table].key)}"
+                for row in rows
+            ]
+            await real_sleep(0)
+            return [*column_names, *names], [
+                (
+                    *(row[name] for name in column_names),
+                    *(str(row[name]) for name in names),
+                )
+                for row in rows
+            ]
+
+        async for page in keyset_pages(
+            queries=self.queries,
+            run=run,
+            select=lambda where: where,
+            order_by=order_by,
+            fetch_size=self.fetch_size,
+            where=where,
+            parameters=parameters,
+        ):
+            yield page
+
+    def _selected(self, row, order_by, where, parameters):
+        values = [row[column.name] for column in order_by]
+        if where is None:
+            return True
+        if None in values:
+            return False
+        if where == self.queries.has_cursor(order_by[0]):
+            return True
+
+        position = [
+            type(value)(parameters[f"key_{index}"])
+            for index, value in enumerate(values)
+            if f"key_{index}" in parameters
+        ]
+        if where == self.queries.after(order_by):
+            return values > position
+
+        overlap = re.search(r" - (\d+)$", where)
+        overlap = int(overlap[1]) if overlap else 0
+        assert where == self.queries.from_cursor(order_by[0], overlap)
+        return values[0] >= position[0] - overlap
+
+    async def get_primary_key_column_names(self, table):
+        return list(self.data[table].key)
+
+    get_table_primary_key = get_primary_key_column_names
+
+    async def get_column_names_for_query(self, query):
+        return self.query_results[query][0]
+
+    async def yield_rows_for_query(self, query, primary_key_columns):
+        for row_ in self.query_results[query][1]:
+            if isinstance(row_, Exception):
+                raise row_
+            yield row_
+
+    async def data_streamer(self, query):
+        yield self.query_results[query][0]
+        async for row_ in self.yield_rows_for_query(query, None):
+            yield row_
+
+
+class Sync:
+    """The jobs of one connector of a dialect."""
+
+    def __init__(self, dialect, database, connector_index):
+        self.dialect = dialect
+        self.database = database
+        self.connector_index = connector_index
+
+    def configuration(self, **values):
+        config = self.dialect.source.get_default_configuration()
+        defaults = {
+            "host": "127.0.0.1",
+            "password": "changeme",
+            "fetch_size": 2,
+            "cursor_column": "updated_at",
+            "cursor_overlap": 0,
+        }
+        for name, value in (defaults | self.dialect.configuration | values).items():
+            config[name]["value"] = value
+        return config
+
+    def create_job(self, job_type=JobType.FULL, filtering=None, **config):
+        job_index = FakeIndex(
+            {
+                "job_type": job_type.value,
+                "status": "pending",
+                "connector": {
+                    "id": "1",
+                    "index_name": INDEX,
+                    "service_type": self.dialect.name,
+                    "configuration": self.configuration(**config),
+                    "filtering": filtering or {},
+                    "pipeline": {"name": "pipeline"},
+                },
+            }
+        )
+        runner = SyncJobRunner(
+            source_klass=self.dialect.source,
+            sync_job=SyncJob(job_index, {"_id": "job", "_source": job_index.source}),
+            connector=Connector(
+                self.connector_index,
+                {"_id": "1", "_source": self.connector_index.source},
+            ),
+            es_config={"host": "http://nowhere.com:9200", "bulk": BULK_OPTIONS},
+            service_config={},
+        )
+        return runner, job_index
+
+    async def run_job(self, **kwargs):
+        runner, job_index = self.create_job(**kwargs)
+        await runner.execute()
+        return job_index
+
+    async def full(self, **kwargs):
+        job_index = await self.run_job(**kwargs)
+        assert job_index.source["status"] == JobStatus.COMPLETED.value, (
+            job_index.source["error"]
+        )
+
+    async def incremental(self, **kwargs):
+        await self.full(job_type=JobType.INCREMENTAL, **kwargs)
+
+    def id(self, table_name, *key):
+        return self.dialect.id_format.format(
+            table=table_name, key="_".join(str(value) for value in key)
+        )
+
+    def ids(self, table_name, *keys):
+        return {self.id(table_name, key) for key in keys}
+
+    def stream(self, table_name):
+        return self.dialect.stream_format.format(table=table_name)
+
+    def field(self, table_name, column):
+        return self.dialect.field_format.format(table=table_name, column=column)
+
+    def streams(self):
+        return streams(self.connector_index)
+
+
+@pytest.fixture(autouse=True)
+def no_waiting():
+    async def _yield(*_, **__):
+        await real_sleep(0)
+
+    with patch.object(asyncio, "sleep", _yield):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def small_pages():
+    with patch("connectors.sources.shared.database.sql_source.CHECKPOINT_ROWS", 2):
+        yield
+
+
+@pytest.fixture
+def es():
+    fake = FakeElasticsearch()
+    with patch("connectors.es.sink.ESManagementClient", return_value=fake):
+        yield fake
+
+
+@pytest.fixture(params=[MYSQL, MSSQL, ORACLE], ids=lambda dialect: dialect.name)
+def sync(request):
+    dialect = request.param
+    database = FakeDatabase(dialect)
+    connector_index = FakeIndex(
+        {
+            "index_name": INDEX,
+            "service_type": dialect.name,
+            "status": "connected",
+            "last_sync_status": "completed",
+            "features": {
+                "incremental_sync": {"enabled": True},
+                "sync_rules": {"basic": {"enabled": True}},
+            },
+            "sync_cursor": None,
+        }
+    )
+    with (
+        patch(dialect.client, database.client),
+        patch.object(MySqlDataSource, "_remote_validation", AsyncMock()),
+    ):
+        yield Sync(dialect, database, connector_index)
+
+
+@pytest.fixture
+def database(sync):
+    return sync.database
+
+
+def legacy(doc_id):
+    """A document from before the source saved checkpoints."""
+    return {doc_id: {"id": doc_id}}
+
+
+def cursor(value, pk=None):
+    return {"column": "updated_at", "value": value, "pk": pk}
+
+
+async def test_full_sync_reads_every_table_as_a_stream(es, sync, database):
+    database.data = {"a": table(1, 2, 3), "b": table(1)}
+    es.seed(legacy("gone"))
+
+    await sync.full()
+
+    assert set(es.docs) == sync.ids("a", 1, 2, 3) | sync.ids("b", 1)
+    doc = es.docs[sync.id("a", 3)]
+    assert doc[sync.field("a", "name")] == "row 3"
+    assert doc[STREAM_FIELD] == sync.stream("a")
+    assert checkpoint_state(sync.connector_index) == {
+        "streams": [
+            {
+                "stream": sync.stream("a"),
+                "state": {"pk": ["3"], "cursor": cursor("1")},
+                "complete": True,
+            },
+            {
+                "stream": sync.stream("b"),
+                "state": {"pk": ["1"], "cursor": cursor("1")},
+                "complete": True,
+            },
+        ],
+        "snapshot": None,
+    }
+
+
+async def test_interrupted_full_sync_continues_after_the_last_saved_row(
+    es, sync, database
+):
+    database.data = {"a": table(1, 2, 3, 4), "b": table(1, 2, 3, 4, 5, 6)}
+    es.seed(
+        {
+            doc_id: {"id": doc_id, STREAM_FIELD: sync.stream(name), "name": "old"}
+            for name, keys in (("a", (1, 9)), ("b", (1, 6, 9)))
+            for doc_id in sync.ids(name, *keys)
+        }
+    )
+    es.hold(sync.id("b", 5))
+
+    runner, _ = sync.create_job()
+    job = asyncio.create_task(runner.execute())
+    await until(
+        lambda: (
+            (snapshot_streams(sync.connector_index).get(sync.stream("b")) or {}).get(
+                "state"
+            )
+            == {"pk": ["4"], "cursor": cursor("1")}
+        )
+    )
+    await crash(job, sync.connector_index, es)
+
+    assert snapshot_streams(sync.connector_index)[sync.stream("a")]["complete"] is True
+
+    # Row 2 of `b` is deleted while no sync runs, after the interrupted sync read it.
+    database.data["b"].rows.pop(1)
+    # `a` is complete and is not read again, so its new row has to wait for the next full sync.
+    database.data["a"].rows.append(row(5))
+    database.read_ids.clear()
+    await sync.full()
+
+    assert database.read_ids == ["b_5", "b_6"]
+    assert set(es.docs) == sync.ids("a", 1, 2, 3, 4) | sync.ids("b", 1, 2, 3, 4, 5, 6)
+    assert es.docs[sync.id("b", 6)][sync.field("b", "name")] == "row 6"
+    assert checkpoint_state(sync.connector_index)["snapshot"] is None
+
+    await sync.full()
+
+    assert set(es.docs) == sync.ids("a", 1, 2, 3, 4, 5) | sync.ids("b", 1, 3, 4, 5, 6)
+
+
+async def test_interrupted_full_sync_continues_inside_a_composite_key(
+    es, sync, database
+):
+    rows = [
+        {"area": area, "id": id_, "name": "row", "updated_at": 1}
+        for area in ("x", "y")
+        for id_ in (1, 2, 3)
+    ]
+    database.data = {"a": FakeTable(*rows, key=("area", "id"), columns=COMPOSITE)}
+    es.hold(sync.id("a", "x", 3))
+
+    runner, _ = sync.create_job()
+    job = asyncio.create_task(runner.execute())
+    await until(
+        lambda: (
+            (snapshot_streams(sync.connector_index).get(sync.stream("a")) or {}).get(
+                "state"
+            )
+            == {"pk": ["x", "2"], "cursor": cursor("1")}
+        )
+    )
+    await crash(job, sync.connector_index, es)
+
+    database.read_ids.clear()
+    await sync.full()
+
+    assert database.read_ids == ["a_x_3", "a_y_1", "a_y_2", "a_y_3"]
+    assert len(es.docs) == 6
+
+
+async def test_full_sync_fails_and_deletes_nothing_when_a_table_cannot_be_read(
+    es, sync, database
+):
+    database.data = {"a": table(1, 2), "b": table(1, 2)}
+    await sync.full()
+
+    database.data["a"].rows.pop()
+    database.failing = {"b": PERMISSION_DENIED}
+    job_index = await sync.run_job()
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "permission denied" in job_index.source["error"]
+    assert job_index.source["deleted_document_count"] == 0
+    assert set(es.docs) == sync.ids("a", 1, 2) | sync.ids("b", 1, 2)
+
+
+async def test_full_sync_fails_when_a_configured_table_does_not_exist(
+    es, sync, database
+):
+    database.data = {"a": table(1, 2), "b": table(1)}
+    await sync.full(tables="a, b")
+
+    del database.data["b"]
+    job_index = await sync.run_job(tables="a, b")
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "'b' does not exist" in job_index.source["error"]
+    assert set(es.docs) == sync.ids("a", 1, 2) | sync.ids("b", 1)
+
+
+async def test_full_sync_deletes_the_documents_of_an_emptied_table(es, sync, database):
+    database.data = {"a": table(1, 2), "b": table(1, 2)}
+    await sync.full()
+
+    database.data["b"].rows.clear()
+    await sync.full()
+
+    assert set(es.docs) == sync.ids("a", 1, 2)
+    assert sync.streams()[sync.stream("b")] == {
+        "stream": sync.stream("b"),
+        "state": {"pk": None, "cursor": cursor(None)},
+        "complete": True,
+    }
+
+
+async def test_table_that_lost_its_primary_key_keeps_its_documents(es, sync, database):
+    database.data = {"a": table(1, 2), "b": table(1, 2), "never": table(1, key=())}
+    await sync.full()
+    assert sync.stream("never") not in sync.streams()
+
+    database.data["b"] = table(1, 2, 3, key=())
+    database.data["a"].rows.pop()
+    await sync.full()
+
+    assert set(es.docs) == sync.ids("a", 1) | sync.ids("b", 1, 2)
+    assert sync.streams()[sync.stream("b")] == {
+        "stream": sync.stream("b"),
+        "state": None,
+        "complete": False,
+    }
+
+
+async def test_table_the_user_can_no_longer_see_keeps_its_documents(es, sync, database):
+    if not sync.dialect.tables_can_be_hidden:
+        pytest.skip("the user owns the tables it reads")
+    database.data = {"a": table(1, 2), "b": table(1, 2), "c": table(1)}
+    await sync.full()
+
+    database.hidden = {"b"}
+    del database.data["c"]
+    database.data["a"].rows.pop()
+    await sync.full()
+
+    assert set(es.docs) == sync.ids("a", 1) | sync.ids("b", 1, 2)
+    assert sync.streams()[sync.stream("b")] == {
+        "stream": sync.stream("b"),
+        "state": None,
+        "complete": False,
+    }
+    assert sync.streams()[sync.stream("c")] == {
+        "stream": sync.stream("c"),
+        "state": {"retired": True},
+        "complete": True,
+    }
+
+    database.hidden = set()
+    database.data["b"].rows.pop()
+    await sync.full()
+
+    assert set(es.docs) == sync.ids("a", 1) | sync.ids("b", 1)
+    assert set(sync.streams()) == {sync.stream("a"), sync.stream("b")}
+
+
+async def test_full_sync_fails_when_it_cannot_tell_a_dropped_table_from_a_hidden_one(
+    es, sync, database
+):
+    if not sync.dialect.tables_can_be_hidden:
+        pytest.skip("the user owns the tables it reads")
+    database.sees_every_table = False
+    database.data = {"a": table(1, 2), "b": table(1, 2)}
+    await sync.full()
+
+    database.hidden = {"b"}
+    database.data["a"].rows.pop()
+    job_index = await sync.run_job()
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "cannot see tables it has no privilege on" in job_index.source["error"]
+    assert set(es.docs) == sync.ids("a", 1, 2) | sync.ids("b", 1, 2)
+
+    # Listing the tables says which ones to keep.
+    await sync.full(tables="a")
+
+    assert set(es.docs) == sync.ids("a", 1)
+
+
+async def test_dropped_table_loses_its_documents(es, sync, database):
+    database.data = {"a": table(1), "b": table(1)}
+    await sync.full()
+
+    del database.data["b"]
+    await sync.full()
+
+    assert set(es.docs) == sync.ids("a", 1)
+
+    # Its documents are gone, so the next full sync forgets the stream.
+    await sync.full()
+    assert set(sync.streams()) == {sync.stream("a")}
+
+
+async def test_full_sync_with_advanced_rules_reads_every_query_as_a_stream(
+    es, sync, database
+):
+    if not sync.dialect.advanced_rules:
+        pytest.skip("no advanced sync rules")
+    database.data = {"a": table(1, 2), "b": table(1)}
+    await sync.full()
+
+    query = "select * from a where id > 1"
+    database.query_results = {query: (["id", "name"], [(2, "two"), (3, "three")])}
+    rules = {"advanced_snippet": {"value": [{"tables": ["a"], "query": query}]}}
+    await sync.full(filtering=rules)
+
+    assert set(es.docs) == sync.ids("a", 2, 3)
+    assert es.docs[sync.id("a", 3)][STREAM_FIELD].startswith("query:")
+
+    database.read_ids.clear()
+    await sync.incremental(filtering=rules)
+
+    assert database.read_ids == []
+    assert set(es.docs) == sync.ids("a", 2, 3)
+
+
+async def test_incremental_sync_reads_the_rows_above_the_cursor(es, sync, database):
+    database.data = {
+        "a": FakeTable(row(1, 10), row(2, 20), row(3, 30)),
+        "b": FakeTable(row(1, 10)),
+    }
+    await sync.full()
+    previous = {doc_id: dict(doc) for doc_id, doc in es.docs.items()}
+
+    a = database.data["a"].rows
+    a[0].update(name="changed", updated_at=40)
+    a.append(row(4, 50))
+    database.read_ids.clear()
+    await sync.incremental()
+
+    # The row with the highest value of the full sync is read again: rows may share that value.
+    assert database.read_ids == ["a_3", "a_1", "a_4", "b_1"]
+    assert es.docs[sync.id("a", 1)][sync.field("a", "name")] == "changed"
+    assert es.docs[sync.id("a", 4)][STREAM_FIELD] == sync.stream("a")
+    assert es.docs[sync.id("a", 2)] == previous[sync.id("a", 2)]
+    assert sync.streams()[sync.stream("a")]["state"] == {"cursor": cursor("50", ["4"])}
+
+    database.read_ids.clear()
+    await sync.incremental()
+
+    assert database.read_ids == []
+
+
+async def test_incremental_sync_reads_rows_that_share_a_cursor_value_once(
+    es, sync, database
+):
+    database.data = {"a": FakeTable(row(1, 10))}
+    await sync.full()
+    await sync.incremental()
+
+    # Five rows with one cursor value do not fit in a page of two.
+    database.data["a"].rows += [row(key, 20) for key in (2, 3, 4, 5, 6)]
+    database.read_ids.clear()
+    await sync.incremental()
+
+    assert database.read_ids == ["a_2", "a_3", "a_4", "a_5", "a_6"]
+    assert set(es.docs) == sync.ids("a", 1, 2, 3, 4, 5, 6)
+    assert sync.streams()[sync.stream("a")]["state"] == {"cursor": cursor("20", ["6"])}
+
+    # A row committed later with the same value has a higher key or a lower one.
+    database.data["a"].rows += [row(7, 20), row(0, 20)]
+    database.read_ids.clear()
+    await sync.incremental()
+
+    assert database.read_ids == ["a_7"]
+    assert sync.id("a", 0) not in es.docs
+
+
+@pytest.mark.parametrize(
+    "late_cursor_value, is_read", [(91, True), (90, True), (89, False)]
+)
+async def test_incremental_sync_reads_the_overlap_again(
+    es, sync, database, late_cursor_value, is_read
+):
+    database.data = {"a": FakeTable(row(1, 50), row(2, 100))}
+    await sync.full(cursor_overlap=10)
+    await sync.incremental(cursor_overlap=10)
+
+    # This row was committed after the sync read past its cursor value.
+    database.data["a"].rows.append(row(3, late_cursor_value))
+    database.read_ids.clear()
+    await sync.incremental(cursor_overlap=10)
+
+    assert database.read_ids == (["a_3", "a_2"] if is_read else ["a_2"])
+    assert (sync.id("a", 3) in es.docs) == is_read
+
+    await sync.full(cursor_overlap=10)
+
+    assert set(es.docs) == sync.ids("a", 1, 2, 3)
+
+
+async def test_incremental_sync_deletes_nothing(es, sync, database):
+    database.data = {"a": FakeTable(row(1, 10), row(2, 20)), "b": table(1)}
+    es.seed(legacy("gone"))
+    await sync.full()
+
+    database.data["a"].rows.pop(0)
+    del database.data["b"]
+    database.data["a"].rows.append(row(3, 30))
+    es.seed(legacy("unrelated"))
+    job_index = await sync.run_job(job_type=JobType.INCREMENTAL)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert job_index.source["deleted_document_count"] == 0
+    assert set(es.docs) == sync.ids("a", 1, 2, 3) | sync.ids("b", 1) | {"unrelated"}
+
+    await sync.full()
+
+    assert set(es.docs) == sync.ids("a", 2, 3)
+
+
+async def test_incremental_sync_skips_tables_without_a_cursor_column_or_key(
+    es, sync, database
+):
+    no_cursor = {"id": int, "name": str}
+    database.data = {
+        "a": FakeTable(row(1, 10)),
+        "no_cursor": FakeTable({"id": 1, "name": "one"}, columns=no_cursor),
+        "no_key": FakeTable(row(1, 10), key=()),
+    }
+    await sync.full()
+
+    database.data["a"].rows.append(row(2, 20))
+    database.data["no_cursor"].rows.append({"id": 2, "name": "two"})
+    database.read_ids.clear()
+    await sync.incremental()
+
+    assert database.read_ids == ["a_1", "a_2"]
+    assert set(es.docs) == sync.ids("a", 1, 2) | sync.ids("no_cursor", 1)
+
+    await sync.full()
+
+    assert set(es.docs) == sync.ids("a", 1, 2) | sync.ids("no_cursor", 1, 2)
+
+
+async def test_incremental_sync_uses_the_cursor_column_of_a_table(es, sync, database):
+    columns = {"id": int, "name": str, "version": int}
+    database.data = {
+        "a": FakeTable(row(1, 10)),
+        "b": FakeTable({"id": 1, "name": "one", "version": 7}, columns=columns),
+    }
+    config = {"table_cursor_columns": "B:VERSION"}
+    await sync.full(**config)
+
+    database.data["b"].rows.append({"id": 2, "name": "two", "version": 8})
+    database.read_ids.clear()
+    await sync.incremental(**config)
+
+    assert database.read_ids == ["a_1", "b_1", "b_2"]
+    assert sync.streams()[sync.stream("b")]["state"] == {
+        "cursor": {"column": "version", "value": "8", "pk": ["2"]}
+    }
+
+
+async def test_incremental_sync_reads_a_table_without_a_position_from_the_start(
+    es, sync, database
+):
+    database.data = {"a": FakeTable(row(1, 10))}
+    await sync.full()
+
+    database.data["new"] = FakeTable(row(1, 5), row(2, None), row(3, 6))
+    database.read_ids.clear()
+    await sync.incremental()
+
+    # A row without a cursor value has no place in the order, the next full sync reads it.
+    assert database.read_ids == ["a_1", "new_1", "new_3"]
+    assert sync.streams()[sync.stream("new")]["state"] == {"cursor": cursor("6", ["3"])}
+
+
+@pytest.mark.parametrize(
+    "dialect, expected",
+    [
+        (
+            MYSQL,
+            "`at` >= CAST(%(key_0)s AS DATETIME(6)) AND (`at` > CAST(%(key_0)s AS DATETIME(6)) OR (`at` = CAST(%(key_0)s AS DATETIME(6)) AND (`tenant` > %(key_1)s OR (`tenant` = %(key_1)s AND (`id` > CAST(%(key_2)s AS SIGNED))))))",
+        ),
+        (
+            MSSQL,
+            "[at] >= CONVERT(datetime2(7), :key_0, 126) AND ([at] > CONVERT(datetime2(7), :key_0, 126) OR ([at] = CONVERT(datetime2(7), :key_0, 126) AND ([tenant] > CAST(:key_1 AS nvarchar(50)) OR ([tenant] = CAST(:key_1 AS nvarchar(50)) AND ([id] > CAST(:key_2 AS int))))))",
+        ),
+        (
+            ORACLE,
+            '"at" >= TO_TIMESTAMP(:key_0, \'YYYY-MM-DD HH24:MI:SS.FF9\') AND ("at" > TO_TIMESTAMP(:key_0, \'YYYY-MM-DD HH24:MI:SS.FF9\') OR ("at" = TO_TIMESTAMP(:key_0, \'YYYY-MM-DD HH24:MI:SS.FF9\') AND ("tenant" > :key_1 OR ("tenant" = :key_1 AND ("id" > TO_NUMBER(:key_2))))))',
+        ),
+    ],
+    ids=lambda value: getattr(value, "name", ""),
+)
+def test_condition_for_the_rows_after_a_position(dialect, expected):
+    timestamp_type = {
+        "mysql": "DATETIME(6)",
+        "mssql": "datetime2(7)",
+        "oracle": "TIMESTAMP",
+    }
+    columns = [
+        Column("at", timestamp_type[dialect.name], DATETIME, None),
+        Column("tenant", dialect.text_type, OTHER, 1),
+        Column("id", dialect.int_type, NUMERIC, 2),
+    ]
+
+    assert dialect.queries.after(columns) == expected
+
+
+@pytest.mark.parametrize(
+    "dialect, datetime_type, by_time, by_number, by_text",
+    [
+        (
+            MYSQL,
+            "DATETIME(6)",
+            "`c` >= CAST(%(key_0)s AS DATETIME(6)) - INTERVAL 300 SECOND",
+            "`c` >= CAST(%(key_0)s AS SIGNED) - 300",
+            "`c` >= %(key_0)s",
+        ),
+        (
+            MSSQL,
+            "datetime2(7)",
+            "[c] >= DATEADD(second, -300, CONVERT(datetime2(7), :key_0, 126))",
+            "[c] >= CAST(:key_0 AS int) - 300",
+            "[c] >= CAST(:key_0 AS nvarchar(50))",
+        ),
+        (
+            ORACLE,
+            "TIMESTAMP",
+            "\"c\" >= TO_TIMESTAMP(:key_0, 'YYYY-MM-DD HH24:MI:SS.FF9') - NUMTODSINTERVAL(300, 'SECOND')",
+            '"c" >= TO_NUMBER(:key_0) - 300',
+            '"c" >= :key_0',
+        ),
+    ],
+    ids=lambda value: getattr(value, "name", ""),
+)
+def test_overlap_is_subtracted_in_the_units_of_the_column(
+    dialect, datetime_type, by_time, by_number, by_text
+):
+    queries = dialect.queries
+
+    assert queries.from_cursor(Column("c", datetime_type, DATETIME, None), 300) == (
+        by_time
+    )
+    assert queries.from_cursor(Column("c", dialect.int_type, NUMERIC, None), 300) == (
+        by_number
+    )
+    assert queries.from_cursor(Column("c", dialect.text_type, OTHER, None), 300) == (
+        by_text
+    )
+
+
+async def test_keyset_pages_continue_after_the_position_of_the_last_row():
+    queries = MSSQLQueries()
+    order_by = [Column("id", "int", NUMERIC, 1)]
+    pages = [
+        (["id", "name", "_sync_position_0"], [(1, "a", "1"), (2, "b", "2")]),
+        (["id", "name", "_sync_position_0"], [(3, "c", "3")]),
+    ]
+    statements = []
+
+    async def run(statement, parameters):
+        statements.append((statement, parameters))
+        return pages[len(statements) - 1]
+
+    result = [
+        page
+        async for page in keyset_pages(
+            queries, run, lambda where: where, order_by, fetch_size=2
+        )
+    ]
+
+    assert result == [
+        (["id", "name"], [(1, "a", ["1"]), (2, "b", ["2"])]),
+        (["id", "name"], [(3, "c", ["3"])]),
+    ]
+    assert statements == [(None, None), (queries.after(order_by), {"key_0": "2"})]
