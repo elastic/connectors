@@ -12,12 +12,7 @@
     "elasticmachine@users.noreply.github.com"
   ],
   "labels": [
-    "renovate",
-    "auto-backport",
-    "v8.19",
-    "v9.5",
-    "v9.6",
-    "v9.7"
+    "renovate"
   ],
   "packageRules": [
     {

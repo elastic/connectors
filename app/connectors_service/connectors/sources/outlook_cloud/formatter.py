@@ -13,6 +13,7 @@ from connectors.sources.outlook_cloud.constants import (
     CALENDAR_OBJECT,
     CONTACT_OBJECT,
     DISTRIBUTION_LIST_OBJECT,
+    FILE_ATTACHMENT_TYPES,
     TASK_OBJECT,
 )
 from connectors.sources.outlook_cloud.mail_eml import _smtp_address
@@ -81,6 +82,40 @@ class OutlookCloudDocFormatter:
                 }
             )
         return document
+
+    @staticmethod
+    def file_attachments(attachments):
+        """File attachments with an id. Item and reference attachments are not indexed."""
+        if not isinstance(attachments, list):
+            return []
+        return [
+            attachment
+            for attachment in attachments
+            if isinstance(attachment, dict)
+            and attachment.get("id")
+            and attachment.get("@odata.type") in FILE_ATTACHMENT_TYPES
+        ]
+
+    @staticmethod
+    def add_attachments_field(document, attachments):
+        if attachments:
+            document["attachments"] = [
+                {"id": attachment["id"], "title": attachment.get("name")}
+                for attachment in attachments
+            ]
+
+    @staticmethod
+    def attachment_doc_formatter(attachment, attachment_type, parent_id):
+        return {
+            "_id": attachment["id"],
+            "title": attachment.get("name"),
+            "type": attachment_type,
+            "parent_id": parent_id,
+            "_timestamp": graph_datetime_to_iso_utc(
+                attachment.get("lastModifiedDateTime")
+            ),
+            "size": attachment.get("size"),
+        }
 
     @staticmethod
     def task_doc_formatter(task, owner):

@@ -13,15 +13,36 @@ GRAPH_HOST_URL = (
 # Stable ids, and event times in UTC.
 GRAPH_REQUEST_HEADERS = {"Prefer": 'IdType="ImmutableId", outlook.timezone="UTC"'}
 
-USER_FIELDS = "id,displayName,mail,jobTitle"
+USER_FIELDS = (
+    "id",
+    "displayName",
+    "mail",
+    "jobTitle",
+)
 USERS_PAGE_SIZE = 999
 
 MESSAGE_FIELDS = (
-    "id,subject,from,sender,replyTo,toRecipients,ccRecipients,bccRecipients,"
-    "sentDateTime,lastModifiedDateTime,internetMessageId,importance,categories,body"
+    "id",
+    "subject",
+    "from",
+    "sender",
+    "replyTo",
+    "toRecipients",
+    "ccRecipients",
+    "bccRecipients",
+    "sentDateTime",
+    "lastModifiedDateTime",
+    "internetMessageId",
+    "importance",
+    "categories",
+    "body",
 )
 MESSAGES_PAGE_SIZE = 100
-FOLDER_FIELDS = "id,displayName,childFolderCount"
+FOLDER_FIELDS = (
+    "id",
+    "displayName",
+    "childFolderCount",
+)
 
 REQUEST_TIMEOUT = 300  # seconds
 RETRIES = 5
@@ -75,24 +96,64 @@ MAIL_SEARCH_FOLDER_TYPE_NAME = "mailSearchFolder"
 CALENDAR_OBJECT = "Calendar"
 # Legacy detects birthdays by this name.
 BIRTHDAYS_CALENDAR_NAME = "Birthdays"
-CALENDAR_FIELDS = "id,name,owner,isDefaultCalendar"
+CALENDAR_FIELDS = (
+    "id",
+    "name",
+    "owner",
+    "isDefaultCalendar",
+)
 CALENDARS_PAGE_SIZE = 100
 EVENT_FIELDS = (
-    "id,subject,type,recurrence,organizer,attendees,start,end,location,body,"
-    "lastModifiedDateTime"
+    "id",
+    "subject",
+    "type",
+    "recurrence",
+    "organizer",
+    "attendees",
+    "start",
+    "end",
+    "location",
+    "body",
+    "lastModifiedDateTime",
 )
+# Metadata only: never `contentBytes`, which would inline every file in the list call.
+ATTACHMENT_FIELDS = (
+    "id",
+    "name",
+    "size",
+    "lastModifiedDateTime",
+    "isInline",
+)
+EXPAND_ATTACHMENTS = f"attachments($select={','.join(ATTACHMENT_FIELDS)})"
+FILE_ATTACHMENT_TYPES = frozenset(
+    {"#microsoft.graph.fileAttachment", "#microsoft.graph.taskFileAttachment"}
+)
+MAIL_ATTACHMENT = "Mail Attachment"
+CALENDAR_ATTACHMENT = "Calendar Attachment"
+TASK_ATTACHMENT = "Task Attachment"
 EVENTS_PAGE_SIZE = 100
 
 CONTACT_OBJECT = "Contact"
 DISTRIBUTION_LIST_OBJECT = "Distribution List"
 CONTACT_FIELDS = (
-    "id,displayName,emailAddresses,businessPhones,homePhones,mobilePhone,"
-    "companyName,birthday,lastModifiedDateTime"
+    "id",
+    "displayName",
+    "emailAddresses",
+    "businessPhones",
+    "homePhones",
+    "mobilePhone",
+    "companyName",
+    "birthday",
+    "lastModifiedDateTime",
 )
 CONTACTS_PAGE_SIZE = 100
 # Personal distribution lists are in Graph v1.0 (users/{id}/distributionLists, Contacts.Read).
 # `members` is not returned by $select, only by $expand.
-DISTRIBUTION_LIST_FIELDS = "id,displayName,lastModifiedDateTime"
+DISTRIBUTION_LIST_FIELDS = (
+    "id",
+    "displayName",
+    "lastModifiedDateTime",
+)
 DISTRIBUTION_LIST_EXPAND = "members"
 
 TASK_OBJECT = "Task"
