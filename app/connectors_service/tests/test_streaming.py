@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from connectors_sdk.source import STREAM_FIELD, Checkpoint, StreamingResyncRequired
-from elasticsearch import ApiError
+from elasticsearch import ApiError, ConflictError
 
 from connectors.es.sink import OP_DELETE, OP_INDEX
 from connectors.protocol import JobStatus, JobType
@@ -99,12 +99,15 @@ def fake_source(monkeypatch):
     return FakeStreamingSource
 
 
-def start(connector_index, content_sync_waiting=False):
+def start(connector_index, content_sync_waiting=False, earlier_streaming_sync=False):
     runner, job_index = create_job(
         connector_index, job_type=JobType.STREAMING, source_klass=FakeStreamingSource
     )
     job_index.content_sync_waiting_or_running = AsyncMock(
         return_value=content_sync_waiting
+    )
+    job_index.earlier_streaming_sync_exists = AsyncMock(
+        return_value=earlier_streaming_sync
     )
     job_index.api = Mock(connector_sync_job_checkpoint=AsyncMock())
     return runner, job_index, asyncio.create_task(runner.execute())
@@ -280,3 +283,69 @@ async def test_full_sync_waits_for_a_running_streaming_sync(connector_index, sou
 
     assert job_index.source["status"] == JobStatus.PENDING.value
     assert STREAM_FIELD not in connector_index.source
+
+
+async def test_streaming_job_that_another_worker_claimed_is_left_alone(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    runner, job_index = create_job(
+        connector_index, job_type=JobType.STREAMING, source_klass=FakeStreamingSource
+    )
+    conflict = ConflictError("version conflict", Mock(status=409), {})
+    job_index.update = AsyncMock(side_effect=conflict)
+
+    await runner.execute()
+
+    job_index.update.assert_awaited_once()
+    assert job_index.update.await_args.kwargs["if_seq_no"] is None
+    assert job_index.source["status"] == JobStatus.PENDING.value
+    assert source.started_from == []
+
+
+async def test_second_streaming_job_of_a_connector_is_canceled(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    _, job_index, task = start(connector_index, earlier_streaming_sync=True)
+
+    await task
+
+    assert job_index.source["status"] == JobStatus.CANCELED.value
+    assert source.started_from == []
+
+
+async def test_streaming_stops_without_touching_a_job_that_was_taken_over(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "one"})]
+    _, job_index, task = start(connector_index)
+    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 1})
+
+    job_index.source["worker_id"] = "the worker that took over"
+    stored_position(connector_index, 7)
+    updates = len(job_index.updates)
+    await task
+
+    assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
+    assert job_index.updates[updates:] == []
+    assert streams(connector_index)[STREAM]["state"] == {"offset": 7}
+
+
+async def test_streaming_fails_when_a_bulk_request_fails_while_no_changes_arrive(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "one"})]
+    es.hold("t-1")
+    _, job_index, task = start(connector_index)
+    await until(lambda: es.bulk_requests)
+
+    # Only checkpoints follow the failed request.
+    es.fail_held()
+    await task
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "Elasticsearch is gone" in job_index.source["error"]
+    assert streams(connector_index)[STREAM]["state"] == {"offset": 0}
