@@ -221,12 +221,6 @@ async def test_ping_when_called_then_does_not_raise(*args):
     admin_mock.command = command_mock
 
     class MockedClient:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return
-
         @property
         def admin(self):
             return admin_mock
@@ -261,13 +255,13 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_find_present():
         )
 
         with mock.patch.object(source, "get_client") as mock_client:
-            with mock_client() as client_mock:
-                database_mock = MagicMock()
-                client_mock.__getitem__.return_value = database_mock
+            client_mock = mock_client.return_value
+            database_mock = MagicMock()
+            client_mock.__getitem__.return_value = database_mock
 
-                collection_mock = MagicMock()
-                collection_mock.find = AsyncIterator(items=[{"_id": 1}])
-                database_mock.__getitem__.return_value = collection_mock
+            collection_mock = MagicMock()
+            collection_mock.find = AsyncIterator(items=[{"_id": 1}])
+            database_mock.__getitem__.return_value = collection_mock
 
             async for _ in source.get_docs(filtering):
                 pass
@@ -299,13 +293,13 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_aggregate_present(
         )
 
         with mock.patch.object(source, "get_client") as mock_client:
-            with mock_client() as client_mock:
-                database_mock = MagicMock()
-                client_mock.__getitem__.return_value = database_mock
+            client_mock = mock_client.return_value
+            database_mock = MagicMock()
+            client_mock.__getitem__.return_value = database_mock
 
-                collection_mock = MagicMock()
-                collection_mock.aggregate = AsyncIterator(items=[{"_id": 1}])
-                database_mock.__getitem__.return_value = collection_mock
+            collection_mock = MagicMock()
+            collection_mock.aggregate = AsyncIterator(items=[{"_id": 1}])
+            database_mock.__getitem__.return_value = collection_mock
 
             async for _ in source.get_docs(filtering):
                 pass
@@ -580,10 +574,8 @@ async def test_serialize_output_is_accepted_by_the_bulk_serializer():
 async def test_get_client_defaults_to_legacy_datetime_conversion():
     # Unconfigured keeps legacy DATETIME (raise); opt-in only.
     async with create_mongo_source() as source:
-        with source.get_client() as client:
-            assert (
-                client.codec_options.datetime_conversion == DatetimeConversion.DATETIME
-            )
+        client = source.get_client()
+        assert client.codec_options.datetime_conversion == DatetimeConversion.DATETIME
 
 
 @pytest.mark.asyncio
@@ -593,11 +585,10 @@ async def test_get_client_defaults_to_legacy_datetime_conversion():
 )
 async def test_get_client_uses_configured_datetime_conversion(conversion):
     async with create_mongo_source(datetime_conversion=conversion) as source:
-        with source.get_client() as client:
-            assert (
-                client.codec_options.datetime_conversion
-                == DatetimeConversion[conversion]
-            )
+        client = source.get_client()
+        assert (
+            client.codec_options.datetime_conversion == DatetimeConversion[conversion]
+        )
 
 
 def _encode_out_of_range_date():
@@ -611,8 +602,8 @@ def _encode_out_of_range_date():
 async def test_legacy_conversion_raises_on_out_of_range_date():
     # Legacy mode raises on out-of-range dates.
     async with create_mongo_source(datetime_conversion="DATETIME") as source:
-        with source.get_client() as client:
-            codec = client.codec_options
+        client = source.get_client()
+        codec = client.codec_options
         with pytest.raises(InvalidBSON):
             bson.decode(_encode_out_of_range_date(), codec_options=codec)
 
@@ -631,8 +622,8 @@ async def test_legacy_conversion_raises_on_out_of_range_date():
 async def test_out_of_range_date_conversion_and_serialization(conversion, expected):
     # Non-legacy modes let the sync continue.
     async with create_mongo_source(datetime_conversion=conversion) as source:
-        with source.get_client() as client:
-            codec = client.codec_options
+        client = source.get_client()
+        codec = client.codec_options
 
         decoded = bson.decode(_encode_out_of_range_date(), codec_options=codec)
         serialized = source.serialize(dict(decoded))
@@ -695,3 +686,53 @@ async def test_get_client_when_pass_conflicting_values(host_value, ssl_value):
     async with create_mongo_source(host=host_value, ssl_enabled=ssl_value) as source:
         with pytest.raises(ConfigurableFieldValueError):
             await source.validate_config()
+
+
+@pytest.mark.asyncio
+async def test_one_client_serves_ping_validate_config_and_get_docs():
+    client = MagicMock()
+    client.admin.command = AsyncMock()
+    database = client.__getitem__.return_value
+    database.list_collection_names = AsyncMock(return_value=[DEFAULT_COLLECTION])
+    database.__getitem__.return_value.find = AsyncIterator(items=[{"_id": 1}])
+
+    with mock.patch(
+        "connectors.sources.mongo.datasource.AsyncIOMotorClient", return_value=client
+    ) as client_class:
+        async with create_mongo_source() as source:
+            await source.ping()
+            await source.validate_config()
+            docs = [doc async for doc, _ in source.get_docs()]
+
+            client_class.assert_called_once()
+            client.close.assert_not_called()
+
+    assert docs == [{"_id": 1}]
+    client.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_close_closes_the_client_once():
+    client = MagicMock()
+    client.admin.command = AsyncMock()
+
+    with mock.patch(
+        "connectors.sources.mongo.datasource.AsyncIOMotorClient", return_value=client
+    ):
+        async with create_mongo_source() as source:
+            await source.ping()
+            await source.close()
+            await source.close()
+
+    client.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_close_creates_no_client():
+    with mock.patch(
+        "connectors.sources.mongo.datasource.AsyncIOMotorClient"
+    ) as client_class:
+        async with create_mongo_source() as source:
+            await source.close()
+
+    client_class.assert_not_called()
