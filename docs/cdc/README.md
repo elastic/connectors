@@ -112,13 +112,13 @@ The framework calls it in two situations.
 
 It is called once per connector and service process, and again after streaming was on in between. A running streaming job notices a changed selection within seconds, stops at its next checkpoint and is started again with the new selection. If nothing is selected for streaming anymore it fails, and the scheduler's next pass releases the resources.
 
-**The connector was deleted while one of its jobs ran.** A full, incremental or streaming job that finds its connector document gone ends in `error` and calls the method before it closes the source.
+**The connector was deleted while one of its jobs ran.** A full, incremental or streaming job that finds its connector document gone, or marked as deleted by the connector API, ends in `error` and calls the method before it closes the source. A streaming job that was suspended at that moment notices when a service resumes it.
 
 What the framework cannot detect, and what therefore leaves resources behind:
 
 | Situation | Why | What to do |
 | --- | --- | --- |
-| The connector is deleted while none of its jobs runs: the service is down, the streaming job is suspended or canceled, or streaming is paused | Nothing holds the configuration of a deleted connector, so nothing can connect to the backend | Remove the resources by hand. Sources name them after the connector id, see the page of the source |
+| The connector is deleted while it has no job that runs or is resumed later: the streaming job was canceled or failed, streaming is paused, or the service never runs again | The scheduler does not visit deleted connectors, and no job is left to notice | Remove the resources by hand. Sources name them after the connector id, see the page of the source |
 | The configuration is changed to another server or database | The method runs with the current configuration, the old server is unknown | Turn streaming off, wait for the release, then change the configuration. Otherwise remove the resources on the old server by hand |
 | The service is shut down for good, or no service serves the connector anymore | No process is left to call the method | Turn streaming off first, or remove the resources by hand |
 | A connector with a stream selected for streaming has `scheduling.streaming.enabled` cleared and its streaming job canceled | This is a pause: the resources are what lets streaming continue without a full sync | Select another sync mode for the streams to turn streaming off. A source should document what a pause costs on the backend |

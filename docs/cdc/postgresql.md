@@ -8,7 +8,7 @@ The framework side is described in [README.md](README.md).
 
 | Requirement | Why | Error when it is missing |
 | --- | --- | --- |
-| PostgreSQL 13 or later. Tested with 14 and 17 | `wal_status` and `max_slot_wal_keep_size`, which tell and bound what an unread slot costs | "Streaming needs PostgreSQL 13 or later" |
+| PostgreSQL 13 or later. Tested with 13 to 18 | `wal_status` and `max_slot_wal_keep_size`, which tell and bound what an unread slot costs | "Streaming needs PostgreSQL 13 or later" |
 | `wal_level = logical`, needs a restart | The WAL has to contain what logical decoding needs | "Streaming needs wal_level = logical", with the settings of Amazon RDS and Cloud SQL |
 | The user has the `REPLICATION` attribute, or is a member of `rds_replication` on Amazon RDS | Creating and reading a replication slot | `ALTER ROLE "user" REPLICATION` |
 | The user has `SELECT` on the tables | As for full syncs | The table is not in the catalog |
@@ -196,7 +196,7 @@ DROP PUBLICATION "elastic_my_connector_1a2b3c4d";
 - Row filters and column lists of a publication someone else created are not checked. A row filter makes the connector miss changes.
 - Failover needs a full sync. Slots are not created with the failover option of PostgreSQL 17.
 - Logical decoding on a standby (PostgreSQL 16) is allowed by the checks and was not tested. The publication has to exist on the primary.
-- The replication connection supports password authentication only: no GSSAPI, SSPI or client certificates, and no channel binding.
+- The replication connection supports password authentication only: no GSSAPI, SSPI or client certificates, and no channel binding. It sends a status update every 10 seconds, so `wal_sender_timeout` has to stay above that.
 - A numeric or other key whose driver value prints differently from its SQL text works, because both syncs build ids from the driver value. It is the reason the type of a key column can't change without a full sync.
 - Managed services were not tested. The checks accept `rds_replication` membership on Amazon RDS, the rest is expected to behave like PostgreSQL.
 - Several schemas need several connectors, as for full syncs. Each has its own slot.
