@@ -1,6 +1,8 @@
 # Streaming syncs
 
-A streaming sync is a sync job that does not end. It applies the changes of the source as they happen and saves its position through the [checkpoint contract](CHECKPOINTS.md). This is a proof of concept, implemented for MongoDB change streams.
+A streaming sync is a sync job that does not end. It applies the changes of the source as they happen and saves its position through the [checkpoint contract](CHECKPOINTS.md). This is a proof of concept, implemented for MongoDB change streams and for PostgreSQL logical replication.
+
+[cdc/README.md](cdc/README.md) has the contract for sources in full: what they yield, how they learn which positions are saved, and how what they leave on the backend is cleaned up. [cdc/postgresql.md](cdc/postgresql.md) describes PostgreSQL.
 
 ## Job type
 
@@ -8,13 +10,15 @@ A streaming sync is a sync job that does not end. It applies the changes of the 
 
 - The job stays `in_progress`. It reports every 10 seconds, so it is not idle.
 - Service shutdown or a waiting content sync suspends it. A canceled job ends as `canceled`, a failed one as `error`. It never completes.
-- A job that stopped reporting for 60 seconds lost its worker. The next service that polls takes it over. The idle job cleanup leaves streaming jobs alone.
+- A job that stopped reporting for 60 seconds lost its worker. The next service that polls takes it over, unless it is the service that still runs the job: a job also stops reporting while Elasticsearch does not answer. The idle job cleanup leaves streaming jobs alone.
 - It does not change `last_sync_status` and the other `last_sync_*` fields of the connector.
 - It never deletes documents that the source did not report as deleted.
 
 Start one with `POST _connector/_sync_job {"id": "<connector id>", "job_type": "streaming", "trigger_method": "on_demand"}`. An Elasticsearch without the job type rejects this, see below.
 
-With `scheduling.streaming.enabled: true` on the connector document, the scheduler creates a streaming job whenever the connector has none, its last content sync completed and a position is stored. If the connector has selected streams, one of them has to be selected with the sync mode `streaming`. Disable the flag before canceling a job, otherwise the scheduler starts a new one.
+With `scheduling.streaming.enabled: true` on the connector document, the scheduler creates a streaming job whenever the connector has none, its last content sync completed and a position is stored. If the connector has selected streams, the position has to be that of a stream selected with the sync mode `streaming`. Disable the flag before canceling a job, otherwise the scheduler starts a new one.
+
+A running streaming job that finds the selected streams changed stops at its next checkpoint and is started again with the new selection.
 
 ## Positions
 
@@ -33,7 +37,9 @@ They never write at the same time:
 
 A document can be stale, missing or back in the index while the changes made during a full sync are repeated. It is correct once the stream caught up.
 
-A streaming sync needs a full sync first. When its position can't be continued, the source raises `StreamingResyncRequired`: the job fails, the position is removed and the next completed full sync stores a new one.
+A streaming sync needs a full sync first. When its position can't be continued, the source raises `StreamingResyncRequired` for one or several streams: the job fails, their positions are removed and the next completed full sync stores new ones.
+
+After every save the source is told which positions are stored (`checkpoints_saved`), so it can let the backend discard older history. When streaming is turned off or the connector is deleted while a job runs, the source is asked to remove what it left on the backend (`release_streaming_resources`).
 
 ## Implementing a source
 
@@ -62,6 +68,7 @@ class MyDataSource(BaseDataSource):
 - Read the position before the first row of a full sync.
 - Use the same `_id` as the full sync.
 - Yield a checkpoint every few seconds, also when nothing changed. Operations are sent to Elasticsearch when a checkpoint follows them, and the job can only stop at a checkpoint.
+- Yield `StreamTruncated(stream)` when the source emptied a stream. Every document of the stream is deleted, in order with the operations around it.
 - `features.streaming_sync.enabled` is `true` on the connector document of such a source.
 
 ## MongoDB
