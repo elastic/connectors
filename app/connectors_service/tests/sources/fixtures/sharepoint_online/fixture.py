@@ -10,9 +10,10 @@ import random
 import string
 import time
 
-from flask import Flask, escape, request
+from flask import Flask, request
 from flask_limiter import HEADERS, Limiter
 from flask_limiter.util import get_remote_address
+from markupsafe import escape
 
 from tests.commons import WeightedFakeProvider
 
