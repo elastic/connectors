@@ -42,6 +42,7 @@ from connectors.sources.atlassian.confluence.constants import (
     CONTENT_QUERY_DATA_CENTER,
     DATA_CENTER_BASIC_AUTH,
     DATA_CENTER_PERSONAL_ACCESS_TOKEN,
+    LIMIT,
     SPACE_QUERY_CLOUD,
     SPACE_QUERY_DATA_CENTER,
 )
@@ -1266,6 +1267,57 @@ async def test_search_by_query_encodes_the_query(data_source, cql):
     query = parse_qs(urlsplit(requested_urls[0]).query)
     assert query["cql"] == [cql]
     assert query["limit"] == ["100"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_source", [CONFLUENCE_CLOUD, CONFLUENCE_DATA_CENTER])
+async def test_search_by_query_raises_when_a_page_cannot_be_read(data_source):
+    """A page whose body is cut off must fail the sync. Treating it as the last page
+    would end the sync early, and the documents after it would be deleted."""
+    first_page = {
+        "results": [{"title": f"Page {i}"} for i in range(LIMIT)],
+        "_links": {"next": "/rest/api/search?cql=type%3Dpage&cursor=abc"},
+    }
+    broken_page = AsyncMock()
+    broken_page.json.side_effect = aiohttp.ClientPayloadError(
+        "Response payload is not completed"
+    )
+
+    async with create_confluence_source(data_source=data_source) as source:
+        source.confluence_client._get_session().get = AsyncMock(
+            side_effect=[JSONAsyncMock(first_page), broken_page]
+        )
+        documents = []
+        with pytest.raises(aiohttp.ClientPayloadError):
+            async for document in source.confluence_client.search_by_query(
+                query="type=page"
+            ):
+                documents.append(document)
+
+    assert len(documents) == LIMIT
+
+
+@pytest.mark.asyncio
+async def test_fetch_spaces_raises_when_a_page_cannot_be_read():
+    first_page = {
+        "results": [{"key": "DEMO"}],
+        "_links": {"next": "/rest/api/space?limit=100&start=100"},
+    }
+    broken_page = AsyncMock()
+    broken_page.json.side_effect = aiohttp.ClientPayloadError(
+        "Response payload is not completed"
+    )
+
+    async with create_confluence_source(data_source=CONFLUENCE_CLOUD) as source:
+        source.confluence_client._get_session().get = AsyncMock(
+            side_effect=[JSONAsyncMock(first_page), broken_page]
+        )
+        spaces = []
+        with pytest.raises(aiohttp.ClientPayloadError):
+            async for space in source.confluence_client.fetch_spaces():
+                spaces.append(space)
+
+    assert spaces == [{"key": "DEMO"}]
 
 
 @pytest.mark.asyncio
