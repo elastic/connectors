@@ -323,20 +323,21 @@ def future_with_result(result):
     return future
 
 
+LIST_DATABASE_NAMES = "motor.motor_asyncio.AsyncIOMotorClient.list_database_names"
+LIST_COLLECTION_NAMES = "motor.motor_asyncio.AsyncIOMotorDatabase.list_collection_names"
+VALIDATE_COLLECTION = "motor.motor_asyncio.AsyncIOMotorDatabase.validate_collection"
+
+
 @pytest.mark.asyncio
-@mock.patch(
-    "motor.motor_asyncio.AsyncIOMotorDatabase.validate_collection",
-    side_effect=OperationFailure("Unauthorized"),
-)
-async def test_validate_config_when_database_name_invalid_then_raises_exception(
-    patch_validate_collection,
-):
+async def test_validate_config_when_database_name_invalid_then_raises_exception():
     server_database_names = ["hello", "world"]
     configured_database_name = "something"
 
-    with mock.patch(
-        "motor.motor_asyncio.AsyncIOMotorClient.list_database_names",
-        return_value=future_with_result(server_database_names),
+    with (
+        mock.patch(LIST_COLLECTION_NAMES, return_value=future_with_result([])),
+        mock.patch(
+            LIST_DATABASE_NAMES, return_value=future_with_result(server_database_names)
+        ),
     ):
         async with create_mongo_source(
             database=configured_database_name,
@@ -352,13 +353,7 @@ async def test_validate_config_when_database_name_invalid_then_raises_exception(
 
 
 @pytest.mark.asyncio
-@mock.patch(
-    "motor.motor_asyncio.AsyncIOMotorDatabase.validate_collection",
-    side_effect=OperationFailure("Unauthorized"),
-)
-async def test_validate_config_when_collection_name_invalid_then_raises_exception(
-    patch_validate_collection,
-):
+async def test_validate_config_when_collection_name_invalid_then_raises_exception():
     server_database_names = ["hello"]
     server_collection_names = ["first", "second"]
     configured_database_name = "hello"
@@ -366,12 +361,14 @@ async def test_validate_config_when_collection_name_invalid_then_raises_exceptio
 
     with (
         mock.patch(
-            "motor.motor_asyncio.AsyncIOMotorClient.list_database_names",
-            return_value=future_with_result(server_database_names),
+            LIST_DATABASE_NAMES, return_value=future_with_result(server_database_names)
         ),
         mock.patch(
-            "motor.motor_asyncio.AsyncIOMotorDatabase.list_collection_names",
-            return_value=future_with_result(server_collection_names),
+            LIST_COLLECTION_NAMES,
+            side_effect=[
+                future_with_result([]),
+                future_with_result(server_collection_names),
+            ],
         ),
     ):
         async with create_mongo_source(
@@ -388,75 +385,95 @@ async def test_validate_config_when_collection_name_invalid_then_raises_exceptio
 
 
 @pytest.mark.asyncio
-@mock.patch(
-    "motor.motor_asyncio.AsyncIOMotorDatabase.validate_collection",
-    side_effect=OperationFailure("Unauthorized"),
-)
-@mock.patch(
-    "motor.motor_asyncio.AsyncIOMotorClient.list_database_names",
-    return_value=future_with_result(["hello"]),
-)
-@mock.patch(
-    "motor.motor_asyncio.AsyncIOMotorDatabase.list_collection_names",
-    return_value=future_with_result(["first"]),
+async def test_validate_config_when_collection_lookup_unauthorized_and_collection_not_listed():
+    with (
+        mock.patch(
+            LIST_COLLECTION_NAMES,
+            side_effect=[
+                OperationFailure("Unauthorized"),
+                future_with_result(["first"]),
+            ],
+        ),
+        mock.patch(LIST_DATABASE_NAMES, return_value=future_with_result(["hello"])),
+    ):
+        async with create_mongo_source(database="hello", collection="second") as source:
+            with pytest.raises(ConfigurableFieldValueError) as e:
+                await source.validate_config()
+
+    assert e.match("Collection 'second' does not exist within database 'hello'")
+
+
+@pytest.mark.asyncio
+async def test_validate_config_when_collection_lookup_unauthorized_and_collection_listed():
+    with (
+        mock.patch(
+            LIST_COLLECTION_NAMES,
+            side_effect=[
+                OperationFailure("Unauthorized"),
+                future_with_result(["first", "second"]),
+            ],
+        ),
+        mock.patch(LIST_DATABASE_NAMES, return_value=future_with_result(["hello"])),
+    ):
+        async with create_mongo_source(database="hello", collection="second") as source:
+            await source.validate_config()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "list_database_names, list_collection_names",
+    [
+        pytest.param(
+            [OperationFailure("Unauthorized")],
+            [OperationFailure("Unauthorized")],
+            id="databases-not-listable",
+        ),
+        pytest.param(
+            [future_with_result(["hello"])],
+            [OperationFailure("Unauthorized"), OperationFailure("Unauthorized")],
+            id="collections-not-listable",
+        ),
+    ],
 )
 async def test_validate_config_when_collection_access_unauthorized(
-    patch_validate_collection, patch_list_database_names, patch_list_collection_names
+    list_database_names, list_collection_names
 ):
+    with (
+        mock.patch(LIST_COLLECTION_NAMES, side_effect=list_collection_names),
+        mock.patch(LIST_DATABASE_NAMES, side_effect=list_database_names),
+    ):
+        async with create_mongo_source(database="hello", collection="second") as source:
+            with pytest.raises(ConfigurableFieldValueError) as e:
+                await source.validate_config()
+
+    assert e.match("Database 'hello' or collection 'second' is not accessible by user")
+
+
+@pytest.mark.asyncio
+async def test_validate_config_when_configuration_valid_then_does_not_raise():
     configured_database_name = "hello"
     configured_collection_name = "second"
 
-    with pytest.raises(ConfigurableFieldValueError) as e:
+    with (
+        mock.patch(
+            LIST_COLLECTION_NAMES,
+            return_value=future_with_result([configured_collection_name]),
+        ) as list_collection_names,
+        mock.patch(LIST_DATABASE_NAMES) as list_database_names,
+        mock.patch(VALIDATE_COLLECTION) as validate_collection,
+    ):
         async with create_mongo_source(
             database=configured_database_name,
             collection=configured_collection_name,
         ) as source:
             await source.validate_config()
 
-    assert e is not None
-
-
-@pytest.mark.asyncio
-@mock.patch(
-    "motor.motor_asyncio.AsyncIOMotorDatabase.validate_collection",
-    side_effect=OperationFailure("Unauthorized"),
-)
-@mock.patch(
-    "motor.motor_asyncio.AsyncIOMotorClient.list_database_names",
-    side_effect=OperationFailure("Unauthorized"),
-)
-async def test_validate_config_when_collection_access_unauthorized_and_no_admin_access(
-    patch_validate_collection, patch_list_database_names
-):
-    configured_database_name = "hello"
-    configured_collection_name = "second"
-
-    with pytest.raises(ConfigurableFieldValueError) as e:
-        async with create_mongo_source(
-            database=configured_database_name,
-            collection=configured_collection_name,
-        ) as source:
-            await source.validate_config()
-
-    assert e is not None
-
-
-@pytest.mark.asyncio
-@mock.patch(
-    "motor.motor_asyncio.AsyncIOMotorDatabase.validate_collection",
-    return_value=future_with_result(None),
-)
-async def test_validate_config_when_configuration_valid_then_does_not_raise(
-    patch_validate_connection,
-):
-    configured_database_name = "hello"
-    configured_collection_name = "second"
-
-    async with create_mongo_source(
-        database=configured_database_name,
-        collection=configured_collection_name,
-    ) as source:
-        await source.validate_config()
+    list_collection_names.assert_called_once_with(
+        filter={"name": configured_collection_name}, authorizedCollections=True
+    )
+    list_database_names.assert_not_called()
+    # `validate` scans the whole collection and its indexes, and can lock it
+    validate_collection.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -648,13 +665,7 @@ async def test_validate_config_rejects_unknown_datetime_conversion():
     ],
 )
 @mock.patch("ssl.SSLContext.load_verify_locations")
-@mock.patch(
-    "motor.motor_asyncio.AsyncIOMotorDatabase.validate_collection",
-    side_effect=OperationFailure("Unauthorized"),
-)
-async def test_ssl_successful_connection(
-    patch_validate_collection, mock_ssl, certificate_value, tls_insecure
-):
+async def test_ssl_successful_connection(mock_ssl, certificate_value, tls_insecure):
     mock_ssl.return_value = True
     async with create_mongo_source(
         ssl_enabled=True, ssl_ca=certificate_value, tls_insecure=tls_insecure
