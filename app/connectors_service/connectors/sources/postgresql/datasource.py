@@ -152,6 +152,9 @@ class PostgreSQLDataSource(BaseDataSource):
     def advanced_rules_validators(self):
         return [PostgreSQLAdvancedRulesValidator(self)]
 
+    async def close(self):
+        await self.postgresql_client.close()
+
     async def ping(self):
         """Verify the connection with the database-server configured by user"""
         self._logger.debug("Pinging the PostgreSQL instance")

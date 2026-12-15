@@ -68,6 +68,10 @@ class PostgreSQLClient:
             connect_args=self._get_connect_args(),
         )
 
+    async def close(self):
+        if "engine" in self.__dict__:
+            await self.engine.dispose()
+
     async def get_cursor(self, query):
         """Execute the passed query on the Async supported Database server and return cursor.
 

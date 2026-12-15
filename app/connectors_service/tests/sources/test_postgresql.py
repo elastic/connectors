@@ -1605,6 +1605,26 @@ async def test_data_streamer_does_not_restart_a_query_that_fails_partway():
     assert engine.open_connections == 0
 
 
+@pytest.mark.asyncio
+async def test_close_disposes_the_engine():
+    engine = FakeEngine(COLUMNS, [])
+    async with create_postgresql_source() as source:
+        source.postgresql_client.engine = engine
+
+        await source.close()
+
+    engine.dispose.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_close_creates_no_engine():
+    client = create_client()
+
+    await client.close()
+
+    assert "engine" not in client.__dict__
+
+
 @freeze_time(TIME)
 @pytest.mark.asyncio
 async def test_get_docs_reads_tables_without_counting_or_scanning_them():
