@@ -108,7 +108,7 @@ async def create_mongo_source(
                     "skip": 1,
                     "limit": 10,
                     "no_cursor_timeout": True,
-                    "allow_partial_results": True,
+                    "allow_partial_results": False,
                     "batch_size": 5,
                     "return_key": True,
                     "show_record_id": False,
@@ -117,6 +117,11 @@ async def create_mongo_source(
                 }
             },
             True,
+        ),
+        (
+            # partial results would leave out documents, which are then deleted
+            {"find": {"allow_partial_results": True}},
+            False,
         ),
         (
             # projection as object
@@ -153,6 +158,17 @@ async def create_mongo_source(
 async def test_advanced_rules_validator(advanced_rules, is_valid):
     validation_result = await MongoAdvancedRulesValidator().validate(advanced_rules)
     assert validation_result.is_valid == is_valid
+
+
+@pytest.mark.asyncio
+async def test_advanced_rules_validator_rejects_allow_partial_results():
+    validation_result = await MongoAdvancedRulesValidator().validate(
+        {"find": {"filter": {"key": "value"}, "allow_partial_results": True}}
+    )
+
+    assert not validation_result.is_valid
+    assert "allow_partial_results" in validation_result.validation_message
+    assert "deleted from the index" in validation_result.validation_message
 
 
 def build_resp():
@@ -233,7 +249,6 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_find_present():
                             "skip": 1,
                             "limit": 10,
                             "no_cursor_timeout": True,
-                            "allow_partial_results": True,
                             "batch_size": 5,
                             "return_key": True,
                             "show_record_id": False,

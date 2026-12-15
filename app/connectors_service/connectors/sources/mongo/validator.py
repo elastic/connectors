@@ -65,6 +65,13 @@ class MongoAdvancedRulesValidator(AdvancedRulesValidator):
         try:
             MongoAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
 
+            if advanced_rules.get("find", {}).get("allow_partial_results"):
+                return SyncRuleValidationResult(
+                    rule_id=SyncRuleValidationResult.ADVANCED_RULES,
+                    is_valid=False,
+                    validation_message="'allow_partial_results' is not supported in 'find': documents on a shard that is unavailable would be missing from the sync and deleted from the index.",
+                )
+
             return SyncRuleValidationResult.valid_result(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES
             )
