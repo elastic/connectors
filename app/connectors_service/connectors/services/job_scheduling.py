@@ -20,6 +20,7 @@ from connectors.es.index import DocumentNotFoundError
 from connectors.protocol import (
     ConnectorIndex,
     DataSourceError,
+    JobStatus,
     JobTriggerMethod,
     JobType,
     ServiceTypeNotConfiguredError,
@@ -156,6 +157,42 @@ class JobSchedulingService(BaseService):
             await self._try_schedule_sync(connector, JobType.INCREMENTAL)
 
         await self._try_schedule_sync(connector, JobType.FULL)
+
+        if getattr(source_klass, "streaming_sync_enabled", False) and (
+            connector.streaming_sync_scheduling.get("enabled", False)
+        ):
+            await self._keep_streaming_sync_alive(connector)
+
+    async def _keep_streaming_sync_alive(self, connector):
+        """Creates a streaming job if the connector has none and a full sync left a position to start from."""
+        try:
+            await connector.reload()
+        except DocumentNotFoundError:
+            return
+
+        checkpoint = (connector.sync_cursor or {}).get("checkpoint") or {}
+        positions = [
+            stream
+            for stream in checkpoint.get("streams") or []
+            if stream.get("state") is not None
+        ]
+        if connector.last_sync_status != JobStatus.COMPLETED or not positions:
+            connector.log_debug("Streaming sync waits for a completed full sync")
+            return
+
+        if await self.sync_job_index.streaming_sync_exists(  # pyright: ignore
+            connector.id
+        ) or await self.sync_job_index.content_sync_waiting_or_running(  # pyright: ignore
+            connector.id
+        ):
+            return
+
+        connector.log_info("Creating a streaming sync...")
+        await self.sync_job_index.create(  # pyright: ignore
+            connector=connector,
+            trigger_method=JobTriggerMethod.SCHEDULED,
+            job_type=JobType.STREAMING,
+        )
 
     async def _run(self):
         """Main event loop."""

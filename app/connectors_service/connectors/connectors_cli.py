@@ -539,7 +539,9 @@ def job(ctx):
 @click.option(
     "-t",
     help="Job type",
-    type=click.Choice(["full", "incremental", "access_control"], case_sensitive=False),
+    type=click.Choice(
+        ["full", "incremental", "access_control", "streaming"], case_sensitive=False
+    ),
     required=True,
 )
 @click.option(

@@ -50,6 +50,13 @@ class JobExecutionService(BaseService):
     def should_execute(self, connector, sync_job):
         raise NotImplementedError()
 
+    async def _jobs_to_run(self, connector_ids):
+        async for sync_job in self.sync_job_index.pending_jobs(
+            connector_ids=connector_ids,
+            job_types=self.job_types,
+        ):
+            yield sync_job
+
     async def _sync(self, sync_job):
         if sync_job.service_type not in self.source_list:
             msg = f"Couldn't find data source class for {sync_job.service_type}"
@@ -134,9 +141,8 @@ class JobExecutionService(BaseService):
                             f"There's no supported connectors found with native service types [{', '.join(native_service_types)}] or connector ids [{', '.join(connector_ids)}]"
                         )
                     else:
-                        async for sync_job in self.sync_job_index.pending_jobs(
-                            connector_ids=supported_connector_ids,
-                            job_types=self.job_types,
+                        async for sync_job in self._jobs_to_run(
+                            supported_connector_ids
                         ):
                             await self._sync(sync_job)
                 except Exception as e:

@@ -181,6 +181,8 @@ class Sink:
     - `checkpoints` -- a `SyncCheckpoints` that is told about checkpoints
       taken from the queue once every operation queued before them has a
       final outcome -- default: `None`
+    - `streaming` -- the source never ends, so the open batch is sent at
+      every checkpoint -- default: `False`
     """
 
     def __init__(
@@ -198,10 +200,12 @@ class Sink:
         enable_bulk_operations_logging=False,
         max_text_document_size=None,
         checkpoints=None,
+        streaming=False,
     ):
         self.client = client
         self.queue = queue
         self.checkpoints = checkpoints
+        self.streaming = streaming
         self._batch_num = 0
         self._operations = 0
         # ids of every dispatched batch whose bulk request has no final outcome yet, by batch number
@@ -605,7 +609,7 @@ class Sink:
                 doc_size, doc = await self.fetch_doc()
                 if isinstance(doc, (Checkpoint, asyncio.Future)):
                     # Whoever awaits a future needs the open batch to be sent, a checkpoint can wait for it to fill up.
-                    if batch and isinstance(doc, asyncio.Future):
+                    if batch and (isinstance(doc, asyncio.Future) or self.streaming):
                         await _dispatch_batch()
                     self._marks.append(
                         (self._batch_num + bool(batch), self._operations, doc)
@@ -791,6 +795,8 @@ class Extractor:
         try:
             match job_type:
                 case JobType.FULL | JobType.INCREMENTAL if self.checkpoints is not None:
+                    await self.get_docs_incrementally(sanitized_generator)
+                case JobType.STREAMING:
                     await self.get_docs_incrementally(sanitized_generator)
                 case JobType.FULL:
                     await self.get_docs(sanitized_generator)
@@ -1427,6 +1433,7 @@ class SyncOrchestrator:
             enable_bulk_operations_logging=enable_bulk_operations_logging,
             max_text_document_size=max_text_document_size,
             checkpoints=checkpoints,
+            streaming=job_type == JobType.STREAMING,
         )
         self._sink_task = asyncio.create_task(
             self._sink.run(), name=f"Sink for {job_type} sync to {index}"
