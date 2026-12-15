@@ -214,6 +214,59 @@ class TestESManagementClient:
         )
 
     @pytest.mark.asyncio
+    async def test_ensure_checkpoint_fields_mapping(self, es_management_client):
+        await es_management_client.ensure_checkpoint_fields_mapping("search-mongo")
+
+        es_management_client.client.indices.put_mapping.assert_awaited_once_with(
+            index="search-mongo",
+            properties={
+                "_sync_snapshot": {"type": "keyword"},
+                "_sync_stream": {"type": "keyword"},
+            },
+        )
+
+    @pytest.mark.asyncio
+    async def test_refresh(self, es_management_client):
+        await es_management_client.refresh("search-mongo")
+
+        es_management_client.client.indices.refresh.assert_awaited_once_with(
+            index="search-mongo"
+        )
+
+    @pytest.mark.asyncio
+    async def test_count_documents(self, es_management_client):
+        query = {"term": {"_sync_snapshot": "1"}}
+        es_management_client.client.count = AsyncMock(return_value={"count": 3})
+
+        assert await es_management_client.count_documents("search-mongo", query) == 3
+        es_management_client.client.count.assert_awaited_once_with(
+            index="search-mongo", query=query
+        )
+
+    @pytest.mark.asyncio
+    async def test_yield_document_ids(self, es_management_client):
+        query = {"term": {"_sync_stream": "table"}}
+
+        with mock.patch(
+            "connectors.es.management_client.async_scan",
+            return_value=AsyncIterator([{"_id": "1"}, {"_id": "2"}]),
+        ) as scan:
+            ids = [
+                doc_id
+                async for doc_id in es_management_client.yield_document_ids(
+                    "search-mongo", query
+                )
+            ]
+
+        assert ids == ["1", "2"]
+        scan.assert_called_once_with(
+            client=es_management_client.client,
+            index="search-mongo",
+            query={"query": query},
+            _source=False,
+        )
+
+    @pytest.mark.asyncio
     async def test_yield_existing_documents_metadata_when_index_does_not_exist(
         self, es_management_client, mock_responses
     ):

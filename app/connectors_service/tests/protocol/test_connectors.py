@@ -636,6 +636,17 @@ async def test_sync_done(job, expected_doc_source_update):
     index.update.assert_called_with(doc_id=connector.id, doc=expected_doc_source_update)
 
 
+@pytest.mark.asyncio
+async def test_update_sync_cursor():
+    index = Mock()
+    index.update = AsyncMock()
+    connector = Connector(elastic_index=index, doc_source={"_id": "1"})
+
+    await connector.update_sync_cursor(SYNC_CURSOR)
+
+    index.update.assert_awaited_once_with(doc_id="1", doc={"sync_cursor": SYNC_CURSOR})
+
+
 mock_next_run = iso_utc()
 
 

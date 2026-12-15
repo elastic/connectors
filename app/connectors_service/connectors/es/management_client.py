@@ -13,6 +13,7 @@ from elasticsearch import (
 )
 from elasticsearch.helpers import async_scan
 
+from connectors.checkpoints import CHECKPOINT_FIELDS_MAPPING
 from connectors.es import TIMESTAMP_FIELD
 from connectors.es.client import ESClient
 from connectors.es.content_index_mappings import (
@@ -93,6 +94,15 @@ class ESManagementClient(ESClient):
                     properties=CONTENT_INDEX_DOCUMENT_ID_MAPPING,
                 )
             )
+
+    async def ensure_checkpoint_fields_mapping(self, index_name):
+        await self._retrier.execute_with_retry(
+            partial(
+                self.client.indices.put_mapping,
+                index=index_name,
+                properties=CHECKPOINT_FIELDS_MAPPING,
+            )
+        )
 
     async def ensure_ingest_pipeline_exists(
         self, pipeline_id, version, description, processors
@@ -246,3 +256,20 @@ class ESManagementClient(ESClient):
             timestamp = source.get(TIMESTAMP_FIELD)
 
             yield doc_id, timestamp
+
+    async def refresh(self, index):
+        await self._retrier.execute_with_retry(
+            partial(self.client.indices.refresh, index=index)
+        )
+
+    async def count_documents(self, index, query):
+        response = await self._retrier.execute_with_retry(
+            partial(self.client.count, index=index, query=query)
+        )
+        return response["count"]
+
+    async def yield_document_ids(self, index, query):
+        async for doc in async_scan(
+            client=self.client, index=index, query={"query": query}, _source=False
+        ):
+            yield doc["_id"]

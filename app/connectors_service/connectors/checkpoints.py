@@ -1,0 +1,189 @@
+#
+# Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+# or more contributor license agreements. Licensed under the Elastic License 2.0;
+# you may not use this file except in compliance with the Elastic License 2.0.
+#
+"""Resumable state of a content sync for data sources that yield `Checkpoint`s.
+
+The state is stored under `CHECKPOINT_KEY` of the connector's `sync_cursor`:
+
+    {
+        "streams": [{"stream": "...", "state": ..., "complete": true}],
+        "snapshot": {
+            "id": "...",
+            "fingerprint": "...",
+            "streams": [...],
+            "unwritten_ids": ["..."],
+            "sweepable": true,
+            "written": true
+        }
+    }
+
+`streams` is where the next incremental sync starts. `snapshot` is the progress
+of an unfinished full sync and is `null` otherwise. Streams are lists because
+Elasticsearch merges objects on a partial update and replaces lists.
+"""
+
+import uuid
+from dataclasses import asdict, dataclass, field
+
+from connectors_sdk.source import STREAM_FIELD, Checkpoint
+
+from connectors.protocol import JobType
+
+CHECKPOINT_KEY = "checkpoint"
+SNAPSHOT_FIELD = "_sync_snapshot"
+CHECKPOINT_FIELDS_MAPPING = {
+    SNAPSHOT_FIELD: {"type": "keyword"},
+    STREAM_FIELD: {"type": "keyword"},
+}
+MAX_UNWRITTEN_IDS = 10_000
+
+
+@dataclass
+class Snapshot:
+    id: str
+    fingerprint: str
+    streams: dict = field(default_factory=dict)
+    unwritten_ids: set = field(default_factory=set)
+    sweepable: bool = True
+    written: bool = False
+
+
+def _load_streams(raw):
+    return {
+        stream["stream"]: Checkpoint(
+            stream["stream"], stream["state"], stream["complete"]
+        )
+        for stream in raw or []
+    }
+
+
+def _dump_streams(streams):
+    return [asdict(checkpoint) for checkpoint in streams.values()]
+
+
+class SyncCheckpoints:
+    """Tracks the acknowledged checkpoints of one sync job.
+
+    Arguments:
+    - `cursor` -- the connector's `sync_cursor` when the job starts
+    - `job_type` -- a full sync is a snapshot, which resumes the unfinished snapshot in `cursor`
+    - `fingerprint` -- identifies the job settings, a snapshot started with other settings is not resumed
+    - `resume` -- when `False` a full sync always starts a new snapshot
+    """
+
+    def __init__(self, cursor, job_type, fingerprint, resume=True):
+        cursor = dict(cursor or {})
+        stored = cursor.pop(CHECKPOINT_KEY, None) or {}
+        self._source_cursor = cursor
+        self._full = job_type == JobType.FULL
+        self._committed = _load_streams(stored.get("streams"))
+        self._snapshot = None
+        self.resumed = False
+        self.acknowledged_operations = 0
+        self.version = 0
+
+        snapshot = stored.get("snapshot")
+        if snapshot is not None:
+            self._snapshot = Snapshot(
+                id=snapshot["id"],
+                fingerprint=snapshot["fingerprint"],
+                streams=_load_streams(snapshot["streams"]),
+                unwritten_ids=set(snapshot["unwritten_ids"]),
+                sweepable=snapshot["sweepable"],
+                written=snapshot["written"],
+            )
+
+        if self._full:
+            self.resumed = (
+                resume
+                and self._snapshot is not None
+                and self._snapshot.fingerprint == fingerprint
+            )
+            if not self.resumed:
+                self._snapshot = Snapshot(id=uuid.uuid4().hex, fingerprint=fingerprint)
+
+    @property
+    def is_snapshot(self):
+        return self._full
+
+    @property
+    def streams(self):
+        return self._snapshot.streams if self._full else self._committed
+
+    @property
+    def snapshot_id(self):
+        """Stamped on every document written while a snapshot is unfinished."""
+        return None if self._snapshot is None else self._snapshot.id
+
+    @property
+    def unwritten_ids(self):
+        return set() if self._snapshot is None else self._snapshot.unwritten_ids
+
+    def acknowledge(self, checkpoint, operations):
+        """Called once every operation emitted before `checkpoint` has a final outcome in Elasticsearch."""
+        self.streams[checkpoint.stream] = checkpoint
+        self.acknowledged_operations = operations
+        self.version += 1
+
+    def written(self):
+        if self._snapshot is not None:
+            self._snapshot.written = True
+
+    def unwritten(self, doc_id):
+        """Records a document whose write did not land, so the sweep keeps its previous copy."""
+        snapshot = self._snapshot
+        if snapshot is None or doc_id in snapshot.unwritten_ids:
+            return
+        if len(snapshot.unwritten_ids) < MAX_UNWRITTEN_IDS:
+            snapshot.unwritten_ids.add(doc_id)
+        else:
+            snapshot.sweepable = False
+
+    def expects_snapshot_documents(self):
+        return self._snapshot is not None and self._snapshot.written
+
+    def sweep_query(self):
+        """Matches the documents a full sync may delete once its generator finished, `None` if there are none.
+
+        Covers the whole index when every stream is complete, otherwise the complete streams.
+        """
+        snapshot = self._snapshot
+        if not snapshot.sweepable:
+            return None
+
+        stale = {"must_not": [{"term": {SNAPSHOT_FIELD: snapshot.id}}]}
+        complete = [c.stream for c in snapshot.streams.values() if c.complete]
+        if len(complete) == len(snapshot.streams):
+            return {"bool": stale}
+        if not complete:
+            return None
+        return {"bool": stale | {"filter": [{"terms": {STREAM_FIELD: complete}}]}}
+
+    def cursor(self):
+        """The sync cursor of an unfinished job."""
+        return self._cursor(self._source_cursor, self._committed, self._snapshot)
+
+    def final_cursor(self, source_cursor):
+        """The sync cursor of a job that completed, which ends a snapshot."""
+        if self._full:
+            return self._cursor(source_cursor, self._snapshot.streams, None)
+        return self._cursor(source_cursor, self._committed, self._snapshot)
+
+    def _cursor(self, source_cursor, streams, snapshot):
+        # A snapshot without acknowledged checkpoints has nothing to resume.
+        if snapshot is not None and not snapshot.streams:
+            snapshot = None
+        if snapshot is not None:
+            snapshot = {
+                "id": snapshot.id,
+                "fingerprint": snapshot.fingerprint,
+                "streams": _dump_streams(snapshot.streams),
+                "unwritten_ids": sorted(snapshot.unwritten_ids),
+                "sweepable": snapshot.sweepable,
+                "written": snapshot.written,
+            }
+        return (source_cursor or {}) | {
+            CHECKPOINT_KEY: {"streams": _dump_streams(streams), "snapshot": snapshot}
+        }
