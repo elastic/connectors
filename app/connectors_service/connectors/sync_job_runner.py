@@ -907,6 +907,10 @@ class SyncJobRunner:
         if not await self.reload_connector():
             raise ConnectorNotFoundError(self.connector.id)
 
+        # Elasticsearch marks a deleted connector and keeps its document.
+        if self.connector.get("deleted", default=False) is True:
+            raise ConnectorNotFoundError(self.connector.id)
+
         if not await self.reload_sync_job():
             raise ConnectorJobNotFoundError(self.sync_job.id)
 

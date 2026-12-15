@@ -395,18 +395,28 @@ async def test_streaming_stops_to_continue_with_a_changed_selection(
     assert source.released == []
 
 
+def remove_document(connector_index):
+    connector_index.fetch_response_by_id = AsyncMock(side_effect=DocumentNotFoundError)
+
+
+def mark_as_deleted(connector_index):
+    connector_index.source["deleted"] = True
+
+
+@pytest.mark.parametrize("delete", [remove_document, mark_as_deleted])
 async def test_deleted_connector_releases_what_streaming_left_on_the_backend(
-    es, connector_index, source
+    es, connector_index, source, delete
 ):
     stored_position(connector_index, 0)
     source.changes = [(1, OP_INDEX, {"title": "new"})]
     _, job_index, task = start(connector_index)
     await until(lambda: "t-1" in es.docs)
 
-    connector_index.fetch_response_by_id = AsyncMock(side_effect=DocumentNotFoundError)
+    delete(connector_index)
     await task
 
     assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "Connector is not found" in job_index.source["error"]
     assert source.released == ["1"]
 
 
