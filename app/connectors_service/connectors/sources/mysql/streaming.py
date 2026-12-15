@@ -31,7 +31,12 @@ SERVER_VARIABLES = (
     "binlog_transaction_compression",
     "gtid_mode",
     "server_uuid",
+    "binlog_order_commits",
+    "max_connections",
+    "replica_parallel_workers",
 )
+# Sessions the server runs besides those of clients and replication workers.
+OTHER_SESSIONS = 64
 REPLICATION_SLAVE = "REPLICATION SLAVE"
 REPLICATION_CLIENT = "REPLICATION CLIENT"
 GLOBAL_GRANT = re.compile(r"^GRANT\s+(.+?)\s+ON\s+\*\.\*\s+TO\s", re.IGNORECASE)
@@ -71,6 +76,21 @@ def streaming_problems(variables):
     if variables.get("binlog_transaction_compression", "").upper() == "ON":
         problems.append("binlog_transaction_compression is ON, set it to OFF")
     return problems
+
+
+def uncommitted_transactions(variables):
+    """How many transactions can be in the binary log before other connections see them, `None` if there is no bound.
+
+    Every session has at most one transaction between the binary log and its commit in the
+    storage engine. With ordered commits these are the last transactions of the binary log.
+    """
+    if variables.get("binlog_order_commits", "").upper() != "ON":
+        return None
+    sessions = variables.get("max_connections", "")
+    workers = variables.get("replica_parallel_workers", "") or "0"
+    if not sessions.isdigit() or not workers.isdigit():
+        return None
+    return 2 * (int(sessions) + int(workers)) + OTHER_SESSIONS
 
 
 def check_server(variables):
@@ -119,9 +139,12 @@ async def current_position(client):
     if variables.get("log_bin", "").upper() != "ON":
         return None, "the binary log is off"
 
-    gtid_executed = variables.get("gtid_executed", "")
-    if variables.get("gtid_mode", "").upper() == "ON" and not has_tagged_gtids(
-        gtid_executed
+    gtid_executed = variables.get("gtid_executed", "").strip()
+    # The client can't start from an empty set or follow tagged GTIDs, a file position works for both.
+    if (
+        variables.get("gtid_mode", "").upper() == "ON"
+        and gtid_executed
+        and not has_tagged_gtids(gtid_executed)
     ):
         return gtid_position(gtid_executed), None
 
@@ -131,7 +154,7 @@ async def current_position(client):
             None,
             f"user '{client.user}' may not read the binary log position, which needs the REPLICATION CLIENT privilege",
         )
-    return file_position(variables.get("server_uuid"), *status), None
+    return file_position(variables.get("server_uuid"), *status, snapshot=True), None
 
 
 async def start_position(client, positions, variables):

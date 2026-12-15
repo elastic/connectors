@@ -57,6 +57,8 @@ GTID = "gtid"
 FILE = "file"
 POSITION = "pos"
 SERVER_UUID = "server_uuid"
+# Set on the file position a full sync stores: transactions just before it may not be in that sync.
+SNAPSHOT = "snapshot"
 
 INSERT = "insert"
 UPDATE = "update"
@@ -87,8 +89,10 @@ PURGED_MESSAGES = (
 )
 DUPLICATE_SERVER_ID_MESSAGE = "same server_uuid/server_id"
 
+ANONYMOUS_GTID_LOG_EVENT = 0x22
 TRANSACTION_PAYLOAD_EVENT = 0x28
 GTID_TAGGED_LOG_EVENT = 0x2A
+FIRST_EVENT_POSITION = 4
 
 logging.getLogger("pymysqlreplication").setLevel(logging.ERROR)
 
@@ -228,6 +232,24 @@ class Commit:
 
 
 @dataclass(frozen=True)
+class SnapshotWindow:
+    """The transactions before the file position of a full sync that the sync may not have seen.
+
+    A transaction is in the binary log before other connections see it. `start` is far
+    enough before `end`, the position of the full sync, to include every transaction that
+    was in that state. The changes of a table up to its position in `barriers` are left to
+    the full sync: the position is the end of a DDL statement, which waits for the
+    transactions of its table, or of a change that can't be read. Changes before one that
+    is not read would bring back old rows.
+    """
+
+    file: str
+    start: int
+    end: int
+    barriers: dict
+
+
+@dataclass(frozen=True)
 class SchemaColumn:
     name: str
     data_type: str
@@ -251,8 +273,11 @@ def gtid_position(gtid_set):
     return {GTID: str(GtidSet(gtid_set.replace("\n", "")))}
 
 
-def file_position(server_uuid, file, position):
-    return {FILE: file, POSITION: int(position), SERVER_UUID: server_uuid}
+def file_position(server_uuid, file, position, snapshot=False):
+    state = {FILE: file, POSITION: int(position), SERVER_UUID: server_uuid}
+    if snapshot:
+        state[SNAPSHOT] = True
+    return state
 
 
 def is_gtid_position(position):
@@ -273,6 +298,7 @@ def earliest_file_position(positions):
         key=lambda position: (
             binlog_file_number(position[FILE]),
             position[POSITION],
+            not position.get(SNAPSHOT),
         ),
     )
 
@@ -701,6 +727,9 @@ class BinlogTranslator:
         self._primary_keys = {}
         # Whether the next connection is one the reader makes, the client also connects again by itself.
         self._connecting = True
+        self._window = None
+        self._log_file = None
+        self._log_pos = None
 
     def reset(self):
         """Forgets the transaction that was being read, the next connection sends it again."""
@@ -709,8 +738,34 @@ class BinlogTranslator:
         self._schemas = {}
         self._connecting = True
 
+    def enter_window(self, window):
+        self._window = window
+
+    @property
+    def resume_position(self):
+        """Where a new connection continues: the stored position, or the start of the transactions before it that are read again."""
+        if self._window is None:
+            return self.position
+        return file_position(self._server_uuid, self._window.file, self._window.start)
+
+    def _before_snapshot(self):
+        window = self._window
+        return (
+            window is not None
+            and self._log_file == window.file
+            and self._log_pos is not None
+            and self._log_pos <= window.end
+        )
+
+    def _left_to_full_sync(self, table):
+        """Whether the event that is being read is a change of the table that the full sync covers."""
+        return self._before_snapshot() and self._log_pos <= self._window.barriers.get(
+            table, 0
+        )
+
     def handle(self, event, log_file=None, log_pos=None):
-        """Returns the `RowChanges` and `Commit`s of an event."""
+        """Returns the `RowChanges` and `Commit`s of an event that ends at `log_pos` of `log_file`."""
+        self._log_file, self._log_pos = log_file, log_pos
         if isinstance(event, RotateEvent):
             # The rotation the server announces when a connection starts has no time, the table maps read so far still hold.
             if event.timestamp:
@@ -745,6 +800,11 @@ class BinlogTranslator:
         return []
 
     def _moved(self, log_file, log_pos):
+        window = self._window
+        if window is not None and log_file == window.file and log_pos < window.end:
+            # The stored position stays that of the full sync until it is passed, so a restart reads these transactions again.
+            return Commit(self.position)
+        self._window = None
         self.position = file_position(self._server_uuid, log_file, log_pos)
         return Commit(self.position)
 
@@ -763,6 +823,8 @@ class BinlogTranslator:
 
     def _not_implemented(self, event):
         if event.event_type == TRANSACTION_PAYLOAD_EVENT:
+            if all(self._left_to_full_sync(table) for table in self._tables):
+                return
             msg = "a transaction was logged compressed. Set binlog_transaction_compression=OFF on the server"
             raise BinlogResyncRequired(msg)
         if event.event_type == GTID_TAGGED_LOG_EVENT and self._gtids is not None:
@@ -788,13 +850,19 @@ class BinlogTranslator:
         if isinstance(schema, bytes):
             schema = schema.decode("utf-8", errors="replace")
         kind, names = statement_tables(query, schema)
+        if self._before_snapshot() and kind != STATEMENT:
+            # The full sync read the result of this statement.
+            self._schemas = {}
+            return [] if self._in_transaction else [self._commit(log_file, log_pos)]
         if kind == DATABASE_DROPPED:
             if self._database in {name for _, name in names}:
                 msg = f"database '{self._database}' was dropped"
                 raise BinlogResyncRequired(msg)
             kind = None
         changed = sorted(
-            table for table in self._tables if (self._database, table) in names
+            table
+            for table in self._tables
+            if (self._database, table) in names and not self._left_to_full_sync(table)
         )
         if changed and kind == STATEMENT:
             msg = (
@@ -825,7 +893,11 @@ class BinlogTranslator:
 
     def _table_map(self, event):
         table = event.table
-        if event.schema != self._database or table not in self._tables:
+        if (
+            event.schema != self._database
+            or table not in self._tables
+            or self._left_to_full_sync(table)
+        ):
             self._schemas.pop(event.table_id, None)
             return
 
@@ -1005,10 +1077,13 @@ class BinlogReader:
         position,
         logger_,
         server_id=None,
+        uncommitted_transactions=None,
         max_rows=MAX_BUFFERED_ROWS,
         max_bytes=MAX_BUFFERED_BYTES,
     ):
+        """`uncommitted_transactions` is how many transactions can be in the binary log without being visible to other connections, `None` if that is unknown."""
         self._settings = dict(connection_settings)
+        self._uncommitted_transactions = uncommitted_transactions
         self._database = database
         self._tables = sorted(tables)
         self._position = position
@@ -1078,12 +1153,87 @@ class BinlogReader:
             return int(self._configured_server_id)
         return random.SystemRandom().randint(*RANDOM_SERVER_ID_RANGE)
 
-    def _open(self, position):
+    def _stream_settings(self):
         self.server_id = self._new_server_id()
-        settings = self._settings | {
-            "connect_timeout": CONNECT_TIMEOUT_SECONDS,
-            "read_timeout": READ_TIMEOUT_SECONDS,
+        return {
+            "connection_settings": self._settings
+            | {
+                "connect_timeout": CONNECT_TIMEOUT_SECONDS,
+                "read_timeout": READ_TIMEOUT_SECONDS,
+            },
+            "server_id": self.server_id,
+            "enable_logging": False,
+            "pymysql_wrapper": self._connect,
         }
+
+    def _snapshot_window(self, position):
+        """Reads the file of the position of a full sync up to that position, for where its last transactions and DDL statements are."""
+        end = position[POSITION]
+        starts = None
+        if self._uncommitted_transactions is not None:
+            starts = deque(maxlen=self._uncommitted_transactions + 1)
+        statements = deque()
+        self._stream = BinLogStreamReader(
+            **self._stream_settings(),
+            blocking=False,
+            log_file=position[FILE],
+            log_pos=FIRST_EVENT_POSITION,
+            resume_stream=True,
+            end_log_pos=end,
+            only_events=[GtidEvent, NotImplementedEvent, QueryEvent],
+            filter_non_implemented_events=False,
+        )
+        for event in self._stream:
+            if self._stopped.is_set():
+                raise ConnectionAbortedError
+            if (
+                isinstance(event, NotImplementedEvent)
+                and event.event_type == TRANSACTION_PAYLOAD_EVENT
+            ):
+                statements.append((self._stream.log_pos, None, None))
+            elif isinstance(event, QueryEvent):
+                query = event.query.strip()
+                if not TRANSACTION_CONTROL.match(query):
+                    schema = event.schema
+                    if isinstance(schema, bytes):
+                        schema = schema.decode("utf-8", errors="replace")
+                    statements.append((self._stream.log_pos, schema, query))
+            elif starts is not None and (
+                isinstance(event, GtidEvent)
+                or event.event_type in (ANONYMOUS_GTID_LOG_EVENT, GTID_TAGGED_LOG_EVENT)
+            ):
+                starts.append(event.packet.log_pos - event.packet.event_size)
+                while (
+                    statements
+                    and len(starts) == starts.maxlen
+                    and statements[0][0] <= starts[0]
+                ):
+                    statements.popleft()
+
+        # Every transaction of an earlier file is visible, the server waits for them before it starts a file.
+        start = FIRST_EVENT_POSITION
+        if starts is not None and len(starts) == starts.maxlen:
+            start = starts[0]
+        barriers = {}
+        for statement_end, schema, query in statements:
+            if statement_end <= start:
+                continue
+            kind, names = statement_tables(query, schema) if query else (None, set())
+            if query is None:
+                tables = self._tables
+            elif kind is None:
+                continue
+            elif kind == DATABASE_DROPPED:
+                tables = self._tables if (schema, self._database) in names else []
+            else:
+                tables = [
+                    table for table in self._tables if (self._database, table) in names
+                ]
+            for table in tables:
+                barriers[table] = statement_end
+        return SnapshotWindow(position[FILE], start, end, barriers)
+
+    def _open(self, position):
         start = (
             {"auto_position": position[GTID]}
             if is_gtid_position(position)
@@ -1093,12 +1243,12 @@ class BinlogReader:
                 "resume_stream": True,
             }
         )
+        settings = self._stream_settings()
         self._logger.info(
             f"Reading the binary log as replica with server id {self.server_id} from {position}"
         )
         return BinLogStreamReader(
-            connection_settings=settings,
-            server_id=self.server_id,
+            **settings,
             blocking=True,
             only_events=[
                 GtidEvent,
@@ -1119,8 +1269,6 @@ class BinlogReader:
             only_tables=self._tables,
             slave_heartbeat=HEARTBEAT_SECONDS,
             report_slave=REPORTED_HOSTNAME,
-            enable_logging=False,
-            pymysql_wrapper=self._connect,
             **start,
         )
 
@@ -1156,11 +1304,19 @@ class BinlogReader:
             self._database, self._tables, self._position, schema, self._logger
         )
         failures = 0
+        window = None
         try:
             while not self._stopped.is_set():
                 translator.reset()
                 try:
-                    self._stream = self._open(translator.position)
+                    if self._position.get(SNAPSHOT) and window is None:
+                        window = self._snapshot_window(self._position)
+                        self._close_stream()
+                        translator.enter_window(window)
+                        self._logger.info(
+                            f"Reading the transactions before the position of the full sync again, from {window.start} of {window.file}"
+                        )
+                    self._stream = self._open(translator.resume_position)
                     for event in self._stream:
                         if self._stopped.is_set():
                             return

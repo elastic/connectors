@@ -6,7 +6,7 @@
 import asyncio
 import threading
 from datetime import datetime, timezone
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from zoneinfo import ZoneInfo
 
 import pymysql
@@ -50,7 +50,9 @@ from connectors.sources.mysql.binlog import (
     Commit,
     RowChanges,
     SchemaColumn,
+    ServerSchema,
     SessionTimeZone,
+    SnapshotWindow,
     complete_columns,
     converter,
     earliest_file_position,
@@ -295,6 +297,12 @@ def test_positions():
             file_position(SERVER, "binlog.999999", 154),
         ]
     ) == file_position(SERVER, "binlog.999999", 154)
+    assert file_position(SERVER, "binlog.000001", 4, snapshot=True) == {
+        "file": "binlog.000001",
+        "pos": 4,
+        "server_uuid": SERVER,
+        "snapshot": True,
+    }
 
 
 def test_quoted_values():
@@ -402,6 +410,48 @@ def test_complete_columns_needs_a_resync_when_the_types_moved():
             [schema_column("id", "int"), schema_column("created", "datetime")],
         )
     assert e.value.table == "t"
+
+
+def test_server_schema_reads_columns_tables_and_local_times():
+    cursor = MagicMock()
+    cursor.__enter__.return_value = cursor
+    cursor.fetchall.side_effect = [
+        [
+            ("id", "bigint", "bigint unsigned", None, "PRI", "auto_increment"),
+            ("name", "varchar", "varchar(20)", "utf8mb4", "", ""),
+            ("secret", "int", "int", None, "", "INVISIBLE"),
+        ],
+        [("orders",), ("events",)],
+        [(datetime(2026, 1, 1, 1), datetime(2026, 7, 1, 2))],
+    ]
+    connection = MagicMock()
+    connection.cursor.return_value = cursor
+    settings = {"host": "h", "port": 1, "user": "u", "password": "p"}
+
+    with patch.object(binlog.pymysql, "connect", return_value=connection) as connect:
+        schema = ServerSchema(settings, DATABASE)
+        columns = schema.columns("orders")
+        tables = schema.existing_tables()
+        times = schema.local_time([1, 2])
+        schema.close()
+        schema.close()
+
+    connect.assert_called_once_with(**settings, autocommit=True)
+    # The connection is checked before it is used again.
+    assert connection.ping.call_count == 2
+    connection.close.assert_called_once()
+    assert columns == [
+        schema_column("id", "bigint", "bigint unsigned", primary=True),
+        schema_column("name", "varchar", "varchar(20)", charset="utf8mb4"),
+        schema_column("secret", "int", invisible=True),
+    ]
+    assert tables == {"orders", "events"}
+    assert times == [datetime(2026, 1, 1, 1), datetime(2026, 7, 1, 2)]
+    assert cursor.execute.call_args_list[0].args[1] == (DATABASE, "orders")
+    assert cursor.execute.call_args_list[2].args == (
+        "SELECT FROM_UNIXTIME(%s), FROM_UNIXTIME(%s)",
+        [1, 2],
+    )
 
 
 def event(klass, **attributes):
@@ -567,6 +617,103 @@ def test_translator_tracks_file_positions():
     assert t.handle(event(RotateEvent, next_binlog="binlog.000003", position=4)) == [
         Commit(file_position(SERVER, "binlog.000003", 4))
     ]
+
+
+def window_translator(barriers=None, schema=None):
+    """A translator that reads the transactions between 100 and 500 of the file of a full sync again."""
+    t = translator(
+        file_position(SERVER, "binlog.000002", 500, snapshot=True), schema=schema
+    )
+    t.enter_window(SnapshotWindow("binlog.000002", 100, 500, barriers or {}))
+    return t
+
+
+def test_translator_keeps_the_position_of_the_full_sync_until_it_passed_it():
+    stored = file_position(SERVER, "binlog.000002", 500, snapshot=True)
+    t = window_translator()
+    assert t.resume_position == file_position(SERVER, "binlog.000002", 100)
+
+    announced = event(
+        RotateEvent, next_binlog="binlog.000002", position=100, timestamp=0
+    )
+    assert t.handle(announced, "binlog.000002", 100) == [Commit(stored)]
+    t.handle(query("BEGIN"), "binlog.000002", 150)
+    t.handle(table_map(), "binlog.000002", 200)
+    (changes,) = t.handle(write({"id": 1, "note": "a"}), "binlog.000002", 250)
+    assert changes.rows[0].after == {"id": 1, "note": "a"}
+    assert t.handle(event(XidEvent), "binlog.000002", 300) == [Commit(stored)]
+    assert t.resume_position == file_position(SERVER, "binlog.000002", 100)
+
+    passed = file_position(SERVER, "binlog.000002", 500)
+    assert t.handle(event(XidEvent), "binlog.000002", 500) == [Commit(passed)]
+    assert t.resume_position == passed
+    assert t.handle(event(XidEvent), "binlog.000002", 600) == [
+        Commit(file_position(SERVER, "binlog.000002", 600))
+    ]
+
+
+def test_translator_skips_changes_a_ddl_statement_proves_to_be_in_the_full_sync():
+    t = window_translator({"orders": 300})
+    t.handle(table_map("orders", table_id=1), "binlog.000002", 200)
+    assert t.handle(write({"id": 1, "note": "a"}), "binlog.000002", 250) == []
+    t.handle(table_map("events", table_id=2), "binlog.000002", 260)
+    assert len(t.handle(write({"id": 1, "note": "a"}, 2), "binlog.000002", 270)) == 1
+
+    t.handle(table_map("orders", table_id=3), "binlog.000002", 350)
+    assert len(t.handle(write({"id": 2, "note": "b"}, 3), "binlog.000002", 400)) == 1
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "TRUNCATE TABLE orders",
+        "DROP TABLE `orders`",
+        "RENAME TABLE orders TO old_orders",
+        "DROP DATABASE shop",
+        "ALTER TABLE orders ADD COLUMN x int",
+    ],
+)
+def test_translator_does_not_fail_for_ddl_from_before_the_full_sync(statement):
+    schema = FakeSchema(tables=())
+    t = window_translator(schema=schema)
+
+    assert len(t.handle(query(statement), "binlog.000002", 300)) == 1
+    t._logger.warning.assert_not_called()
+    # The same statement after the position of the full sync is a change the stream can't follow.
+    with pytest.raises(BinlogResyncRequired):
+        t.handle(query("TRUNCATE TABLE orders"), "binlog.000002", 600)
+
+
+def test_translator_leaves_tables_with_unreadable_changes_to_the_full_sync():
+    t = window_translator({"orders": 350, "events": 350})
+    t.handle(table_map(), "binlog.000002", 200)
+    assert t.handle(write({"id": 1, "note": "a"}), "binlog.000002", 250) == []
+    t.handle(query("BEGIN"), "binlog.000002", 260)
+    assert t.handle(query("UPDATE orders SET note = 'x'"), "binlog.000002", 300) == []
+    t.handle(event(XidEvent), "binlog.000002", 310)
+    compressed = event(NotImplementedEvent, event_type=TRANSACTION_PAYLOAD_EVENT)
+    assert t.handle(compressed, "binlog.000002", 350) == []
+
+    # Changes that the scan did not see as unreadable still fail, also before the position of the full sync.
+    t.handle(table_map(), "binlog.000002", 400)
+    minimal_image = rows_event(
+        WriteRowsEvent,
+        [{"values": {"id": 1, "note": None}, "none_sources": {"note": "cols bitmap"}}],
+    )
+    with pytest.raises(BinlogResyncRequired, match="binlog_row_image=FULL"):
+        t.handle(minimal_image, "binlog.000002", 450)
+    with pytest.raises(BinlogResyncRequired, match="row format"):
+        t.handle(query("UPDATE orders SET note = 'x'"), "binlog.000002", 460)
+    with pytest.raises(BinlogResyncRequired, match="compressed"):
+        t.handle(compressed, "binlog.000002", 470)
+
+
+def test_translator_fails_for_columns_that_changed_after_the_full_sync():
+    schema = FakeSchema({"orders": [schema_column("id", "datetime", primary=True)]})
+    t = window_translator(schema=schema)
+
+    with pytest.raises(BinlogResyncRequired, match="binlog_row_metadata=FULL"):
+        t.handle(table_map(columns=[unnamed(FIELD_TYPE.LONG)]), "binlog.000002", 200)
 
 
 def test_translator_ignores_tagged_gtids_and_unknown_events_with_file_positions():
@@ -907,12 +1054,16 @@ class FakeStream:
 
     def __next__(self):
         step = next(self._script, None)
+        if step is None and self.settings.get("blocking") is False:
+            raise StopIteration
         if step is None:
             # Waits for the next event like a blocking read.
             self.released.wait(30)
             raise pymysql.OperationalError(2013, "Lost connection")
         if isinstance(step, BaseException):
             raise step
+        if hasattr(step, "packet"):
+            self.log_pos = step.packet.log_pos
         return step
 
     def close(self):
@@ -1000,6 +1151,145 @@ async def test_reader_uses_the_configured_server_id_and_a_file_position():
     assert settings["log_pos"] == 154
     assert settings["resume_stream"] is True
     assert "auto_position" not in settings
+
+
+def at(position, binlog_event, size=10):
+    """An event that ends at a position of the binary log file."""
+    binlog_event.packet = Mock(log_pos=position, event_size=size)
+    return binlog_event
+
+
+def anonymous_gtid():
+    return event(NotImplementedEvent, event_type=binlog.ANONYMOUS_GTID_LOG_EVENT)
+
+
+def scanned_transaction(start, statement=None):
+    """The events of a transaction that the scan before the position of a full sync asks for."""
+    events = [at(start + 10, anonymous_gtid())]
+    if statement is None:
+        events.append(at(start + 20, query("BEGIN")))
+    else:
+        events.append(at(start + 30, query(statement)))
+    return events
+
+
+async def test_reader_reads_the_last_transactions_before_a_full_sync_again():
+    stored = file_position(SERVER, "binlog.000002", 1000, snapshot=True)
+    scan = [
+        *scanned_transaction(4, "TRUNCATE TABLE orders"),
+        *scanned_transaction(100),
+        *scanned_transaction(200, "ALTER TABLE orders ADD COLUMN x int"),
+        *scanned_transaction(300, "DROP TABLE unrelated"),
+        *scanned_transaction(400),
+    ]
+    replayed = [
+        at(420, query("BEGIN")),
+        at(440, table_map()),
+        at(450, write({"id": 1, "note": "a"})),
+        at(1000, event(XidEvent)),
+    ]
+    opened, streams = fake_streams(scan, replayed)
+    with streams:
+        async with reader(stored, uncommitted_transactions=3) as r:
+            changes = await r.get(5)
+            commit = await r.get(5)
+
+    assert changes.rows[0].after == {"id": 1, "note": "a"}
+    assert commit == Commit(file_position(SERVER, "binlog.000002", 1000))
+    scan_settings, settings = (stream.settings for stream in opened)
+    assert scan_settings["log_file"] == "binlog.000002"
+    assert scan_settings["log_pos"] == 4
+    assert scan_settings["end_log_pos"] == 1000
+    assert scan_settings["blocking"] is False
+    assert opened[0].closed
+    # The last 4 transactions start at 100, the truncate before them is not looked at.
+    assert settings["log_pos"] == 100
+    assert settings["log_file"] == "binlog.000002"
+    assert (
+        r._logger.info.call_args_list[0].args[0].endswith("from 100 of binlog.000002")
+    )
+
+
+async def test_reader_skips_changes_before_a_ddl_statement_of_the_scan():
+    stored = file_position(SERVER, "binlog.000002", 1000, snapshot=True)
+    scan = [
+        *scanned_transaction(4),
+        *scanned_transaction(100, "ALTER TABLE orders ADD COLUMN x int"),
+    ]
+    replayed = [
+        at(40, table_map()),
+        at(50, write({"id": 1, "note": "before the statement"})),
+        at(190, table_map()),
+        at(200, write({"id": 2, "note": "after the statement"})),
+        at(1000, event(XidEvent)),
+    ]
+    opened, streams = fake_streams(scan, replayed)
+    with streams:
+        async with reader(stored, uncommitted_transactions=10) as r:
+            changes = await r.get(5)
+
+    assert changes.rows[0].after == {"id": 2, "note": "after the statement"}
+    # With fewer transactions than can be uncommitted the whole file is read again.
+    assert opened[1].settings["log_pos"] == 4
+
+
+async def test_reader_leaves_tables_with_unreadable_changes_to_the_full_sync():
+    stored = file_position(SERVER, "binlog.000002", 1000, snapshot=True)
+    compressed = event(NotImplementedEvent, event_type=TRANSACTION_PAYLOAD_EVENT)
+    scan = [
+        *scanned_transaction(4, "UPDATE orders SET note = 'statement format'"),
+        at(100, anonymous_gtid()),
+        at(150, compressed),
+    ]
+    replayed = [
+        at(20, table_map()),
+        at(30, write({"id": 1, "note": "would bring back an old row"})),
+        at(34, query("UPDATE orders SET note = 'statement format'")),
+        at(150, compressed),
+        at(190, table_map()),
+        at(200, write({"id": 2, "note": "after them"})),
+        at(1000, event(XidEvent)),
+    ]
+    _, streams = fake_streams(scan, replayed)
+    with streams:
+        async with reader(stored, uncommitted_transactions=10) as r:
+            items = [await r.get(5) for _ in range(3)]
+
+    assert items[0] == Commit(stored)
+    assert items[1].rows[0].after == {"id": 2, "note": "after them"}
+    assert items[2] == Commit(file_position(SERVER, "binlog.000002", 1000))
+
+
+async def test_reader_reads_the_whole_file_again_without_a_bound_on_transactions():
+    stored = file_position(SERVER, "binlog.000002", 1000, snapshot=True)
+    scan = [
+        *scanned_transaction(4),
+        *scanned_transaction(100),
+        *scanned_transaction(200),
+    ]
+    opened, streams = fake_streams(scan, [])
+    with streams:
+        async with reader(stored) as r:
+            assert await r.get(0.05) is None
+
+    assert opened[1].settings["log_pos"] == 4
+
+
+async def test_reader_reads_the_transactions_before_a_full_sync_again_after_a_reconnect():
+    stored = file_position(SERVER, "binlog.000002", 1000, snapshot=True)
+    lost = pymysql.OperationalError(2003, "Can't connect")
+    scan = [*scanned_transaction(4), *scanned_transaction(100)]
+    opened, streams = fake_streams(
+        scan, [at(450, event(XidEvent)), lost], [at(1000, event(XidEvent))]
+    )
+    with streams:
+        async with reader(stored, uncommitted_transactions=0) as r:
+            assert await r.get(5) == Commit(stored)
+            assert await r.get(5) == Commit(
+                file_position(SERVER, "binlog.000002", 1000)
+            )
+
+    assert [stream.settings["log_pos"] for stream in opened] == [4, 100, 100]
 
 
 async def test_reader_connects_again_from_the_last_commit():

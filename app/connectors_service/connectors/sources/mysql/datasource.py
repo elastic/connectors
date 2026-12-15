@@ -40,6 +40,7 @@ from connectors.sources.mysql.streaming import (
     current_position,
     start_position,
     streaming_problems,
+    uncommitted_transactions,
 )
 from connectors.sources.mysql.validator import MySQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
@@ -559,6 +560,7 @@ class MySqlDataSource(CheckpointedSqlSource):
             position=position,
             logger_=self._logger,
             server_id=self.configuration["binlog_server_id"],
+            uncommitted_transactions=uncommitted_transactions(variables),
         )
         unsaved = 0
         moved = False

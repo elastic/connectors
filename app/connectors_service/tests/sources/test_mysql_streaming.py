@@ -43,6 +43,7 @@ from connectors.sources.mysql.streaming import (
     missing_privileges,
     start_position,
     streaming_problems,
+    uncommitted_transactions,
 )
 from tests.sources.test_sql_checkpointing import MYSQL, connector, row, table
 from tests.test_checkpointing import FakeElasticsearch, real_sleep, until
@@ -180,6 +181,7 @@ async def test_full_sync_stores_the_gtid_set_it_started_at(es, mysql):
         {"gtid_mode": "OFF", "gtid_executed": ""},
         {"gtid_mode": "ON_PERMISSIVE"},
         {"gtid_executed": f"{SERVER}:1-5,{SERVER}:tag:1"},
+        {"gtid_executed": ""},
     ],
 )
 async def test_full_sync_stores_a_file_position_without_usable_gtids(
@@ -189,7 +191,7 @@ async def test_full_sync_stores_a_file_position_without_usable_gtids(
     await mysql.full()
 
     assert positions(mysql)["table:orders"] == file_position(
-        SERVER, "binlog.000002", 154
+        SERVER, "binlog.000002", 154, snapshot=True
     )
 
 
@@ -298,6 +300,7 @@ async def test_streaming_writes_the_documents_of_a_full_sync(es, mysql):
     assert sorted(reader.settings["tables"]) == ["events", "orders"]
     assert reader.settings["database"] == "xe"
     assert reader.settings["server_id"] is None
+    assert reader.settings["uncommitted_transactions"] is None
     assert reader.settings["connection_settings"] == {
         "host": "127.0.0.1",
         "port": 3306,
@@ -689,6 +692,27 @@ def test_missing_privileges(grants, missing):
     )
 
 
+@pytest.mark.parametrize(
+    "variables, expected",
+    [
+        ({"binlog_order_commits": "ON", "max_connections": "151"}, 366),
+        (
+            {
+                "binlog_order_commits": "ON",
+                "max_connections": "151",
+                "replica_parallel_workers": "4",
+            },
+            374,
+        ),
+        ({"binlog_order_commits": "OFF", "max_connections": "151"}, None),
+        ({"binlog_order_commits": "ON"}, None),
+        ({}, None),
+    ],
+)
+def test_uncommitted_transactions(variables, expected):
+    assert uncommitted_transactions(variables) == expected
+
+
 def test_file_positions_need_replication_client():
     grants = ["GRANT REPLICATION SLAVE ON *.* TO `u`@`%`"]
 
@@ -716,7 +740,7 @@ async def test_current_position():
         binary_log_status=("binlog.000007", 4),
     )
     assert await current_position(client) == (
-        file_position(SERVER, "binlog.000007", 4),
+        file_position(SERVER, "binlog.000007", 4, snapshot=True),
         None,
     )
 
@@ -745,6 +769,12 @@ async def test_start_position_of_files():
     second = file_position(SERVER, "binlog.000003", 4)
     client = fake_client(binary_logs={"binlog.000002", "binlog.000003"})
     assert await start_position(client, [second, first], STREAMABLE) == first
+
+    # The position of a full sync wins from the same position of a streaming sync, the transactions before it still have to be read.
+    of_full_sync = file_position(SERVER, "binlog.000002", 900, snapshot=True)
+    assert await start_position(client, [first, of_full_sync], STREAMABLE) == (
+        of_full_sync
+    )
 
     client = fake_client(binary_logs={"binlog.000003"})
     with pytest.raises(BinlogResyncRequired, match="purged the binary log file"):
