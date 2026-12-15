@@ -63,6 +63,14 @@ class NotFound(Exception):
     pass
 
 
+def is_unavailable_listing(exception):
+    """A listing that cannot be read (403) or no longer exists (404), such as the
+    drive of a user without OneDrive or a file deleted during the sync."""
+    if isinstance(exception, NotFound):
+        return True
+    return isinstance(exception, ClientResponseError) and exception.status == 403
+
+
 class AccessToken:
     """Class for handling access token for Microsoft Graph APIs"""
 
@@ -251,6 +259,7 @@ class OneDriveClient:
         params = "&".join(f"{key}={val}" for key, val in params.items())
 
         url = f"{url}?{params}"
+        is_first_page = True
         while True:
             try:
                 async for response in self.get(url=url, header=header):
@@ -265,7 +274,14 @@ class OneDriveClient:
                     url = response_json.get("@odata.nextLink")
                     if not url:
                         return
+                    is_first_page = False
             except Exception as exception:
+                if not (is_first_page and is_unavailable_listing(exception)):
+                    # A partial listing would make a full sync delete the rest.
+                    self._logger.error(
+                        f"Something went wrong while fetching {url}. Error: {exception}"
+                    )
+                    raise
                 self._logger.warning(
                     f"Skipping data for {url}. Exception: {exception}."
                 )
