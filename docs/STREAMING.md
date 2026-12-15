@@ -72,6 +72,14 @@ class MyDataSource(BaseDataSource):
 - Dropping or renaming the collection, and a resume token that is no longer in the oplog, need a full sync.
 - Advanced sync rules are not supported by streaming syncs.
 
+## Microsoft SQL Server
+
+- Needs change data capture for the database and a capture instance for every streamed table, and SQL Server Agent running. See [the design](cdc/mssql.md).
+- A table is the stream `table:<schema>.<table>`. A full sync adds `{"cdc": {"lsn": "0x..."}}` to the state of a table that has a capture instance, a streaming sync moves it.
+- With selected streams, the tables selected with the sync mode `streaming` are streamed. Without, every table the connector syncs is, and each needs a capture instance.
+- A position that is older than the change table, and a table whose capture instance was removed, need a full sync.
+- Advanced sync rules are not supported by streaming syncs.
+
 ## Elasticsearch without the job type
 
 `POST _connector/_sync_job` rejects `streaming` with a 400. The scheduler then writes the job document directly, and stream state is only stored on the connector.

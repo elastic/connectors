@@ -1,0 +1,304 @@
+# Microsoft SQL Server: streaming with change data capture
+
+A [streaming sync](../STREAMING.md) of the Microsoft SQL Server connector applies inserts, updates and deletes to the index a few seconds after they are committed. It reads them from the change tables that SQL Server change data capture (CDC) fills from the transaction log. It needs no driver or dependency beyond the SQL connection the connector already has.
+
+Tested against SQL Server 2022 Developer Edition on Linux. See [Known limits](#known-limits) for what was not tested.
+
+## Design
+
+### Streams and positions
+
+Every table is a stream named `table:<schema>.<table>`, the same stream a full or incremental sync uses. Its position is stored in the checkpoint of the stream, next to the state of the other sync types:
+
+```json
+{
+  "stream": "table:dbo.orders",
+  "complete": true,
+  "state": {
+    "pk": ["30000"],
+    "cursor": {"column": "updated_at", "value": "2026-12-15T21:39:42.537", "pk": null},
+    "cdc": {"lsn": "0x0000002E000063800017", "committed_at": "2026-12-15T21:39:42.537000Z"}
+  }
+}
+```
+
+`cdc.lsn` is a commit log sequence number (LSN): every change of every transaction up to and including that LSN was applied. `committed_at` is the commit time of that transaction in UTC, for display.
+
+Inside a large transaction the position also names the last applied row of the change table:
+
+```json
+{"lsn": "0x0000003000001A280004", "command_id": 41822, "seqval": "0x0000003000001A2002F1", "operation": 4}
+```
+
+`(__$start_lsn, __$command_id, __$seqval, __$operation)` is the unique clustered key of a change table, so this identifies one row and a stream continues after it. Without it a job that is interrupted in a transaction of a million rows would start that transaction again, and it could not stop for a waiting full sync before the transaction ends.
+
+The LSN is a property of the database, the same for every table. It is still stored per stream, because tables are read one after another and one can be ahead of another when a job stops.
+
+A full sync writes `pk` and `cursor` and adds `cdc`. An incremental sync replaces `cursor` and keeps `cdc`. A streaming sync replaces `cdc` and keeps the rest. So the three sync types can follow each other on one table in any order.
+
+### Where a stream starts
+
+A full sync reads `sys.fn_cdc_get_max_lsn()` before the first row of every table that has a capture instance and stores it as the position of that table. An interrupted full sync that is resumed keeps the position it read first.
+
+This is safe because the capture job writes transactions to the change tables in commit order:
+
+- A transaction with a commit LSN at or below that value committed before the full sync read the table, so the full sync sees it.
+- A transaction with a higher commit LSN is in the change table, or will be, so the stream applies it.
+
+The capture job running behind only makes the position older, so more changes are applied twice. Applying a change twice is harmless: writes to one document are applied in order and deleting a missing document is not an error.
+
+Two cases have no usable `fn_cdc_get_max_lsn()`: nothing was captured yet (the function returns `NULL`), or the capture instance of the table was created so recently that the capture job has not reached it. The full sync then stores the LSN just before the start of the capture instance. No change of the table exists in a change table below that LSN, and the changes made before it committed before the table was read.
+
+A table gets no position when it has no capture instance, when the database has no CDC, or when the connector's user may not read the `cdc` schema. Full and incremental syncs work as before in those cases.
+
+### Reading changes
+
+The stream reads the change tables `cdc.<capture instance>_CT` directly, in the order of their clustered index:
+
+```sql
+SELECT TOP (1000) [__$start_lsn], [__$command_id], [__$seqval], [__$operation], <captured columns>
+FROM [cdc].[dbo_orders_CT]
+WHERE [__$start_lsn] > <position> AND [__$start_lsn] <= <last captured LSN>
+ORDER BY [__$start_lsn], [__$command_id], [__$seqval], [__$operation]
+```
+
+A page that ends inside a transaction is followed by pages for the rest of that transaction (`[__$start_lsn] = <lsn> AND [__$command_id] >= <command> AND ...`), then by the transactions after it. Every statement is a seek in the clustered index for at most 1000 rows, whatever the size of a transaction.
+
+The upper bound is `sys.fn_cdc_get_max_lsn()`, read once per poll for all tables. Change tables only contain committed transactions, and a transaction is in the change tables completely once the function returns its commit LSN or a higher one.
+
+| `__$operation` | Change | Operation on the index |
+| --- | --- | --- |
+| 1 | Deleted row | Delete the document |
+| 2 | Inserted row | Index the document |
+| 3 | Row before an update | None, unless the row after the update has another document id: then delete the old document |
+| 4 | Row after an update | Index the document |
+
+A document is built from the captured row with the code of the full sync, so ids, field names and serialization are the same. `_timestamp` is the time the change was read.
+
+Primary key updates: SQL Server logs an update of a key column as a delete of the old row and an insert of the new row (operations 1 and 2), which the mapping above handles. This was observed for clustered and nonclustered keys, composite keys and updates that only change the case of a key in a case-insensitive collation. The handling of operation 3 covers an update that changes a key in place, which SQL Server is not known to produce.
+
+The order by `__$command_id` matters. `UPDATE t SET id = id + 1` on a heap with a nonclustered primary key writes, for the rows 1, 2 and 3:
+
+| `__$command_id` | `__$seqval` | Operation | `id` |
+| --- | --- | --- | --- |
+| 1 | A | delete | 1 |
+| 2 | B | delete | 2 |
+| 3 | C | delete | 3 |
+| 4 | A | insert | 2 |
+| 5 | B | insert | 3 |
+| 6 | C | insert | 4 |
+
+In command order the result is the rows 2, 3 and 4. In `__$seqval` order, which is all that `cdc.fn_cdc_get_all_changes_<capture instance>` exposes, row 2 is inserted and then deleted, and the index ends up with row 4 alone. That is why the stream does not use the function, see [Alternatives rejected](#alternatives-rejected).
+
+### The poll loop
+
+Every `cdc_poll_interval` seconds (default 2) the stream reads `sys.fn_cdc_get_max_lsn()`. Nothing else happens while no table is behind that LSN, so an idle database costs one small statement per poll. Otherwise one round follows:
+
+1. Read the capture instances of the schema (one statement).
+2. For every streamed table, read the pages of its change table up to that LSN (one statement for a table without changes).
+3. Read the capture instances again and check that the cleanup job did not move the start of a change table into a range that was just read (one statement).
+4. Yield a checkpoint for every table with the LSN of this round.
+
+Tables without changes move to the new LSN too, so their position does not fall behind the retention.
+
+A checkpoint is yielded for every table at least every 2 seconds, also with a longer poll interval, so the job can stop or make way for a full sync quickly. The framework saves the acknowledged positions to the connector at most every `elasticsearch.bulk.checkpoint.interval` seconds (30 by default), and a restarted job repeats what was applied after the last save.
+
+Inside a table, a checkpoint follows every full page of 1000 change rows, unless the page ends between the two rows of an update. Before each of those the stream checks the start of the change table again.
+
+### Which tables are streamed
+
+- With selected streams: the tables selected with the sync mode `streaming`. A table selected as `full` or `incremental` is left to those syncs, so tables with and without CDC can be mixed in one connector this way. An incremental sync skips a table that is selected for streaming.
+- Without selected streams: every table the connector syncs (`tables` in the configuration) that has a primary key. Each of them needs a capture instance. If one has none the job fails before it reads anything and names the tables and the commands to run. A stream that silently covers half of the tables would leave the other half stale until the next full sync, so mixing has to be chosen by selecting streams.
+
+Discovery offers the sync mode `streaming` for the tables that have a capture instance the user may read.
+
+A table without a primary key is not streamed, as it is not synced by a full sync either.
+
+Advanced sync rules are not supported by a streaming sync. The job fails with a message that says so.
+
+### Schema changes
+
+A capture instance records the columns its table had when the instance was created. SQL Server allows two capture instances per table so that a consumer can move from one to the other.
+
+- The stream reads the newest capture instance whose change table has the changes after the position. A stream that is still behind the start of a new instance reads the old instance up to that point first, then switches. Nothing is read twice or skipped by the switch, because the position is an LSN and means the same in both.
+- A column of the table that the capture instance does not record is indexed as `null` in every document the stream writes, and a warning names the table, the columns and the procedure below. This applies to columns added after the instance was created, computed columns (SQL Server never captures their values) and columns left out with `@captured_column_list`.
+- A dropped column is left out of the documents the stream writes. Documents of rows that do not change keep the field until the next full sync.
+- The primary key columns have to be captured. Otherwise the job fails with a message that says so.
+
+After adding a column:
+
+```sql
+EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'orders',
+     @role_name = NULL, @capture_instance = N'dbo_orders_v2';
+-- once the service log says "Table 'orders' is now read from capture instance 'dbo_orders_v2'"
+EXEC sys.sp_cdc_disable_table @source_schema = N'dbo', @source_name = N'orders',
+     @capture_instance = N'dbo_orders';
+```
+
+Values written to the new column between `ALTER TABLE` and the creation of the second capture instance were never captured. Run a full sync if rows were written in between.
+
+### Retention
+
+The cleanup job of SQL Server deletes change rows older than its retention, 3 days by default, and moves the start of the change table up (`start_lsn` in `cdc.change_tables`, also returned by `sys.fn_cdc_get_min_lsn`). A stream whose next LSN is below that start has lost changes. It raises `StreamingResyncRequired`: the job fails, the position of that table is removed and a full sync is needed. The stream does not start a snapshot by itself.
+
+The same happens when the capture instance was disabled, or when it was created after the position was stored.
+
+The check is made when the job starts, in every round, and again after reading, because the stream reads the change table without the range check that the `fn_cdc_get_all_changes` functions make. The cleanup job moves `start_lsn` before it deletes rows, so a read that was followed by an unchanged `start_lsn` at or below its first LSN missed nothing.
+
+### Lag
+
+`sys.fn_cdc_map_lsn_to_time` gives the commit time of an LSN from `cdc.lsn_time_mapping`, in the same statement that reads the last captured LSN. The stream uses it three ways:
+
+- `committed_at` in the stored position.
+- A debug log line per round with the number of changes and the seconds between the commit of the newest captured transaction and the read.
+- An info log line per minute in which changes were applied, with the same lag.
+
+The lag has two parts: the capture job scans the log every 5 seconds by default (`pollinginterval` of the capture job), and the stream polls every `cdc_poll_interval` seconds. With the defaults a change is in the index between about 1 and 8 seconds after its commit.
+
+### The capture job and SQL Server Agent
+
+CDC only captures while its capture job runs, and the job is run by SQL Server Agent. When it does not run, no error occurs anywhere: the change tables just stop growing. The changes are not lost, since the transaction log keeps them until the job has processed them.
+
+A streaming job therefore does not fail. Every minute it reads the time of the last log scan from `sys.dm_cdc_log_scan_sessions`, and logs a warning with the remedy when the last scan is older than 5 minutes or there was none since the server started. This needs `VIEW DATABASE STATE`. Without that permission the job logs once that it cannot report a stopped capture job.
+
+## Server requirements and permissions
+
+- SQL Server 2016 or later, in an edition with CDC: Enterprise, Developer or Standard. Change tables need the `__$command_id` column, which older versions lack.
+- SQL Server Agent running. In containers: `MSSQL_AGENT_ENABLED=true`.
+- CDC enabled for the database, by a member of `sysadmin`:
+
+  ```sql
+  EXEC sys.sp_cdc_enable_db;
+  ```
+
+- A capture instance for every table to stream, created by a member of `db_owner`, that captures all columns (the default):
+
+  ```sql
+  EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'orders', @role_name = NULL;
+  ```
+
+  `@supports_net_changes` is not needed. The gating role (`@role_name`) is not used by the connector, because it guards the `fn_cdc_get_*` functions and not the change tables.
+- A primary key on every table to stream.
+- A full sync after CDC was enabled for a table. It stores the position the stream starts from.
+
+Permissions of the connector's user:
+
+| Permission | Needed for |
+| --- | --- |
+| `SELECT` on the tables, as before | Full and incremental syncs |
+| `GRANT SELECT ON SCHEMA::cdc TO [user]` | Reading `cdc.change_tables`, `cdc.captured_columns` and the change tables. Without it full syncs store no position and a streaming job fails with this command in its error |
+| `GRANT VIEW DATABASE STATE TO [user]` | Optional: the warning about a capture job that does not run |
+
+`db_datareader` includes the first two. The connector never writes to the database and creates nothing in it.
+
+## Configuration
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `cdc_poll_interval` | 2 | Seconds between two reads of the change tables by a streaming sync |
+
+`fetch_size` does not apply to the stream, which reads 1000 change rows per statement.
+
+Start a streaming sync as described in [Streaming syncs](../STREAMING.md): on demand, or kept alive with `scheduling.streaming.enabled`.
+
+## Failure modes
+
+| Situation | What happens | What to do |
+| --- | --- | --- |
+| CDC is not enabled for the database | The job fails: `Change data capture is not enabled for database 'x'. Enable it with: EXEC sys.sp_cdc_enable_db` | Enable it, enable the tables, run a full sync |
+| The user may not read the `cdc` schema | The job fails with the `GRANT` statement in its error. Full syncs store no position | Grant it, run a full sync |
+| A table to stream has no capture instance | The job fails before reading, with the tables and one `sp_cdc_enable_table` command for each | Run the commands and a full sync, or select the streams to stream |
+| CDC was enabled for a table after the last full sync | `StreamingResyncRequired`: no position for the table | Run a full sync |
+| The position is older than the change table (retention, or the stream was off too long) | `StreamingResyncRequired`, the position of the table is removed | Run a full sync. Raise the retention if it happens again |
+| The cleanup job deletes rows that are being read | `StreamingResyncRequired`. No position past the deleted rows is saved | Run a full sync |
+| CDC is disabled for a table, or the table is dropped | `StreamingResyncRequired` in the next round | Run a full sync, which also removes the documents of a dropped table |
+| The capture job or SQL Server Agent is not running | The job keeps running and applies nothing. A warning every minute, if the user has `VIEW DATABASE STATE` | Start the Agent, `EXEC sys.sp_cdc_start_job`. The stream catches up, nothing is lost |
+| A column was added | The stream continues and indexes the column as `null`, with a warning | Create a second capture instance, see [Schema changes](#schema-changes) |
+| The old capture instance is dropped before the stream reached the new one | `StreamingResyncRequired` | Run a full sync. Wait for the log line about the switch next time |
+| The primary key of a table is dropped, or a capture instance does not capture it | The job fails with a message that names the table | Restore the key or create a capture instance with all columns |
+| SQL Server is unreachable | A statement is retried `retry_count` times, then the job fails. The position is kept | The job continues from its position when it is started again |
+| The service is killed | The job stays `in_progress` and is taken over after 60 seconds. Changes since the last saved position are applied again | Nothing |
+| A full or incremental sync is requested | The stream stops at its next checkpoint, within seconds, and continues afterwards from the position the full sync stored | Nothing |
+
+A failed job is not restarted by the framework unless `scheduling.streaming.enabled` is set. With that flag, a job that fails for a reason a full sync does not fix is created again on every scheduler pass, see [Known limits](#known-limits).
+
+## Operational guidance
+
+**Retention.** The retention of the cleanup job has to cover the longest time a stream can be behind: the duration of a full sync, since the stream waits for it and then continues from where the full sync started, plus the longest outage of the connector service to survive without a full sync. The default is 3 days:
+
+```sql
+EXEC sys.sp_cdc_change_job @job_type = N'cleanup', @retention = 10080; -- minutes
+```
+
+**Transaction log.** While the capture job is behind or stopped, SQL Server cannot truncate the transaction log past the changes it has not captured (`log_reuse_wait_desc = REPLICATION` in `sys.databases`). A stopped Agent on a busy database fills the log disk. Monitor it independently of the connector.
+
+**Latency.** Lower the scan interval of the capture job to get below the default 5 seconds:
+
+```sql
+EXEC sys.sp_cdc_change_job @job_type = N'capture', @pollinginterval = 1;
+EXEC sys.sp_cdc_stop_job @job_type = N'capture';
+EXEC sys.sp_cdc_start_job @job_type = N'capture';
+```
+
+The capture job processes at most `maxtrans` (500) transactions per scan and `maxscans` (10) scans per cycle, so about 1000 transactions per second with the defaults. A workload above that makes the capture job fall behind, which shows as a growing lag in the stream's log lines.
+
+**Monitoring.**
+
+```sql
+-- last captured transaction
+SELECT sys.fn_cdc_get_max_lsn(), sys.fn_cdc_map_lsn_to_time(sys.fn_cdc_get_max_lsn());
+-- oldest change still kept for a capture instance, compare with state.cdc.lsn of the stream
+SELECT sys.fn_cdc_get_min_lsn('dbo_orders');
+-- capture job activity and errors
+SELECT TOP (5) * FROM sys.dm_cdc_log_scan_sessions ORDER BY session_id DESC;
+SELECT * FROM sys.dm_cdc_errors;
+```
+
+The connector document has the position of every stream in `sync_cursor.checkpoint.streams`, and the streaming job has per-stream counters in `streams`.
+
+**Load on the server.** The stream reads change tables and catalog views only. It never reads the source tables, so it takes no locks on them and does not wait for open transactions. A round costs two catalog statements and one statement per streamed table. For hundreds of tables, raise `cdc_poll_interval`.
+
+**Large transactions.** A transaction is applied in pages of 1000 rows with a saved position in between. Nothing is held in memory beyond one page. Other tables wait until the table that is being read has caught up.
+
+**Adding a table.** Enable CDC for it, select it if streams are selected, and run a full sync. Until the full sync completed, a streaming job fails with `no full sync stored a change data capture position`.
+
+**Reconcile.** Keep a full sync schedule. It is the only thing that repairs a lost position, columns that were not captured and fields of dropped columns.
+
+## Known limits
+
+- At-least-once. After a crash the changes since the last saved position are applied again, in order.
+- Tested with SQL Server 2022 Developer Edition on Linux only. Not tested: earlier versions, Azure SQL Database and Managed Instance (where a scheduler runs the capture instead of the Agent), availability groups and failover, case-sensitive database collations.
+- One schema per connector, as for full syncs.
+- Computed columns are `null` in documents written by the stream and have their value in documents written by a full sync.
+- A capture instance created with a column list makes the stream write `null` for the other columns, which a full sync then fills in again. Capture all columns.
+- Values of a new column that were written before its capture instance existed are missing until a full sync.
+- A renamed column is a dropped and an added column to the capture instance: the new name is `null` until a second capture instance exists. A renamed table is a new stream and needs a full sync.
+- SQL Server limits captured values to `max text repl size` (65536 bytes by default) and fails the writing statement above that. This is a server setting to raise, the connector is not involved.
+- `_timestamp` of a document written by the stream is the time it was read, not the commit time.
+- When one table needs a full sync the whole job fails, and the other tables are not streamed until it is started again. With `scheduling.streaming.enabled` the scheduler then creates a new job on every pass, which fails the same way until the full sync ran. The framework has no backoff.
+- The lag in the logs is measured against the last captured transaction of the database, not per table.
+- An idle database does not move the position, since there is no new LSN. The position stays valid because the cleanup job does not remove the last captured LSN.
+- A change table row without `__$command_id`, written by a SQL Server version that predates the column, fails the job.
+- The framework limits of [streaming syncs](../STREAMING.md) apply: takeover of a killed job after 60 seconds, no fencing of a hung worker, error thresholds counted per job.
+
+## Alternatives rejected
+
+**Change Tracking.** Change Tracking records, synchronously with the write, that a row changed: its primary key, the kind of change and a version number. It is lighter than CDC, exists in every edition including Express and needs no Agent. It was not chosen because:
+
+- It has no row values. Every change needs a join with the source table, so the stream would read the OLTP tables continuously and wait on their locks unless the database uses snapshot isolation. Microsoft recommends snapshot isolation for a consistent read of changes and data, which is a database setting the connector cannot assume.
+- The data it reads is the row as it is now, not as it was written. That is enough for a search index but makes a replay depend on the current state of the table.
+- It is a second mechanism with its own enablement per database and table, its own retention (`CHANGE_TRACKING_MIN_VALID_VERSION`) and its own permission (`VIEW CHANGE TRACKING`), so supporting both doubles the setup paths and the tests.
+
+It fits the stream contract (position = version, one stream per table) and is the way to support editions without CDC and servers without the Agent. It is a possible second mode, not a replacement.
+
+**`cdc.fn_cdc_get_all_changes_<capture instance>`.** The documented way to query changes. Rejected because the functions do not return `__$command_id`, without which a statement that shifts keys is applied in the wrong order (see [Reading changes](#reading-changes)), and because paging through them needs a sort per page where the change table gives a seek. What the functions add is the check of the LSN range against the retention, which the stream does itself, and the gating role, which is replaced by `SELECT` on the `cdc` schema.
+
+**`cdc.fn_cdc_get_net_changes_<capture instance>`.** One row per changed key instead of every change. It needs `@supports_net_changes = 1` and an extra index on every change table, and the server computes the net result per call. The sink already collapses nothing and applies in order cheaply.
+
+**Reading the current row from the source table for every change.** What MongoDB's `updateLookup` does. It would make the capture instance's column list irrelevant and remove the schema change procedure. Rejected for the reason given for Change Tracking: the stream would read and wait on the source tables.
+
+**One position per connector.** Simpler state, since the LSN is database-wide. Rejected because tables are read one after another, so a job that stops in the middle of a round has tables at different LSNs, and because the framework reports and resets positions per stream.
+
+**Falling back to a snapshot inside the streaming job when the position is lost.** Rejected as for MongoDB: a full sync is a different job type with its own scheduling, deletion sweep and exclusion from the stream. The job fails with a clear error instead.
+
+**Failing the job when the capture job does not run.** Rejected because nothing is lost while it is stopped, and a failed job would have to be restarted by hand after a maintenance window that the stream could have waited out.
