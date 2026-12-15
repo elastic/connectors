@@ -16,7 +16,8 @@ from datetime import datetime, timezone
 
 from connectors_sdk.catalog import SYNC_MODE_STREAMING
 
-from connectors.catalog import DEFAULT_DISCOVERY_INTERVAL, CatalogPublisher
+from connectors.catalog import CatalogPublisher
+from connectors.config import DEFAULT_CATALOG_DISCOVERY_INTERVAL
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
 from connectors.protocol import (
@@ -50,7 +51,7 @@ class JobSchedulingService(BaseService):
         self.schedule_tasks_pool = ConcurrentTasks(max_concurrency=self.max_concurrency)
         self.catalog_publisher = CatalogPublisher(
             self.service_config.get(
-                "catalog_discovery_interval", DEFAULT_DISCOVERY_INTERVAL
+                "catalog_discovery_interval", DEFAULT_CATALOG_DISCOVERY_INTERVAL
             )
         )
 

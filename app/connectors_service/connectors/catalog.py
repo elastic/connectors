@@ -33,7 +33,7 @@ from connectors_sdk.source import BaseDataSource
 from connectors_sdk.utils import iso_utc
 from elasticsearch import ApiError
 
-DEFAULT_DISCOVERY_INTERVAL = 300
+from connectors.config import DEFAULT_CATALOG_DISCOVERY_INTERVAL
 
 
 def supports_discovery(source_klass):
@@ -58,7 +58,7 @@ def selection_fingerprint(selected_streams):
 class CatalogPublisher:
     """Discovers the streams of a connector when its configuration changed or `interval` seconds passed."""
 
-    def __init__(self, interval=DEFAULT_DISCOVERY_INTERVAL):
+    def __init__(self, interval=DEFAULT_CATALOG_DISCOVERY_INTERVAL):
         self.interval = interval
         self._discovered = {}
         self._endpoint_available = None
