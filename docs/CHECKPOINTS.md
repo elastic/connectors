@@ -67,6 +67,8 @@ Nothing is deleted when the sync fails or is interrupted. The resumed sync delet
 
 Documents that are deleted in the source while a snapshot runs can stay in the index until the next full sync.
 
+An incremental sync deletes one kind of document: when the source yields a document that the basic sync rules exclude, the copy that was indexed before it stopped matching is deleted by id.
+
 ## Rejected writes
 
 If Elasticsearch finally rejects a write, and the sync stays below the `error_monitor` thresholds, the checkpoint moves past it. One bad document can't block a sync forever, but an incremental sync does not try it again until it changes or a full sync runs. The rejection is logged and counted in `bulk_item_responses.result_errors`.

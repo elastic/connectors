@@ -443,7 +443,12 @@ class Sink:
                 # that the document was dropped during the ingest pipeline
                 self.counters.increment(DOCS_DROPPED, namespace=BULK_RESPONSES)
 
-            successful_result = result in SUCCESSFUL_RESULTS
+            successful_result = result in SUCCESSFUL_RESULTS or (
+                # A checkpointing source deletes by id without knowing whether the document exists.
+                self.checkpoints is not None
+                and action_item == OP_DELETE
+                and result == "not_found"
+            )
             if self.checkpoints is not None and action_item != OP_DELETE:
                 if successful_result and result != "noop":
                     self.checkpoints.written()
@@ -488,7 +493,9 @@ class Sink:
         for item in res["items"]:
             for op, data in item.items():
                 # "result" is only present in successful operations
-                if "result" not in data:
+                if "result" not in data or (
+                    op == OP_DELETE and data["result"] == "not_found"
+                ):
                     if data["_id"] in stats[op]:
                         del stats[op][data["_id"]]
                     else:
@@ -978,6 +985,15 @@ class Extractor:
                     doc
                 ):
                     self.counters.increment(DOCS_FILTERED)
+                    if (
+                        self.checkpoints is not None
+                        and not self.checkpoints.is_snapshot
+                    ):
+                        # No sweep follows an incremental sync, so the copy from before the document stopped matching the rules is deleted here.
+                        await self.put_doc(
+                            {"_op_type": OP_DELETE, "_index": self.index, "_id": doc_id}
+                        )
+                        self.counters.increment(DELETES_QUEUED)
                     continue
 
                 if operation == OP_INDEX:

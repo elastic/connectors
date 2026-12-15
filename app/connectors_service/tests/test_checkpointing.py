@@ -838,3 +838,65 @@ async def test_full_sync_is_told_the_streams_of_the_last_sync(
         "t": Checkpoint("t", {"key": 2}, complete=True)
     }
 
+
+EXCLUDE_SECRETS = {
+    "rules": [
+        {
+            "id": "1",
+            "policy": "exclude",
+            "field": "title",
+            "rule": "equals",
+            "value": "secret",
+            "order": 0,
+        },
+        {
+            "id": "DEFAULT",
+            "policy": "include",
+            "field": "_",
+            "rule": "regex",
+            "value": ".*",
+            "order": 1,
+        },
+    ],
+    "advanced_snippet": {"value": {}},
+    "validation": {"state": "valid", "errors": []},
+}
+
+
+async def test_incremental_sync_deletes_a_document_that_stopped_matching_the_basic_rules(
+    es, connector_index, source
+):
+    connector_index.source["features"]["sync_rules"] = {"basic": {"enabled": True}}
+    source.tables = {"t": rows(1, 2)}
+    await run_job(connector_index, filtering=EXCLUDE_SECRETS)
+    assert set(es.docs) == ids("t", 1, 2)
+
+    # Document 3 never matched the rules, so there is nothing to delete for it.
+    source.changes = [
+        ("t", 1, OP_INDEX, {"title": "secret"}),
+        ("t", 3, OP_INDEX, {"title": "secret"}),
+    ]
+    runner, job_index = await run_job(
+        connector_index, job_type=JobType.INCREMENTAL, filtering=EXCLUDE_SECRETS
+    )
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert set(es.docs) == ids("t", 2)
+    assert job_index.source["deleted_document_count"] == 1
+    assert runner.sync_orchestrator.error_monitor.total_error_count == 0
+    assert streams(connector_index)["t"]["state"] == {"offset": 2}
+
+
+async def test_full_sync_does_not_delete_filtered_documents_one_by_one(
+    es, connector_index, source
+):
+    connector_index.source["features"]["sync_rules"] = {"basic": {"enabled": True}}
+    source.tables = {"t": rows(1, 2)}
+    await run_job(connector_index, filtering=EXCLUDE_SECRETS)
+
+    source.tables = {"t": rows(1) | rows(2, title="secret")}
+    es.bulk_requests.clear()
+    await run_job(connector_index, filtering=EXCLUDE_SECRETS)
+
+    assert set(es.docs) == ids("t", 1)
+    assert es.bulk_requests == [[(OP_INDEX, "t-1")], [(OP_DELETE, "t-2")]]
