@@ -822,3 +822,19 @@ async def test_checkpoint_is_queued_after_pending_downloads():
         Checkpoint("t", 1),
         END_DOCS,
     ]
+
+
+async def test_full_sync_is_told_the_streams_of_the_last_sync(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2)}
+    runner, _ = await run_job(connector_index)
+    assert runner.data_provider.synced_streams() == {}
+
+    runner, _ = await run_job(connector_index)
+
+    assert runner.data_provider.checkpoint("t") is None
+    assert runner.data_provider.synced_streams() == {
+        "t": Checkpoint("t", {"key": 2}, complete=True)
+    }
+
