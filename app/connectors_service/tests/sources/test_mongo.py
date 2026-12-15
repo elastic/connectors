@@ -24,7 +24,11 @@ from bson.codec_options import CodecOptions
 from bson.decimal128 import Decimal128
 from bson.errors import InvalidBSON
 from connectors_sdk.filtering.validation import Filter
-from connectors_sdk.source import ConfigurableFieldValueError
+from connectors_sdk.source import (
+    Checkpoint,
+    ConfigurableFieldValueError,
+    StreamingResyncRequired,
+)
 from elastic_transport import JsonSerializer
 from pymongo.errors import OperationFailure
 
@@ -34,6 +38,7 @@ from tests.sources.support import create_source
 
 DEFAULT_DATABASE = "db"
 DEFAULT_COLLECTION = "col"
+STREAM = f"{DEFAULT_DATABASE}.{DEFAULT_COLLECTION}"
 
 
 @asynccontextmanager
@@ -273,14 +278,16 @@ def build_resp():
     "pymongo.synchronous.mongo_client.MongoClient._run_operation",
     lambda *xi, **kw: build_resp(),
 )
+@mock.patch.object(
+    MongoDataSource, "_change_stream_start", AsyncMock(return_value=None)
+)
 async def test_get_docs(*args):
     async with create_mongo_source() as source:
-        num = 0
-        async for doc, _ in source.get_docs():
-            assert doc["id"] in ("one", "two")
-            num += 1
+        items = [item async for item in source.get_docs()]
 
-        assert num == 2
+        assert [doc["id"] for doc, _ in items[:-1]] == ["one", "two"]
+        assert all(doc["_sync_stream"] == STREAM for doc, _ in items[:-1])
+        assert items[-1] == Checkpoint(STREAM, None, complete=True)
 
 
 @pytest.mark.asyncio
@@ -333,6 +340,7 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_find_present():
 
         with mock.patch.object(source, "get_client") as mock_client:
             client_mock = mock_client.return_value
+            client_mock.admin.command = AsyncMock(return_value={})
             database_mock = MagicMock()
             client_mock.__getitem__.return_value = database_mock
 
@@ -371,6 +379,7 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_aggregate_present(
 
         with mock.patch.object(source, "get_client") as mock_client:
             client_mock = mock_client.return_value
+            client_mock.admin.command = AsyncMock(return_value={})
             database_mock = MagicMock()
             client_mock.__getitem__.return_value = database_mock
 
@@ -768,7 +777,7 @@ async def test_get_client_when_pass_conflicting_values(host_value, ssl_value):
 @pytest.mark.asyncio
 async def test_one_client_serves_ping_validate_config_and_get_docs():
     client = MagicMock()
-    client.admin.command = AsyncMock()
+    client.admin.command = AsyncMock(return_value={})
     database = client.__getitem__.return_value
     database.list_collection_names = AsyncMock(return_value=[DEFAULT_COLLECTION])
     database.__getitem__.return_value.find = AsyncIterator(items=[{"_id": 1}])
@@ -779,12 +788,16 @@ async def test_one_client_serves_ping_validate_config_and_get_docs():
         async with create_mongo_source() as source:
             await source.ping()
             await source.validate_config()
-            docs = [doc async for doc, _ in source.get_docs()]
+            docs = [
+                item[0]
+                async for item in source.get_docs()
+                if not isinstance(item, Checkpoint)
+            ]
 
             client_class.assert_called_once()
             client.close.assert_not_called()
 
-    assert docs == [{"_id": 1}]
+    assert docs == [{"_id": 1, "_sync_stream": STREAM}]
     client.close.assert_called_once()
 
 
@@ -813,3 +826,217 @@ async def test_close_creates_no_client():
             await source.close()
 
     client_class.assert_not_called()
+
+
+class FakeChangeStream:
+    """Returns `polls` one by one, `None` being a poll without a change, then fails or closes."""
+
+    def __init__(self, polls, error=None):
+        self.polls = list(polls)
+        self.error = error
+        self.alive = True
+        self.resume_token = None
+        self.closed = False
+
+    async def try_next(self):
+        if not self.polls:
+            if self.error is not None:
+                raise self.error
+            self.alive = False
+            return None
+        change = self.polls.pop(0)
+        position = change["_id"] if change else f"idle-{len(self.polls)}"
+        self.resume_token = {"_data": position}
+        return change
+
+
+def change(operation_type, key, document=None, position=None):
+    event = {
+        "_id": position or f"{operation_type}-{key}",
+        "operationType": operation_type,
+        "documentKey": {"_id": key},
+    }
+    if document is not None:
+        event["fullDocument"] = {"_id": key} | document
+    return event
+
+
+@asynccontextmanager
+async def streaming_source(polls, state, error=None):
+    changes = FakeChangeStream(polls, error)
+    changes.close = AsyncMock()
+    client = MagicMock()
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.watch.return_value = changes
+
+    async with create_mongo_source() as source:
+        source.client = client
+        source.set_checkpoints(
+            {} if state is None else {STREAM: Checkpoint(STREAM, state, complete=True)}
+        )
+        yield source, collection, changes
+
+
+@pytest.mark.asyncio
+async def test_change_stream_events_become_operations_with_the_ids_of_a_full_sync():
+    object_id = ObjectId("65f0c0ffee0000000000abcd")
+    polls = [
+        change("insert", object_id, {"title": "new", "at": datetime(2026, 1, 2)}),
+        change("update", 2, {"title": "changed"}),
+        change("replace", "three", {"title": "replaced"}),
+        # The document was deleted after this update, so there is nothing to look up.
+        change("update", 4),
+        change("delete", object_id),
+        change("createIndexes", 5),
+        None,
+    ]
+    async with streaming_source(polls, {"resume_token": {"_data": "start"}}) as (
+        source,
+        collection,
+        changes,
+    ):
+        with pytest.raises(StreamingResyncRequired, match="was closed"):
+            items = []
+            async for item in source.get_docs_streaming():
+                items.append(item)
+
+    assert items == [
+        (
+            {
+                "_id": str(object_id),
+                "title": "new",
+                "at": "2026-01-02T00:00:00",
+                "_sync_stream": STREAM,
+            },
+            None,
+            "index",
+        ),
+        ({"_id": 2, "title": "changed", "_sync_stream": STREAM}, None, "index"),
+        ({"_id": "three", "title": "replaced", "_sync_stream": STREAM}, None, "index"),
+        ({"_id": str(object_id), "_sync_stream": STREAM}, None, "delete"),
+        Checkpoint(STREAM, {"resume_token": {"_data": "idle-0"}}, complete=True),
+    ]
+    collection.watch.assert_called_once_with(
+        full_document="updateLookup",
+        max_await_time_ms=500,
+        resume_after={"_data": "start"},
+        start_at_operation_time=None,
+    )
+    changes.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_change_stream_starts_at_the_cluster_time_of_the_full_sync():
+    async with streaming_source([], {"cluster_time": [1700000000, 7]}) as (
+        source,
+        collection,
+        _,
+    ):
+        with pytest.raises(StreamingResyncRequired):
+            async for _ in source.get_docs_streaming():
+                pass
+
+    assert collection.watch.call_args.kwargs["resume_after"] is None
+    assert collection.watch.call_args.kwargs["start_at_operation_time"] == Timestamp(
+        1700000000, 7
+    )
+
+
+@pytest.mark.asyncio
+async def test_change_stream_yields_a_checkpoint_when_idle_and_during_a_burst():
+    burst = [change("insert", i, {"n": i}) for i in range(501)]
+    async with streaming_source(
+        [None, *burst, None], {"resume_token": {"_data": "start"}}
+    ) as (source, _, _):
+        with (
+            mock.patch("connectors.sources.mongo.datasource.time") as time,
+            pytest.raises(StreamingResyncRequired),
+        ):
+            time.monotonic.side_effect = range(0, 100_000, 10)
+            checkpoints = []
+            async for item in source.get_docs_streaming():
+                if isinstance(item, Checkpoint):
+                    checkpoints.append(item.state["resume_token"]["_data"])
+
+    # The last one is the poll that finds the fake stream closed.
+    assert checkpoints == ["idle-502", "insert-499", "idle-0", "idle-0"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation_type", ["drop", "rename", "invalidate"])
+async def test_change_stream_needs_a_resync_when_the_collection_is_gone(operation_type):
+    polls = [change("insert", 1, {"n": 1}), change(operation_type, None)]
+    async with streaming_source(polls, {"resume_token": {"_data": "start"}}) as (
+        source,
+        _,
+        _,
+    ):
+        with pytest.raises(StreamingResyncRequired, match=operation_type) as e:
+            items = []
+            async for item in source.get_docs_streaming():
+                items.append(item)
+
+    assert len(items) == 1
+    assert e.value.stream == STREAM
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code, error", [(286, StreamingResyncRequired), (11600, OperationFailure)]
+)
+async def test_change_stream_needs_a_resync_when_its_history_is_lost(code, error):
+    failure = OperationFailure("Resume of change stream was not possible", code)
+    async with streaming_source([], {"resume_token": {"_data": "start"}}, failure) as (
+        source,
+        _,
+        changes,
+    ):
+        with pytest.raises(error):
+            async for _ in source.get_docs_streaming():
+                pass
+
+    changes.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_change_stream_needs_a_position_and_no_advanced_rules():
+    async with streaming_source([], None) as (source, collection, _):
+        with pytest.raises(StreamingResyncRequired, match="replica set"):
+            async for _ in source.get_docs_streaming():
+                pass
+
+        filtering = Filter({"advanced_snippet": {"value": {"find": {}}}})
+        with pytest.raises(NotImplementedError):
+            async for _ in source.get_docs_streaming(filtering):
+                pass
+
+    collection.watch.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ping_response, position",
+    [
+        (
+            {"operationTime": Timestamp(1700000000, 7)},
+            {"cluster_time": [1700000000, 7]},
+        ),
+        ({"ok": 1}, None),
+    ],
+)
+async def test_full_sync_ends_with_the_position_it_started_at(ping_response, position):
+    client = MagicMock()
+    client.admin.command = AsyncMock(return_value=ping_response)
+    client.__getitem__.return_value.__getitem__.return_value.find = AsyncIterator(
+        items=[{"_id": 1}]
+    )
+
+    async with create_mongo_source() as source:
+        source.client = client
+        items = [item async for item in source.get_docs()]
+
+    assert items == [
+        ({"_id": 1, "_sync_stream": STREAM}, None),
+        Checkpoint(STREAM, position, complete=True),
+    ]
+    assert MongoDataSource.features()["streaming_sync"] == {"enabled": True}

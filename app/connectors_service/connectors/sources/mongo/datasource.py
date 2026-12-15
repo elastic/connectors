@@ -5,6 +5,7 @@
 #
 import base64
 import os
+import time
 import urllib.parse
 from copy import deepcopy
 from datetime import datetime
@@ -21,7 +22,13 @@ from bson import (
     Timestamp,
 )
 from bson.binary import UUID_SUBTYPE
-from connectors_sdk.source import BaseDataSource, ConfigurableFieldValueError
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    BaseDataSource,
+    Checkpoint,
+    ConfigurableFieldValueError,
+    StreamingResyncRequired,
+)
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.errors import OperationFailure
 
@@ -32,6 +39,15 @@ from connectors.utils import get_pem_format
 DATETIME_CONVERSION_OPTIONS = dict(DatetimeConversion.__members__)
 DEFAULT_DATETIME_CONVERSION = DatetimeConversion.DATETIME.name
 
+CHANGE_STREAM_MAX_AWAIT_MS = 500
+# A checkpoint follows this many changes at the latest, and an idle stream yields one this often.
+CHANGE_STREAM_CHECKPOINT_CHANGES = 500
+CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS = 2
+# ChangeStreamFatalError and ChangeStreamHistoryLost
+CHANGE_STREAM_UNRESUMABLE_CODES = (280, 286)
+CHANGE_STREAM_WRITES = ("insert", "update", "replace")
+CHANGE_STREAM_INVALIDATIONS = ("drop", "rename", "dropDatabase", "invalidate")
+
 
 class MongoDataSource(BaseDataSource):
     """MongoDB"""
@@ -39,6 +55,8 @@ class MongoDataSource(BaseDataSource):
     name = "MongoDB"
     service_type = "mongodb"
     advanced_rules_enabled = True
+    checkpointing_enabled = True
+    streaming_sync_enabled = True
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
@@ -254,10 +272,28 @@ class MongoDataSource(BaseDataSource):
 
         return doc
 
+    def _stream_name(self):
+        return f"{self.configuration['database']}.{self.configuration['collection']}"
+
+    def _stream_doc(self, doc):
+        doc = self.serialize(doc)
+        doc[STREAM_FIELD] = self._stream_name()
+        return doc
+
+    async def _change_stream_start(self):
+        """The position a change stream has to start from to see every write that a read started now can miss."""
+        response = await self.get_client().admin.command("ping")
+        operation_time = response.get("operationTime")
+        # Only replica set members report an operation time.
+        if operation_time is None:
+            return None
+        return {"cluster_time": [operation_time.time, operation_time.inc]}
+
     async def get_docs(self, filtering=None):  # type: ignore
         client = self.get_client()
         db = client[self.configuration["database"]]
         collection = db[self.configuration["collection"]]
+        change_stream_start = await self._change_stream_start()
 
         if filtering and filtering.has_advanced_rules():
             advanced_rules = filtering.get_advanced_rules()
@@ -266,7 +302,7 @@ class MongoDataSource(BaseDataSource):
                 find_kwargs = advanced_rules.get("find", {})
 
                 async for doc in collection.find(**find_kwargs):
-                    yield self.serialize(doc), None
+                    yield self._stream_doc(doc), None
 
             elif "aggregate" in advanced_rules:
                 aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
@@ -275,10 +311,95 @@ class MongoDataSource(BaseDataSource):
                 async for doc in collection.aggregate(
                     pipeline=pipeline, **aggregate_kwargs
                 ):
-                    yield self.serialize(doc), None
+                    yield self._stream_doc(doc), None
         else:
             async for doc in collection.find():
-                yield self.serialize(doc), None
+                yield self._stream_doc(doc), None
+
+        yield Checkpoint(self._stream_name(), change_stream_start, complete=True)
+
+    def _change_operation(self, change):
+        """Maps a change event to the operation on its document, `None` if there is nothing to do."""
+        stream = self._stream_name()
+        operation_type = change["operationType"]
+
+        if operation_type in CHANGE_STREAM_WRITES:
+            doc = change.get("fullDocument")
+            # The document was deleted after this change, its delete event follows.
+            if doc is None:
+                return None
+            return self._stream_doc(doc), None, "index"
+
+        if operation_type == "delete":
+            return (
+                self._stream_doc({"_id": change["documentKey"]["_id"]}),
+                None,
+                "delete",
+            )
+
+        if operation_type in CHANGE_STREAM_INVALIDATIONS:
+            raise StreamingResyncRequired(
+                stream, f"the collection was changed by '{operation_type}'"
+            )
+
+        return None
+
+    async def get_docs_streaming(self, filtering=None):
+        if filtering is not None and filtering.has_advanced_rules():
+            msg = "Streaming sync does not support advanced sync rules."
+            raise NotImplementedError(msg)
+
+        stream = self._stream_name()
+        checkpoint = self.checkpoint(stream)
+        state = checkpoint.state if checkpoint is not None else None
+        if not state:
+            raise StreamingResyncRequired(
+                stream,
+                "no full sync stored a change stream position, which needs a replica set",
+            )
+        cluster_time = state.get("cluster_time")
+        db = self.get_client()[self.configuration["database"]]
+        collection = db[self.configuration["collection"]]
+        changes = collection.watch(
+            full_document="updateLookup",
+            max_await_time_ms=CHANGE_STREAM_MAX_AWAIT_MS,
+            resume_after=state.get("resume_token"),
+            start_at_operation_time=Timestamp(*cluster_time) if cluster_time else None,
+        )
+        unsaved_changes = 0
+        last_checkpoint = time.monotonic()
+        try:
+            while changes.alive:
+                change = await changes.try_next()
+                if change is not None:
+                    operation = self._change_operation(change)
+                    if operation is not None:
+                        yield operation
+                    unsaved_changes += 1
+
+                # Without changes this is the token of the server's last batch, so the position also advances on an idle collection.
+                token = changes.resume_token
+                if token is None:
+                    continue
+                idle = change is None and (
+                    unsaved_changes > 0
+                    or time.monotonic() - last_checkpoint
+                    >= CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS
+                )
+                if idle or unsaved_changes >= CHANGE_STREAM_CHECKPOINT_CHANGES:
+                    yield Checkpoint(stream, {"resume_token": token}, complete=True)
+                    unsaved_changes = 0
+                    last_checkpoint = time.monotonic()
+        except OperationFailure as e:
+            if e.code in CHANGE_STREAM_UNRESUMABLE_CODES:
+                raise StreamingResyncRequired(
+                    stream, f"the change stream can't be resumed ({e})"
+                ) from e
+            raise
+        finally:
+            await changes.close()
+
+        raise StreamingResyncRequired(stream, "the change stream was closed")
 
     def check_conflicting_values(self, value):
         if value == "true":
