@@ -164,6 +164,7 @@ class FakeDatabase:
         self.user = "admin"
         self.tables = "*"
         self.fetch_size = None
+        self.variables = {}
 
     def client(self, **kwargs):
         self.tables = kwargs.get("tables", "*")
@@ -200,6 +201,9 @@ class FakeDatabase:
 
     async def existing_tables(self):
         return set(self.data) if self.sees_every_table else None
+
+    async def global_variables(self, names):
+        return {name: self.variables[name] for name in names if name in self.variables}
 
     async def get_last_update_time(self, table):
         return None
@@ -338,6 +342,7 @@ class Sync:
                 },
             }
         )
+        job_index.streaming_sync_running = AsyncMock(return_value=False)
         runner = SyncJobRunner(
             source_klass=self.dialect.source,
             sync_job=SyncJob(job_index, {"_id": "job", "_source": job_index.source}),
