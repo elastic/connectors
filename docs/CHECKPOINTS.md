@@ -78,3 +78,48 @@ The previous copy of that document is never deleted by the snapshot. The same go
 ## Stored state
 
 Everything is stored under the `checkpoint` key of `sync_cursor`. See [checkpoints.py](../app/connectors_service/connectors/checkpoints.py).
+
+## PostgreSQL
+
+Every table is a stream named `table:<schema>.<table>`. With advanced sync rules every query is a stream named `query:<hash of the rule>`.
+
+### Full sync
+
+A table is read in primary key order, `fetch_size` rows per statement. Every 1000 rows a checkpoint saves the primary key of the last row as text, which the next statement casts back to the column types. An interrupted full sync continues after the saved row and does not read complete tables again. A query of an advanced sync rule cannot be continued: it is complete or it is run again.
+
+What a full sync does with the documents of a table:
+
+| Table | Documents |
+| --- | --- |
+| Read to its end, also when it is empty | Those of rows that are gone are deleted |
+| A read fails, for example a table named in `tables` that the user may not read | The sync fails and deletes nothing |
+| Has no primary key | Kept if the table was synced before, with a warning on every sync. A table that never had one is skipped |
+| `tables` is `*` and the user lost all privileges on the table, so `information_schema.tables` no longer lists it while `pg_class` does | Kept if the table was synced before, with a warning on every sync |
+| Dropped, or removed from `tables` | Deleted |
+| Query of an advanced sync rule that is skipped because its id columns are missing | Kept |
+
+While the documents of a table are kept, a full sync only deletes in the streams it read completely. Documents from before PostgreSQL saved checkpoints have no `_sync_stream` and are deleted by the first full sync that keeps no table. To delete kept documents, drop the table or list the tables to sync in `tables`.
+
+### Incremental sync
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `cursor_column` | empty | Column that increases whenever a row is inserted or updated, such as `updated_at` or an id from a sequence. Used for every table that has it |
+| `table_cursor_columns` | empty | `table:column` entries, separated by commas, for tables whose cursor column has another name |
+| `cursor_overlap` | 300 | How far below the last synced cursor value an incremental sync starts. Seconds for date and time columns, units of the column for numeric columns, ignored for other types |
+
+A table is read with `WHERE (cursor, key) > (last cursor, last key) ORDER BY cursor, key LIMIT fetch_size` and checkpoints the cursor value and primary key of the last row. Rows that share a cursor value are neither skipped nor read twice. An index on the cursor column and the primary key avoids scanning the table.
+
+A full sync saves the highest cursor value of a table before it reads the table. The first incremental sync starts at that value, so it sees the rows that changed while the full sync ran.
+
+Late commits: a transaction can commit a cursor value that is lower than a value an earlier sync already read. With `cursor_overlap` every incremental sync starts that far below the highest value it read. A row is found if it commits while its cursor value is less than `cursor_overlap` below the highest synced value of its table. For a column that is set from the clock this means within `cursor_overlap` seconds after the value was set. Transactions that stay open longer are found by the next full sync. The cost: the rows inside the overlap are read and indexed again by every incremental sync, and with `cursor_overlap: 0` nothing is read twice.
+
+An incremental sync does not see:
+
+- deleted rows, the next full sync deletes their documents
+- rows whose cursor column is `NULL` or did not change with the row
+- changes below a cursor value that lies in the future
+- tables without a primary key or without a cursor column, which are skipped with a log message
+- advanced sync rules, an incremental sync with advanced rules reads nothing
+
+A table without a saved position for its cursor column is read completely in cursor order. This applies to a new table and after the cursor column was changed.
