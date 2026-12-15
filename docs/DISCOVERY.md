@@ -1,0 +1,85 @@
+# Stream discovery and selection
+
+A data source can report the streams it can sync. The service publishes them as a catalog on the connector document, the user selects streams and a sync mode per stream in Kibana, and content syncs follow the selection. Sources that don't implement `discover` sync as before.
+
+## Data source contract
+
+```python
+from connectors_sdk.catalog import Catalog, Field, Stream
+from connectors_sdk.source import BaseDataSource
+
+
+class MyDataSource(BaseDataSource):
+    async def discover(self):
+        return Catalog(
+            [
+                Stream(
+                    name="table:public.orders",
+                    fields=[Field("id", "bigint"), Field("updated_at", "timestamp")],
+                    primary_key=["id"],
+                    supported_sync_modes=["full", "incremental"],
+                    default_cursor_field="updated_at",
+                )
+            ]
+        )
+
+    async def get_docs(self, filtering=None):
+        for name, selected in self.selected_streams().items():
+            ...
+```
+
+- `discover()` is called on a configured source after `ping()` succeeded. A stream `name` must be the name the source uses in its `Checkpoint`s and in `STREAM_FIELD`.
+- `self.selected_streams()` returns the selection by stream name, `self.selected_stream(name)` one `SelectedStream(name, sync_mode, cursor_field)` or `None`. The framework sets it before a content sync, next to the checkpoints. It is empty when the user selected nothing, and the source then decides from its configuration what to sync.
+- `stream_mappings()` can return Elasticsearch field mappings for the documents of the selected streams. They are added before a content sync for fields the index doesn't map yet.
+
+## Connector document
+
+The scheduler discovers after it validated the configuration and pinged the source: when the connector has no catalog, when its configuration changed, and otherwise every `service.catalog_discovery_interval` seconds (300). A failed discovery is logged and tried again after the interval.
+
+```json
+{
+  "catalog": {
+    "discovered_at": "2026-12-15T19:15:03.290006+00:00",
+    "streams": [
+      {
+        "name": "table:public.orders",
+        "fields": [{ "name": "id", "type": "bigint" }, { "name": "updated_at", "type": "timestamp with time zone" }],
+        "primary_key": ["id"],
+        "supported_sync_modes": ["full", "incremental"],
+        "default_cursor_field": "updated_at"
+      }
+    ]
+  },
+  "selected_streams": [
+    { "name": "table:public.orders", "sync_mode": "incremental", "cursor_field": "updated_at" }
+  ]
+}
+```
+
+The catalog is written with `PUT _connector/{id}/_catalog`. If Elasticsearch doesn't have that endpoint it is written to the connector document directly. `selected_streams` is written by Kibana and read when a job starts.
+
+A full sync resumes an unfinished snapshot only if the selection is the same as when the snapshot started.
+
+While a content sync of a checkpointing source runs, the checkpoint and the number of documents of every stream are copied to `streams.<name>` of the sync job with `PUT _connector/_sync_job/{id}/_checkpoint`, if Elasticsearch has that endpoint.
+
+## PostgreSQL
+
+Every table of the configured schema that the user may `SELECT` from and that has a primary key is a stream named `table:<schema>.<table>`, the name its checkpoints already use. Views, partitioned tables and tables without a primary key are not in the catalog.
+
+- `incremental` is offered when the table has a date, timestamp or numeric column.
+- `default_cursor_field` is the column from `cursor_column` or `table_cursor_columns` if the table has it, otherwise a date or timestamp column named like `updated_at` or `modified_at`, otherwise none.
+
+With a selection:
+
+| | Full sync | Incremental sync |
+| --- | --- | --- |
+| Stream selected as `full` | Read | Skipped, a full sync picks up its changes |
+| Stream selected as `incremental` | Read, and the highest value of `cursor_field` is saved | Rows above the saved value of `cursor_field` are read |
+| Table that is not selected | Not read. If it was synced before, its documents are deleted and its checkpoint becomes `{"retired": true}` | Not read, its documents stay until the next full sync |
+| Selected table that was dropped | Its documents are deleted | Skipped with a warning |
+| Selected table the user may not read anymore | Its documents are kept, with a warning | Skipped with a warning |
+
+- The selection replaces the `tables` field, and `cursor_field` replaces `cursor_column` and `table_cursor_columns`. `cursor_overlap` still applies.
+- Advanced sync rules ignore the selection.
+- An empty selection means no selection: the `tables` field decides again.
+- Columns of selected tables are mapped before the sync: `smallint`, `integer`, `bigint` as `long`, `real`, `double precision`, `numeric` as `double`, `boolean` as `boolean`, `date` and `timestamp` as `date`, `uuid` as `keyword`. Other types are mapped dynamically.
