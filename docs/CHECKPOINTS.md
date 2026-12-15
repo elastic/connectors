@@ -123,3 +123,25 @@ An incremental sync does not see:
 - advanced sync rules, an incremental sync with advanced rules reads nothing
 
 A table without a saved position for its cursor column is read completely in cursor order. This applies to a new table and after the cursor column was changed.
+
+## MySQL, Microsoft SQL Server and Oracle
+
+Proof of concept. These sources sync like PostgreSQL: the same streams, checkpoint state, full sync table and incremental sync fields. The shared code is in [sql_source.py](../app/connectors_service/connectors/sources/shared/database/sql_source.py), a source adds the SQL of its dialect. What differs:
+
+| | MySQL | Microsoft SQL Server | Oracle |
+| --- | --- | --- | --- |
+| Table stream | `table:<table>` | `table:<schema>.<table>` | `table:<table>` |
+| Advanced sync rules | One `query:<hash>` stream per query | One `query:<hash>` stream per query | None |
+| Page | `LIMIT` | `TOP` | `FETCH FIRST` |
+| Overlap of a date and time cursor | `- INTERVAL n SECOND` | `DATEADD(second, -n, ...)` | `- NUMTODSINTERVAL(n, 'SECOND')` |
+| `tables` is `*` and a synced table is no longer listed | The sync fails, unless the user has `SELECT` on the whole database | The sync fails, unless the user has `VIEW DEFINITION` on the schema | Its documents are deleted, the user owns the tables it reads |
+
+A row comparison `(cursor, key) > (last cursor, last key)` is written out with `OR`, which all three understand.
+
+When a synced table is no longer listed and the user cannot see tables it has no privilege on, the connector cannot tell a dropped table from a hidden one. The sync fails and deletes nothing. Grant the privilege from the table above, or list the tables to sync in `tables`: a table that is listed and cannot be read fails the sync, and one that is no longer listed has its documents deleted.
+
+A query of an advanced sync rule that is skipped because its id columns are missing is complete, so its documents are deleted.
+
+Microsoft SQL Server makes readers wait for uncommitted rows unless `READ_COMMITTED_SNAPSHOT` is on. With the default a sync waits for a late commit, with snapshot reads `cursor_overlap` covers it as in PostgreSQL. A `rowversion` column works as a cursor column.
+
+Not covered yet: `float` (MySQL) keys or cursors, numeric positions in Oracle sessions whose decimal separator changes between syncs, and names with `%` (MySQL) or `:` (SQL Server, Oracle).
