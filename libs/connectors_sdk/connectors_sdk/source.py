@@ -402,13 +402,19 @@ class Checkpoint:
 
 
 class StreamingResyncRequired(Exception):
-    """Raised by `get_docs_streaming` when the stored position of `stream` can't be continued and a full sync is needed."""
+    """Raised by `get_docs_streaming` when the stored position of `stream` can't be continued and a full sync is needed.
 
-    def __init__(self, stream, reason):
-        super().__init__(
-            f"Stream '{stream}' can't continue from its stored position: {reason}. Run a full sync."
-        )
+    A source whose streams share one position passes all of them in `streams`.
+    """
+
+    def __init__(self, stream, reason, streams=None):
         self.stream = stream
+        self.streams = list(streams) if streams else [stream]
+        others = len(self.streams) - 1
+        super().__init__(
+            f"Stream '{stream}'{f' and {others} more' if others else ''} can't continue from "
+            f"{'their' if others else 'its'} stored position: {reason}. Run a full sync."
+        )
 
 
 class BaseDataSource:

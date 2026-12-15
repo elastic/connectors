@@ -23,6 +23,7 @@ from connectors_sdk.source import (
     DataSourceConfiguration,
     Field,
     MalformedConfigurationError,
+    StreamingResyncRequired,
     ValidationTypes,
 )
 from connectors_sdk.utils import Features
@@ -930,3 +931,18 @@ async def test_validate_config_fields_when_invalid_raises_error():
     ds = DataSource(configuration=DataSourceConfiguration(configuration))
     with pytest.raises(MalformedConfigurationError):
         ds.validate_config_fields()
+
+
+def test_streaming_resync_required_names_its_streams():
+    one = StreamingResyncRequired("table", "history lost")
+    assert one.streams == ["table"]
+    assert str(one) == (
+        "Stream 'table' can't continue from its stored position: history lost. Run a full sync."
+    )
+
+    several = StreamingResyncRequired("a", "history lost", streams=["a", "b", "c"])
+    assert several.stream == "a"
+    assert several.streams == ["a", "b", "c"]
+    assert str(several) == (
+        "Stream 'a' and 2 more can't continue from their stored position: history lost. Run a full sync."
+    )

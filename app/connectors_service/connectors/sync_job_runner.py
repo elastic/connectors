@@ -432,10 +432,11 @@ class SyncJobRunner:
 
         if isinstance(sync_error, StreamingResyncRequired):
             # Without a position the job is not started again before a full sync stored a new one.
-            self.checkpoints.acknowledge(
-                Checkpoint(sync_error.stream, None),
-                self.checkpoints.acknowledged_operations,
-            )
+            for stream in sync_error.streams:
+                self.checkpoints.acknowledge(
+                    Checkpoint(stream, None),
+                    self.checkpoints.acknowledged_operations,
+                )
 
         if not await self.reload_connector():
             return

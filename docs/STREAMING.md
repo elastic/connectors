@@ -33,7 +33,7 @@ They never write at the same time:
 
 A document can be stale, missing or back in the index while the changes made during a full sync are repeated. It is correct once the stream caught up.
 
-A streaming sync needs a full sync first. When its position can't be continued, the source raises `StreamingResyncRequired`: the job fails, the position is removed and the next completed full sync stores a new one.
+A streaming sync needs a full sync first. When its position can't be continued, the source raises `StreamingResyncRequired`: the job fails, the position is removed and the next completed full sync stores a new one. A source whose streams share one position, such as the binary log of MySQL, passes all of them in `streams`.
 
 ## Implementing a source
 
