@@ -983,7 +983,7 @@ class PostgreSQLDataSource(BaseDataSource):
                     )
                     yield doc, None, OP_INDEX
 
-    async def get_docs_streaming(self, filtering=None):
+    async def get_docs_streaming(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Streams the changes of the selected tables from the replication slot of the connector.
 
         Yields:

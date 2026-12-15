@@ -507,7 +507,7 @@ class MySqlDataSource(CheckpointedSqlSource):
             if doc is not None:
                 yield doc, None, OP_INDEX
 
-    async def get_docs_streaming(self, filtering=None):
+    async def get_docs_streaming(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Follows the binary log from the position a full sync or an earlier streaming sync stored.
 
         Yields:
