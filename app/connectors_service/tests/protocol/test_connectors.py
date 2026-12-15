@@ -2614,3 +2614,71 @@ async def test_streaming_job_queries(get_all_docs, set_env):
     assert [job async for job in sync_job_index.stale_streaming_jobs(["1"])] == [stale]
     filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
     assert {"range": {"last_seen": {"lte": "now-60s"}}} in filters
+
+
+@pytest.mark.asyncio
+async def test_sync_job_claim_exclusively_is_conditional_on_what_was_read():
+    index = Mock()
+    index.update = AsyncMock(return_value=1)
+    sync_job = SyncJob(
+        elastic_index=index,
+        doc_source={"_id": "1", "_seq_no": 7, "_primary_term": 2},
+    )
+
+    await sync_job.claim_exclusively("worker-a")
+
+    index.update.assert_awaited_once_with(
+        doc_id="1",
+        doc={
+            "status": JobStatus.IN_PROGRESS.value,
+            "started_at": ANY,
+            "last_seen": ANY,
+            "worker_hostname": ANY,
+            "worker_id": "worker-a",
+        },
+        if_seq_no=7,
+        if_primary_term=2,
+    )
+
+
+def streaming_job(job_id, **source):
+    return SyncJob(elastic_index=Mock(), doc_source={"_id": job_id, "_source": source})
+
+
+@pytest.mark.asyncio
+@patch("connectors.protocol.SyncJobIndex.get_all_docs")
+async def test_earlier_streaming_sync_exists(get_all_docs, set_env):
+    sync_job_index = SyncJobIndex(elastic_config=load_config(CONFIG)["elasticsearch"])
+    sync_job_index.client = Mock()
+    sync_job_index.client.indices.refresh = AsyncMock()
+    mine = streaming_job("b", created_at="2026-01-01T00:00:05Z")
+    later = streaming_job("c", created_at="2026-01-01T00:00:06Z")
+    same_time_later_id = streaming_job("z", created_at="2026-01-01T00:00:05Z")
+    earlier = streaming_job("d", created_at="2026-01-01T00:00:04Z")
+
+    get_all_docs.return_value = AsyncIterator([mine, later, same_time_later_id])
+    assert not await sync_job_index.earlier_streaming_sync_exists(mine)
+    filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
+    assert {
+        "terms": {"status": ["pending", "suspended", "in_progress", "canceling"]}
+    } in filters
+
+    get_all_docs.return_value = AsyncIterator([mine, later, earlier])
+    assert await sync_job_index.earlier_streaming_sync_exists(mine)
+
+
+@pytest.mark.asyncio
+@patch("connectors.protocol.SyncJobIndex.get_all_docs")
+async def test_recent_streaming_failures(get_all_docs, set_env):
+    sync_job_index = SyncJobIndex(elastic_config=load_config(CONFIG)["elasticsearch"])
+    get_all_docs.return_value = AsyncIterator(
+        [streaming_job("a", completed_at="2026-01-01T00:00:05+00:00")]
+    )
+
+    failures = await sync_job_index.recent_streaming_failures("1")
+
+    assert failures == [datetime(2026, 1, 1, 0, 0, 5, tzinfo=timezone.utc)]
+    filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
+    assert {"term": {"status": "error"}} in filters
+    assert {"range": {"completed_at": {"gt": "now-1h"}}} in filters
+    assert get_all_docs.call_args.kwargs["sort"] == [{"completed_at": "desc"}]

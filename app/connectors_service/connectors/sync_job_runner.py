@@ -104,6 +104,10 @@ class StreamingJobTakenOverError(Exception):
     pass
 
 
+class StreamingSettingsChangedError(Exception):
+    pass
+
+
 class ConnectorJobNotRunningError(Exception):
     def __init__(self, job_id, status):
         super().__init__(
@@ -200,6 +204,9 @@ class SyncJobRunner:
                 )
                 await self._sync_done(sync_status=JobStatus.CANCELED)
                 return
+
+            if job_type == JobType.STREAMING and self._settings_changed():
+                raise StreamingSettingsChangedError
 
             # The job is in progress by now, so a content sync that starts later waits for it.
             if (
@@ -307,6 +314,11 @@ class SyncJobRunner:
                 "Another worker took over the streaming sync, stopping without saving positions."
             )
             await self._stop_tasks()
+        except StreamingSettingsChangedError:
+            self.sync_job.log_info(
+                "The configuration, sync rules or pipeline of the connector changed, ending the streaming sync. The next one uses them."
+            )
+            await self._sync_done(sync_status=JobStatus.CANCELED)
         except StreamPositionMovedError:
             self.sync_job.log_warning(
                 "Another job moved the stream positions, suspending to continue from there."
@@ -401,8 +413,30 @@ class SyncJobRunner:
             self.connector.id
         )
 
+    def _settings_changed(self):
+        """A job is created with a copy of the connector's settings, which a streaming job would use forever."""
+
+        def settings(configuration, filtering, pipeline):
+            return (
+                {key: configuration[key] for key in configuration.to_dict()},
+                filtering.basic_rules,
+                filtering.get_advanced_rules(),
+                dict(pipeline),
+            )
+
+        return settings(
+            self.sync_job.configuration, self.sync_job.filtering, self.sync_job.pipeline
+        ) != settings(
+            self.connector.configuration,
+            self.connector.filtering.get_active_filter(),
+            self.connector.pipeline,
+        )
+
     async def _streaming_tick(self):
         """Saves the acknowledged positions and makes way for a content sync."""
+        if self._settings_changed():
+            raise StreamingSettingsChangedError
+
         if self._stored_streams() != self._saved_streams:
             raise StreamPositionMovedError
 

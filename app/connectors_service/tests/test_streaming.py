@@ -83,6 +83,8 @@ def fake_connector_index():
             "last_sync_status": "completed",
             "features": {},
             "sync_cursor": None,
+            "configuration": {},
+            "pipeline": {"name": "pipeline"},
         }
     )
 
@@ -349,3 +351,49 @@ async def test_streaming_fails_when_a_bulk_request_fails_while_no_changes_arrive
     assert job_index.source["status"] == JobStatus.ERROR.value
     assert "Elasticsearch is gone" in job_index.source["error"]
     assert streams(connector_index)[STREAM]["state"] == {"offset": 0}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"configuration": {"collection": {"value": "another"}}},
+        {"pipeline": {"name": "another"}},
+        {
+            "filtering": [
+                {
+                    "domain": "DEFAULT",
+                    "active": {
+                        "rules": [{"id": "new rule"}],
+                        "advanced_snippet": {"value": {}},
+                    },
+                }
+            ]
+        },
+    ],
+)
+async def test_streaming_ends_when_the_settings_of_the_connector_change(
+    es, connector_index, source, change
+):
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "one"})]
+    _, job_index, task = start(connector_index)
+    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 1})
+
+    connector_index.source.update(change)
+    await task
+
+    assert job_index.source["status"] == JobStatus.CANCELED.value
+    assert streams(connector_index)[STREAM]["state"] == {"offset": 1}
+
+
+async def test_streaming_job_with_outdated_settings_does_not_start(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    connector_index.source["configuration"] = {"collection": {"value": "another"}}
+    _, job_index, task = start(connector_index)
+
+    await task
+
+    assert job_index.source["status"] == JobStatus.CANCELED.value
+    assert source.started_from == []

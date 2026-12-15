@@ -1284,7 +1284,7 @@ class SyncJobIndex(ESIndex):
         }
         sort = [{"completed_at": Sort.DESC.value}]
         return [
-            job._property_as_datetime("completed_at")
+            with_utc_tz(parse_datetime_string(job.get("completed_at")))
             async for job in self.get_all_docs(query=query, sort=sort)
         ]
 

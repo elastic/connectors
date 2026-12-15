@@ -3,6 +3,7 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+import asyncio
 import base64
 import math
 import os
@@ -44,7 +45,7 @@ from connectors_sdk.source import (
     StreamingResyncRequired,
 )
 from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo.errors import OperationFailure
+from pymongo.errors import OperationFailure, PyMongoError
 
 from connectors.sources.mongo.validator import MongoAdvancedRulesValidator
 from connectors.utils import get_pem_format
@@ -57,6 +58,9 @@ CHANGE_STREAM_MAX_AWAIT_MS = 500
 # A checkpoint follows this many changes at the latest, and an idle stream yields one this often.
 CHANGE_STREAM_CHECKPOINT_CHANGES = 500
 CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS = 2
+# How long a change stream that keeps failing is opened again before the job fails.
+CHANGE_STREAM_RETRY_SECONDS = 300
+CHANGE_STREAM_RETRY_MAX_INTERVAL_SECONDS = 30
 # ChangeStreamFatalError and ChangeStreamHistoryLost
 CHANGE_STREAM_UNRESUMABLE_CODES = (280, 286)
 CHANGE_STREAM_WRITES = ("insert", "update", "replace")
@@ -378,6 +382,8 @@ class MongoDataSource(BaseDataSource):
             change_stream_start = await self._change_stream_start(session)
 
             if filtering and filtering.has_advanced_rules():
+                # The change stream has every change of the collection, which can't continue a snapshot of what a rule selects.
+                change_stream_start = None
                 advanced_rules = filtering.get_advanced_rules()
 
                 if "find" in advanced_rules:
@@ -472,11 +478,13 @@ class MongoDataSource(BaseDataSource):
         return None
 
     async def get_docs_streaming(self, filtering=None):
-        if filtering is not None and filtering.has_advanced_rules():
-            msg = "Streaming sync does not support advanced sync rules."
-            raise NotImplementedError(msg)
-
         stream = self._stream_name()
+        if filtering is not None and filtering.has_advanced_rules():
+            raise StreamingResyncRequired(
+                stream,
+                "streaming does not support advanced sync rules, a full sync applies them",
+            )
+
         if not self._streaming_selected():
             msg = f"Stream '{stream}' is not selected with the sync mode 'streaming'."
             raise StreamNotSelectedError(msg)
@@ -488,47 +496,75 @@ class MongoDataSource(BaseDataSource):
                 "no full sync stored a change stream position, which needs a collection on a replica set or a sharded cluster",
             )
         cluster_time = state.get("cluster_time")
+        position = {
+            "resume_after": state.get("resume_token"),
+            "start_at_operation_time": Timestamp(*cluster_time)
+            if cluster_time
+            else None,
+        }
         db = self.get_client()[self.configuration["database"]]
         collection = db[self.configuration["collection"]]
-        changes = collection.watch(
-            CHANGE_STREAM_PIPELINE,
-            full_document="updateLookup",
-            max_await_time_ms=CHANGE_STREAM_MAX_AWAIT_MS,
-            resume_after=state.get("resume_token"),
-            start_at_operation_time=Timestamp(*cluster_time) if cluster_time else None,
-        )
         unsaved_changes = 0
         last_checkpoint = time.monotonic()
-        try:
-            while changes.alive:
-                change = await changes.try_next()
-                if change is not None:
-                    operation = self._change_operation(change)
-                    if operation is not None:
-                        yield operation
-                    unsaved_changes += 1
+        failing_since = None
+        attempt = 0
+        while True:
+            changes = collection.watch(
+                CHANGE_STREAM_PIPELINE,
+                full_document="updateLookup",
+                max_await_time_ms=CHANGE_STREAM_MAX_AWAIT_MS,
+                **position,
+            )
+            try:
+                while changes.alive:
+                    change = await changes.try_next()
+                    failing_since = None
+                    attempt = 0
+                    if change is not None:
+                        operation = self._change_operation(change)
+                        if operation is not None:
+                            yield operation
+                        unsaved_changes += 1
 
-                # Without changes this is the token of the server's last batch, so the position also advances on an idle collection.
-                token = changes.resume_token
-                if token is None:
-                    continue
-                idle = change is None and (
-                    unsaved_changes > 0
-                    or time.monotonic() - last_checkpoint
-                    >= CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS
+                    # Without changes this is the token of the server's last batch, so the position also advances on an idle collection.
+                    token = changes.resume_token
+                    if token is None:
+                        continue
+                    idle = change is None and (
+                        unsaved_changes > 0
+                        or time.monotonic() - last_checkpoint
+                        >= CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS
+                    )
+                    if idle or unsaved_changes >= CHANGE_STREAM_CHECKPOINT_CHANGES:
+                        yield Checkpoint(stream, {"resume_token": token}, complete=True)
+                        unsaved_changes = 0
+                        last_checkpoint = time.monotonic()
+                break
+            except PyMongoError as e:
+                if (
+                    isinstance(e, OperationFailure)
+                    and e.code in CHANGE_STREAM_UNRESUMABLE_CODES
+                ):
+                    raise StreamingResyncRequired(
+                        stream, f"the change stream can't be resumed ({e})"
+                    ) from e
+                # The driver resumes once by itself. An election, a restart of a shard or of mongos can take longer.
+                now = time.monotonic()
+                failing_since = failing_since or now
+                if now - failing_since >= CHANGE_STREAM_RETRY_SECONDS:
+                    raise
+                # Everything up to this token was yielded.
+                if changes.resume_token is not None:
+                    position = {"resume_after": changes.resume_token}
+                self._logger.warning(
+                    f"The change stream of '{stream}' failed, opening it again: {e}"
                 )
-                if idle or unsaved_changes >= CHANGE_STREAM_CHECKPOINT_CHANGES:
-                    yield Checkpoint(stream, {"resume_token": token}, complete=True)
-                    unsaved_changes = 0
-                    last_checkpoint = time.monotonic()
-        except OperationFailure as e:
-            if e.code in CHANGE_STREAM_UNRESUMABLE_CODES:
-                raise StreamingResyncRequired(
-                    stream, f"the change stream can't be resumed ({e})"
-                ) from e
-            raise
-        finally:
-            await changes.close()
+                await asyncio.sleep(
+                    min(2**attempt, CHANGE_STREAM_RETRY_MAX_INTERVAL_SECONDS)
+                )
+                attempt += 1
+            finally:
+                await changes.close()
 
         raise StreamingResyncRequired(stream, "the change stream was closed")
 
