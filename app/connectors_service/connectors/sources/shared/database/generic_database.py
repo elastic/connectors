@@ -56,6 +56,14 @@ def map_column_names(column_names, schema=None, tables=None):
     return [f"{prefix}{column}".lower() for column in column_names]
 
 
+def encode_id_value(value):
+    """`_` joins the values of a document id, so `_` and `%` are percent-encoded inside a value.
+    NULL becomes `%null`, which no encoded value equals."""
+    if value is None:
+        return "%null"
+    return str(value).replace("%", "%25").replace("_", "%5F")
+
+
 def hash_id(tables, row, primary_key_columns):
     """Generates an id using table names as prefix in sorted order and primary key values.
 
@@ -70,7 +78,7 @@ def hash_id(tables, row, primary_key_columns):
 
     return (
         f"{'_'.join(sorted(tables))}_"
-        f"{'_'.join([str(pk_value) for pk in primary_key_columns if (pk_value := row.get(pk)) is not None])}"
+        f"{'_'.join(encode_id_value(row.get(pk)) for pk in primary_key_columns)}"
     )
 
 

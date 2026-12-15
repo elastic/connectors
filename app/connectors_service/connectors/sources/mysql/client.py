@@ -15,6 +15,7 @@ from connectors.sources.mysql.common import (
     RETRIES,
     RETRY_INTERVAL,
 )
+from connectors.sources.shared.database.generic_database import encode_id_value
 from connectors.utils import (
     CancellableSleeps,
     RetryStrategy,
@@ -357,5 +358,5 @@ def generate_id(tables, row, primary_key_columns):
 
     return (
         f"{'_'.join(sorted(tables))}_"
-        f"{'_'.join([str(pk_value) for pk in primary_key_columns if (pk_value := row.get(pk)) is not None])}"
+        f"{'_'.join(encode_id_value(row.get(pk)) for pk in primary_key_columns)}"
     )

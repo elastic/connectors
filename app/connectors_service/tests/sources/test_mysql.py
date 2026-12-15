@@ -1289,13 +1289,25 @@ async def test_validate_tables_accessible_when_not_accessible_then_error_raised(
             [TABLE_THREE, TABLE_ONE, TABLE_TWO],
             {"key_1": 1, "key_2": 2},
             ["key_1", "key_3"],
-            f"{TABLE_ONE}_{TABLE_TWO}_{TABLE_THREE}_1",
+            f"{TABLE_ONE}_{TABLE_TWO}_{TABLE_THREE}_1_%null",
         ),
         (
             [TABLE_ONE, TABLE_TWO, TABLE_THREE],
             {"key_1": 1, "key_2": 2},
             ["key_1", "key_3"],
-            f"{TABLE_ONE}_{TABLE_TWO}_{TABLE_THREE}_1",
+            f"{TABLE_ONE}_{TABLE_TWO}_{TABLE_THREE}_1_%null",
+        ),
+        (
+            TABLE_ONE,
+            {"key_1": 1, "key_2": "2_3"},
+            ["key_1", "key_2"],
+            f"{TABLE_ONE}_1_2%5F3",
+        ),
+        (
+            TABLE_ONE,
+            {"key_1": "1_2", "key_2": 3},
+            ["key_1", "key_2"],
+            f"{TABLE_ONE}_1%5F2_3",
         ),
     ],
 )

@@ -13,6 +13,7 @@ from connectors.sources.oracle.client import OracleClient
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    encode_id_value,
     map_column_names,
 )
 
@@ -216,11 +217,9 @@ class OracleDataSource(BaseDataSource):
                     )
                     async for row in streamer:
                         row = dict(zip(column_names, row, strict=True))
-                        keys_value = ""
-                        for key in keys:
-                            keys_value += (
-                                f"{row.get(key)}_" if row.get(key) is not None else ""
-                            )
+                        keys_value = "".join(
+                            f"{encode_id_value(row.get(key))}_" for key in keys
+                        )
                         row.update(
                             {
                                 "_id": f"{self.database}_{table}_{keys_value}",

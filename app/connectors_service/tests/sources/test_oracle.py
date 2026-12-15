@@ -139,21 +139,7 @@ async def test_get_docs():
             assert actual_response == expected_response
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "keys, rows, expected_ids",
-    [
-        (["ids"], [(0, "zero")], ["xe_emp_table_0_"]),
-        (
-            ["ids", "names"],
-            [(0, 1), (1, 0)],
-            ["xe_emp_table_0_1_", "xe_emp_table_1_0_"],
-        ),
-    ],
-)
-async def test_fetch_documents_keeps_zero_primary_key_values_in_id(
-    keys, rows, expected_ids
-):
+async def fetch_document_ids(keys, rows):
     async with create_source(OracleDataSource, sid="xe") as source:
 
         async def data_streamer(table):
@@ -179,7 +165,38 @@ async def test_fetch_documents_keeps_zero_primary_key_values_in_id(
         ):
             docs = [doc async for doc in source.fetch_documents(table="emp_table")]
 
-    assert [doc["_id"] for doc in docs] == expected_ids
+    return [doc["_id"] for doc in docs]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "keys, rows, expected_ids",
+    [
+        (["ids"], [(0, "zero")], ["xe_emp_table_0_"]),
+        (
+            ["ids", "names"],
+            [(0, 1), (1, 0)],
+            ["xe_emp_table_0_1_", "xe_emp_table_1_0_"],
+        ),
+    ],
+)
+async def test_fetch_documents_keeps_zero_primary_key_values_in_id(
+    keys, rows, expected_ids
+):
+    assert await fetch_document_ids(keys, rows) == expected_ids
+
+
+@pytest.mark.asyncio
+async def test_fetch_documents_gives_rows_with_underscores_in_keys_their_own_id():
+    ids = await fetch_document_ids(
+        ["ids", "names"], [(1, "2_3"), ("1_2", 3), ("50%", "a")]
+    )
+
+    assert ids == [
+        "xe_emp_table_1_2%5F3_",
+        "xe_emp_table_1%5F2_3_",
+        "xe_emp_table_50%25_a_",
+    ]
 
 
 @pytest.mark.parametrize(

@@ -41,7 +41,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.ext.asyncio.engine import AsyncEngine
 
 from connectors.es.management_client import ESManagementClient
-from connectors.es.sink import DELETES_QUEUED, OP_DELETE, Extractor
+from connectors.es.sink import DELETES_QUEUED, OP_DELETE, OP_INDEX, Extractor
 from connectors.protocol import JobType
 from connectors.sources.postgresql import (
     PostgreSQLAdvancedRulesValidator,
@@ -1270,6 +1270,15 @@ async def test_get_docs_with_advanced_rules_raises_when_a_query_fails():
 async def run_full_sync(source, indexed_ids):
     """Runs the source through the Extractor against an index holding `indexed_ids`
     and returns the Extractor and the ids it queued for deletion."""
+    extractor, operations = await full_sync_operations(source, indexed_ids)
+    return extractor, [
+        doc_id for operation, doc_id in operations if operation == OP_DELETE
+    ]
+
+
+async def full_sync_operations(source, indexed_ids):
+    """Runs the source through the Extractor against an index holding `indexed_ids`
+    and returns the Extractor and the (operation, id) pairs it queued."""
     queue = Mock()
     queue.put = AsyncMock()
 
@@ -1295,12 +1304,12 @@ async def run_full_sync(source, indexed_ids):
         )
         await extractor.run(docs(), JobType.FULL)
 
-    deleted_ids = [
-        operation["_id"]
+    operations = [
+        (operation["_op_type"], operation["_id"])
         for [operation], _ in queue.put.call_args_list
-        if isinstance(operation, dict) and operation["_op_type"] == OP_DELETE
+        if isinstance(operation, dict)
     ]
-    return extractor, deleted_ids
+    return extractor, operations
 
 
 INDEXED_IDS = [
@@ -1744,3 +1753,45 @@ async def test_advanced_rules_statement_timeout_configuration(configured, expect
         advanced_rules_statement_timeout=configured,
     ) as source:
         assert source.postgresql_client.advanced_rules_statement_timeout == expected
+
+
+@pytest.mark.asyncio
+async def test_full_sync_replaces_the_documents_of_rows_whose_id_changed():
+    rows = [(7, "plain"), (1, "2_3"), ("1_2", 3), ("a_b", "c")]
+    ids_before_escaping = [
+        "xe_public_emp_table_7_plain",
+        # (1, "2_3") and ("1_2", 3) shared this document
+        "xe_public_emp_table_1_2_3",
+        "xe_public_emp_table_a_b_c",
+    ]
+    async with create_postgresql_source() as source:
+        with (
+            mock_tables(source, {TABLE: rows}),
+            patch.object(
+                source.postgresql_client,
+                "get_table_primary_key",
+                AsyncMock(return_value=["ids", "names"]),
+            ),
+        ):
+            extractor, operations = await full_sync_operations(
+                source, ids_before_escaping
+            )
+
+    assert extractor.error is None
+    assert operations == [
+        (OP_INDEX, "xe_public_emp_table_7_plain"),
+        (OP_INDEX, "xe_public_emp_table_1_2%5F3"),
+        (OP_INDEX, "xe_public_emp_table_1%5F2_3"),
+        (OP_INDEX, "xe_public_emp_table_a%5Fb_c"),
+        (OP_DELETE, "xe_public_emp_table_1_2_3"),
+        (OP_DELETE, "xe_public_emp_table_a_b_c"),
+    ]
+
+    ids_after_sync = set(ids_before_escaping)
+    for operation, doc_id in operations:
+        if operation == OP_DELETE:
+            ids_after_sync.remove(doc_id)
+        else:
+            ids_after_sync.add(doc_id)
+    assert len(ids_after_sync) == len(rows)
+    assert extractor.counters.get(DELETES_QUEUED) == 2
