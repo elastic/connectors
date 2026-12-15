@@ -4,10 +4,30 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 
+import asyncio
+import time
+from dataclasses import dataclass, replace
+
 from asyncpg.exceptions._base import InternalClientError
+from connectors_sdk.catalog import SYNC_MODE_STREAMING, Catalog
+from connectors_sdk.source import STREAM_FIELD, Checkpoint, StreamingResyncRequired
 from connectors_sdk.utils import iso_utc
 from sqlalchemy.exc import ProgrammingError
 
+from connectors.es.sink import OP_DELETE, OP_INDEX
+from connectors.sources.mssql.cdc import (
+    CDC_STATE_KEY,
+    OPERATION_DELETE,
+    OPERATION_UPDATE_OLD,
+    CdcSetupError,
+    ChangeRow,
+    InvalidCdcPositionError,
+    Position,
+    decrement_lsn,
+    instance_to_read,
+    lsn_text,
+    table_instances,
+)
 from connectors.sources.mssql.client import MSSQLClient
 from connectors.sources.mssql.validator import MSSQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
@@ -22,10 +42,42 @@ from connectors.sources.shared.database.sql_source import (
     TABLE_STREAM_PREFIX,
     CheckpointedSqlSource,
     cursor_configuration,
+    primary_key,
 )
 
 # Connector will skip the below tables if it gets from the input
 TABLES_TO_SKIP = {"msdb": ["sysutility_ucp_configuration_internal"]}
+
+DEFAULT_CDC_POLL_INTERVAL = 2
+CDC_PAGE_ROWS = 1000
+# A streaming sync yields a checkpoint for every table this often, whatever the poll interval, so it can be stopped.
+CDC_IDLE_CHECKPOINT_SECONDS = 2
+CAPTURE_JOB_CHECK_SECONDS = 60
+# The capture job scans the log every 5 seconds by default.
+CAPTURE_JOB_STALE_SECONDS = 300
+CDC_SUMMARY_SECONDS = 60
+
+
+class StreamNotSelectedError(Exception):
+    pass
+
+
+@dataclass
+class StreamedTable:
+    """A table of a streaming sync and how far its changes were read."""
+
+    name: str
+    stream: str
+    position: Position
+    # What the checkpoint of the stream holds besides the position, incremental syncs continue from it.
+    state: dict
+    committed_at: str | None = None
+    # The capture instance and source table version `columns` and `make_doc` were made for.
+    prepared: tuple | None = None
+    columns: list | None = None
+    make_doc: object = None
+    # The capture instance and LSN range of a read whose position is not saved yet.
+    read: tuple | None = None
 
 
 class MSSQLDataSource(CheckpointedSqlSource):
@@ -36,6 +88,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
     advanced_rules_enabled = True
     incremental_sync_enabled = True
     checkpointing_enabled = True
+    streaming_sync_enabled = True
 
     def __init__(self, configuration):
         """Setup connection to the Microsoft SQL database-server configured by user
@@ -61,6 +114,8 @@ class MSSQLDataSource(CheckpointedSqlSource):
             fetch_size=self.configuration["fetch_size"],
             logger_=self._logger,
         )
+        self._capture_instances = {}
+        self._sees_capture_job = False
 
     def _set_internal_logger(self):
         self.mssql_client.set_logger(self._logger)
@@ -148,6 +203,17 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 "value": False,
             },
             **cursor_configuration(order=13),
+            "cdc_poll_interval": {
+                "default_value": DEFAULT_CDC_POLL_INTERVAL,
+                "display": "numeric",
+                "label": "Change data capture poll interval",
+                "order": 16,
+                "required": False,
+                "tooltip": "Seconds between two reads of the change tables by a streaming sync. The capture job of SQL Server writes them every 5 seconds by default.",
+                "type": "int",
+                "ui_restrictions": ["advanced"],
+                "validations": [{"type": "greater_than", "constraint": 0}],
+            },
         }
 
     async def validate_config(self):
@@ -213,6 +279,17 @@ class MSSQLDataSource(CheckpointedSqlSource):
         return f"{TABLE_STREAM_PREFIX}{self.schema}.{table}"
 
     async def _doc_factory(self, client, table, columns):
+        try:
+            last_update_time = await client.get_table_last_update_time(table=table)
+        except Exception:
+            self._logger.warning(
+                f'Unable to fetch last_updated_time for table "{table}"'
+            )
+            last_update_time = None
+
+        return self._row_doc_factory(table, columns, last_update_time)
+
+    def _row_doc_factory(self, table, columns, last_update_time=None):
         # Document ids have always been built from the key columns in alphabetical order.
         keys = map_column_names(
             column_names=sorted(
@@ -221,13 +298,6 @@ class MSSQLDataSource(CheckpointedSqlSource):
             schema=self.schema,
             tables=[table],
         )
-        try:
-            last_update_time = await client.get_table_last_update_time(table=table)
-        except Exception:
-            self._logger.warning(
-                f'Unable to fetch last_updated_time for table "{table}"'
-            )
-            last_update_time = None
 
         def make_doc(column_names, values):
             names = map_column_names(
@@ -356,13 +426,13 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 ):
                     yield item
         else:
-            # The catalog only lists the tables the user has a privilege on.
-            tables_can_be_hidden = is_wildcard(
-                configured_tables(self.mssql_client.tables)
-            )
-            async for table in self._tables_to_fetch():
+            tables, tables_can_be_hidden = await self._tables()
+            capture_instances = await self._readable_capture_instances()
+            for table in tables:
                 read_streams.add(self._table_stream(table))
-                async for item in self._snapshot_table(self.mssql_client, table):
+                async for item in self._snapshot_table_with_position(
+                    table, table_instances(capture_instances, table)
+                ):
                     yield item
             if not read_streams:
                 self._logger.warning(
@@ -386,6 +456,454 @@ class MSSQLDataSource(CheckpointedSqlSource):
             )
             return
 
-        async for table in self._tables_to_fetch():
+        tables, _ = await self._tables()
+        for table in tables:
+            checkpoint = self.checkpoint(self._table_stream(table))
+            state = (checkpoint.state if checkpoint is not None else None) or {}
             async for item in self._incremental_table(self.mssql_client, table):
+                yield self._with_cdc_position(item, state.get(CDC_STATE_KEY))
+
+    def _selected_tables(self):
+        selected = self.selected_streams()
+        if not selected:
+            return None
+        prefix = f"{TABLE_STREAM_PREFIX}{self.schema}."
+        return {
+            name.removeprefix(prefix): stream
+            for name, stream in selected.items()
+            if name.startswith(prefix)
+        }
+
+    async def _tables(self):
+        """The tables to read, and whether a table that is missing from them can still exist."""
+        selected = self._selected_tables()
+        if selected is None:
+            tables = [table async for table in self._tables_to_fetch()]
+            # The catalog only lists the tables the user has a privilege on.
+            return tables, is_wildcard(configured_tables(self.mssql_client.tables))
+
+        if not selected:
+            self._logger.warning(
+                f"None of the selected streams is a table of schema '{self.schema}'"
+            )
+        readable = set(await self.mssql_client.get_all_table_names())
+        for table in selected.keys() - readable:
+            self._logger.warning(
+                f"Skipping the selected table '{table}', it does not exist or user '{self.mssql_client.user}' may not read it"
+            )
+        return [table for table in selected if table in readable], True
+
+    async def discover(self):
+        """Every table of the schema the user may read and that has a primary key is a stream.
+
+        A table with a capture instance the user may read can be streamed.
+        """
+        tables = [
+            table
+            for table in await self.mssql_client.get_all_table_names()
+            if table not in TABLES_TO_SKIP.get(self.database, [])
+        ]
+        catalog = await self._table_streams(self.mssql_client, tables)
+        captured = {
+            self._table_stream(table)
+            for table in await self._readable_capture_instances()
+        }
+        return Catalog(
+            [
+                replace(
+                    stream,
+                    supported_sync_modes=[
+                        *stream.supported_sync_modes,
+                        SYNC_MODE_STREAMING,
+                    ],
+                )
+                if stream.name in captured
+                else stream
+                for stream in catalog.streams
+            ]
+        )
+
+    async def _readable_capture_instances(self):
+        """The capture instances by table, none when the database has no change data capture or the user may not read the change tables."""
+        enabled, readable, _ = await self.mssql_client.cdc_access()
+        if not enabled or not readable:
+            return {}
+        return await self.mssql_client.capture_instances()
+
+    def _with_cdc_position(self, item, position):
+        if (
+            position is None
+            or not isinstance(item, Checkpoint)
+            or not isinstance(item.state, dict)
+        ):
+            return item
+        return Checkpoint(
+            item.stream, {**item.state, CDC_STATE_KEY: position}, item.complete
+        )
+
+    async def _snapshot_table_with_position(self, table, capture_instances):
+        """Reads a table and stores the change data capture position from before its first row with its checkpoints."""
+        checkpoint = self.checkpoint(self._table_stream(table))
+        if checkpoint is None:
+            position = None
+            if capture_instances:
+                position = await self._current_cdc_position(capture_instances)
+        else:
+            # An interrupted full sync continues with the position from before the rows it already read.
+            position = (checkpoint.state or {}).get(CDC_STATE_KEY)
+
+        async for item in self._snapshot_table(self.mssql_client, table):
+            yield self._with_cdc_position(item, position)
+
+    async def _current_cdc_position(self, capture_instances):
+        """The position that has every change after it in a change table, and every change up to it committed."""
+        before_instance = decrement_lsn(
+            min(instance.start_lsn for instance in capture_instances)
+        )
+        lsn, _, _ = await self.mssql_client.cdc_max_lsn()
+        # Until the capture job has caught up with a new capture instance, the last captured LSN is below the start of the instance.
+        return Position(max(lsn or before_instance, before_instance)).to_state()
+
+    async def get_docs_streaming(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
+        """Applies the changes of the change tables of every streamed table, until it is cancelled.
+
+        Yields:
+            Index and delete operations in the order the changes were made, and a checkpoint for every table after each read of the change tables.
+        """
+        if filtering is not None and filtering.has_advanced_rules():
+            msg = "Streaming sync does not support advanced sync rules."
+            raise NotImplementedError(msg)
+
+        client = self.mssql_client
+        tables = await self._streamed_tables()
+        self._logger.info(
+            f"Streaming the changes of {len(tables)} tables of schema '{self.schema}' from their change tables"
+        )
+        for table in tables:
+            self._instance_to_read(table)
+            if table.position.row is not None:
+                self._logger.info(
+                    f"Continuing table '{table.name}' inside the transaction with commit LSN {lsn_text(table.position.lsn)}, after command {table.position.row.command_id}"
+                )
+
+        poll_interval = self.configuration["cdc_poll_interval"]
+        pause = min(poll_interval, CDC_IDLE_CHECKPOINT_SECONDS)
+        since_poll = poll_interval
+        next_capture_job_check = time.monotonic()
+        next_summary = time.monotonic() + CDC_SUMMARY_SECONDS
+        changes, lag = 0, None
+        while True:
+            if since_poll >= poll_interval:
+                since_poll = 0
+                lsn, committed_at, seconds_ago = await client.cdc_max_lsn()
+                if lsn is not None and any(
+                    table.position.next_lsn <= lsn for table in tables
+                ):
+                    self._capture_instances = await client.capture_instances()
+                    read = 0
+                    for table in tables:
+                        async for item in self._table_changes(table, lsn):
+                            read += not isinstance(item, Checkpoint)
+                            yield item
+                    await self._save_read_positions(tables, lsn, committed_at)
+                    if read:
+                        lag = seconds_ago
+                        self._logger.debug(
+                            f"Read {read} changes up to LSN {lsn_text(lsn)}, which was committed {lag} seconds ago"
+                        )
+                    changes += read
+
+                if time.monotonic() >= next_capture_job_check:
+                    next_capture_job_check = (
+                        time.monotonic() + CAPTURE_JOB_CHECK_SECONDS
+                    )
+                    await self._check_capture_job()
+                if time.monotonic() >= next_summary:
+                    next_summary = time.monotonic() + CDC_SUMMARY_SECONDS
+                    if changes:
+                        self._logger.info(
+                            f"Read {changes} changes of {len(tables)} tables in the last {CDC_SUMMARY_SECONDS} seconds, "
+                            f"the newest was committed {lag} seconds before it was read"
+                        )
+                    changes = 0
+
+            for table in tables:
+                yield self._cdc_checkpoint(table)
+            await asyncio.sleep(pause)
+            since_poll += pause
+
+    async def _streamed_tables(self):
+        """The tables a streaming sync reads, which all need a capture instance and a position."""
+        client = self.mssql_client
+        enabled, readable, self._sees_capture_job = await client.cdc_access()
+        if not enabled:
+            msg = (
+                f"Change data capture is not enabled for database '{self.database}'. "
+                "Enable it with: EXEC sys.sp_cdc_enable_db"
+            )
+            raise CdcSetupError(msg)
+        if not readable:
+            msg = (
+                f"User '{client.user}' may not read the change tables of database '{self.database}'. "
+                f"Allow it with: GRANT SELECT ON SCHEMA::cdc TO {client.queries.quote(client.user)}"
+            )
+            raise CdcSetupError(msg)
+        if not self._sees_capture_job:
+            self._logger.info(
+                f"User '{client.user}' has no VIEW DATABASE STATE permission, so a stopped capture job is not reported"
+            )
+        self._capture_instances = await client.capture_instances()
+
+        selected = self._selected_tables()
+        if selected is None:
+            names = [table async for table in self._tables_to_fetch()]
+        else:
+            names = [
+                table
+                for table, stream in selected.items()
+                if stream.sync_mode == SYNC_MODE_STREAMING
+            ]
+            if not names:
+                msg = f"No table of schema '{self.schema}' is selected with the sync mode 'streaming'."
+                raise StreamNotSelectedError(msg)
+
+        streamed, not_captured = [], []
+        for name in names:
+            columns = await self._readable_columns(client, name)
+            if not primary_key(columns):
+                if selected is not None:
+                    msg = f"Table '{name}' is selected for streaming but has no primary key."
+                    raise CdcSetupError(msg)
+                self._logger.info(
+                    f"Not streaming table '{name}' since no primary key is associated with it"
+                )
+            elif not table_instances(self._capture_instances, name):
+                not_captured.append(name)
+            else:
+                streamed.append(name)
+
+        if not_captured:
+            commands = " ".join(
+                f"EXEC sys.sp_cdc_enable_table @source_schema = {client.queries.text(self.schema)}, "
+                f"@source_name = {client.queries.text(name)}, @role_name = NULL;"
+                for name in not_captured
+            )
+            only_selected = (
+                ""
+                if selected is not None
+                else " Without selected streams a streaming sync streams every table the connector syncs. To stream some of them, select those streams with the sync mode 'streaming'."
+            )
+            msg = (
+                f"Change data capture is not enabled for {', '.join(repr(name) for name in not_captured)} in schema '{self.schema}'. "
+                f"Enable it and run a full sync: {commands}{only_selected}"
+            )
+            raise CdcSetupError(msg)
+        if not streamed:
+            msg = f"Schema '{self.schema}' has no table with a primary key to stream."
+            raise CdcSetupError(msg)
+        return [self._streamed_table(name) for name in streamed]
+
+    def _streamed_table(self, name):
+        stream = self._table_stream(name)
+        checkpoint = self.checkpoint(stream)
+        state = dict((checkpoint.state if checkpoint is not None else None) or {})
+        position = state.pop(CDC_STATE_KEY, None)
+        if position is None:
+            raise StreamingResyncRequired(
+                stream,
+                "no full sync stored a change data capture position for the table",
+            )
+        try:
+            position = Position.from_state(position)
+        except InvalidCdcPositionError as e:
+            raise StreamingResyncRequired(stream, str(e).rstrip(".")) from e
+        return StreamedTable(name, stream, position, state)
+
+    def _cdc_checkpoint(self, table):
+        position = table.position.to_state()
+        if table.committed_at is not None:
+            position["committed_at"] = table.committed_at
+        return Checkpoint(
+            table.stream, {**table.state, CDC_STATE_KEY: position}, complete=True
+        )
+
+    def _instance_to_read(self, table):
+        instances = table_instances(self._capture_instances, table.name)
+        if not instances:
+            raise StreamingResyncRequired(
+                table.stream,
+                "change data capture is not enabled for the table anymore, so changes were not captured",
+            )
+        instance, limit = instance_to_read(instances, table.position)
+        if instance is None:
+            oldest = min(instance.start_lsn for instance in instances)
+            raise StreamingResyncRequired(
+                table.stream,
+                f"the changes after LSN {lsn_text(table.position.lsn)} are not in the change table anymore, it starts at LSN {lsn_text(oldest)}. "
+                "The cleanup job removed them or the capture instance was created later",
+            )
+        return instance, limit
+
+    async def _table_changes(self, table, to_lsn):
+        """Yields the operations for the changes of a table after its position, up to the commit LSN `to_lsn`."""
+        table.read = None
+        instance, limit = self._instance_to_read(table)
+        if limit is not None:
+            to_lsn = min(to_lsn, limit)
+        from_lsn = table.position.next_lsn
+        if from_lsn > to_lsn:
+            return
+
+        await self._prepare(table, instance)
+        try:
+            async for item in self._instance_changes(table, instance, to_lsn):
                 yield item
+        except ProgrammingError:
+            # The change table is gone when its capture instance was dropped.
+            self._capture_instances = await self.mssql_client.capture_instances()
+            if instance.name in {
+                existing.name
+                for existing in table_instances(self._capture_instances, table.name)
+            }:
+                raise
+            self._logger.warning(
+                f"Capture instance '{instance.name}' of table '{table.name}' was dropped while it was read"
+            )
+            return
+        table.read = (instance, from_lsn, to_lsn)
+
+    async def _instance_changes(self, table, instance, to_lsn):
+        from_lsn = table.position.next_lsn
+        old_id = None
+        async for rows in self.mssql_client.cdc_change_pages(
+            instance.name, table.columns, table.position, to_lsn, CDC_PAGE_ROWS
+        ):
+            for _, _, _, operation, *values in rows:
+                doc = table.make_doc(values)
+                if operation == OPERATION_UPDATE_OLD:
+                    old_id = doc["_id"]
+                    continue
+                if operation == OPERATION_DELETE:
+                    yield self._delete_operation(table, doc["_id"])
+                else:
+                    # An update that changed the primary key in place leaves the document of the old key behind.
+                    if old_id is not None and old_id != doc["_id"]:
+                        yield self._delete_operation(table, old_id)
+                    yield doc, None, OP_INDEX
+                old_id = None
+
+            lsn, command_id, seqval, operation = rows[-1][:4]
+            row = ChangeRow(int(command_id), seqval, int(operation))
+            if len(rows) == CDC_PAGE_ROWS and row.operation != OPERATION_UPDATE_OLD:
+                self._fail_if_cleaned(
+                    table,
+                    await self.mssql_client.capture_instance_start_lsn(instance.name),
+                    from_lsn,
+                )
+                table.position = Position(lsn, row)
+                table.committed_at = None
+                yield self._cdc_checkpoint(table)
+
+    def _delete_operation(self, table, doc_id):
+        return {"_id": doc_id, STREAM_FIELD: table.stream}, None, OP_DELETE
+
+    def _fail_if_cleaned(self, table, start_lsn, from_lsn):
+        # The cleanup job moves the start of a change table up before it deletes rows.
+        if start_lsn is not None and start_lsn > from_lsn:
+            raise StreamingResyncRequired(
+                table.stream,
+                f"the cleanup job removed changes after LSN {lsn_text(table.position.lsn)} before they were read",
+            )
+
+    async def _save_read_positions(self, tables, lsn, committed_at):
+        """Moves every table to the end of what was read of it, unless the cleanup job ran into the range meanwhile."""
+        self._capture_instances = await self.mssql_client.capture_instances()
+        for table in tables:
+            if table.read is None:
+                continue
+            instance, from_lsn, to_lsn = table.read
+            start_lsn = next(
+                (
+                    existing.start_lsn
+                    for existing in table_instances(self._capture_instances, table.name)
+                    if existing.name == instance.name
+                ),
+                None,
+            )
+            self._fail_if_cleaned(table, start_lsn, from_lsn)
+            table.position = Position(to_lsn)
+            table.committed_at = (
+                f"{committed_at.isoformat()}Z"
+                if to_lsn == lsn and committed_at is not None
+                else None
+            )
+            table.read = None
+
+    async def _prepare(self, table, instance):
+        """Works out which columns to read from a capture instance and how a row of them becomes a document."""
+        version = (instance.name, instance.table_modified)
+        if table.prepared == version:
+            return
+
+        client = self.mssql_client
+        columns = await client.table_columns(table.name)
+        key = primary_key(columns)
+        if not key:
+            msg = f"Table '{table.name}' can't be streamed, it does not exist anymore or has no primary key."
+            raise CdcSetupError(msg)
+
+        captured = set(await client.captured_columns(instance.name))
+        names = [column.name for column in columns]
+        not_captured = [name for name in names if name not in captured]
+        if not captured.issuperset(column.name for column in key):
+            msg = (
+                f"Capture instance '{instance.name}' of table '{table.name}' does not capture the primary key. "
+                "Create a capture instance that captures every column."
+            )
+            raise CdcSetupError(msg)
+        if not_captured:
+            self._logger.warning(
+                f"Capture instance '{instance.name}' of table '{table.name}' does not capture {', '.join(repr(name) for name in not_captured)}: "
+                "columns that were added after it was created, are computed or were left out. A streaming sync indexes them as null in changed rows. "
+                "For added columns, create a second capture instance with sys.sp_cdc_enable_table and a new @capture_instance name, the stream switches to it, "
+                "then drop the old one with sys.sp_cdc_disable_table and run a full sync."
+            )
+
+        if table.prepared is not None and table.prepared[0] != instance.name:
+            self._logger.info(
+                f"Table '{table.name}' is now read from capture instance '{instance.name}'"
+            )
+        table.columns = [name for name in names if name in captured]
+        positions = {name: index for index, name in enumerate(table.columns)}
+        make_row_doc = self._row_doc_factory(table.name, columns)
+
+        def make_doc(values):
+            doc = self.serialize(
+                doc=make_row_doc(
+                    names,
+                    [
+                        values[positions[name]] if name in positions else None
+                        for name in names
+                    ],
+                )
+            )
+            doc[STREAM_FIELD] = table.stream
+            return doc
+
+        table.make_doc = make_doc
+        table.prepared = version
+
+    async def _check_capture_job(self):
+        if not self._sees_capture_job:
+            return
+        seconds = await self.mssql_client.seconds_since_capture_scan()
+        if seconds is None or seconds > CAPTURE_JOB_STALE_SECONDS:
+            since = (
+                "since the server started"
+                if seconds is None
+                else f"for {seconds} seconds"
+            )
+            self._logger.warning(
+                f"The capture job of database '{self.database}' has not scanned the transaction log {since}, so changes are not captured. "
+                "Check that SQL Server Agent is running and start the job with: EXEC sys.sp_cdc_start_job"
+            )

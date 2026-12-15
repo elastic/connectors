@@ -697,6 +697,9 @@ def mock_tables(source, tables, last_update_time=None):
     client = source.mssql_client
     with (
         patch.object(client, "get_tables_to_fetch", get_tables_to_fetch),
+        patch.object(
+            client, "cdc_access", AsyncMock(return_value=(False, False, False))
+        ),
         patch.object(client, "table_columns", columns),
         patch.object(client, "table_pages", table_pages),
         patch.object(client, "get_table_primary_key", AsyncMock(return_value=["ids"])),
