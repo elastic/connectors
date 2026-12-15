@@ -10,7 +10,7 @@ from elasticsearch import ApiError
 
 from connectors.es.sink import OP_DELETE, OP_INDEX
 from connectors.job_streams import JobStreamReporter
-from connectors.protocol import JobStatus
+from connectors.protocol import JobStatus, JobType, SyncJob
 
 
 def api_error(status, message):
@@ -23,17 +23,27 @@ NO_ENDPOINT = api_error(
 )
 
 
-def sync_job(connectors_api=True):
-    job = Mock()
-    job.id = "job"
-    job.index.feature_use_connectors_api = connectors_api
-    job.index.api.client.perform_request = AsyncMock()
+def sync_job(job_type=JobType.FULL, streams=None):
+    index = Mock()
+    index.api.connector_sync_job_checkpoint = AsyncMock()
+    job = SyncJob(
+        elastic_index=index,
+        doc_source={
+            "_id": "job",
+            "_source": {"job_type": job_type.value, "streams": streams or {}},
+        },
+    )
+    job.log_warning = Mock()
     return job
+
+
+def checkpoint_endpoint(job):
+    return job.index.api.connector_sync_job_checkpoint
 
 
 def reported(job):
     return [
-        call[1]["body"] for call in job.index.api.client.perform_request.await_args_list
+        call.kwargs["checkpoint"] for call in checkpoint_endpoint(job).await_args_list
     ]
 
 
@@ -51,10 +61,7 @@ async def test_stream_state_and_counts_are_mirrored_to_the_job():
         JobStatus.IN_PROGRESS,
     )
 
-    assert job.index.api.client.perform_request.await_args_list[0][0] == (
-        "PUT",
-        "/_connector/_sync_job/job/_checkpoint",
-    )
+    assert checkpoint_endpoint(job).await_args_list[0].kwargs["sync_job_id"] == "job"
     assert reported(job) == [
         {
             "stream": "a",
@@ -102,20 +109,20 @@ async def test_failed_job_reports_the_error_on_unfinished_streams():
 
 async def test_reporting_stops_when_elasticsearch_has_no_checkpoint_endpoint():
     job = sync_job()
-    job.index.api.client.perform_request.side_effect = NO_ENDPOINT
+    checkpoint_endpoint(job).side_effect = NO_ENDPOINT
     reporter = JobStreamReporter(job)
     checkpoints = [Checkpoint("a", {}), Checkpoint("b", {})]
 
     await reporter.report(checkpoints, JobStatus.IN_PROGRESS)
     await reporter.report(checkpoints, JobStatus.COMPLETED)
 
-    job.index.api.client.perform_request.assert_awaited_once()
+    checkpoint_endpoint(job).assert_awaited_once()
     job.log_warning.assert_not_called()
 
 
 async def test_failed_report_is_logged_and_sent_again():
     job = sync_job()
-    job.index.api.client.perform_request.side_effect = [
+    checkpoint_endpoint(job).side_effect = [
         api_error(409, "conflict"),
         None,
     ]
@@ -126,21 +133,68 @@ async def test_failed_report_is_logged_and_sent_again():
     await reporter.report(checkpoints, JobStatus.IN_PROGRESS)
 
     job.log_warning.assert_called_once()
-    assert job.index.api.client.perform_request.await_count == 2
+    assert checkpoint_endpoint(job).await_count == 2
 
 
 async def test_unexpected_failure_of_a_report_does_not_raise():
     job = sync_job()
-    job.index.api.client.perform_request.side_effect = TimeoutError("slow")
+    checkpoint_endpoint(job).side_effect = TimeoutError("slow")
 
     await JobStreamReporter(job).report([Checkpoint("a", {})], JobStatus.COMPLETED)
 
     job.log_warning.assert_called_once()
 
 
-async def test_nothing_is_reported_without_the_connectors_api():
-    job = sync_job(connectors_api=False)
+async def test_streams_of_a_streaming_job_keep_the_status_of_the_job():
+    job = sync_job(JobType.STREAMING)
+    reporter = JobStreamReporter(job)
+    checkpoints = [Checkpoint("a", {"token": 1}, complete=True)]
 
-    await JobStreamReporter(job).report([Checkpoint("a", {})], JobStatus.IN_PROGRESS)
+    await reporter.report(checkpoints, JobStatus.IN_PROGRESS)
+    await reporter.report(checkpoints, JobStatus.SUSPENDED)
 
-    job.index.api.client.perform_request.assert_not_awaited()
+    assert [body["status"] for body in reported(job)] == ["in_progress", "suspended"]
+
+
+async def test_resumed_job_continues_the_counts_it_reported():
+    job = sync_job(
+        JobType.STREAMING,
+        streams={
+            "a": {
+                "indexed_document_count": 10,
+                "deleted_document_count": 2,
+                "rejected_document_count": 1,
+                "status": "suspended",
+            }
+        },
+    )
+    reporter = JobStreamReporter(job)
+    reporter.continue_counts()
+    reporter.count(({"_id": 1, STREAM_FIELD: "a"}, None, OP_INDEX))
+
+    await reporter.report(
+        [Checkpoint("a", {"token": 2}, complete=True)],
+        JobStatus.IN_PROGRESS,
+        rejected=3,
+    )
+
+    assert reported(job) == [
+        {
+            "stream": "a",
+            "status": "in_progress",
+            "indexed_document_count": 11,
+            "deleted_document_count": 2,
+            "rejected_document_count": 4,
+            "cursor": {"token": 2},
+        }
+    ]
+
+
+async def test_rejections_are_not_reported_for_several_streams():
+    job = sync_job()
+
+    await JobStreamReporter(job).report(
+        [Checkpoint("a", {}), Checkpoint("b", {})], JobStatus.IN_PROGRESS, rejected=3
+    )
+
+    assert all("rejected_document_count" not in body for body in reported(job))
