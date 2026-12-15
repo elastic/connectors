@@ -171,6 +171,83 @@ async def test_advanced_rules_validator_rejects_allow_partial_results():
     assert "deleted from the index" in validation_result.validation_message
 
 
+@pytest.mark.parametrize(
+    "pipeline, write_stage",
+    [
+        ([{"$match": {"a": 1}}, {"$out": "copy"}], "$out"),
+        ([{"$out": {"db": "other", "coll": "copy"}}], "$out"),
+        ([{"$match": {"a": 1}}, {"$merge": {"into": "copy"}}], "$merge"),
+        ([{"$facet": {"read": [{"$count": "n"}], "write": [{"$out": "c"}]}}], "$out"),
+        (
+            [{"$lookup": {"from": "b", "as": "b", "pipeline": [{"$merge": "c"}]}}],
+            "$merge",
+        ),
+        ([{"$unionWith": {"coll": "b", "pipeline": [{"$out": "c"}]}}], "$out"),
+        (
+            [
+                {
+                    "$facet": {
+                        "nested": [
+                            {
+                                "$unionWith": {
+                                    "coll": "b",
+                                    "pipeline": [
+                                        {
+                                            "$lookup": {
+                                                "from": "c",
+                                                "as": "c",
+                                                "pipeline": [{"$merge": "d"}],
+                                            }
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    }
+                }
+            ],
+            "$merge",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_advanced_rules_validator_rejects_pipelines_that_write(
+    pipeline, write_stage
+):
+    validation_result = await MongoAdvancedRulesValidator().validate(
+        {"aggregate": {"pipeline": pipeline}}
+    )
+
+    assert not validation_result.is_valid
+    assert (
+        validation_result.validation_message
+        == f"'{write_stage}' is not supported in an 'aggregate' pipeline: it writes to the source database."
+    )
+
+
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$replaceRoot": {"newRoot": {"$mergeObjects": ["$a", "$b"]}}}],
+        [{"$project": {"out": "$out", "merge": "$merge"}}],
+        [{"$match": {"field": {"$in": ["$out", "$merge"]}}}],
+        [{"$lookup": {"from": "b", "localField": "a", "foreignField": "a", "as": "b"}}],
+        [{"$lookup": {"from": "b", "as": "b", "pipeline": [{"$match": {"a": 1}}]}}],
+        [{"$unionWith": "b"}],
+        [{"$unionWith": {"coll": "b", "pipeline": [{"$project": {"a": 1}}]}}],
+        [{"$facet": {"count": [{"$count": "n"}], "top": [{"$limit": 5}]}}],
+        ["not a stage"],
+    ],
+)
+@pytest.mark.asyncio
+async def test_advanced_rules_validator_accepts_pipelines_that_only_read(pipeline):
+    validation_result = await MongoAdvancedRulesValidator().validate(
+        {"aggregate": {"pipeline": pipeline}}
+    )
+
+    assert validation_result.is_valid
+
+
 def build_resp():
     doc1 = {"id": "one", "tuple": (1, 2, 3), "date": datetime.now()}
     doc2 = {"id": "two", "dict": {"a": "b"}, "decimal": Decimal128("0.0005")}
