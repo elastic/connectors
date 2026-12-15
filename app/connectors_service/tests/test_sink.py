@@ -2778,7 +2778,10 @@ async def test_bulk_insert_transient_retries_handle_duplicate_ids():
         ],
     }
     retry_response = {
-        "items": [{"index": {"_id": "1", "status": 200, "result": "updated"}}]
+        "items": [
+            {"index": {"_id": "1", "status": 200, "result": "updated"}},
+            {"index": {"_id": "1", "status": 200, "result": "updated"}},
+        ]
     }
     client.bulk_insert = AsyncMock(side_effect=[first_response, retry_response])
 
@@ -2787,9 +2790,9 @@ async def test_bulk_insert_transient_retries_handle_duplicate_ids():
             operations, "pipeline"
         )
 
-    # Only the earlier duplicate is re-sent, and its own payload at that.
-    assert client.bulk_insert.await_args_list[1].args[0] == operations[:2]
-    assert [i["index"]["result"] for i in merged["items"]] == ["updated", "created"]
+    # The later duplicate is re-sent after the failed one, so it is still the last write.
+    assert client.bulk_insert.await_args_list[1].args[0] == operations
+    assert [i["index"]["result"] for i in merged["items"]] == ["updated", "updated"]
     assert merged["errors"] is False
 
 
@@ -2888,3 +2891,39 @@ async def test_batch_bulk_retries_transient_items_before_error_monitor():
 
     assert sink.counters.get(RESULT_SUCCESS) == 1
     assert sink.counters.get(RESULT_ERROR) == 0
+
+
+@pytest.mark.asyncio
+async def test_sink_holds_back_a_batch_with_an_id_that_is_still_in_flight():
+    first_request = asyncio.get_running_loop().create_future()
+    requests = []
+
+    async def bulk_insert(operations, pipeline):
+        requests.append(_doc_ids(operations))
+        if len(requests) == 1:
+            await first_request
+        return {"items": []}
+
+    client = Mock()
+    client.bulk_insert = bulk_insert
+    items = [(1, _doc("1")), (1, _doc("2")), (1, _doc("1")), (1, _doc("3"))]
+    sink = Sink(
+        client=client,
+        queue=_queue_yielding(items),
+        chunk_size=2,
+        pipeline={"name": "pipeline"},
+        chunk_mem_size=100,
+        max_concurrency=5,
+        max_retries=0,
+        retry_interval=0,
+        error_monitor=Mock(),
+    )
+
+    run = asyncio.create_task(sink._run())
+    for _ in range(50):
+        await asyncio.sleep(0)
+    assert requests == [["1"], ["2"]]
+
+    first_request.set_result(None)
+    await run
+    assert requests == [["1"], ["2"], ["1"], ["3"]]

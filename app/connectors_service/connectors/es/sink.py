@@ -194,6 +194,9 @@ class Sink:
     ):
         self.client = client
         self.queue = queue
+        self._batch_num = 0
+        # ids of every dispatched batch whose bulk request has no final outcome yet, by batch number
+        self._unresolved = {}
         self.chunk_size = chunk_size
         self.pipeline = pipeline
         self.chunk_mem_size = chunk_mem_size * 1024 * 1024
@@ -299,6 +302,17 @@ class Sink:
                 return item[action].get("_id")
         return None
 
+    def _retry_positions(self, entries, failed):
+        """Adds later operations on the failed ids, so that a retry cannot overwrite a newer operation."""
+        first_failure = {}
+        for i in failed:
+            first_failure.setdefault(self._bulk_item_doc_id(entries[i][0]), i)
+        return [
+            i
+            for i, entry in enumerate(entries)
+            if first_failure.get(self._bulk_item_doc_id(entry[0]), len(entries)) <= i
+        ]
+
     def _is_transient_item_failure(self, item):
         for action in (OP_INDEX, OP_DELETE, OP_CREATE, OP_UPDATE):
             if action not in item:
@@ -346,13 +360,14 @@ class Sink:
                     )
                 )
 
-                retry_ops = [line for i in failed for line in entries[i]]
+                retried = self._retry_positions(entries, failed)
+                retry_ops = [line for i in retried for line in entries[i]]
                 retry_items = (
                     await self.client.bulk_insert(retry_ops, pipeline_name)
                 ).get("items", [])
-                if len(retry_items) != len(failed):
+                if len(retry_items) != len(retried):
                     break
-                for i, item in zip(failed, retry_items, strict=True):
+                for i, item in zip(retried, retry_items, strict=True):
                     items[i] = item
 
             still_failing = [
@@ -487,6 +502,19 @@ class Sink:
 
         return await self.queue.get()
 
+    async def _wait_for_ids(self, ids):
+        """Holds a batch back while an earlier batch still works on one of its ids, so that operations on an id are applied in emission order."""
+        while any(not ids.isdisjoint(other) for other in self._unresolved.values()):
+            self.bulk_tasks.raise_any_exception()
+            await asyncio.wait(
+                self.bulk_tasks.tasks, return_when=asyncio.FIRST_COMPLETED
+            )
+
+    async def _resolve_batch(self, batch_num, operations, stats):
+        res = await self._batch_bulk(operations, stats)
+        del self._unresolved[batch_num]
+        return res
+
     async def run(self):
         try:
             await self._run()
@@ -514,24 +542,28 @@ class Sink:
         """
         try:
             batch = []
+            batch_ids = set()
             # stats is a dictionary containing stats for 3 operations. In each sub-dictionary, it is a doc id to size map.
             stats = {OP_INDEX: {}, OP_UPDATE: {}, OP_DELETE: {}}
             bulk_size = 0
             overhead_size = None
-            batch_num = 0  # incremented per dispatched batch
 
             async def _dispatch_batch():
-                nonlocal batch_num, stats, bulk_size
-                batch_num += 1
+                nonlocal batch_ids, stats, bulk_size
+                await self._wait_for_ids(batch_ids)
+                self._batch_num += 1
+                self._unresolved[self._batch_num] = batch_ids
                 await self.bulk_tasks.put(
                     functools.partial(
-                        self._batch_bulk,
+                        self._resolve_batch,
+                        self._batch_num,
                         copy.copy(batch),
                         copy.copy(stats),
                     ),
-                    name=f"Elasticsearch Sink: _bulk batch #{batch_num}",
+                    name=f"Elasticsearch Sink: _bulk batch #{self._batch_num}",
                 )
                 batch.clear()
+                batch_ids = set()
                 stats = {OP_INDEX: {}, OP_UPDATE: {}, OP_DELETE: {}}
                 bulk_size = 0
 
@@ -590,6 +622,7 @@ class Sink:
                     stats[operation][doc_id] = max(doc_size - overhead_size, 0)
                 self.counters.increment(operation, namespace=BULK_OPERATIONS)
                 batch.extend(ops)
+                batch_ids.add(doc_id)
                 bulk_size += doc_size
 
                 # Also flush when this doc fills the batch up to (or past) the
