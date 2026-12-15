@@ -135,16 +135,6 @@ class Queries(ABC):
         pass
 
     @abstractmethod
-    def table_last_update_time(self, **kwargs):
-        """Query to get the last update time of the table"""
-        pass
-
-    @abstractmethod
-    def table_data_count(self, **kwargs):
-        """Query to get the number of rows in the table"""
-        pass
-
-    @abstractmethod
     def all_schemas(self):
         """Query to get all schemas of database"""
         pass

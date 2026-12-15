@@ -3,7 +3,6 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
-from datetime import datetime, timezone
 from ipaddress import (
     IPv4Address,
     IPv4Interface,
@@ -232,11 +231,11 @@ class PostgreSQLDataSource(BaseDataSource):
 
         return super().serialize(doc)
 
-    def row2doc(self, row, doc_id, table, timestamp):
+    def row2doc(self, row, doc_id, table):
         row.update(
             {
                 "_id": doc_id,
-                "_timestamp": timestamp,
+                "_timestamp": iso_utc(),
                 "database": self.database,
                 "table": table,
                 "schema": self.schema,
@@ -316,107 +315,59 @@ class PostgreSQLDataSource(BaseDataSource):
             )
             return
 
-        last_update_times = []
-        for table in tables:
-            try:
-                last_update_time = (
-                    await self.postgresql_client.get_table_last_update_time(table)
-                )
-            except Exception:
-                self._logger.warning(
-                    f"Last update time is not found for Table: {table}"
-                )
-                last_update_time = datetime.now(timezone.utc)
-            # MAX() is NULL for a table without commit timestamps (an empty table,
-            # or rows written before track_commit_timestamp was enabled)
-            if last_update_time is not None:
-                last_update_times.append(last_update_time)
-
-        last_update_time = max(last_update_times) if last_update_times else None
-
         async for row in self.yield_rows_for_query(
             primary_key_columns=primary_key_columns, tables=tables, query=query
         ):
             doc_id = f"{self.database}_{self.schema}_{hash_id(list(tables), row, primary_key_columns)}"
 
-            yield self.serialize(
-                doc=self.row2doc(
-                    row=row,
-                    doc_id=doc_id,
-                    table=tables,
-                    timestamp=last_update_time or iso_utc(),
-                )
-            )
+            yield self.serialize(doc=self.row2doc(row=row, doc_id=doc_id, table=tables))
 
     async def _yield_all_docs_from_tables(self, table):
-        row_count = await self.postgresql_client.get_table_row_count(table=table)
-        if row_count > 0:
-            # Query to get the table's primary key
-            self._logger.debug(f"Total '{row_count}' rows found in table '{table}'")
-            keys, order_by_columns = await self.get_primary_key(tables=[table])
-            if keys:
-                try:
-                    last_update_time = (
-                        await self.postgresql_client.get_table_last_update_time(
-                            table=table
-                        )
-                    )
-                except Exception:
-                    self._logger.warning(
-                        f"Unable to fetch last_updated_time for table  '{table}'"
-                    )
-                    last_update_time = None
-                async for row in self.yield_rows_for_query(
-                    primary_key_columns=keys,
-                    tables=[table],
-                    row_count=row_count,
-                    order_by_columns=order_by_columns,
-                ):
-                    doc_id = (
-                        f"{self.database}_{self.schema}_{hash_id([table], row, keys)}"
-                    )
-                    yield self.serialize(
-                        doc=self.row2doc(
-                            row=row,
-                            doc_id=doc_id,
-                            table=table,
-                            timestamp=last_update_time or iso_utc(),
-                        )
-                    )
-            else:
-                self._logger.warning(
-                    f"Skipping table '{table}' from database '{self.database}' since no primary key is associated with it. Assign primary key to the table to index it in the next sync interval."
-                )
-        else:
-            self._logger.warning(f"No rows found for table '{table}'")
+        keys, order_by_columns = await self.get_primary_key(tables=[table])
+        if not keys:
+            self._logger.warning(
+                f"Skipping table '{table}' from database '{self.database}' since no primary key is associated with it. Assign primary key to the table to index it in the next sync interval."
+            )
+            return
+
+        async for row in self.yield_rows_for_query(
+            primary_key_columns=keys,
+            tables=[table],
+            order_by_columns=order_by_columns,
+        ):
+            doc_id = f"{self.database}_{self.schema}_{hash_id([table], row, keys)}"
+            yield self.serialize(doc=self.row2doc(row=row, doc_id=doc_id, table=table))
 
     async def yield_rows_for_query(
         self,
         primary_key_columns,
         tables,
         query=None,
-        row_count=None,
         order_by_columns=None,
     ):
         if query is None:
             streamer = self.postgresql_client.data_streamer(
-                table=tables[0], row_count=row_count, order_by_columns=order_by_columns
+                table=tables[0], order_by_columns=order_by_columns
             )
         else:
             streamer = self.postgresql_client.data_streamer(query=query)
-        column_names = await anext(streamer)
-        column_names = map_column_names(
-            column_names=column_names, schema=self.schema, tables=tables
-        )
 
-        if not set(primary_key_columns) - set(column_names):
-            async for row in streamer:
-                row = dict(zip(column_names, row, strict=True))
-                yield row
-        else:
-            self._logger.warning(
-                f"Skipping query {query} for tables {', '.join(tables)} as primary key column or unique ID column name is not present in query."
+        try:
+            column_names = await anext(streamer)
+            column_names = map_column_names(
+                column_names=column_names, schema=self.schema, tables=tables
             )
+
+            if set(primary_key_columns) - set(column_names):
+                self._logger.warning(
+                    f"Skipping query {query} for tables {', '.join(tables)} as primary key column or unique ID column name is not present in query."
+                )
+                return
+
+            async for row in streamer:
+                yield dict(zip(column_names, row, strict=True))
+        finally:
+            await streamer.aclose()
 
     async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch databases, tables and rows in async manner.

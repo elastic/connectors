@@ -7,7 +7,7 @@
 
 import ssl
 from contextlib import asynccontextmanager, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal
 from ipaddress import (
     IPv4Address,
@@ -90,6 +90,12 @@ class MockSsl:
 class ConnectionAsync:
     """This class creates dummy connection with database and return dummy cursor"""
 
+    def __init__(self):
+        self.queries = []
+
+    def __await__(self):
+        return self.__aenter__().__await__()
+
     async def __aenter__(self):
         """Make a dummy database connection and return it"""
         return self
@@ -98,8 +104,19 @@ class ConnectionAsync:
         """Make sure the dummy database connection gets closed"""
         pass
 
-    async def execute(self, query):
+    async def close(self):
+        pass
+
+    async def execution_options(self, **kwargs):
+        return self
+
+    async def execute(self, query, parameters=None):
         """This method returns dummy cursor"""
+        self.queries.append(str(query))
+        return CursorAsync(query=query)
+
+    async def stream(self, query):
+        self.queries.append(str(query))
         return CursorAsync(query=query)
 
 
@@ -139,10 +156,6 @@ class CursorAsync:
             query_object = PostgreSQLQueries()
             if self.query == query_object.all_tables(database="xe", schema=SCHEMA):
                 return [(TABLE,)]
-            elif self.query == query_object.table_data_count(
-                schema=SCHEMA, table=TABLE
-            ):
-                return [(10,)]
             elif self.query == query_object.table_primary_key(
                 schema=SCHEMA, table=TABLE
             ):
@@ -151,14 +164,6 @@ class CursorAsync:
                 schema=SCHEMA, table=CUSTOMER_TABLE
             ):
                 return [("ids",)]
-            elif self.query == query_object.table_last_update_time(
-                schema=SCHEMA, table=TABLE
-            ):
-                return [("2023-02-21T08:37:15+00:00",)]
-            elif self.query == query_object.table_last_update_time(
-                schema=SCHEMA, table=CUSTOMER_TABLE
-            ):
-                return [("2023-02-21T08:37:15+00:00",)]
             elif self.query.lower() == "select * from customer":
                 return [(1, "customer_1"), (2, "customer_2")]
             elif self.query == query_object.ping():
@@ -175,6 +180,12 @@ class CursorAsync:
                     ),
                 ]
         return []
+
+    def fetchall(self):
+        return self.fetchmany(size=None)
+
+    async def partitions(self, size):
+        yield self.fetchmany(size=size)
 
     async def __aexit__(self, exception_type, exception_value, exception_traceback):
         """Make sure the dummy database connection gets closed"""
@@ -458,7 +469,7 @@ async def test_get_docs():
                     "public_emp_table_ids": 1,
                     "public_emp_table_names": "abcd",
                     "_id": "xe_public_emp_table_1",
-                    "_timestamp": "2023-02-21T08:37:15+00:00",
+                    "_timestamp": TIME,
                     "database": "xe",
                     "table": "emp_table",
                     "schema": "public",
@@ -467,7 +478,7 @@ async def test_get_docs():
                     "public_emp_table_ids": 2,
                     "public_emp_table_names": "xyz",
                     "_id": "xe_public_emp_table_2",
-                    "_timestamp": "2023-02-21T08:37:15+00:00",
+                    "_timestamp": TIME,
                     "database": "xe",
                     "table": "emp_table",
                     "schema": "public",
@@ -505,7 +516,7 @@ async def test_get_docs():
                     "public_emp_table_ids": 1,
                     "public_emp_table_names": "abcd",
                     "_id": "xe_public_emp_table_1",
-                    "_timestamp": "2023-02-21T08:37:15+00:00",
+                    "_timestamp": TIME,
                     "database": "xe",
                     "table": ["emp_table"],
                     "schema": "public",
@@ -514,7 +525,7 @@ async def test_get_docs():
                     "public_emp_table_ids": 2,
                     "public_emp_table_names": "xyz",
                     "_id": "xe_public_emp_table_2",
-                    "_timestamp": "2023-02-21T08:37:15+00:00",
+                    "_timestamp": TIME,
                     "database": "xe",
                     "table": ["emp_table"],
                     "schema": "public",
@@ -541,7 +552,7 @@ async def test_get_docs():
                     "public_emp_table_ids": 1,
                     "public_emp_table_names": "abcd",
                     "_id": "xe_public_emp_table_1",
-                    "_timestamp": "2023-02-21T08:37:15+00:00",
+                    "_timestamp": TIME,
                     "database": "xe",
                     "table": ["emp_table"],
                     "schema": "public",
@@ -550,7 +561,7 @@ async def test_get_docs():
                     "public_emp_table_ids": 2,
                     "public_emp_table_names": "xyz",
                     "_id": "xe_public_emp_table_2",
-                    "_timestamp": "2023-02-21T08:37:15+00:00",
+                    "_timestamp": TIME,
                     "database": "xe",
                     "table": ["emp_table"],
                     "schema": "public",
@@ -559,7 +570,7 @@ async def test_get_docs():
                     "public_customer_ids": 1,
                     "public_customer_names": "customer_1",
                     "_id": "xe_public_customer_1",
-                    "_timestamp": "2023-02-21T08:37:15+00:00",
+                    "_timestamp": TIME,
                     "database": "xe",
                     "table": ["customer"],
                     "schema": "public",
@@ -568,7 +579,7 @@ async def test_get_docs():
                     "public_customer_ids": 2,
                     "public_customer_names": "customer_2",
                     "_id": "xe_public_customer_2",
-                    "_timestamp": "2023-02-21T08:37:15+00:00",
+                    "_timestamp": TIME,
                     "database": "xe",
                     "table": ["customer"],
                     "schema": "public",
@@ -597,7 +608,7 @@ async def test_get_docs():
                     "public_emp_table_ids": 1,
                     "public_emp_table_names": "abcd",
                     "_id": "xe_public_emp_table_1",
-                    "_timestamp": "2023-02-21T08:37:15+00:00",
+                    "_timestamp": TIME,
                     "database": "xe",
                     "table": ["emp_table"],
                     "schema": "public",
@@ -606,7 +617,7 @@ async def test_get_docs():
                     "public_emp_table_ids": 2,
                     "public_emp_table_names": "xyz",
                     "_id": "xe_public_emp_table_2",
-                    "_timestamp": "2023-02-21T08:37:15+00:00",
+                    "_timestamp": TIME,
                     "database": "xe",
                     "table": ["emp_table"],
                     "schema": "public",
@@ -631,64 +642,6 @@ async def test_get_docs_with_advanced_rules(filtering, expected_response):
                 actual_response.append(doc[0])
 
             assert actual_response == expected_response
-
-
-LAST_UPDATE_TIME = datetime(2023, 2, 21, 8, 37, 15, tzinfo=timezone.utc)
-SYNC_TIME = "2023-03-09T00:00:00+00:00"
-
-
-@pytest.mark.parametrize(
-    "last_update_times, expected_timestamp",
-    [
-        pytest.param(
-            [None, LAST_UPDATE_TIME], LAST_UPDATE_TIME.isoformat(), id="one-table-empty"
-        ),
-        pytest.param([None, None], SYNC_TIME, id="no-table-has-commit-timestamps"),
-        pytest.param(
-            [Exception("commit timestamp lookup failed"), LAST_UPDATE_TIME],
-            SYNC_TIME,
-            id="lookup-failed-for-one-table",
-        ),
-    ],
-)
-@freeze_time(SYNC_TIME)
-@pytest.mark.asyncio
-async def test_yield_docs_custom_query_timestamp_across_tables(
-    last_update_times, expected_timestamp
-):
-    async def rows(**kwargs):
-        yield {"public_emp_table_ids": 1}
-
-    async with create_source(
-        PostgreSQLDataSource,
-        database="xe",
-        tables="*",
-        schema="public",
-        port=5432,
-    ) as source:
-        with (
-            patch.object(
-                source,
-                "get_primary_key",
-                AsyncMock(return_value=(["public_emp_table_ids"], ["ids"])),
-            ),
-            patch.object(
-                source.postgresql_client,
-                "get_table_last_update_time",
-                AsyncMock(side_effect=last_update_times),
-            ),
-            patch.object(source, "yield_rows_for_query", rows),
-        ):
-            docs = [
-                doc
-                async for doc in source._yield_docs_custom_query(
-                    tables=[TABLE, CUSTOMER_TABLE],
-                    query="select * from emp_table left join customer on true",
-                    id_columns=None,
-                )
-            ]
-
-    assert [doc["_timestamp"] for doc in docs] == [expected_timestamp]
 
 
 def test_table_primary_key_query():
@@ -1211,20 +1164,17 @@ PERMISSION_DENIED = ProgrammingError(
 @contextmanager
 def mock_tables(source, tables):
     """Serve `tables` ({name: rows}) from the client. An exception in place of the
-    rows fails the row count; an exception among the rows fails the read there."""
+    rows fails the first page; an exception among the rows fails the read there."""
 
     async def get_tables_to_fetch():
         for table in tables:
             yield table
 
-    async def get_table_row_count(table):
-        if isinstance(tables[table], Exception):
-            raise tables[table]
-        return len([row for row in tables[table] if not isinstance(row, Exception)])
-
     async def data_streamer(table=None, query=None, **kwargs):
         if table is None:
             table = next(name for name in tables if name in query)
+        if isinstance(tables[table], Exception):
+            raise tables[table]
         yield ["ids", "names"]
         for row in tables[table]:
             if isinstance(row, Exception):
@@ -1234,11 +1184,7 @@ def mock_tables(source, tables):
     client = source.postgresql_client
     with (
         patch.object(client, "get_tables_to_fetch", get_tables_to_fetch),
-        patch.object(client, "get_table_row_count", get_table_row_count),
         patch.object(client, "get_table_primary_key", AsyncMock(return_value=["ids"])),
-        patch.object(
-            client, "get_table_last_update_time", AsyncMock(return_value=None)
-        ),
         patch.object(client, "data_streamer", data_streamer),
     ):
         yield
@@ -1250,7 +1196,7 @@ def mock_tables(source, tables):
         pytest.param(
             PERMISSION_DENIED,
             ["xe_public_emp_table_1", "xe_public_emp_table_2"],
-            id="row-count-fails",
+            id="first-page-fails",
         ),
         pytest.param(
             [(1, "customer_1"), PERMISSION_DENIED, (2, "customer_2")],
@@ -1388,3 +1334,308 @@ async def test_full_sync_deletes_the_rows_of_a_table_that_was_emptied():
 
     assert extractor.error is None
     assert deleted_ids == ["xe_public_customer_1", "xe_public_customer_2"]
+
+
+class FakeResult:
+    def __init__(self, columns, rows):
+        self.columns = columns
+        self.rows = rows
+        self.partition_sizes = []
+
+    def keys(self):
+        return self.columns
+
+    def fetchall(self):
+        return self.rows
+
+    async def partitions(self, size):
+        for start in range(0, len(self.rows), size):
+            partition = self.rows[start : start + size]
+            for row in partition:
+                if isinstance(row, Exception):
+                    raise row
+            self.partition_sizes.append(len(partition))
+            yield partition
+
+
+class FakeConnection:
+    def __init__(self, engine):
+        self.engine = engine
+
+    def __await__(self):
+        return self.__aenter__().__await__()
+
+    async def __aenter__(self):
+        self.engine.open_connections += 1
+        return self
+
+    async def __aexit__(self, exception_type, exception_value, exception_traceback):
+        await self.close()
+
+    async def close(self):
+        self.engine.open_connections -= 1
+
+    async def execution_options(self, **kwargs):
+        return self
+
+    async def execute(self, query, parameters=None):
+        self.engine.executed.append((str(query), parameters))
+        return self._next_result()
+
+    async def stream(self, query):
+        self.engine.executed.append((str(query), None))
+        return self._next_result()
+
+    def _next_result(self):
+        outcome = self.engine.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        result = FakeResult(self.engine.columns, outcome)
+        self.engine.results.append(result)
+        return result
+
+
+class FakeEngine:
+    """Answers each statement with the next of `outcomes`: rows, or an exception to raise."""
+
+    def __init__(self, columns, outcomes):
+        self.columns = columns
+        self.outcomes = list(outcomes)
+        self.executed = []
+        self.results = []
+        self.open_connections = 0
+        self.dispose = AsyncMock()
+
+    def connect(self):
+        return FakeConnection(self)
+
+
+def create_client(engine=None, fetch_size=2, retry_count=1):
+    client = PostgreSQLClient(
+        host="127.0.0.1",
+        port=5432,
+        user="admin",
+        password="changeme",
+        database="xe",
+        schema=SCHEMA,
+        tables="*",
+        ssl_enabled=False,
+        ssl_ca="",
+        logger_=Mock(),
+        retry_count=retry_count,
+        fetch_size=fetch_size,
+    )
+    if engine is not None:
+        client.engine = engine
+    return client
+
+
+@pytest.mark.parametrize(
+    "columns, after_key, expected_query",
+    [
+        (
+            ["id"],
+            False,
+            'SELECT * FROM "public"."emp_table" ORDER BY "id" LIMIT 50',
+        ),
+        (
+            ["id"],
+            True,
+            'SELECT * FROM "public"."emp_table" WHERE ("id") > (:key_0) ORDER BY "id" LIMIT 50',
+        ),
+        (
+            ["tenant", "Seq No"],
+            True,
+            'SELECT * FROM "public"."emp_table" WHERE ("tenant", "Seq No") > (:key_0, :key_1) ORDER BY "tenant", "Seq No" LIMIT 50',
+        ),
+    ],
+)
+def test_table_data_query(columns, after_key, expected_query):
+    query = PostgreSQLQueries().table_data(
+        schema=SCHEMA, table=TABLE, columns=columns, limit=50, after_key=after_key
+    )
+
+    assert query == expected_query
+
+
+FIRST_PAGE_QUERY = 'SELECT * FROM "public"."emp_table" ORDER BY "tenant", "seq" LIMIT 2'
+NEXT_PAGE_QUERY = 'SELECT * FROM "public"."emp_table" WHERE ("tenant", "seq") > (:key_0, :key_1) ORDER BY "tenant", "seq" LIMIT 2'
+COLUMNS = ["seq", "names", "tenant"]
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        pytest.param(
+            [[(1, "a", "x"), (2, "b", "x")], [(1, "c", "y")]], id="short-last-page"
+        ),
+        pytest.param(
+            [[(1, "a", "x"), (2, "b", "x")], [(1, "c", "y"), (2, "d", "y")], []],
+            id="empty-page-after-a-full-one",
+        ),
+        pytest.param([[]], id="empty-table"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_data_streamer_pages_a_table_by_primary_key(pages):
+    engine = FakeEngine(COLUMNS, pages)
+    client = create_client(engine)
+
+    rows = [
+        row
+        async for row in client.data_streamer(
+            table=TABLE, order_by_columns=["tenant", "seq"]
+        )
+    ]
+
+    assert rows == [COLUMNS] + [row for page in pages for row in page]
+    assert engine.executed == [(FIRST_PAGE_QUERY, {})] + [
+        (NEXT_PAGE_QUERY, {"key_0": page[-1][2], "key_1": page[-1][0]})
+        for page in pages[:-1]
+    ]
+    assert engine.open_connections == 0
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_data_streamer_retries_a_failed_page_without_repeating_rows():
+    engine = FakeEngine(
+        COLUMNS,
+        [
+            [(1, "a", "x"), (2, "b", "x")],
+            Exception("connection reset"),
+            [(1, "c", "y")],
+        ],
+    )
+    client = create_client(engine, retry_count=2)
+
+    rows = [
+        row
+        async for row in client.data_streamer(
+            table=TABLE, order_by_columns=["tenant", "seq"]
+        )
+    ]
+
+    assert rows == [COLUMNS, (1, "a", "x"), (2, "b", "x"), (1, "c", "y")]
+    assert engine.executed == [
+        (FIRST_PAGE_QUERY, {}),
+        (NEXT_PAGE_QUERY, {"key_0": "x", "key_1": 2}),
+        (NEXT_PAGE_QUERY, {"key_0": "x", "key_1": 2}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_data_streamer_raises_when_a_page_keeps_failing():
+    engine = FakeEngine(COLUMNS, [[(1, "a", "x"), (2, "b", "x")], PERMISSION_DENIED])
+    client = create_client(engine, retry_count=3)
+
+    rows = []
+    with pytest.raises(ProgrammingError):
+        async for row in client.data_streamer(
+            table=TABLE, order_by_columns=["tenant", "seq"]
+        ):
+            rows.append(row)
+
+    assert rows == [COLUMNS, (1, "a", "x"), (2, "b", "x")]
+    assert engine.open_connections == 0
+
+
+QUERY = "select * from emp_table"
+QUERY_ROWS = [(1, "a", "x"), (2, "b", "x"), (3, "c", "x"), (4, "d", "x"), (5, "e", "x")]
+
+
+@pytest.mark.asyncio
+async def test_data_streamer_reads_a_query_in_batches_of_fetch_size():
+    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    client = create_client(engine, fetch_size=2)
+
+    rows = [row async for row in client.data_streamer(query=QUERY)]
+
+    assert rows == [COLUMNS] + QUERY_ROWS
+    assert engine.executed == [(QUERY, None)]
+    assert engine.results[0].partition_sizes == [2, 2, 1]
+    assert engine.open_connections == 0
+
+
+@pytest.mark.asyncio
+async def test_data_streamer_keeps_the_connection_open_only_while_reading_a_query():
+    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    client = create_client(engine, fetch_size=2)
+
+    streamer = client.data_streamer(query=QUERY)
+    assert await anext(streamer) == COLUMNS
+    assert await anext(streamer) == (1, "a", "x")
+    assert engine.open_connections == 1
+
+    await streamer.aclose()
+
+    assert engine.open_connections == 0
+    assert engine.results[0].partition_sizes == [2]
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_data_streamer_retries_opening_a_query():
+    engine = FakeEngine(COLUMNS, [Exception("connection refused"), QUERY_ROWS])
+    client = create_client(engine, retry_count=2)
+
+    rows = [row async for row in client.data_streamer(query=QUERY)]
+
+    assert rows == [COLUMNS] + QUERY_ROWS
+    assert engine.executed == [(QUERY, None), (QUERY, None)]
+    assert engine.open_connections == 0
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_data_streamer_does_not_restart_a_query_that_fails_partway():
+    engine = FakeEngine(
+        COLUMNS,
+        [[(1, "a", "x"), (2, "b", "x"), Exception("connection reset")], QUERY_ROWS],
+    )
+    client = create_client(engine, fetch_size=2, retry_count=3)
+
+    rows = []
+    with pytest.raises(Exception, match="connection reset"):
+        async for row in client.data_streamer(query=QUERY):
+            rows.append(row)
+
+    assert rows == [COLUMNS, (1, "a", "x"), (2, "b", "x")]
+    assert engine.executed == [(QUERY, None)]
+    assert engine.open_connections == 0
+
+
+@freeze_time(TIME)
+@pytest.mark.asyncio
+async def test_get_docs_reads_tables_without_counting_or_scanning_them():
+    connection = ConnectionAsync()
+    async with create_postgresql_source() as source:
+        with patch.object(AsyncEngine, "connect", return_value=connection):
+            docs = [doc async for doc, _ in source.get_docs()]
+
+    queries = PostgreSQLQueries()
+    assert connection.queries == [
+        queries.all_tables(database="xe", schema=SCHEMA),
+        queries.table_primary_key(schema=SCHEMA, table=TABLE),
+        'SELECT * FROM "public"."emp_table" ORDER BY "ids" LIMIT 50',
+    ]
+    assert [doc["_timestamp"] for doc in docs] == [TIME, TIME]
+
+
+@pytest.mark.asyncio
+async def test_yield_rows_for_query_closes_the_stream_when_the_id_column_is_missing():
+    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    async with create_postgresql_source() as source:
+        source.postgresql_client.engine = engine
+
+        rows = [
+            row
+            async for row in source.yield_rows_for_query(
+                primary_key_columns=["public_emp_table_ids"],
+                tables=[TABLE],
+                query=QUERY,
+            )
+        ]
+
+    assert rows == []
+    assert engine.open_connections == 0
