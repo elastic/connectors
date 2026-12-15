@@ -199,6 +199,7 @@ async def test_full_sync_stores_a_file_position_without_usable_gtids(
     "variables, status, reason",
     [
         ({"log_bin": "OFF"}, None, "binary log is off"),
+        ({"version": "11.4.14-MariaDB"}, ("mysqld-bin.000002", 4), "MariaDB"),
         ({"gtid_mode": "OFF"}, None, "REPLICATION CLIENT"),
     ],
 )

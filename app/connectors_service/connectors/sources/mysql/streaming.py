@@ -134,8 +134,10 @@ def check_privileges(grants, user, position):
 async def current_position(client):
     """The position of the binary log right now, `None` with the reason when the server has none to give."""
     variables = await client.global_variables(
-        ("log_bin", "gtid_mode", "gtid_executed", "server_uuid")
+        ("version", "log_bin", "gtid_mode", "gtid_executed", "server_uuid")
     )
+    if is_mariadb(variables):
+        return None, "streaming syncs do not support MariaDB"
     if variables.get("log_bin", "").upper() != "ON":
         return None, "the binary log is off"
 
