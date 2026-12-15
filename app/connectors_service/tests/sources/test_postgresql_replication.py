@@ -1,0 +1,487 @@
+#
+# Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+# or more contributor license agreements. Licensed under the Elastic License 2.0;
+# you may not use this file except in compliance with the Elastic License 2.0.
+#
+"""Tests the replication protocol client and the pgoutput decoder against the bytes a server sends."""
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import struct
+from unittest.mock import Mock, patch
+
+import pytest
+
+from connectors.sources.postgresql import pgoutput
+from connectors.sources.postgresql.replication import (
+    Keepalive,
+    ReplicationConnection,
+    ReplicationProtocolError,
+    ReplicationServerError,
+    ScramClient,
+    XLogData,
+    format_lsn,
+    parse_lsn,
+    quote_identifier,
+    quote_literal,
+    saslprep,
+)
+
+
+def message(kind, payload=b""):
+    return kind + struct.pack("!I", len(payload) + 4) + payload
+
+
+def authentication(code, payload=b""):
+    return message(b"R", struct.pack("!I", code) + payload)
+
+
+def error(sqlstate, text):
+    fields = b"SERROR\x00" + b"C" + sqlstate.encode() + b"\x00M" + text.encode()
+    return message(b"E", fields + b"\x00\x00")
+
+
+def row_description(*names):
+    payload = struct.pack("!H", len(names))
+    for name in names:
+        payload += name.encode() + b"\x00" + b"\x00" * 18
+    return message(b"T", payload)
+
+
+def data_row(*values):
+    payload = struct.pack("!H", len(values))
+    for value in values:
+        if value is None:
+            payload += struct.pack("!i", -1)
+        else:
+            payload += struct.pack("!i", len(value.encode())) + value.encode()
+    return message(b"D", payload)
+
+
+READY = message(b"Z", b"I")
+COMPLETE = message(b"C", b"SELECT 1\x00")
+COPY_BOTH = message(b"W", b"\x00\x00\x00")
+
+
+def xlog_data(data, start=1, end=2):
+    return message(b"d", b"w" + struct.pack("!QQQ", start, end, 0) + data)
+
+
+def keepalive(end, reply=False):
+    return message(b"d", b"k" + struct.pack("!QQB", end, 0, reply))
+
+
+def text_tuple(*values):
+    payload = struct.pack("!H", len(values))
+    for value in values:
+        if value is None:
+            payload += b"n"
+        elif value is pgoutput.UNCHANGED:
+            payload += b"u"
+        else:
+            payload += b"t" + struct.pack("!I", len(value.encode())) + value.encode()
+    return payload
+
+
+def begin(final_lsn=10, xid=7):
+    return b"B" + struct.pack("!QqI", final_lsn, 0, xid)
+
+
+def commit(end_lsn, commit_lsn=None):
+    return b"C" + struct.pack("!BQQq", 0, commit_lsn or end_lsn, end_lsn, 0)
+
+
+def relation(oid, name, columns, schema="public", replica_identity="d"):
+    payload = b"R" + struct.pack("!I", oid) + schema.encode() + b"\x00"
+    payload += name.encode() + b"\x00" + replica_identity.encode()
+    payload += struct.pack("!H", len(columns))
+    for column in columns:
+        payload += b"\x01" + column.encode() + b"\x00" + struct.pack("!Ii", 23, -1)
+    return payload
+
+
+def insert(oid, *values):
+    return b"I" + struct.pack("!I", oid) + b"N" + text_tuple(*values)
+
+
+def update(oid, new, old=None, old_kind=b"K"):
+    payload = b"U" + struct.pack("!I", oid)
+    if old is not None:
+        payload += old_kind + text_tuple(*old)
+    return payload + b"N" + text_tuple(*new)
+
+
+def delete(oid, *values, kind=b"K"):
+    return b"D" + struct.pack("!I", oid) + kind + text_tuple(*values)
+
+
+def truncate(*oids):
+    return b"T" + struct.pack(f"!IB{len(oids)}I", len(oids), 0, *oids)
+
+
+class FakeWriter:
+    def __init__(self):
+        self.sent = b""
+        self.closed = False
+
+    def write(self, data):
+        self.sent += data
+
+    async def drain(self):
+        pass
+
+    def get_extra_info(self, name):
+        return None
+
+    def is_closing(self):
+        return self.closed
+
+    def close(self):
+        self.closed = True
+
+    def messages(self):
+        """The typed messages that were sent, the untyped startup message is skipped."""
+        sent, messages = self.sent, []
+        if sent[:1] == b"\x00":
+            (length,) = struct.unpack_from("!I", sent)
+            sent = sent[length:]
+        while sent:
+            (length,) = struct.unpack_from("!I", sent, 1)
+            messages.append((sent[:1], sent[5 : 1 + length]))
+            sent = sent[1 + length :]
+        return messages
+
+
+def connection(*server_messages):
+    reader = asyncio.StreamReader()
+    for server_message in server_messages:
+        reader.feed_data(server_message)
+    writer = FakeWriter()
+    return ReplicationConnection(reader, writer), reader, writer
+
+
+async def connect(*server_messages, ssl_context=None, password="secret"):
+    reader = asyncio.StreamReader()
+    for server_message in server_messages:
+        reader.feed_data(server_message)
+    writer = FakeWriter()
+    writer.start_tls = Mock(side_effect=lambda *_, **__: asyncio.sleep(0))
+    with patch("asyncio.open_connection", return_value=(reader, writer)):
+        connected = await ReplicationConnection.connect(
+            "db", 5432, "user", password, "shop", ssl_context=ssl_context
+        )
+    return connected, writer
+
+
+@pytest.mark.parametrize(
+    "text, number",
+    [("0/0", 0), ("0/16B3748", 0x16B3748), ("16/B374D848", 0x16B374D848)],
+)
+def test_lsn_text_and_number(text, number):
+    assert parse_lsn(text) == number
+    assert format_lsn(number) == text
+
+
+def test_quoting():
+    assert quote_identifier('a"b') == '"a""b"'
+    assert quote_literal("it's") == "'it''s'"
+
+
+def test_saslprep_normalizes_like_the_server():
+    assert saslprep("plain") == "plain"
+    # A soft hyphen is dropped, a no-break space becomes a space and the ligature is decomposed.
+    assert saslprep("a­b ﬁ") == "ab fi"
+    # A password with a prohibited character is used as it is.
+    assert saslprep("a\u0007é") == "a\u0007é"
+
+
+async def test_startup_with_trust_authentication():
+    connected, writer = await connect(
+        authentication(0),
+        message(b"S", b"server_version\x0017.2\x00"),
+        message(b"K", b"\x00" * 8),
+        READY,
+    )
+
+    assert connected.parameters == {"server_version": "17.2"}
+    startup = writer.sent
+    assert b"replication\x00database\x00" in startup
+    assert b"user\x00user\x00" in startup
+    assert b"database\x00shop\x00" in startup
+    assert b"DateStyle\x00ISO\x00" in startup
+
+
+async def test_startup_with_cleartext_and_md5_passwords():
+    _, writer = await connect(authentication(3), authentication(0), READY)
+    assert writer.messages() == [(b"p", b"secret\x00")]
+
+    _, writer = await connect(authentication(5, b"salt"), authentication(0), READY)
+    inner = hashlib.md5(b"secretuser").hexdigest()  # noqa: S324
+    expected = hashlib.md5(inner.encode() + b"salt").hexdigest()  # noqa: S324
+    assert writer.messages() == [(b"p", f"md5{expected}".encode() + b"\x00")]
+
+
+async def test_startup_with_scram_proves_the_password_and_checks_the_server():
+    password, salt, iterations = "pässword", b"0123456789abcdef", 4096
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
+    client_key = hmac.digest(salted, b"Client Key", "sha256")
+    stored_key = hashlib.sha256(client_key).digest()
+    server_key = hmac.digest(salted, b"Server Key", "sha256")
+
+    client = ScramClient(password, nonce="clientnonce")
+    assert client.first_message() == b"n,,n=,r=clientnonce"
+    server_first = (
+        f"r=clientnonceSERVER,s={base64.b64encode(salt).decode()},i={iterations}"
+    )
+    final = client.final_message(server_first.encode()).decode()
+    without_proof, proof = final.rsplit(",p=", 1)
+    assert without_proof == "c=biws,r=clientnonceSERVER"
+
+    auth_message = f"n=,r=clientnonce,{server_first},{without_proof}".encode()
+    signature = hmac.digest(stored_key, auth_message, "sha256")
+    recovered_key = bytes(
+        a ^ b for a, b in zip(base64.b64decode(proof), signature, strict=True)
+    )
+    assert hashlib.sha256(recovered_key).digest() == stored_key
+
+    server_signature = hmac.digest(server_key, auth_message, "sha256")
+    client.verify(b"v=" + base64.b64encode(server_signature))
+    with pytest.raises(ReplicationProtocolError, match="did not prove"):
+        client.verify(b"v=" + base64.b64encode(b"x" * 32))
+
+
+def test_scram_rejects_another_nonce():
+    client = ScramClient("secret", nonce="mine")
+    with pytest.raises(ReplicationProtocolError, match="another nonce"):
+        client.final_message(b"r=theirs,s=c2FsdA==,i=1")
+
+
+async def test_startup_runs_the_scram_exchange():
+    with (
+        patch.object(ScramClient, "final_message", return_value=b"final") as final,
+        patch.object(ScramClient, "verify") as verify,
+    ):
+        _, writer = await connect(
+            authentication(10, b"SCRAM-SHA-256-PLUS\x00SCRAM-SHA-256\x00\x00"),
+            authentication(11, b"server-first"),
+            authentication(12, b"server-final"),
+            authentication(0),
+            READY,
+        )
+
+    first, last = writer.messages()
+    assert first[1].startswith(b"SCRAM-SHA-256\x00")
+    assert b"n,,n=,r=" in first[1]
+    assert last == (b"p", b"final")
+    final.assert_called_once_with(b"server-first")
+    verify.assert_called_once_with(b"server-final")
+
+
+async def test_startup_fails_with_the_error_of_the_server():
+    with pytest.raises(ReplicationServerError) as raised:
+        await connect(error("28P01", "password authentication failed"))
+
+    assert raised.value.sqlstate == "28P01"
+    assert "password authentication failed" in str(raised.value)
+
+
+async def test_startup_refuses_authentication_it_does_not_support():
+    with pytest.raises(ReplicationProtocolError, match="password authentication"):
+        await connect(authentication(7))
+    with pytest.raises(ReplicationProtocolError, match="SASL mechanisms"):
+        await connect(authentication(10, b"OAUTHBEARER\x00\x00"))
+
+
+async def test_startup_with_ssl_upgrades_the_connection_first():
+    context = Mock()
+    connected, writer = await connect(
+        b"S", authentication(0), READY, ssl_context=context
+    )
+
+    assert writer.sent.startswith(struct.pack("!II", 8, 80877103))
+    writer.start_tls.assert_called_once_with(context, server_hostname="db")
+    assert connected.parameters == {}
+
+    with pytest.raises(ReplicationProtocolError, match="does not accept SSL"):
+        await connect(b"N", ssl_context=context)
+
+
+async def test_query_returns_rows_as_text():
+    connected, _, writer = connection(
+        row_description("slot_name", "snapshot_name"),
+        data_row("slot", None),
+        COMPLETE,
+        READY,
+    )
+
+    assert await connected.query("CREATE_REPLICATION_SLOT x LOGICAL pgoutput") == [
+        {"slot_name": "slot", "snapshot_name": None}
+    ]
+    assert writer.messages() == [
+        (b"Q", b"CREATE_REPLICATION_SLOT x LOGICAL pgoutput\x00")
+    ]
+
+
+async def test_query_raises_the_error_after_the_server_is_ready_again():
+    connected, reader, _ = connection(
+        error("42704", "replication slot does not exist"),
+        READY,
+        row_description("a"),
+        data_row("1"),
+        COMPLETE,
+        READY,
+    )
+
+    with pytest.raises(ReplicationServerError) as raised:
+        await connected.query("broken")
+    assert raised.value.sqlstate == "42704"
+    assert await connected.query("SELECT 1") == [{"a": "1"}]
+
+
+async def test_start_replication_and_receive():
+    connected, reader, writer = connection(
+        COPY_BOTH,
+        keepalive(100, reply=True),
+        xlog_data(insert(5, "1"), start=90, end=120),
+        message(b"N", b"notice\x00\x00"),
+        keepalive(130),
+    )
+
+    await connected.start_replication("slot", 0x16B3748, "pub")
+
+    assert writer.messages() == [
+        (
+            b"Q",
+            b"START_REPLICATION SLOT \"slot\" LOGICAL 0/16B3748 (proto_version '1', publication_names '\"pub\"')\x00",
+        )
+    ]
+    assert await connected.receive(1) == Keepalive(100, True)
+    assert await connected.receive(1) == XLogData(90, 120, insert(5, "1"))
+    assert await connected.receive(1) == Keepalive(130, False)
+
+
+async def test_start_replication_needs_a_copy_stream():
+    connected, _, _ = connection(COMPLETE, READY)
+
+    with pytest.raises(ReplicationProtocolError):
+        await connected.start_replication("slot", 0, "pub")
+
+
+async def test_receive_waits_no_longer_than_asked_and_loses_nothing():
+    whole = xlog_data(insert(5, "1"), start=1, end=2)
+    connected, reader, _ = connection(COPY_BOTH)
+    await connected.start_replication("slot", 0, "pub")
+
+    reader.feed_data(whole[:7])
+    assert await connected.receive(0.01) is None
+    reader.feed_data(whole[7:])
+    assert await connected.receive(0.01) == XLogData(1, 2, insert(5, "1"))
+    assert await connected.receive(0.01) is None
+
+
+async def test_receive_without_a_limit_waits_for_the_next_message():
+    connected, reader, _ = connection(COPY_BOTH)
+    await connected.start_replication("slot", 0, "pub")
+
+    waiting = asyncio.create_task(connected.receive())
+    await asyncio.sleep(0)
+    reader.feed_data(keepalive(9))
+    assert await waiting == Keepalive(9, False)
+
+
+async def test_receive_reads_many_messages_from_one_packet():
+    messages = [xlog_data(insert(5, str(number)), end=number) for number in range(3000)]
+    connected, reader, _ = connection(COPY_BOTH, b"".join(messages))
+    await connected.start_replication("slot", 0, "pub")
+
+    received = [await connected.receive(1) for _ in messages]
+
+    assert [item.wal_end for item in received] == list(range(3000))
+
+
+async def test_receive_raises_when_the_stream_ends():
+    connected, reader, _ = connection(COPY_BOTH, error("57P01", "terminating"))
+    await connected.start_replication("slot", 0, "pub")
+    with pytest.raises(ReplicationServerError, match="terminating"):
+        await connected.receive(1)
+
+    connected, reader, _ = connection(COPY_BOTH, message(b"c"))
+    await connected.start_replication("slot", 0, "pub")
+    with pytest.raises(ConnectionError, match="ended the replication stream"):
+        await connected.receive(1)
+
+    connected, reader, _ = connection(COPY_BOTH)
+    await connected.start_replication("slot", 0, "pub")
+    reader.feed_eof()
+    with pytest.raises(ConnectionError, match="closed the replication connection"):
+        await connected.receive(1)
+
+
+async def test_send_status_reports_the_flushed_position():
+    connected, _, writer = connection()
+
+    connected.send_status(300, 200, reply=True)
+
+    ((kind, payload),) = writer.messages()
+    assert kind == b"d"
+    assert payload[:1] == b"r"
+    received, flushed, applied = struct.unpack_from("!QQQ", payload, 1)
+    assert (received, flushed, applied) == (300, 200, 200)
+    assert payload[-1] == 1
+
+
+async def test_close_ends_the_stream_once():
+    connected, _, writer = connection(COPY_BOTH)
+    await connected.start_replication("slot", 0, "pub")
+    writer.sent = b""
+
+    connected.close()
+    connected.close()
+
+    assert writer.messages() == [(b"c", b""), (b"X", b"")]
+    assert writer.closed
+
+
+def test_decode_transaction_boundaries():
+    assert pgoutput.decode(begin(final_lsn=10, xid=7)) == pgoutput.Begin(10, 7)
+    assert pgoutput.decode(commit(30, commit_lsn=20)) == pgoutput.Commit(20, 30)
+
+
+def test_decode_relation():
+    assert pgoutput.decode(
+        relation(16385, "orders", ["tenant", "seq"], replica_identity="f")
+    ) == pgoutput.Relation(16385, "public", "orders", "f", ("tenant", "seq"))
+    assert (
+        pgoutput.decode(relation(1, "pg_class", [], schema="")).schema == "pg_catalog"
+    )
+
+
+def test_decode_changes():
+    assert pgoutput.decode(insert(5, "1", None, "x")) == pgoutput.Insert(
+        5, (b"1", None, b"x")
+    )
+    assert pgoutput.decode(update(5, ("1", pgoutput.UNCHANGED))) == pgoutput.Update(
+        5, None, (b"1", pgoutput.UNCHANGED)
+    )
+    assert pgoutput.decode(update(5, ("2", "b"), old=("1", None))) == pgoutput.Update(
+        5, (b"1", None), (b"2", b"b")
+    )
+    assert pgoutput.decode(
+        update(5, ("2", "b"), old=("1", "a"), old_kind=b"O")
+    ) == pgoutput.Update(5, (b"1", b"a"), (b"2", b"b"))
+    assert pgoutput.decode(delete(5, "1", None)) == pgoutput.Delete(5, (b"1", None))
+    assert pgoutput.decode(truncate(5, 6)) == pgoutput.Truncate((5, 6))
+    assert repr(pgoutput.UNCHANGED) == "UNCHANGED"
+
+
+def test_decode_skips_messages_without_changes():
+    assert pgoutput.decode(b"Y" + b"\x00" * 8) is None
+    assert pgoutput.decode(b"O" + b"\x00" * 9) is None
+
+
+def test_decode_rejects_binary_values():
+    binary = b"I" + struct.pack("!I", 5) + b"N" + struct.pack("!H", 1) + b"b"
+    with pytest.raises(pgoutput.PgOutputError, match="Unsupported column value"):
+        pgoutput.decode(binary + struct.pack("!I", 1) + b"x")
