@@ -91,7 +91,7 @@ The source can let the backend discard everything before the saved positions. De
 
 `get_docs_streaming` raises `StreamingResyncRequired(stream, reason)` when the stored position can't be continued: the backend no longer has the history, or the stream is no longer the one the position belongs to. `stream` is one stream name or a list of them.
 
-The job ends in `error` with a message that ends in "Run a full sync.", and the framework sets the position of the named streams to `null`. The scheduler does not start a streaming job for a connector without any position, so a connector with `scheduling.streaming.enabled` waits for the next completed full sync, which stores new positions. Streams that still have a position keep streaming in the next job if the source can stream a subset.
+The job ends in `error` with a message that ends in "Run a full sync.", and the framework sets the position of the named streams to `null`. The scheduler only starts a streaming job while a stream has a position, and with selected streams only while one that is selected for streaming has one. A connector with `scheduling.streaming.enabled` whose streams all lost their position waits for the next completed full sync, which stores new positions. Streams that still have a position keep streaming in the next job if the source can stream a subset.
 
 A source raises it for lost history and for changes that make the index wrong in a way the stream can't repair. It does not raise it for failures that pass, such as a lost connection: those fail the job or are retried by the source, and the position stays.
 
@@ -134,7 +134,7 @@ The framework hands the id of the connector to the source before it validates, d
 
 - A position is only saved, and only reported through `checkpoints_saved`, when everything before it has an outcome in Elasticsearch.
 - Streaming and content syncs of one connector never write at the same time, see [STREAMING.md](../STREAMING.md).
-- A streaming job never deletes a document the source did not report as deleted or truncated.
+- A streaming job only deletes documents the source reported as deleted or truncated, and documents a basic sync rule excludes when the source yields them.
 
 What it does not guarantee:
 
