@@ -5,14 +5,17 @@
 #
 """Tests the Oracle Database source class methods"""
 
+import threading
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from asyncpg.exceptions._base import InternalClientError
+from connectors_sdk.source import STREAM_FIELD, Checkpoint
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.sources.oracle import OracleClient, OracleDataSource, OracleQueries
+from connectors.sources.shared.database.sql_source import NUMERIC, OTHER, Column
 from tests.sources.support import create_source
 from tests.sources.test_generic_database import mock_sync_db_engine
 
@@ -21,6 +24,26 @@ DSN_SERVICE_NAME = "oracle+oracledb://admin:Password_123@(DESCRIPTION=(ADDRESS=(
 SID = "sid"
 SERVICE_NAME = "service_name"
 ORACLE_CREATE_ENGINE = "connectors.sources.oracle.client.create_engine"
+
+
+def table_columns(keys=("ids",)):
+    return [
+        Column(name, type_, category, keys.index(name) + 1 if name in keys else None)
+        for name, type_, category in (
+            ("ids", "NUMBER", NUMERIC),
+            ("names", "VARCHAR2", OTHER),
+        )
+    ]
+
+
+async def read_docs(generator):
+    """The documents a sync yields, without its checkpoints and the stream it gives every document."""
+    docs = []
+    async for item in generator:
+        if not isinstance(item, Checkpoint):
+            docs.append(item[0])
+            item[0].pop(STREAM_FIELD, None)
+    return docs
 
 
 @contextmanager
@@ -110,8 +133,8 @@ async def test_get_docs():
         sid="xe",
         tables="*",
     ) as source:
-        with mock_sync_db_engine(ORACLE_CREATE_ENGINE, OracleQueries()):
-            actual_response = []
+        tables = {"emp_table": [(1, "abcd"), (2, "xyz")]}
+        with mock_tables(source, tables, "2023-02-21T08:37:15+00:00"):
             expected_response = [
                 {
                     "emp_table_ids": 1,
@@ -131,39 +154,13 @@ async def test_get_docs():
                 },
             ]
 
-            # Execute
-            async for doc in source.get_docs():
-                actual_response.append(doc[0])
-
-            # Assert
-            assert actual_response == expected_response
+            assert await read_docs(source.get_docs()) == expected_response
 
 
 async def fetch_document_ids(keys, rows):
     async with create_source(OracleDataSource, sid="xe") as source:
-
-        async def data_streamer(table):
-            yield ["ids", "names"]
-            for row in rows:
-                yield row
-
-        with (
-            patch.object(
-                source.oracle_client, "get_table_row_count", return_value=len(rows)
-            ),
-            patch.object(
-                source.oracle_client, "get_table_primary_key", return_value=keys
-            ),
-            patch.object(
-                source.oracle_client,
-                "get_table_last_update_time",
-                return_value="2023-02-21T08:37:15+00:00",
-            ),
-            patch.object(
-                source.oracle_client, "data_streamer", side_effect=data_streamer
-            ),
-        ):
-            docs = [doc async for doc in source.fetch_documents(table="emp_table")]
+        with mock_tables(source, {"emp_table": rows}, keys=tuple(keys)):
+            docs = await read_docs(source.get_docs())
 
     return [doc["_id"] for doc in docs]
 
@@ -226,35 +223,38 @@ PERMISSION_DENIED = ProgrammingError(
 
 
 @contextmanager
-def mock_tables(source, tables):
+def mock_tables(source, tables, last_update_time=None, keys=("ids",)):
     """Serve `tables` ({name: rows}) from the client. An exception in place of the
-    rows fails the row count; an exception among the rows fails the read there."""
+    rows fails reading the columns; an exception among the rows fails the read there."""
 
     async def get_tables_to_fetch():
         for table in tables:
             yield table
 
-    async def get_table_row_count(table):
+    async def columns(table):
         if isinstance(tables[table], Exception):
             raise tables[table]
-        return len([row for row in tables[table] if not isinstance(row, Exception)])
+        return table_columns(keys)
 
-    async def data_streamer(table):
-        yield ["ids", "names"]
+    async def table_pages(table, order_by, where=None, parameters=None):
+        page = []
         for row in tables[table]:
             if isinstance(row, Exception):
+                yield ["ids", "names"], page
                 raise row
-            yield row
+            page.append((*row, [str(row[0])]))
+        yield ["ids", "names"], page
 
     client = source.oracle_client
     with (
         patch.object(client, "get_tables_to_fetch", get_tables_to_fetch),
-        patch.object(client, "get_table_row_count", get_table_row_count),
-        patch.object(client, "get_table_primary_key", AsyncMock(return_value=["ids"])),
+        patch.object(client, "table_columns", columns),
+        patch.object(client, "table_pages", table_pages),
         patch.object(
-            client, "get_table_last_update_time", AsyncMock(return_value=None)
+            client,
+            "get_table_last_update_time",
+            AsyncMock(return_value=last_update_time),
         ),
-        patch.object(client, "data_streamer", data_streamer),
     ):
         yield
 
@@ -265,7 +265,7 @@ def mock_tables(source, tables):
         pytest.param(
             PERMISSION_DENIED,
             ["xe_emp_table_1_", "xe_emp_table_2_"],
-            id="row-count-fails",
+            id="columns-fail",
         ),
         pytest.param(
             [(1, "customer_1"), PERMISSION_DENIED, (2, "customer_2")],
@@ -286,8 +286,9 @@ async def test_get_docs_raises_when_a_table_read_fails(unreadable_table, expecte
         with mock_tables(source, tables):
             ids = []
             with pytest.raises((ProgrammingError, InternalClientError)):
-                async for doc, _ in source.get_docs():
-                    ids.append(doc["_id"])
+                async for item in source.get_docs():
+                    if not isinstance(item, Checkpoint):
+                        ids.append(item[0]["_id"])
 
     assert ids == expected_ids
 
@@ -297,6 +298,37 @@ async def test_get_docs_reads_an_empty_table_without_error():
     tables = {"emp_table": [(1, "abcd"), (2, "xyz")], "customer": []}
     async with create_source(OracleDataSource, sid="xe") as source:
         with mock_tables(source, tables):
-            ids = [doc["_id"] async for doc, _ in source.get_docs()]
+            ids = [doc["_id"] for doc in await read_docs(source.get_docs())]
 
     assert ids == ["xe_emp_table_1_", "xe_emp_table_2_"]
+
+
+@pytest.mark.asyncio
+async def test_page_runs_and_fetches_a_statement_in_a_thread():
+    threads = []
+
+    class Cursor:
+        def keys(self):
+            return ["ids"]
+
+        def fetchall(self):
+            threads.append(threading.current_thread())
+            return [(1,)]
+
+    class Connection:
+        def execute(self, statement, parameters=None):
+            threads.append(threading.current_thread())
+            self.executed = str(statement), parameters
+            return Cursor()
+
+    async with create_source(OracleDataSource, sid="xe") as source:
+        client = source.oracle_client
+        client.connection = connection = Connection()
+
+        page = await client._page("SELECT :key_0", {"key_0": "1"})
+        client.connection = None
+
+    assert page == (["ids"], [(1,)])
+    assert connection.executed == ("SELECT :key_0", {"key_0": "1"})
+    assert len(threads) == 2
+    assert threading.current_thread() not in threads

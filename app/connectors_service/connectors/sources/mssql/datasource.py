@@ -5,7 +5,6 @@
 #
 
 from asyncpg.exceptions._base import InternalClientError
-from connectors_sdk.source import BaseDataSource
 from connectors_sdk.utils import iso_utc
 from sqlalchemy.exc import ProgrammingError
 
@@ -14,20 +13,29 @@ from connectors.sources.mssql.validator import MSSQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    configured_tables,
     hash_id,
+    is_wildcard,
     map_column_names,
+)
+from connectors.sources.shared.database.sql_source import (
+    TABLE_STREAM_PREFIX,
+    CheckpointedSqlSource,
+    cursor_configuration,
 )
 
 # Connector will skip the below tables if it gets from the input
 TABLES_TO_SKIP = {"msdb": ["sysutility_ucp_configuration_internal"]}
 
 
-class MSSQLDataSource(BaseDataSource):
+class MSSQLDataSource(CheckpointedSqlSource):
     """Microsoft SQL Server"""
 
     name = "Microsoft SQL Server"
     service_type = "mssql"
     advanced_rules_enabled = True
+    incremental_sync_enabled = True
+    checkpointing_enabled = True
 
     def __init__(self, configuration):
         """Setup connection to the Microsoft SQL database-server configured by user
@@ -139,7 +147,12 @@ class MSSQLDataSource(BaseDataSource):
                 "type": "bool",
                 "value": False,
             },
+            **cursor_configuration(order=13),
         }
+
+    async def validate_config(self):
+        await super().validate_config()
+        self._table_cursor_columns()
 
     def advanced_rules_validators(self):
         return [MSSQLAdvancedRulesValidator(self)]
@@ -180,11 +193,8 @@ class MSSQLDataSource(BaseDataSource):
             column_names=primary_key_columns, schema=self.schema, tables=tables
         )
 
-    async def yield_rows_for_query(self, primary_key_columns, tables, query=None):
-        if query is None:
-            streamer = self.mssql_client.data_streamer(table=tables[0])
-        else:
-            streamer = self.mssql_client.data_streamer(query=query)
+    async def yield_rows_for_query(self, primary_key_columns, tables, query):
+        streamer = self.mssql_client.data_streamer(query=query)
         column_names = await anext(streamer)
         column_names = map_column_names(
             column_names=column_names, schema=self.schema, tables=tables
@@ -199,25 +209,40 @@ class MSSQLDataSource(BaseDataSource):
                 f"Skipping query {query} for tables {', '.join(tables)} as primary key column name is not present in query."
             )
 
-    async def fetch_documents_from_table(self, table):
-        """Fetches all the table entries and format them in Elasticsearch documents
+    def _table_stream(self, table):
+        return f"{TABLE_STREAM_PREFIX}{self.schema}.{table}"
 
-        Args:
-            table (str): Name of table
-
-        Yields:
-            Dict: Document to be indexed
-        """
-        self._logger.info(f'Fetching records for table "{table}"')
+    async def _doc_factory(self, client, table, columns):
+        # Document ids have always been built from the key columns in alphabetical order.
+        keys = map_column_names(
+            column_names=sorted(
+                column.name for column in columns if column.key_position is not None
+            ),
+            schema=self.schema,
+            tables=[table],
+        )
         try:
-            docs_generator = self._yield_all_docs_from_tables(table=table)
-            async for doc in docs_generator:
-                yield doc
-        except (InternalClientError, ProgrammingError) as exception:
+            last_update_time = await client.get_table_last_update_time(table=table)
+        except Exception:
             self._logger.warning(
-                f'Something went wrong while fetching document for table "{table}". Error: {exception}'
+                f'Unable to fetch last_updated_time for table "{table}"'
             )
-            raise
+            last_update_time = None
+
+        def make_doc(column_names, values):
+            names = map_column_names(
+                column_names=column_names, schema=self.schema, tables=[table]
+            )
+            row = dict(zip(names, values, strict=True))
+            doc_id = f"{self.database}_{self.schema}_{hash_id([table], row, keys)}"
+            return self.row2doc(
+                row=row,
+                doc_id=doc_id,
+                table=table,
+                timestamp=last_update_time or iso_utc(),
+            )
+
+        return make_doc
 
     async def fetch_documents_from_query(self, tables, query, id_columns):
         """Fetches all the data from the given query and format them in Elasticsearch documents
@@ -287,52 +312,25 @@ class MSSQLDataSource(BaseDataSource):
                 )
             )
 
-    async def _yield_all_docs_from_tables(self, table):
-        row_count = await self.mssql_client.get_table_row_count(table=table)
-        if row_count > 0:
-            # Query to get the table's primary key
-            keys = await self.get_primary_key(tables=[table])
-            if keys:
-                try:
-                    last_update_time = (
-                        await self.mssql_client.get_table_last_update_time(table=table)
-                    )
-                except Exception:
-                    self._logger.warning(
-                        f'Unable to fetch last_updated_time for table "{table}"'
-                    )
-                    last_update_time = None
-                async for row in self.yield_rows_for_query(
-                    primary_key_columns=keys, tables=[table]
-                ):
-                    doc_id = (
-                        f"{self.database}_{self.schema}_{hash_id([table], row, keys)}"
-                    )
-                    yield self.serialize(
-                        doc=self.row2doc(
-                            row=row,
-                            doc_id=doc_id,
-                            table=table,
-                            timestamp=last_update_time or iso_utc(),
-                        )
-                    )
-            else:
-                self._logger.warning(
-                    f'"{self.database}"."{table}" has no primary key and is skipped. Assign primary key to the table to index it in the next sync interval.'
-                )
-        else:
-            self._logger.warning(f'No rows found for table "{table}"')
+    async def _tables_to_fetch(self):
+        async for table in self.mssql_client.get_tables_to_fetch():
+            if table in TABLES_TO_SKIP.get(self.database, []):
+                self._logger.debug(f"Skip table: {table} in database: {self.database}")
+                continue
+            yield table
 
     async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
-        """Executes the logic to fetch databases, tables and rows in async manner.
+        """Reads every table, or every advanced rule query, as one stream.
 
         Args:
             filtering (Filtering): Object of class Filtering
 
         Yields:
-            dictionary: Row dictionary containing meta-data of the row.
+            The document of every row, and checkpoints from which an interrupted sync continues.
         """
         self._logger.info("Successfully connected to Microsoft SQL")
+        read_streams = set()
+        tables_can_be_hidden = False
         if filtering and filtering.has_advanced_rules():
             advanced_rules = filtering.get_advanced_rules()
             self._logger.info(
@@ -348,26 +346,46 @@ class MSSQLDataSource(BaseDataSource):
                         column_names=id_columns, schema=self.schema, tables=tables
                     )
 
-                async for row in self.fetch_documents_from_query(
-                    tables=tables, query=query, id_columns=id_columns
+                stream = self._query_stream(rule)
+                read_streams.add(stream)
+                async for item in self._snapshot_query(
+                    stream,
+                    self.fetch_documents_from_query(
+                        tables=tables, query=query, id_columns=id_columns
+                    ),
                 ):
-                    yield row, None
+                    yield item
         else:
-            table_count = 0
-            async for table in self.mssql_client.get_tables_to_fetch():
-                if (
-                    self.database in TABLES_TO_SKIP.keys()
-                    and table in TABLES_TO_SKIP[self.database]
-                ):
-                    self._logger.debug(
-                        f"Skip table: {table} in database: {self.database}"
-                    )
-                    continue
-
-                table_count += 1
-                async for row in self.fetch_documents_from_table(table=table):
-                    yield row, None
-            if table_count < 1:
+            # The catalog only lists the tables the user has a privilege on.
+            tables_can_be_hidden = is_wildcard(
+                configured_tables(self.mssql_client.tables)
+            )
+            async for table in self._tables_to_fetch():
+                read_streams.add(self._table_stream(table))
+                async for item in self._snapshot_table(self.mssql_client, table):
+                    yield item
+            if not read_streams:
                 self._logger.warning(
                     f"Fetched 0 tables for schema: {self.schema} and database: {self.database}"
                 )
+
+        async for checkpoint in self._streams_not_read(
+            self.mssql_client, read_streams, tables_can_be_hidden
+        ):
+            yield checkpoint
+
+    async def get_docs_incrementally(self, sync_cursor, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
+        """Reads the rows of every table whose cursor column is above the last synced value.
+
+        Yields:
+            The document of every such row, and checkpoints from which the next incremental sync continues.
+        """
+        if filtering and filtering.has_advanced_rules():
+            self._logger.warning(
+                "Incremental syncs do not run advanced sync rules. Changes are picked up by the next full sync."
+            )
+            return
+
+        async for table in self._tables_to_fetch():
+            async for item in self._incremental_table(self.mssql_client, table):
+                yield item

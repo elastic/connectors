@@ -11,15 +11,22 @@ from functools import cached_property, partial
 from urllib.parse import quote
 
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import ProgrammingError
 
 from connectors.sources.oracle.queries import OracleQueries
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    DEFAULT_WAIT_MULTIPLIER,
     configured_tables,
-    fetch,
     is_wildcard,
 )
+from connectors.sources.shared.database.generic_database import fetch as fetch_rows
+from connectors.sources.shared.database.sql_source import keyset_pages
+from connectors.utils import RetryStrategy, retryable
+
+# oracledb reads from the socket when a cursor fetches.
+fetch = partial(fetch_rows, blocking=True)
 
 DEFAULT_PROTOCOL = "TCP"
 DEFAULT_ORACLE_HOME = ""
@@ -92,11 +99,12 @@ class OracleClient:
         else:
             return create_engine(connection_string)
 
-    async def get_cursor(self, query):
+    async def get_cursor(self, query, parameters=None):
         """Executes the passed query on the Non-Async supported Database server and return cursor.
 
         Args:
             query (str): Database query to be executed.
+            parameters (dict): Parameters of the query.
 
         Returns:
             cursor: Synchronous cursor
@@ -111,7 +119,11 @@ class OracleClient:
                 )
             cursor = await loop.run_in_executor(
                 executor=None,
-                func=partial(self.connection.execute, statement=text(query)),
+                func=partial(
+                    self.connection.execute,
+                    statement=text(query),
+                    **({"parameters": parameters} if parameters else {}),
+                ),
             )
             return cursor
         except Exception as exception:
@@ -135,36 +147,25 @@ class OracleClient:
             self._logger.info(
                 "Fetching all tables as the configuration field 'tables' is set to '*'"
             )
-            async for row in fetch(
-                cursor_func=partial(
-                    self.get_cursor,
-                    self.queries.all_tables(
-                        user=self.user,
-                    ),
-                ),
-                fetch_size=self.fetch_size,
-                retry_count=self.retry_count,
-            ):
-                yield row[0]
+            async for table in self._all_tables():
+                yield table
         else:
             self._logger.info(f"Fetching user-configured tables '{tables}'")
             for table in tables:
                 yield table
 
-    async def get_table_row_count(self, table):
-        [row_count] = await anext(
-            fetch(
-                cursor_func=partial(
-                    self.get_cursor,
-                    self.queries.table_data_count(
-                        table=table,
-                    ),
+    async def _all_tables(self):
+        async for row in fetch(
+            cursor_func=partial(
+                self.get_cursor,
+                self.queries.all_tables(
+                    user=self.user,
                 ),
-                fetch_size=1,
-                retry_count=self.retry_count,
-            )
-        )
-        return row_count
+            ),
+            fetch_size=self.fetch_size,
+            retry_count=self.retry_count,
+        ):
+            yield row[0]
 
     async def get_table_primary_key(self, table):
         self._logger.debug(f"Extracting primary keys for table '{table}'")
@@ -201,31 +202,52 @@ class OracleClient:
         )
         return last_update_time
 
-    async def data_streamer(self, table):
-        """Streaming data from a table
+    async def existing_tables(self):
+        # The connector reads the tables its user owns, and an owner sees all of them.
+        return {table async for table in self._all_tables()}
 
-        Args:
-            table (str): Table.
+    async def table_columns(self, table):
+        _, rows = await self._page(self.queries.table_columns(self.user, table))
+        return [self.queries.column(*row) for row in rows]
 
-        Raises:
-            exception: Raise an exception after retrieving
+    async def cursor_high_water(self, table, column):
+        _, rows = await self._page(self.queries.cursor_high_water(table, column))
+        return rows[0][0] if rows else None
 
-        Yields:
-            list: It will first yield the column names, then data in each row
-        """
-        self._logger.debug(f"Streaming records from database for table '{table}'")
+    async def table_pages(self, table, order_by, where=None, parameters=None):
         record_count = 0
-        async for data in fetch(
-            cursor_func=partial(
-                self.get_cursor,
-                self.queries.table_data(
-                    table=table,
-                ),
+        async for column_names, rows in keyset_pages(
+            queries=self.queries,
+            run=self._page,
+            select=partial(
+                self.queries.table_data,
+                table=table,
+                order_by=order_by,
+                limit=self.fetch_size,
             ),
-            fetch_columns=True,
+            order_by=order_by,
             fetch_size=self.fetch_size,
-            retry_count=self.retry_count,
+            where=where,
+            parameters=parameters,
         ):
-            record_count += 1
-            yield data
+            record_count += len(rows)
+            yield column_names, rows
         self._logger.info(f"Found {record_count} records for table '{table}'")
+
+    async def _page(self, query, parameters=None):
+        """Runs a statement and fetches its whole result in a thread."""
+
+        def _read(cursor):
+            return list(cursor.keys()), cursor.fetchall()
+
+        @retryable(
+            retries=self.retry_count,
+            interval=DEFAULT_WAIT_MULTIPLIER,
+            strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
+            skipped_exceptions=[ProgrammingError],
+        )
+        async def _execute():
+            cursor = await self.get_cursor(query, parameters)
+            return await asyncio.get_running_loop().run_in_executor(None, _read, cursor)
+
+        return await _execute()

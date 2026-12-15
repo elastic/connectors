@@ -6,6 +6,7 @@
 """Tests the Generic Database source class methods"""
 
 import random
+import threading
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -91,10 +92,6 @@ class CursorSync:
                 return [(SCHEMA,)]
             elif self.query == self.query_object.all_tables(schema=SCHEMA, user=USER):
                 return [(TABLE,)]
-            elif self.query == self.query_object.table_data_count(
-                schema=SCHEMA, table=TABLE
-            ):
-                return [(10,)]
             elif self.query == self.query_object.table_primary_key(
                 schema=SCHEMA, table=TABLE, user=USER
             ):
@@ -360,3 +357,26 @@ def test_hash_id_is_unchanged_for_random_keys_without_underscore_percent_or_null
         assert hash_id("emp_table", row, columns) == id_before_escaping(
             "emp_table", row, columns
         )
+
+
+class ThreadRecordingCursor:
+    def __init__(self):
+        self.threads = []
+
+    def fetchmany(self, size):
+        self.threads.append(threading.current_thread())
+        return [(1,)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocking", [True, False])
+async def test_fetch_reads_a_blocking_cursor_in_a_thread(blocking):
+    cursor = ThreadRecordingCursor()
+
+    async def cursor_func():
+        return cursor
+
+    rows = [row async for row in fetch(cursor_func, fetch_size=2, blocking=blocking)]
+
+    assert rows == [(1,)]
+    assert (cursor.threads[0] is not threading.current_thread()) == blocking
