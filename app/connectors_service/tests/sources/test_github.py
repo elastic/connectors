@@ -2520,7 +2520,7 @@ async def test_github_client_get_installations():
             },
         ]
         source.github_client._get_client._make_request = AsyncMock(
-            return_value=(mock_response, None)
+            return_value=(mock_response, None, 200)
         )
         with patch("connectors.sources.github.client.get_jwt", return_value="changeme"):
             expected_installations = [
@@ -2541,7 +2541,10 @@ async def test_github_app_paginated_get():
         item_2 = {"id": 2}
         item_3 = {"id": 3}
         source.github_client._get_client._make_request = AsyncMock(
-            side_effect=[([item_1, item_2], "fake_url_2"), ([item_3], None)]
+            side_effect=[
+                ([item_1, item_2], "fake_url_2", 200),
+                ([item_3], None, 200),
+            ]
         )
         with patch("connectors.sources.github.client.get_jwt", return_value="changeme"):
             expected_results = [

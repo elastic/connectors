@@ -363,7 +363,7 @@ class GitHubClient:
             raise RateLimitingError(msg) from exception
 
     async def _github_app_paginated_get(self, url):
-        data, more = await self._github_app_get(url)  # pyright: ignore
+        data, more, _ = await self._github_app_get(url)  # pyright: ignore
         if data:
             for item in data:
                 yield item
