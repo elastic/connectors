@@ -193,6 +193,7 @@ class FakeIndex:
         self.source = source
         self.updates = []
         self.client = Mock(count=AsyncMock(return_value={"count": 0}))
+        self.streaming_sync_running = AsyncMock(return_value=False)
 
     async def fetch_response_by_id(self, doc_id):
         return {

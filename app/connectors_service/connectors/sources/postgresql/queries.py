@@ -6,6 +6,7 @@
 from connectors.sources.shared.database.generic_database import Queries
 
 POSITION_COLUMN = "_sync_position"
+KEY_COLUMN = "_sync_key"
 # pg_type.typcategory
 DATETIME_CATEGORY = "D"
 NUMERIC_CATEGORY = "N"
@@ -116,6 +117,75 @@ class PostgreSQLQueries(Queries):
             f'SELECT CAST("{column}" AS text) AS "{POSITION_COLUMN}" FROM "{kwargs["schema"]}"."{kwargs["table"]}" '
             f'WHERE "{column}" IS NOT NULL ORDER BY "{column}" DESC LIMIT 1'
         )
+
+    def rows_by_key(self, **kwargs):
+        """Query to get one row per primary key in the array parameters `key_<n>`, which hold the keys as text.
+
+        The first columns of the result are the key in the types of its columns, the others are those of
+        the table and `NULL` for a key without a row.
+        """
+        key = kwargs["key"]
+        arrays = ", ".join(f"CAST(:key_{index} AS text[])" for index in range(len(key)))
+        texts = ", ".join(f"text_{index}" for index in range(len(key)))
+        typed = ", ".join(
+            f'CAST(text_{index} AS {column.type}) AS "{KEY_COLUMN}_{index}"'
+            for index, column in enumerate(key)
+        )
+        join = " AND ".join(
+            f't."{column.name}" = k."{KEY_COLUMN}_{index}"'
+            for index, column in enumerate(key)
+        )
+        return (
+            f"SELECT k.*, t.* FROM (SELECT {typed} FROM unnest({arrays}) AS u({texts})) AS k "
+            f'LEFT JOIN "{kwargs["schema"]}"."{kwargs["table"]}" AS t ON {join}'
+        )
+
+    def replication_settings(self):
+        """Query to get what decides whether the user can stream changes: server version, wal_level,
+        standby or not, the replication privilege, membership of rds_replication and max_slot_wal_keep_size"""
+        return (
+            "SELECT CAST(current_setting('server_version_num') AS integer), current_setting('wal_level'), pg_is_in_recovery(), "
+            "(SELECT rolsuper OR rolreplication FROM pg_roles WHERE rolname = current_user), "
+            "EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname = 'rds_replication' AND pg_has_role(current_user, r.oid, 'MEMBER')), "
+            "current_setting('max_slot_wal_keep_size', true)"
+        )
+
+    def table_identities(self, **kwargs):
+        """Query to get name, oid, replica identity, primary key columns and replica identity index columns of every table of the schema"""
+        index_columns = (
+            "(SELECT array_agg(CAST(a.attname AS text) ORDER BY array_position(i.indkey, a.attnum)) "
+            "FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
+            "WHERE i.indrelid = c.oid AND i.{flag})"
+        )
+        return (
+            f"SELECT CAST(c.relname AS text), CAST(c.oid AS bigint), CAST(c.relreplident AS text), "
+            f"{index_columns.format(flag='indisprimary')}, {index_columns.format(flag='indisreplident')} "
+            f"FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            f"WHERE n.nspname = '{kwargs['schema']}' AND c.relkind = 'r'"
+        )
+
+    def publication(self, **kwargs):
+        """Query to get whether a publication covers all tables and whether it publishes every kind of change"""
+        return (
+            f"SELECT puballtables, pubinsert AND pubupdate AND pubdelete AND pubtruncate "
+            f"FROM pg_publication WHERE pubname = '{kwargs['name']}'"
+        )
+
+    def publication_tables(self, **kwargs):
+        return (
+            f"SELECT CAST(schemaname AS text), CAST(tablename AS text) "
+            f"FROM pg_publication_tables WHERE pubname = '{kwargs['name']}'"
+        )
+
+    def replication_slot(self, **kwargs):
+        """Query to get the row of a replication slot as JSON, its columns differ between versions"""
+        return f"SELECT CAST(to_jsonb(s) AS text) FROM pg_replication_slots s WHERE slot_name = '{kwargs['name']}'"
+
+    def drop_replication_slot(self, **kwargs):
+        return f"SELECT CAST(pg_drop_replication_slot('{kwargs['name']}') AS text)"
+
+    def terminate_backend(self, **kwargs):
+        return f"SELECT pg_terminate_backend({kwargs['pid']})"
 
     def position_parameters(self, position):
         return {f"key_{index}": value for index, value in enumerate(position)}

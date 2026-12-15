@@ -1,0 +1,673 @@
+#
+# Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+# or more contributor license agreements. Licensed under the Elastic License 2.0;
+# you may not use this file except in compliance with the Elastic License 2.0.
+#
+"""Change data capture with logical replication: the replication slot and publication
+of a connector, and the stream of changes read from the slot."""
+
+import asyncio
+import hashlib
+import json
+import re
+import time
+from dataclasses import dataclass, field
+
+from connectors_sdk.source import StreamingResyncRequired
+from sqlalchemy.exc import DBAPIError, ProgrammingError
+
+from connectors.sources.postgresql import pgoutput
+from connectors.sources.postgresql.client import primary_key
+from connectors.sources.postgresql.replication import (
+    Keepalive,
+    ReplicationServerError,
+    format_lsn,
+    parse_lsn,
+    quote_identifier,
+)
+
+MINIMUM_VERSION = 130000
+STANDBY_DECODING_VERSION = 160000
+SLOT_CREATION_TIMEOUT = 300
+SLOT_RELEASE_TIMEOUT = 10
+# Changes whose rows are read with one query.
+KEY_BATCH_SIZE = 1000
+# How long the stream has to be quiet before the changes read so far are handed on.
+FLUSH_DELAY = 0.2
+# A position is handed on this often while changes keep arriving, and while nothing arrives.
+BUSY_POSITION_SECONDS = 1
+IDLE_POSITION_SECONDS = 2
+STATUS_INTERVAL = 10
+RETRY_INTERVAL = 2
+MAX_RETRY_INTERVAL = 30
+
+INSUFFICIENT_PRIVILEGE = "42501"
+UNDEFINED_OBJECT = "42704"
+OBJECT_IN_USE = "55006"
+TOO_MANY_CONNECTIONS = "53300"
+CONFIGURATION_LIMIT_EXCEEDED = "53400"
+# Connection failures and shutdowns of the server.
+RETRYABLE_SQLSTATE_CLASSES = ("08", "57")
+
+
+class StreamingSetupError(Exception):
+    """The server, the user or a table is not set up for streaming. The message says what to change."""
+
+
+class StreamNotSelectedError(Exception):
+    pass
+
+
+def object_name(connector_id):
+    """The name of the replication slot and of the publication of a connector."""
+    readable = re.sub(r"[^a-z0-9_]", "_", connector_id.lower())[:32]
+    digest = hashlib.sha256(connector_id.encode()).hexdigest()[:8]
+    return f"elastic_{readable}_{digest}"
+
+
+def sqlstate(error):
+    return getattr(getattr(error, "orig", None), "sqlstate", None)
+
+
+def server_message(error):
+    """What the server said, without the class name the driver puts in front."""
+    return str(error.orig).split(">: ", 1)[-1]
+
+
+@dataclass(frozen=True)
+class TableIdentity:
+    """How PostgreSQL identifies the rows of a table in its change stream."""
+
+    table: str
+    oid: int
+    replica_identity: str
+    key: tuple
+    identity_columns: tuple
+
+    def problem(self, schema):
+        """Why the changes of the table can't be mapped to documents, `None` if they can."""
+        name = f"{quote_identifier(schema)}.{quote_identifier(self.table)}"
+        fix = f"Run: ALTER TABLE {name} REPLICA IDENTITY DEFAULT"
+        if not self.key:
+            return f"Table '{self.table}' can't be streamed: it has no primary key, which identifies its documents."
+        if self.replica_identity == pgoutput.REPLICA_IDENTITY_NOTHING:
+            return f"Table '{self.table}' can't be streamed: it has REPLICA IDENTITY NOTHING, so PostgreSQL does not log which row an update or delete changed. {fix}"
+        if self.replica_identity == pgoutput.REPLICA_IDENTITY_INDEX and not set(
+            self.key
+        ) <= set(self.identity_columns):
+            return (
+                f"Table '{self.table}' can't be streamed: its REPLICA IDENTITY index on ({', '.join(self.identity_columns)}) "
+                f"does not contain the primary key ({', '.join(self.key)}), so a delete does not say which document to remove. {fix}"
+            )
+        return None
+
+
+PRIMARY_KEY_CHANGED = (
+    "the primary key of the table changed, which changes the ids of its documents"
+)
+
+
+def table_state(oid, key):
+    """What a full sync stores about a table, to tell later whether its changes still map to the same documents."""
+    return {
+        "oid": oid,
+        "key": [column.name for column in key],
+        "key_types": [column.type for column in key],
+    }
+
+
+def key_change(current, stored):
+    """How the primary key differs from the one a full sync stored, `None` if it does not."""
+    if current["key"] != stored.get("key"):
+        return PRIMARY_KEY_CHANGED
+    if current["key_types"] != stored.get("key_types"):
+        return "the type of a primary key column changed, which can change the ids of its documents"
+    return None
+
+
+@dataclass
+class StreamedTable:
+    name: str
+    stream: str
+    oid: int
+    key: list
+    state: dict
+    # Positions of the key columns in the tuples of the change stream, known after the first relation message.
+    key_index: list | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class KeyBatch:
+    """Primary keys, as text, of rows of `table` that were inserted, updated or deleted."""
+
+    table: StreamedTable
+    keys: list
+
+
+@dataclass(frozen=True)
+class Truncated:
+    table: StreamedTable
+
+
+@dataclass(frozen=True)
+class Position:
+    """Every change committed before `lsn` was handed on."""
+
+    lsn: int
+
+
+class LogicalReplication:
+    """The replication slot and the publication of one connector."""
+
+    def __init__(self, client, connector_id, logger_):
+        self._client = client
+        self._logger = logger_
+        self.name = object_name(connector_id) if connector_id else None
+
+    async def _rows(self, query):
+        return await self._client.rows(query)
+
+    async def server_problem(self, warn=False):
+        """Why the server or the user can't stream, `None` if they can.
+
+        With `warn`, a setting that puts the server at risk is logged.
+        """
+        (
+            (
+                version,
+                wal_level,
+                in_recovery,
+                may_replicate,
+                rds_replication,
+                keep_size,
+            ),
+        ) = await self._rows(self._client.queries.replication_settings())
+        user = self._client.user
+        if version < MINIMUM_VERSION:
+            return f"Streaming needs PostgreSQL 13 or later, the server reports version number {version}."
+        if wal_level != "logical":
+            return (
+                f"Streaming needs wal_level = logical, the server has wal_level = {wal_level}. "
+                "Set wal_level = logical in postgresql.conf and restart the server. Managed services have their own setting, "
+                "for example rds.logical_replication = 1 on Amazon RDS and cloudsql.logical_decoding = on on Cloud SQL."
+            )
+        if in_recovery and version < STANDBY_DECODING_VERSION:
+            return "The server is a standby, which can't decode changes before PostgreSQL 16. Connect to the primary."
+        if not may_replicate and not rds_replication:
+            return (
+                f"User '{user}' may not use replication. Run: ALTER ROLE {quote_identifier(user)} REPLICATION "
+                f"(on Amazon RDS: GRANT rds_replication TO {quote_identifier(user)})"
+            )
+        if warn and keep_size == "-1":
+            self._logger.warning(
+                "max_slot_wal_keep_size is not set on the PostgreSQL server: a replication slot that is not read "
+                "keeps WAL until the disk is full. Set a limit to have PostgreSQL invalidate such a slot instead."
+            )
+        return None
+
+    async def table_identities(self):
+        """The `TableIdentity` of every table of the schema by table name."""
+        identities = {}
+        for table, oid, replica_identity, key, identity_columns in await self._rows(
+            self._client.queries.table_identities(schema=self._client.schema)
+        ):
+            identities[table] = TableIdentity(
+                table,
+                oid,
+                replica_identity,
+                tuple(key or ()),
+                tuple(identity_columns or ()),
+            )
+        return identities
+
+    def _tables_sql(self, tables):
+        schema = quote_identifier(self._client.schema)
+        return ", ".join(
+            f"{schema}.{quote_identifier(table)}" for table in sorted(tables)
+        )
+
+    async def _change_publication(self, statement):
+        try:
+            await self._client.execute(statement)
+        except ProgrammingError as e:
+            if sqlstate(e) != INSUFFICIENT_PRIVILEGE:
+                raise
+            msg = (
+                f"User '{self._client.user}' may not prepare publication '{self.name}' for streaming: {server_message(e)}. "
+                f"The user needs the CREATE privilege on database '{self._client.database}' and has to own the tables. "
+                f"Alternatively, run this as their owner or as a superuser: {statement}"
+            )
+            raise StreamingSetupError(msg) from e
+
+    async def published_tables(self):
+        """The tables of the schema that the publication contains, `None` if it does not exist."""
+        name = self.name
+        rows = await self._rows(self._client.queries.publication(name=name))
+        if not rows:
+            return None
+        return {
+            table
+            for schema, table in await self._rows(
+                self._client.queries.publication_tables(name=name)
+            )
+            if schema == self._client.schema
+        }
+
+    async def ensure_publication(self, tables):
+        """Makes the publication of the connector publish every change of `tables`."""
+        name = quote_identifier(self.name)
+        tables_sql = self._tables_sql(tables)
+        rows = await self._rows(self._client.queries.publication(name=self.name))
+        if not rows:
+            self._logger.info(
+                f"Creating publication '{self.name}' for {len(tables)} tables"
+            )
+            await self._change_publication(
+                f"CREATE PUBLICATION {name} FOR TABLE {tables_sql}"
+            )
+            return
+
+        ((all_tables, publishes_everything),) = rows
+        if not publishes_everything:
+            await self._change_publication(
+                f"ALTER PUBLICATION {name} SET (publish = 'insert, update, delete, truncate')"
+            )
+        if all_tables:
+            return
+
+        published = await self.published_tables()
+        if published == set(tables):
+            return
+        statement = f"ALTER PUBLICATION {name} SET TABLE {tables_sql}"
+        try:
+            await self._change_publication(statement)
+        except StreamingSetupError:
+            if set(tables) - (published or set()):
+                raise
+            self._logger.debug(
+                f"Publication '{self.name}' contains tables that are not streamed, their changes are skipped"
+            )
+
+    async def slot(self):
+        """The row of the slot in `pg_replication_slots`, `None` if it does not exist."""
+        rows = await self._rows(self._client.queries.replication_slot(name=self.name))
+        return json.loads(rows[0][0]) if rows else None
+
+    async def _slot_problem(self, lsn):
+        """Why the slot can't deliver every change committed after `lsn`, `None` if it can."""
+        slot = await self.slot()
+        if slot is None:
+            return f"replication slot '{self.name}' does not exist"
+        reason = slot.get("invalidation_reason")
+        if slot.get("wal_status") == "lost" or reason or slot.get("conflicting"):
+            return (
+                f"replication slot '{self.name}' was invalidated ({reason or 'its WAL was removed'}), "
+                "PostgreSQL no longer has the changes it kept for the slot"
+            )
+        confirmed = slot.get("confirmed_flush_lsn")
+        if confirmed is not None and parse_lsn(confirmed) > lsn:
+            return f"replication slot '{self.name}' is at {confirmed}, after the stored position {format_lsn(lsn)}"
+        if slot.get("wal_status") == "unreserved":
+            self._logger.warning(
+                f"Replication slot '{self.name}' is more than max_slot_wal_keep_size behind and will be invalidated at the next checkpoint of the server"
+            )
+        return None
+
+    async def check_slot(self, lsn, streams):
+        """Raises `StreamingResyncRequired` if the slot can't deliver every change committed after `lsn`."""
+        problem = await self._slot_problem(lsn)
+        if problem is not None:
+            raise StreamingResyncRequired(streams, problem)
+
+    async def slot_serves(self, lsn):
+        return await self._slot_problem(lsn) is None
+
+    async def create_slot(self):
+        """Creates the slot and returns an open replication connection, the consistent point of the slot
+        and the name of a snapshot of the database at that point.
+
+        The snapshot can be imported until the connection is closed.
+        """
+        await self.drop_slot()
+        self._logger.info(f"Creating replication slot '{self.name}'")
+        try:
+            connection = await self._client.replication_connection()
+        except ReplicationServerError as e:
+            if e.sqlstate == TOO_MANY_CONNECTIONS:
+                msg = f"PostgreSQL refused a replication connection: {e}. Increase max_wal_senders."
+                raise StreamingSetupError(msg) from e
+            raise
+        try:
+            rows = await asyncio.wait_for(
+                connection.query(
+                    f"CREATE_REPLICATION_SLOT {quote_identifier(self.name)} LOGICAL pgoutput"
+                ),
+                SLOT_CREATION_TIMEOUT,
+            )
+        except asyncio.TimeoutError as e:
+            connection.close()
+            msg = (
+                f"PostgreSQL did not create replication slot '{self.name}' within {SLOT_CREATION_TIMEOUT} seconds. "
+                "It waits for every transaction that was open when the slot was requested, "
+                "look for a long-running transaction in pg_stat_activity."
+            )
+            raise StreamingSetupError(msg) from e
+        except ReplicationServerError as e:
+            connection.close()
+            if e.sqlstate == CONFIGURATION_LIMIT_EXCEEDED:
+                msg = f"PostgreSQL can't create replication slot '{self.name}': {e}. Increase max_replication_slots or drop a slot that is no longer used."
+                raise StreamingSetupError(msg) from e
+            raise
+        except BaseException:
+            connection.close()
+            raise
+        return (
+            connection,
+            parse_lsn(rows[0]["consistent_point"]),
+            rows[0]["snapshot_name"],
+        )
+
+    async def drop_slot(self):
+        slot = await self.slot()
+        if slot is None:
+            return False
+
+        if slot.get("active_pid"):
+            # Only a job of this connector reads the slot, and one that still does was replaced.
+            self._logger.warning(
+                f"Replication slot '{self.name}' is still read by backend {slot['active_pid']}, terminating it"
+            )
+            await self._rows(
+                self._client.queries.terminate_backend(pid=int(slot["active_pid"]))
+            )
+            deadline = time.monotonic() + SLOT_RELEASE_TIMEOUT
+            while time.monotonic() < deadline:
+                slot = await self.slot()
+                if slot is None or not slot.get("active_pid"):
+                    break
+                await asyncio.sleep(0.2)
+
+        try:
+            await self._rows(self._client.queries.drop_replication_slot(name=self.name))
+        except ProgrammingError as e:
+            if sqlstate(e) != UNDEFINED_OBJECT:
+                raise
+            return False
+        self._logger.info(f"Dropped replication slot '{self.name}'")
+        return True
+
+    async def release(self):
+        """Drops the slot and the publication, if they exist."""
+        if self.name is None:
+            return
+        await self.drop_slot()
+        if await self._rows(self._client.queries.publication(name=self.name)):
+            try:
+                await self._client.execute(
+                    f"DROP PUBLICATION IF EXISTS {quote_identifier(self.name)}"
+                )
+                self._logger.info(f"Dropped publication '{self.name}'")
+            except ProgrammingError as e:
+                if sqlstate(e) != INSUFFICIENT_PRIVILEGE:
+                    raise
+                self._logger.warning(
+                    f"Publication '{self.name}' is no longer used and user '{self._client.user}' may not drop it. Run: DROP PUBLICATION {quote_identifier(self.name)}"
+                )
+
+
+class ChangeStream:
+    """Reads the changes of the streamed tables from the replication slot of a connector.
+
+    Changes are reduced to the primary keys of the rows they touched. Whoever iterates
+    over `events` reads those rows and reports through `acknowledge` how far their
+    documents are stored, which is as far as the slot is allowed to advance.
+    """
+
+    def __init__(
+        self,
+        replication,
+        client,
+        tables,
+        start_lsn,
+        retry_count,
+        logger_,
+        batch_size=KEY_BATCH_SIZE,
+    ):
+        self._replication = replication
+        self._client = client
+        self._tables = {table.oid: table for table in tables}
+        self._names = {table.name: table for table in tables}
+        self.streams = [table.stream for table in tables]
+        self._batch_size = batch_size
+        self._retry_count = retry_count
+        self._logger = logger_
+        self._position = start_lsn
+        self._received = start_lsn
+        self._flushed = start_lsn
+        self._connection = None
+        self._status_task = None
+
+    def acknowledge(self, lsn):
+        """Everything before `lsn` is stored and will not be asked for again."""
+        if lsn > self._flushed:
+            self._flushed = lsn
+            self._send_status()
+
+    def _send_status(self):
+        connection = self._connection
+        if connection is None:
+            return
+        try:
+            connection.send_status(max(self._received, self._flushed), self._flushed)
+        except Exception as e:
+            self._logger.debug(f"Could not send a standby status update: {e}")
+
+    async def _report_status(self):
+        # The server ends a connection that does not report for wal_sender_timeout, also while Elasticsearch is slow and nothing is read.
+        while True:
+            await asyncio.sleep(STATUS_INTERVAL)
+            self._send_status()
+
+    async def _open(self):
+        await self._replication.check_slot(self._position, self.streams)
+        connection = await self._client.replication_connection()
+        try:
+            await connection.start_replication(
+                self._replication.name, self._position, self._replication.name
+            )
+        except BaseException:
+            connection.close()
+            raise
+        for table in self._tables.values():
+            table.key_index = None
+        self._connection = connection
+        self._status_task = asyncio.create_task(self._report_status())
+
+    def close(self):
+        if self._status_task is not None:
+            self._status_task.cancel()
+            self._status_task = None
+        if self._connection is not None:
+            self._connection.close()
+            self._connection = None
+
+    def _retryable(self, error):
+        if isinstance(error, ReplicationServerError):
+            state = error.sqlstate or ""
+            return (
+                state.startswith(RETRYABLE_SQLSTATE_CLASSES) or state == OBJECT_IN_USE
+            )
+        if isinstance(error, DBAPIError):
+            return not isinstance(error, ProgrammingError)
+        return isinstance(error, (OSError, EOFError))
+
+    async def events(self):
+        """Yields `KeyBatch`, `Truncated` and `Position` events until it is closed.
+
+        After a `Position` the stream continues from there when the connection is lost.
+        """
+        failures = 0
+        try:
+            while True:
+                try:
+                    await self._open()
+                    async for event in self._read():
+                        if isinstance(event, Position):
+                            failures = 0
+                        yield event
+                except Exception as e:
+                    self.close()
+                    failures += 1
+                    if not self._retryable(e) or failures > self._retry_count:
+                        raise
+                    delay = min(
+                        RETRY_INTERVAL * 2 ** (failures - 1), MAX_RETRY_INTERVAL
+                    )
+                    self._logger.warning(
+                        f"Lost the replication connection ({e}), continuing from {format_lsn(self._position)} in {delay} seconds"
+                    )
+                    await asyncio.sleep(delay)
+        finally:
+            self.close()
+
+    def _drain(self, pending):
+        batches = [
+            KeyBatch(self._tables[oid], list(keys)) for oid, keys in pending.items()
+        ]
+        pending.clear()
+        return batches
+
+    async def _read(self):
+        connection = self._connection
+        pending = {}
+        changes = 0
+        in_transaction = False
+        received = self._position
+        last_position = time.monotonic()
+
+        while True:
+            waiting = changes or received > self._position
+            message = await connection.receive(  # pyright: ignore
+                FLUSH_DELAY if waiting else IDLE_POSITION_SECONDS
+            )
+
+            if message is None:
+                for batch in self._drain(pending):
+                    yield batch
+                changes = 0
+                if not in_transaction and (
+                    received > self._position
+                    or time.monotonic() - last_position >= IDLE_POSITION_SECONDS
+                ):
+                    self._position = received
+                    last_position = time.monotonic()
+                    yield Position(received)
+                continue
+
+            self._received = max(self._received, message.wal_end)
+            if isinstance(message, Keepalive):
+                # Nothing that commits before the end of the WAL the server has read is still to come.
+                if not in_transaction:
+                    received = max(received, message.wal_end)
+                if message.reply_requested:
+                    self._send_status()
+                continue
+
+            change = pgoutput.decode(message.data)
+            if isinstance(change, (pgoutput.Insert, pgoutput.Update, pgoutput.Delete)):
+                table = self._tables.get(change.relation)
+                if table is None:
+                    continue
+                keys = pending.setdefault(table.oid, {})
+                for key in self._keys(table, change):
+                    keys[key] = None
+                changes += 1
+                if changes >= self._batch_size:
+                    for batch in self._drain(pending):
+                        yield batch
+                    changes = 0
+            elif isinstance(change, pgoutput.Begin):
+                in_transaction = True
+            elif isinstance(change, pgoutput.Commit):
+                in_transaction = False
+                received = max(received, change.end_lsn)
+                if time.monotonic() - last_position >= BUSY_POSITION_SECONDS:
+                    for batch in self._drain(pending):
+                        yield batch
+                    changes = 0
+                    self._position = received
+                    last_position = time.monotonic()
+                    yield Position(received)
+            elif isinstance(change, pgoutput.Relation):
+                await self._relation(change)
+            elif isinstance(change, pgoutput.Truncate):
+                truncated = [
+                    self._tables[oid] for oid in change.relations if oid in self._tables
+                ]
+                if truncated:
+                    for batch in self._drain(pending):
+                        yield batch
+                    changes = 0
+                    for table in truncated:
+                        yield Truncated(table)
+
+    def _keys(self, table, change):
+        def key(values, fallback=None):
+            result = []
+            for index in table.key_index:
+                value = values[index]
+                if value is pgoutput.UNCHANGED and fallback is not None:
+                    value = fallback[index]
+                if value is None or value is pgoutput.UNCHANGED:
+                    return None
+                result.append(value.decode())
+            return tuple(result)
+
+        if isinstance(change, pgoutput.Insert):
+            keys = [key(change.new)]
+        elif isinstance(change, pgoutput.Delete):
+            keys = [key(change.old)]
+        else:
+            keys = [key(change.new, change.old)]
+            if change.old is not None:
+                keys.append(key(change.old))
+        if None in keys:
+            msg = f"A change of table '{table.name}' does not contain the primary key of its row. Check the REPLICA IDENTITY of the table."
+            raise StreamingSetupError(msg)
+        return keys
+
+    async def _relation(self, relation):
+        """PostgreSQL describes a table before its first change and after every change of its definition."""
+        schema = self._client.schema
+        table = self._tables.get(relation.oid)
+        if table is None:
+            replaced = self._names.get(relation.name)
+            if replaced is not None and relation.schema == schema:
+                raise StreamingResyncRequired(
+                    replaced.stream, "the table was dropped and created again"
+                )
+            return
+        if (relation.schema, relation.name) != (schema, table.name):
+            raise StreamingResyncRequired(
+                table.stream,
+                f"the table was renamed to '{relation.schema}.{relation.name}'",
+            )
+
+        identity = (await self._replication.table_identities()).get(table.name)
+        if identity is None or identity.oid != table.oid:
+            raise StreamingResyncRequired(
+                table.stream, "the table was dropped or renamed"
+            )
+        key = primary_key(await self._client.table_columns(table.name))
+        changed = key_change(
+            table_state(table.oid, key), table_state(table.oid, table.key)
+        )
+        key_names = [column.name for column in table.key]
+        if changed is None and not set(key_names) <= set(relation.columns):
+            changed = PRIMARY_KEY_CHANGED
+        if changed is not None:
+            raise StreamingResyncRequired(table.stream, changed)
+        problem = identity.problem(schema)
+        if problem is not None:
+            raise StreamingSetupError(problem)
+        table.key_index = [relation.columns.index(name) for name in key_names]

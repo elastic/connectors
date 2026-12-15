@@ -80,6 +80,7 @@ class FakeDatabase:
         self.failing = {}
         self.query_results = {}
         self.read_ids = []
+        self.snapshots = []
         self.queries = PostgreSQLQueries()
         self.user = "admin"
         self.tables = None
@@ -134,7 +135,10 @@ class FakeDatabase:
         ]
         return str(max(values)) if values else None
 
-    async def table_pages(self, table, order_by, where=None, parameters=None):
+    async def table_pages(
+        self, table, order_by, where=None, parameters=None, snapshot=None
+    ):
+        self.snapshots.append(snapshot.name if snapshot is not None else None)
         if table in self.failing:
             raise self.failing[table]
 

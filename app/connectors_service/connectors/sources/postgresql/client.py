@@ -12,10 +12,14 @@ from urllib.parse import quote
 from asyncpg.exceptions import QueryCanceledError, ReadOnlySQLTransactionError
 from asyncpg.exceptions._base import InternalClientError
 from sqlalchemy import text
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from connectors.sources.postgresql.queries import PostgreSQLQueries
+from connectors.sources.postgresql.replication import (
+    ReplicationConnection,
+    quote_literal,
+)
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
@@ -33,6 +37,22 @@ class Column:
     type: str
     category: str
     key_position: int | None
+
+
+def primary_key(columns):
+    key = [column for column in columns if column.key_position is not None]
+    return sorted(key, key=lambda column: column.key_position)
+
+
+@dataclass
+class ExportedSnapshot:
+    """A snapshot another session exported. `name` is `None` once that session is gone."""
+
+    name: str | None
+
+
+class SnapshotLostError(Exception):
+    pass
 
 
 class PostgreSQLClient:
@@ -164,6 +184,7 @@ class PostgreSQLClient:
                 ProgrammingError,
                 QueryCanceledError,
                 ReadOnlySQLTransactionError,
+                SnapshotLostError,
             ],
         )(func)
 
@@ -212,7 +233,9 @@ class PostgreSQLClient:
         _, rows = await self._page(query)  # pyright: ignore
         return rows[0][0] if rows else None
 
-    async def table_pages(self, table, order_by, where=None, parameters=None):
+    async def table_pages(
+        self, table, order_by, where=None, parameters=None, snapshot=None
+    ):
         """Reads a table in the order of the columns `order_by`, which have to identify a row.
 
         Args:
@@ -220,6 +243,7 @@ class PostgreSQLClient:
             order_by (list): Columns to order by.
             where (str): Condition for the first page, built by the queries.
             parameters (dict): Parameters of `where`.
+            snapshot (ExportedSnapshot): Snapshot of the database to read every page in.
 
         Yields:
             tuple: The column names and the rows of one page. The last value of a row is its position.
@@ -234,7 +258,9 @@ class PostgreSQLClient:
                 limit=self.fetch_size,
                 where=where,
             )
-            column_names, rows = await self._page(query, parameters)  # pyright: ignore
+            column_names, rows = await self._snapshot_page(  # pyright: ignore
+                query, parameters, snapshot
+            )
             record_count += len(rows)
             yield column_names[:-1], rows
 
@@ -245,15 +271,72 @@ class PostgreSQLClient:
             await asyncio.sleep(0)
         self._logger.info(f"Found {record_count} records from table '{table}'")
 
-    async def _page(self, query, parameters=None):
+    async def _snapshot_page(self, query, parameters, snapshot):
+        if snapshot is None or snapshot.name is None:
+            return await self._page(query, parameters)  # pyright: ignore
+        try:
+            return await self._page(query, parameters, snapshot.name)  # pyright: ignore
+        except SnapshotLostError as e:
+            self._logger.warning(
+                f"The snapshot of the replication slot is gone ({e.__cause__}), reading the rest as it is now. "
+                "Streaming repeats the changes made since the slot was created."
+            )
+            snapshot.name = None
+            return await self._page(query, parameters)  # pyright: ignore
+
+    async def _page(self, query, parameters=None, snapshot=None):
         async def _execute():
             async with self.engine.connect() as connection:  # pyright: ignore
-                # A single statement needs no transaction, and skipping it saves two round trips per page.
-                await connection.execution_options(isolation_level="AUTOCOMMIT")
+                if snapshot is None:
+                    # A single statement needs no transaction, and skipping it saves two round trips per page.
+                    await connection.execution_options(isolation_level="AUTOCOMMIT")
+                else:
+                    await connection.execution_options(
+                        isolation_level="REPEATABLE READ", postgresql_readonly=True
+                    )
+                    try:
+                        await connection.execute(
+                            text(f"SET TRANSACTION SNAPSHOT {quote_literal(snapshot)}")
+                        )
+                    except DBAPIError as e:
+                        raise SnapshotLostError from e
                 result = await connection.execute(text(query), parameters or {})
                 return list(result.keys()), result.fetchall()
 
         return await self._retryable(_execute)()  # pyright: ignore
+
+    async def rows(self, query):
+        _, rows = await self._page(query)  # pyright: ignore
+        return rows
+
+    async def execute(self, statement):
+        async with self.engine.connect() as connection:  # pyright: ignore
+            await connection.execution_options(isolation_level="AUTOCOMMIT")
+            await connection.execute(text(statement))
+
+    async def rows_by_key(self, table, key, keys):
+        """Reads the rows with the primary keys `keys`, which are tuples of text values.
+
+        Returns the column names of the table and one row per key: the key in the types of
+        its columns, followed by the values of the row or by `NULL`s if there is no such row.
+        """
+        query = self.queries.rows_by_key(schema=self.schema, table=table, key=key)
+        parameters = {
+            f"key_{index}": [values[index] for values in keys]
+            for index in range(len(key))
+        }
+        column_names, rows = await self._page(query, parameters)  # pyright: ignore
+        return column_names[len(key) :], rows
+
+    async def replication_connection(self):
+        return await ReplicationConnection.connect(
+            self.host,
+            self.port,
+            self.user,
+            self.password,
+            self.database,
+            ssl_context=self._get_connect_args().get("ssl"),
+        )
 
     async def data_streamer(self, query):
         """Streams the result of a query.
