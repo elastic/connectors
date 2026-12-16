@@ -6,7 +6,7 @@
 import asyncio
 import datetime
 import re
-from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, call, patch
 
 import aiomysql
 import pytest
@@ -23,12 +23,18 @@ from connectors.sources.mysql import (
     generate_id,
     row2doc,
 )
+from connectors.sources.mysql.client import QuerySnapshotLostError
 from connectors.sources.shared.database.generic_database import (
     DocumentIdCollisionError,
+    QueryIdColumnsError,
 )
 from connectors.utils import iso_utc
 from tests.commons import AsyncIterator
-from tests.sources.support import create_source
+from tests.sources.support import create_source as create_source_with_defaults
+
+
+def create_source(klass, **extras):
+    return create_source_with_defaults(klass, **({"deconflicted_ids": False} | extras))
 
 
 def immutable_doc(**kwargs):
@@ -110,9 +116,11 @@ def mocked_mysql_client(
     client = MagicMock()
 
     client.get_primary_key_column_names = AsyncMock(side_effect=pk_cols)
+    client.get_primary_key_column_types = AsyncMock(return_value={})
     client.get_last_update_time = AsyncMock(side_effect=last_update_times)
 
     if custom_query:
+        client.begin_query_snapshot = AsyncMock()
         client.get_column_names_for_query = AsyncMock(return_value=table_cols)
         client.yield_rows_for_query = AsyncIterator(documents)
     else:
@@ -420,7 +428,7 @@ async def test_client_get_column_names_for_query_drops_trailing_semicolon(
         await client.get_column_names_for_query(query)
 
     mock_cursor.execute.assert_awaited_once_with(
-        "SELECT q.* FROM (SELECT id, class FROM students\n) as q LIMIT 0"
+        "SELECT q.* FROM (SELECT id, class FROM students\n) AS q LIMIT 0"
     )
 
 
@@ -440,7 +448,7 @@ async def test_client_get_column_names_for_query_keeps_closing_parenthesis_after
         await client.get_column_names_for_query("SELECT id FROM students -- all\n")
 
     mock_cursor.execute.assert_awaited_once_with(
-        "SELECT q.* FROM (SELECT id FROM students -- all\n) as q LIMIT 0"
+        "SELECT q.* FROM (SELECT id FROM students -- all\n) AS q LIMIT 0"
     )
 
 
@@ -484,7 +492,7 @@ async def test_client_yield_rows_for_table(patch_connection_pool):
 @pytest.mark.asyncio
 async def test_client_yield_rows_for_query(patch_connection_pool):
     rows = [DOC_ONE, DOC_TWO, DOC_THREE]
-    mock_cursor = mock_cursor_fetchall()
+    mock_cursor = mock_cursor_paging(rows)
     patch_connection_pool.acquire.return_value = await mock_connection(mock_cursor)
 
     client = await setup_mysql_client()
@@ -501,16 +509,15 @@ async def test_client_yield_rows_for_query(patch_connection_pool):
         assert len(yielded_docs) == len(rows)
 
 
-def mock_cursor_paging(rows, first_group_size=1):
-    """Cursor that serves `rows` by the LIMIT/OFFSET of the executed query. A
-    COUNT(*) over a GROUP BY query returns one count per group, so `fetchone`
-    returns the size of the first group."""
+def mock_cursor_paging(rows):
+    """Return the count of the complete result and serve its LIMIT/OFFSET pages."""
     mock_cursor = MagicMock(spec=aiomysql.Cursor)
     mock_cursor.__aenter__.return_value = mock_cursor
-    mock_cursor.fetchone = AsyncMock(return_value=(first_group_size,))
 
     async def fetchall():
         query = mock_cursor.execute.call_args.args[0]
+        if query.startswith("SELECT COUNT(*) FROM ("):
+            return [(len(rows),)]
         limit, offset = re.search(r"LIMIT (\d+) OFFSET (\d+)", query).groups()
         return rows[int(offset) : int(offset) + int(limit)]
 
@@ -530,17 +537,21 @@ async def test_client_yield_rows_for_query_reads_every_page_of_a_group_by_query(
 
     client = await setup_mysql_client()
     client.fetch_size = 3
+    query = "SELECT name, COUNT(*) FROM db.table GROUP BY name -- all groups"
 
     async with client:
         yielded_rows = [
             row
             async for row in client.yield_rows_for_query(
-                "SELECT name, COUNT(*) FROM db.table GROUP BY name",
+                query,
                 primary_key_columns=["name"],
             )
         ]
 
     assert yielded_rows == rows
+    assert mock_cursor.execute.await_args_list[0] == call(
+        f"SELECT COUNT(*) FROM ({query}\n) AS q"
+    )
 
 
 @pytest.mark.asyncio
@@ -561,15 +572,175 @@ async def test_client_yield_rows_for_query_raises_when_a_page_fails(
     client = await setup_mysql_client()
     client.fetch_size = 3
 
+    yielded_rows = []
     async with client:
         with (
             patch("connectors.utils.time_to_sleep_between_retries", return_value=0),
             pytest.raises(IndexError),
         ):
-            async for _ in client.yield_rows_for_query(
+            async for row in client.yield_rows_for_query(
                 "SELECT name, COUNT(*) FROM db.table GROUP BY name",
                 primary_key_columns=["name"],
             ):
+                yielded_rows.append(row)
+
+    assert yielded_rows == [(f"group {i}", 1) for i in range(3)]
+
+
+@pytest.mark.asyncio
+async def test_query_page_retry_does_not_replay_rows(patch_connection_pool):
+    rows = [(i,) for i in range(7)]
+    cursor = mock_cursor_paging(rows)
+    cursor.fetchall = AsyncMock(
+        side_effect=[
+            [(len(rows),)],
+            rows[:3],
+            IndexError("interrupted page"),
+            rows[3:6],
+            rows[6:],
+        ]
+    )
+    patch_connection_pool.acquire.return_value = await mock_connection(cursor)
+    client = await setup_mysql_client()
+    client.fetch_size = 3
+    async with client:
+        with patch("connectors.utils.time_to_sleep_between_retries", return_value=0):
+            yielded = [
+                row
+                async for row in client.yield_rows_for_query("SELECT id FROM t", ["id"])
+            ]
+
+    assert yielded == rows
+    assert [
+        query.args[0].split("OFFSET ")[1]
+        for query in cursor.execute.await_args_list[1:]
+    ] == ["0;", "3;", "3;", "6;"]
+
+
+@pytest.mark.asyncio
+async def test_query_scan_ends_at_its_initial_result_size(patch_connection_pool):
+    rows = [(i,) for i in range(4)]
+    initial_rows = rows.copy()
+    cursor = mock_cursor_paging(rows)
+    cursor.description = [("id",)]
+    cursor.fetchone = AsyncMock(return_value=None)
+    read = cursor.fetchall
+
+    async def fetchall():
+        query = cursor.execute.call_args.args[0]
+        if query.startswith("SELECT COLUMN_NAME"):
+            return [("id",)]
+        result = await read()
+        if "OFFSET 0;" in query:
+            rows.extend([(4,), (5,), (6,)])
+        return result
+
+    cursor.fetchall = fetchall
+    patch_connection_pool.acquire.return_value = await mock_connection(cursor)
+    async with create_source(
+        MySqlDataSource, database=DATABASE, port=3306, fetch_size=3
+    ) as source:
+        yielded = [
+            doc["id"] async for doc in source.fetch_documents(["t"], "SELECT id FROM t")
+        ]
+
+    assert yielded == [row[0] for row in initial_rows]
+    assert cursor.execute.await_args_list[:2] == [
+        call("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"),
+        call("START TRANSACTION WITH CONSISTENT SNAPSHOT"),
+    ]
+    assert cursor.execute.await_args_list[-1].args[0].endswith("LIMIT 1 OFFSET 3;")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnected", [False, True])
+async def test_page_retry_requires_the_original_transaction(
+    patch_connection_pool, disconnected
+):
+    cursor = mock_cursor_paging([])
+    cursor.fetchall = AsyncMock(
+        side_effect=[
+            [(4,)],
+            [(1,), (2,), (3,)],
+            aiomysql.OperationalError("read interrupted"),
+        ]
+    )
+    connection = await mock_connection(cursor)
+    if disconnected:
+        connection.ping.side_effect = aiomysql.InterfaceError("closed")
+    connection.get_transaction_status.return_value = False
+    patch_connection_pool.acquire.return_value = connection
+    client = await setup_mysql_client()
+    client.fetch_size = 3
+    yielded = []
+    async with client:
+        with pytest.raises(QuerySnapshotLostError, match="snapshot was lost"):
+            async for row in client.yield_rows_for_query("SELECT id FROM t", ["id"]):
+                yielded.append(row)
+
+    assert yielded == [(1,), (2,), (3,)]
+    assert cursor.execute.await_count == 3
+    connection.ping.assert_awaited_once_with(reconnect=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query, derived_table",
+    [
+        (
+            "SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id",
+            "(SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id\n) AS q",
+        ),
+        (
+            "SELECT * FROM a JOIN b ON b.a_id = a.id",
+            "(SELECT * FROM a JOIN b ON b.a_id = a.id\n) AS q",
+        ),
+        (
+            "SELECT * FROM a ORDER BY name DESC",
+            "(SELECT * FROM a ORDER BY name DESC\n) AS q",
+        ),
+        ("SELECT * FROM a LIMIT 7", "(SELECT * FROM a LIMIT 7\n) AS q"),
+        (
+            "SELECT id FROM a UNION ALL SELECT id FROM b",
+            "(SELECT id FROM a UNION ALL SELECT id FROM b\n) AS q",
+        ),
+        ("SELECT * FROM a ; \n", "(SELECT * FROM a\n) AS q"),
+        ("SELECT * FROM a -- all of it", "(SELECT * FROM a -- all of it\n) AS q"),
+        (
+            "WITH big AS (SELECT * FROM a WHERE id > 2) SELECT * FROM big;",
+            "(WITH big AS (SELECT * FROM a WHERE id > 2) SELECT * FROM big\n) AS q",
+        ),
+    ],
+)
+async def test_query_is_counted_through_the_derived_table_of_the_column_lookup(
+    patch_connection_pool, query, derived_table
+):
+    cursor = mock_cursor_paging([(1,), (2,)])
+    cursor.description = [("id",)]
+    patch_connection_pool.acquire.return_value = await mock_connection(cursor)
+    client = await setup_mysql_client()
+
+    async with client:
+        await client.get_column_names_for_query(query)
+        rows = [row async for row in client.yield_rows_for_query(query, ["id"])]
+
+    assert rows == [(1,), (2,)]
+    assert cursor.execute.await_args_list[:2] == [
+        call(f"SELECT q.* FROM {derived_table} LIMIT 0"),
+        call(f"SELECT COUNT(*) FROM {derived_table}"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_query_scan_fails_if_a_counted_page_is_short(patch_connection_pool):
+    cursor = mock_cursor_paging([])
+    cursor.fetchall = AsyncMock(side_effect=[[(4,)], [(1,), (2,), (3,)], []])
+    patch_connection_pool.acquire.return_value = await mock_connection(cursor)
+    client = await setup_mysql_client()
+    client.fetch_size = 3
+    async with client:
+        with pytest.raises(RuntimeError, match="expected 1, received 0"):
+            async for _ in client.yield_rows_for_query("SELECT id FROM t", ["id"]):
                 pass
 
 
@@ -606,7 +777,7 @@ async def test_fetch_documents(patch_connection_pool):
         await setup_mysql_source(source, DATABASE)
         source.mysql_client = as_async_context_manager_mock(
             mocked_mysql_client(
-                pk_cols=[primary_key_col],
+                pk_cols=[[primary_key_col]],
                 table_cols=[column],
                 last_update_times=[TIME],
                 documents=[document],
@@ -620,112 +791,138 @@ async def test_fetch_documents(patch_connection_pool):
         assert document in document_list
 
 
-@freeze_time(TIME)
-@pytest.mark.asyncio
-async def test_fetch_documents_when_used_custom_query_then_sort_pk_cols(
-    patch_connection_pool, patch_row2doc
-):
-    primary_key_col = ["cd", "ab"]
-    column = "column"
-
-    document = {
-        "Table": "table_name",
-        "_id": "table_name_",
-        "_timestamp": TIME,
-        f"table_name_{column}": "table1",
-    }
-
-    patch_row2doc.return_value = document
-
+async def custom_query_documents(last_update_time):
     async with create_source(MySqlDataSource) as source:
         await setup_mysql_source(source, DATABASE)
         source.mysql_client = as_async_context_manager_mock(
             mocked_mysql_client(
-                pk_cols=[primary_key_col],
-                table_cols=[column],
-                last_update_times=[TIME],
-                documents=[document],
+                pk_cols=[["cd", "ab"]],
+                table_cols=["ab", "cd", "column"],
+                last_update_times=[last_update_time],
+                documents=[(1, 2, "value")],
                 custom_query=True,
             )
         )
 
-        document_list = []
-        async for document in source.fetch_documents(
-            tables=[TABLE_ONE], query="SELECT * FROM *"
-        ):
-            document_list.append(document)
+        return [
+            document
+            async for document in source.fetch_documents(
+                tables=[TABLE_ONE], query="SELECT * FROM *"
+            )
+        ]
 
-        if len(document_list):
-            assert document in document_list
 
-        if patch_row2doc is not None and patch_row2doc.call_args is not None:
-            assert patch_row2doc.call_args.kwargs == {
-                "row": {
-                    "Table": "table_name",
-                    "_id": "table_name_",
-                    "_timestamp": TIME,
-                    "table_name_column": "table1",
-                },
-                "column_names": ["column"],
-                # primary key columns are now sorted
-                "primary_key_columns": ["ab", "cd"],
-                "table": ["table1"],
-                "timestamp": TIME,
-            }
+@freeze_time(TIME)
+@pytest.mark.asyncio
+async def test_fetch_documents_when_used_custom_query_then_sort_pk_cols(
+    patch_connection_pool,
+):
+    (document,) = await custom_query_documents(TIME)
+
+    assert document["_id"] == f"{TABLE_ONE}_1_2"
+    assert document["_timestamp"] == TIME
 
 
 @freeze_time(TIME)
 @pytest.mark.asyncio
 async def test_fetch_documents_when_custom_query_used_and_update_time_none(
-    patch_connection_pool, patch_row2doc
+    patch_connection_pool,
 ):
-    primary_key_col = ["cd", "ab"]
-    column = "column"
+    (document,) = await custom_query_documents(None)
 
-    document = {
-        "Table": "table_name",
-        "_id": "table_name_",
-        "_timestamp": TIME,
-        f"table_name_{column}": "table1",
-    }
+    assert document["_id"] == f"{TABLE_ONE}_1_2"
+    assert document["_timestamp"] is not None
 
-    patch_row2doc.return_value = document
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "primary_key, id_columns, query_columns, message",
+    [
+        ([], None, ["id", "name"], "have no primary key"),
+        (["id"], None, ["name"], "does not return its id columns id"),
+        (["id"], ["sku"], ["id", "name"], "does not return its id columns sku"),
+    ],
+)
+async def test_fetch_documents_fails_when_a_custom_query_has_no_id_columns(
+    primary_key, id_columns, query_columns, message
+):
     async with create_source(MySqlDataSource) as source:
         await setup_mysql_source(source, DATABASE)
-        source.mysql_client = as_async_context_manager_mock(
-            mocked_mysql_client(
-                pk_cols=[primary_key_col],
-                table_cols=[column],
-                last_update_times=[None],
-                documents=[document],
-                custom_query=True,
-            )
+        client = mocked_mysql_client(
+            pk_cols=[primary_key],
+            table_cols=query_columns,
+            last_update_times=[TIME],
+            documents=[(1, "one")],
+            custom_query=True,
         )
+        source.mysql_client = as_async_context_manager_mock(client)
 
-        document_list = []
-        async for document in source.fetch_documents(
-            tables=[TABLE_ONE], query="SELECT * FROM *"
-        ):
-            document_list.append(document)
+        with pytest.raises(QueryIdColumnsError, match=message):
+            async for _ in source.fetch_documents(
+                tables=[TABLE_ONE],
+                query="SELECT * FROM table1",
+                id_columns=id_columns,
+            ):
+                pass
 
-        if len(document_list):
-            assert document in document_list
+        client.yield_rows_for_query.assert_not_called()
 
-        if patch_row2doc is not None and patch_row2doc.call_args is not None:
-            assert patch_row2doc.call_args.kwargs == {
-                "row": {
-                    "Table": "table_name",
-                    "_id": "table_name_",
-                    "_timestamp": TIME,
-                    "table_name_column": "table1",
-                },
-                "column_names": ["column"],
-                "primary_key_columns": ["ab", "cd"],
-                "table": ["table1"],
-                # Should be called with an empty timestamp without failing on a comparison needed for max(...)
-                "timestamp": None,
+
+@pytest.mark.asyncio
+async def test_get_docs_fails_when_an_advanced_rule_query_has_no_id_columns():
+    filtering = Filter(
+        {
+            ADVANCED_SNIPPET: {
+                "value": [
+                    {"tables": [TABLE_ONE], "query": "SELECT id, name FROM table1"},
+                    {"tables": [TABLE_TWO], "query": "SELECT name FROM table2"},
+                ]
             }
+        }
+    )
+    async with create_source(MySqlDataSource) as source:
+        await setup_mysql_source(source, DATABASE)
+        client = MagicMock()
+        client.begin_query_snapshot = AsyncMock()
+        client.get_primary_key_column_names = AsyncMock(return_value=["id"])
+        client.get_last_update_time = AsyncMock(return_value=None)
+        client.get_column_names_for_query = AsyncMock(
+            side_effect=[["id", "name"], ["name"]]
+        )
+        client.yield_rows_for_query = AsyncIterator([(1, "one"), (2, "two")])
+        source.mysql_client = as_async_context_manager_mock(client)
+
+        ids = []
+        with pytest.raises(QueryIdColumnsError, match="SELECT name FROM table2"):
+            async for doc, _ in source.get_docs(filtering=filtering):
+                ids.append(doc["_id"])
+
+    assert ids == [f"{TABLE_ONE}_1", f"{TABLE_ONE}_2"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_documents_fails_on_duplicate_column_names_before_reading_rows():
+    duplicate_column = aiomysql.OperationalError(1060, "Duplicate column name 'id'")
+    async with create_source(MySqlDataSource) as source:
+        await setup_mysql_source(source, DATABASE)
+        client = mocked_mysql_client(
+            pk_cols=[["id"], ["id"]],
+            last_update_times=[TIME, TIME],
+            documents=[],
+            custom_query=True,
+        )
+        client.get_column_names_for_query = AsyncMock(side_effect=duplicate_column)
+        source.mysql_client = as_async_context_manager_mock(client)
+
+        with pytest.raises(aiomysql.OperationalError, match="1060"):
+            async for _ in source.fetch_documents(
+                tables=[TABLE_ONE, TABLE_TWO],
+                query="SELECT a.id, b.id FROM table1 a JOIN table2 b ON b.a_id = a.id",
+                id_columns=["id"],
+            ):
+                pass
+
+        client.yield_rows_for_query.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -841,6 +1038,50 @@ async def test_validate_config_when_host_empty_then_raise_error():
     async with create_source(MySqlDataSource, host="") as source:
         with pytest.raises(ConfigurableFieldValueError):
             await source.validate_config()
+
+
+@pytest.mark.parametrize("fetch_size", [0, -1])
+@pytest.mark.parametrize("legacy_config", [False, True])
+@pytest.mark.asyncio
+async def test_validate_config_rejects_nonpositive_fetch_size(
+    fetch_size, legacy_config
+):
+    async with create_source(
+        MySqlDataSource,
+        host="db",
+        port=3306,
+        user="reader",
+        password="pw",
+        database=DATABASE,
+        fetch_size=fetch_size,
+    ) as source:
+        if legacy_config:
+            source.configuration.get_field("fetch_size").validations = []
+        with patch("aiomysql.create_pool") as pool:
+            with pytest.raises(ConfigurableFieldValueError) as error:
+                await source.validate_config()
+            pool.assert_not_called()
+        if legacy_config:
+            assert str(error.value) == (
+                f"'Rows fetched per request' (fetch_size) is {fetch_size} and must be greater than 0. "
+                "Set it to a positive number, or clear it to use the default of 5000."
+            )
+        else:
+            assert "should be greater than 0" in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_validate_config_uses_the_default_for_a_cleared_fetch_size():
+    async with create_source(
+        MySqlDataSource,
+        host="db",
+        port=3306,
+        user="reader",
+        password="pw",
+        database=DATABASE,
+        fetch_size=None,
+    ) as source:
+        assert source.mysql_client().fetch_size == 5000
 
 
 @pytest.mark.parametrize(
@@ -1292,25 +1533,13 @@ async def test_validate_tables_accessible_when_not_accessible_then_error_raised(
             [TABLE_THREE, TABLE_ONE, TABLE_TWO],
             {"key_1": 1, "key_2": 2},
             ["key_1", "key_3"],
-            f"{TABLE_ONE}_{TABLE_TWO}_{TABLE_THREE}_1_%null",
+            f"{TABLE_ONE}_{TABLE_TWO}_{TABLE_THREE}_1",
         ),
         (
             [TABLE_ONE, TABLE_TWO, TABLE_THREE],
             {"key_1": 1, "key_2": 2},
             ["key_1", "key_3"],
-            f"{TABLE_ONE}_{TABLE_TWO}_{TABLE_THREE}_1_%null",
-        ),
-        (
-            TABLE_ONE,
-            {"key_1": 1, "key_2": "2_3"},
-            ["key_1", "key_2"],
-            f"{TABLE_ONE}_1_2%5F3",
-        ),
-        (
-            TABLE_ONE,
-            {"key_1": "1_2", "key_2": 3},
-            ["key_1", "key_2"],
-            f"{TABLE_ONE}_1%5F2_3",
+            f"{TABLE_ONE}_{TABLE_TWO}_{TABLE_THREE}_1",
         ),
     ],
 )
@@ -1486,7 +1715,7 @@ def test_row2doc(
 async def test_update_query_with_pagination_attributes(query, updated_query):
     client = await setup_mysql_client()
     expected_updated_query = client._update_query_with_pagination_attributes(
-        query=query, offset=0, primary_key_columns=["id"]
+        query=query, offset=0, primary_key_columns=["id"], limit=client.fetch_size
     )
     assert expected_updated_query == updated_query
 
@@ -1517,7 +1746,7 @@ async def test_update_query_with_pagination_attributes_no_backslash_escapes(
     )
     assert (
         client._update_query_with_pagination_attributes(
-            query=query, offset=0, primary_key_columns=["id"]
+            query=query, offset=0, primary_key_columns=["id"], limit=client.fetch_size
         )
         == updated_query
     )
@@ -1533,10 +1762,11 @@ async def test_yield_docs_custom_query_with_no_primary_key(patch_connection_pool
         client = await setup_mysql_client()
 
         async with client:
-            async for docs in source._yield_docs_custom_query(
-                client, "table", "SELECT * FROM table", []
-            ):
-                assert None is docs
+            with pytest.raises(QueryIdColumnsError, match="have no primary key"):
+                async for _ in source._yield_docs_custom_query(
+                    client, ["table"], "SELECT * FROM table", []
+                ):
+                    pass
 
 
 @pytest.mark.asyncio

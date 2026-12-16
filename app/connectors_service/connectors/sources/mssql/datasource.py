@@ -5,7 +5,6 @@
 #
 
 from asyncpg.exceptions._base import InternalClientError
-from connectors_sdk.source import BaseDataSource
 from connectors_sdk.utils import iso_utc
 from sqlalchemy.exc import ProgrammingError
 
@@ -16,8 +15,9 @@ from connectors.sources.shared.database.generic_database import (
     DEFAULT_RETRY_COUNT,
     ID_ANY,
     ID_NUMBER,
-    check_query_ids,
-    check_table_ids,
+    QueryIdColumnsError,
+    SqlDocumentIds,
+    document_id_configuration,
     hash_id,
     map_column_names,
 )
@@ -39,7 +39,7 @@ NUMERIC_TYPES = (
 TABLES_TO_SKIP = {"msdb": ["sysutility_ucp_configuration_internal"]}
 
 
-class MSSQLDataSource(BaseDataSource):
+class MSSQLDataSource(SqlDocumentIds):
     """Microsoft SQL Server"""
 
     name = "Microsoft SQL Server"
@@ -156,6 +156,7 @@ class MSSQLDataSource(BaseDataSource):
                 "type": "bool",
                 "value": False,
             },
+            **document_id_configuration(order=13),
         }
 
     def advanced_rules_validators(self):
@@ -207,17 +208,24 @@ class MSSQLDataSource(BaseDataSource):
             column_names=column_names, schema=self.schema, tables=tables
         )
 
-        if not set(primary_key_columns) - set(column_names):
-            async for row in streamer:
-                row = dict(zip(column_names, row, strict=True))
-                yield row
-        else:
-            self._logger.warning(
-                f"Skipping query {query} for tables {', '.join(tables)} as primary key column name is not present in query."
-            )
+        missing = set(primary_key_columns) - set(column_names)
+        if missing:
+            raise QueryIdColumnsError.not_returned(tables, query, missing)
+
+        async for row in streamer:
+            row = dict(zip(column_names, row, strict=True))
+            yield row
 
     def _id_prefix(self, tables):
         return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
+
+    def _id_names(self):
+        return [self.database, self.schema]
+
+    def _doc_id(self, tables, row, key_names):
+        if self._deconflicted_ids:
+            return self._deconflicted_id(tables, row, key_names)
+        return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
 
     async def _key_id_values(self, table):
         types = await self.mssql_client.get_table_primary_key_types(table)
@@ -226,7 +234,7 @@ class MSSQLDataSource(BaseDataSource):
             for column in await self.mssql_client.get_table_primary_key(table)
         ]
 
-    async def _check_query_ids(self, rules):
+    async def _check_rule_ids(self, rules):
         queries = []
         for rule in rules:
             tables = rule.get("tables")
@@ -234,7 +242,7 @@ class MSSQLDataSource(BaseDataSource):
                 tables=tables
             )
             queries.append((tables, self._id_prefix(tables), len(id_columns)))
-        check_query_ids(queries)
+        self._check_query_ids(queries)
 
     async def fetch_documents_from_table(self, table):
         """Fetches all the table entries and format them in Elasticsearch documents
@@ -288,10 +296,7 @@ class MSSQLDataSource(BaseDataSource):
             primary_key_columns = id_columns
 
         if not primary_key_columns:
-            self._logger.warning(
-                f"Skipping tables {', '.join(tables)} from database {self.database} since no primary key is associated with them. Assign primary key to the tables to index it in the next sync interval."
-            )
-            return
+            raise QueryIdColumnsError.no_key(tables, query)
 
         last_update_times = list(
             filter(
@@ -316,7 +321,7 @@ class MSSQLDataSource(BaseDataSource):
             tables=tables,
             query=query,
         ):
-            doc_id = f"{self.database}_{self.schema}_{hash_id(list(tables), row, primary_key_columns)}"
+            doc_id = self._doc_id(tables, row, primary_key_columns)
 
             yield self.serialize(
                 doc=self.row2doc(
@@ -339,12 +344,12 @@ class MSSQLDataSource(BaseDataSource):
                         f'Unable to fetch last_updated_time for table "{table}"'
                     )
                     last_update_time = None
+                if len(keys) > 1:
+                    await self._warn_ambiguous_key(table, self._key_id_values)
                 async for row in self.yield_rows_for_query(
                     primary_key_columns=keys, tables=[table]
                 ):
-                    doc_id = (
-                        f"{self.database}_{self.schema}_{hash_id([table], row, keys)}"
-                    )
+                    doc_id = self._doc_id([table], row, keys)
                     yield self.serialize(
                         doc=self.row2doc(
                             row=row,
@@ -375,7 +380,7 @@ class MSSQLDataSource(BaseDataSource):
             self._logger.info(
                 f"Fetching records from the database using advanced sync rules: {advanced_rules}"
             )
-            await self._check_query_ids(advanced_rules)
+            await self._check_rule_ids(advanced_rules)
             for rule in advanced_rules:
                 query = rule.get("query")
                 tables = rule.get("tables")
@@ -403,7 +408,7 @@ class MSSQLDataSource(BaseDataSource):
                     continue
                 tables.append(table)
 
-            await check_table_ids(
+            await self._check_table_ids(
                 {table: self._id_prefix([table]) for table in tables},
                 self._key_id_values,
             )

@@ -53,7 +53,13 @@ from connectors.sources.postgresql import (
 from connectors.sources.postgresql.client import Column, TableSnapshot
 from connectors.sources.postgresql.datasource import id_values, primary_key
 from connectors.sources.postgresql.queries import POSITION_COLUMN
-from tests.sources.support import create_source
+from connectors.sources.shared.database.generic_database import QueryIdColumnsError
+from tests.sources.support import create_source as create_source_with_defaults
+
+
+def create_source(klass, **extras):
+    return create_source_with_defaults(klass, **({"deconflicted_ids": False} | extras))
+
 
 ADVANCED_SNIPPET = "advanced_snippet"
 POSTGRESQL_CONNECTION_STRING = (
@@ -1638,14 +1644,12 @@ async def test_get_docs_closes_the_query_when_the_id_column_is_missing():
         source.postgresql_client.engine = engine
         source.postgresql_client.get_table_primary_key = AsyncMock(return_value=[])
 
-        items = [
-            item
-            async for item in source.get_docs(
+        with pytest.raises(QueryIdColumnsError, match="does not return"):
+            async for _ in source.get_docs(
                 filtering=Filter({ADVANCED_SNIPPET: {"value": [rule]}})
-            )
-        ]
+            ):
+                pass
 
-    assert [(item.state, item.complete) for item in items] == [(None, False)]
     assert engine.open_connections == 0
 
 

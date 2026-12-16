@@ -29,7 +29,6 @@ from asyncpg.types import (
 )
 from connectors_sdk.source import (
     STREAM_FIELD,
-    BaseDataSource,
     Checkpoint,
     ConfigurableFieldValueError,
 )
@@ -52,9 +51,10 @@ from connectors.sources.shared.database.generic_database import (
     ID_NUMBER,
     ID_TEMPORAL,
     ID_UUID,
-    check_query_ids,
-    check_table_ids,
+    QueryIdColumnsError,
+    SqlDocumentIds,
     configured_tables,
+    document_id_configuration,
     hash_id,
     id_text,
     is_wildcard,
@@ -99,7 +99,7 @@ def id_values(column):
     return ID_ANY
 
 
-class PostgreSQLDataSource(BaseDataSource):
+class PostgreSQLDataSource(SqlDocumentIds):
     """PostgreSQL"""
 
     name = "PostgreSQL"
@@ -250,6 +250,7 @@ class PostgreSQLDataSource(BaseDataSource):
                 "type": "int",
                 "ui_restrictions": ["advanced"],
             },
+            **document_id_configuration(order=16),
         }
 
     def advanced_rules_validators(self):
@@ -370,6 +371,14 @@ class PostgreSQLDataSource(BaseDataSource):
     def _id_prefix(self, tables):
         return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
 
+    def _id_names(self):
+        return [self.database, self.schema]
+
+    def _doc_id(self, tables, row, key_names):
+        if self._deconflicted_ids:
+            return self._deconflicted_id(tables, row, key_names)
+        return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
+
     async def _key_id_values(self, table):
         columns = await self.postgresql_client.table_columns(table)
         return [id_values(column) for column in primary_key(columns)]
@@ -377,13 +386,13 @@ class PostgreSQLDataSource(BaseDataSource):
     async def _tables(self):
         """The tables to sync, after a check that no two of them can give rows the same document id."""
         tables = [table async for table in self.postgresql_client.get_tables_to_fetch()]
-        await check_table_ids(
+        await self._check_table_ids(
             {table: self._id_prefix([table]) for table in tables},
             self._key_id_values,
         )
         return tables
 
-    async def _check_query_ids(self, rules):
+    async def _check_rule_ids(self, rules):
         queries = []
         for rule in rules:
             tables = rule.get("tables")
@@ -391,7 +400,7 @@ class PostgreSQLDataSource(BaseDataSource):
                 rule.get("id_columns") or (await self.get_primary_key(tables=tables))[0]
             )
             queries.append((tables, self._id_prefix(tables), len(id_columns)))
-        check_query_ids(queries)
+        self._check_query_ids(queries)
 
     def _query_stream(self, rule):
         digest = hashlib.sha256(json.dumps(rule, sort_keys=True).encode()).hexdigest()
@@ -436,7 +445,7 @@ class PostgreSQLDataSource(BaseDataSource):
                 )
                 for *values, position in rows:
                     row = dict(zip(column_names, values, strict=True))
-                    doc_id = f"{self.database}_{self.schema}_{hash_id([table], row, key_names)}"
+                    doc_id = self._doc_id([table], row, key_names)
                     doc = self.row2doc(row=row, doc_id=doc_id, table=table)
                     doc[STREAM_FIELD] = stream
                     yield self.serialize(doc=doc), position
@@ -468,6 +477,8 @@ class PostgreSQLDataSource(BaseDataSource):
                 yield Checkpoint(stream, None)
             return
 
+        if len(key) > 1:
+            await self._warn_ambiguous_key(table, self._key_id_values)
         state = (checkpoint.state if checkpoint is not None else None) or {}
         position = state.get("pk")
         where, parameters = None, None
@@ -527,27 +538,20 @@ class PostgreSQLDataSource(BaseDataSource):
                 column_names=rule["id_columns"], schema=self.schema, tables=tables
             )
         if not id_columns:
-            self._logger.warning(
-                f"Skipping tables {', '.join(tables)} from database {self.database} since no primary key is associated with them. Assign primary key to the tables to index it in the next sync interval."
-            )
-            yield Checkpoint(stream, None)
-            return
+            raise QueryIdColumnsError.no_key(tables, query)
 
         streamer = self.postgresql_client.data_streamer(query)
         try:
             column_names = map_column_names(
                 column_names=await anext(streamer), schema=self.schema, tables=tables
             )
-            if set(id_columns) - set(column_names):
-                self._logger.warning(
-                    f"Skipping query {query} for tables {', '.join(tables)} as primary key column or unique ID column name is not present in query."
-                )
-                yield Checkpoint(stream, None)
-                return
+            missing = set(id_columns) - set(column_names)
+            if missing:
+                raise QueryIdColumnsError.not_returned(tables, query, missing)
 
             async for values in streamer:
                 row = dict(zip(column_names, values, strict=True))
-                doc_id = f"{self.database}_{self.schema}_{hash_id(list(tables), row, id_columns)}"
+                doc_id = self._doc_id(tables, row, id_columns)
                 doc = self.row2doc(row=row, doc_id=doc_id, table=tables)
                 doc[STREAM_FIELD] = stream
                 yield self.serialize(doc=doc), None
@@ -599,7 +603,7 @@ class PostgreSQLDataSource(BaseDataSource):
             self._logger.info(
                 f"Fetching records from the database using advanced sync rules: {advanced_rules}"
             )
-            await self._check_query_ids(advanced_rules)
+            await self._check_rule_ids(advanced_rules)
             for rule in advanced_rules:
                 read_streams.add(self._query_stream(rule))
                 async for item in self._snapshot_query(rule):
@@ -652,6 +656,8 @@ class PostgreSQLDataSource(BaseDataSource):
             )
             return
 
+        if len(key) > 1:
+            await self._warn_ambiguous_key(table, self._key_id_values)
         checkpoint = self.checkpoint(stream)
         state = (checkpoint.state if checkpoint is not None else None) or {}
         last = state.get("cursor") or {}
