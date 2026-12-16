@@ -12,7 +12,7 @@ The ids of the released connectors join names and primary key values with `_`:
 | MySQL | `<table>_<key 1>_<key 2>...` | `<table a>_<table b>_<id column 1>...`, tables sorted |
 | Oracle | `<database>_<table>_<key 1>_<key 2>..._` | none |
 
-Key values are encoded: `%` becomes `%25`, `_` becomes `%5F`, NULL becomes `%null`. Names are not. A `_` in a name reads the same as the separator, and two tables can build the same id:
+Nothing is encoded. A `_` in a name or in a key value reads the same as the separator, and two tables can build the same id:
 
 | Table | Key | Row | Id |
 | --- | --- | --- | --- |
@@ -23,7 +23,23 @@ One document replaces the other without an error, in full, incremental and strea
 
 Ids of more than 512 bytes are replaced by their MD5 hash in the framework. Equal ids have equal hashes, so that changes nothing. A released id never equals the hash of another one, because every id has a `_` and a hash has none. Two ids of more than 512 bytes share a document only if their MD5 hashes are equal, which someone who chooses key values can arrange.
 
-The encoding of key values is newer than the last release, which joined them as they are and left NULL out. Ids of keys without `_`, `%` and NULL are the released ones.
+### Released ids
+
+With the setting off a connector builds exactly the ids of the last release, on every path: full and incremental syncs, advanced rule queries, and the index and delete operations of a streaming sync. [`tests/sources/fixtures/released_document_ids`](../../app/connectors_service/tests/sources/fixtures/released_document_ids) has a table of keys, the ids the released sources wrote for it and the script that made them write it. Unit tests run the same table through this code.
+
+What the released ids do:
+
+| | |
+| --- | --- |
+| A key value | Is written as Python prints it (`str`): `-42`, `10.50` for a decimal with that scale, `1E+3`, `1.5`, `1e+20`, `True`, `2024-02-29`, `2024-02-29 12:30:15.250000+02:00`, `12:30:15`, `1 day, 0:00:02`, a UUID in lower case with dashes, `b'\x00\xff'` for bytes |
+| `_`, `%`, `,` in a value | Written as they are. `('a_b', 'c')` and `('a', 'b_c')` of a key of two text columns both give `..._a_b_c` |
+| The empty string | An empty part: `text_`, and `order_items__5` for `('', 5)` |
+| NULL in an id column of an advanced rule query | Left out. `(NULL, 1)` and `(1, NULL)` both give `..._1`, and a row whose id columns are all NULL gives the name and `_` |
+| Key columns | PostgreSQL, MySQL and Oracle: in the order of the primary key. SQL Server: in alphabetical order of their names |
+| Oracle | Every value is followed by `_`, so an id ends with one |
+| An id of more than 512 bytes | Replaced by its MD5 hash in the framework |
+
+Rows that share an id share a document. That is what the release does, and with the setting off this code does it too: it says so in a warning, see [The check](#the-check).
 
 ## Deconflicted ids
 
@@ -109,13 +125,15 @@ What a full sync does not repair:
 
 ## The check
 
-With released ids a sync that could lose rows does not run. Before a full, incremental or streaming sync reads anything, the connector compares the ids of the tables it syncs ([`check_document_ids`](../../app/connectors_service/connectors/sources/shared/database/generic_database.py)). An id is a list of parts separated by `_`. Two tables can collide when their lists can be equal part by part:
+With released ids a sync whose tables give rows the same id for ordinary key values does not run. Before a full, incremental or streaming sync reads anything, the connector compares the ids of the tables it syncs ([`check_document_ids`](../../app/connectors_service/connectors/sources/shared/database/generic_database.py)). An id is a list of parts separated by `_`.
+
+**Refused.** Two tables whose lists can be equal part by part when every key value is one part:
 
 - a part of a name equals the same part of the other name, or
 - a part of a name is a value the key column in that position of the other table can have, or
 - two key columns in the same position can have a value with the same text.
 
-What a key column can hold is taken from its type. A table name part `role` can't be the value of an `integer` or `uuid` column, a part of 12 characters can't be the value of a `varchar(10)`, an `integer` and a `uuid` never print the same. PostgreSQL knows integers, numbers, booleans, uuids, date and time types and character types with a length. The other connectors tell numbers from everything else. A type the check does not know can hold anything.
+That covers `user (role text, id integer)` next to `user_role (id integer)`, `orders (year integer, id integer)` next to `orders_2024 (id integer)`, and two advanced rule queries, one on the tables `a` and `b` and one on the table `a_b`. Queries on the same tables share ids, with both settings.
 
 The sync fails with `DocumentIdCollisionError`, which names both tables and an id both can produce:
 
@@ -126,20 +144,36 @@ would replace the other, so nothing is synced. Rename one table of each pair, sy
 connectors into separate indices, or turn on 'Deconflicted document ids'.
 ```
 
-Turning the setting on has the cost described under [Changing it](#changing-it).
+**Synced with a warning.** Ids that are only equal when a key value contains `_`, so that it reads as several parts:
 
-With advanced sync rules the check compares the queries: one on the tables `a` and `b` against one on the table `a_b`. Queries on the same tables share ids, with both settings.
+- A table whose key has two or more columns that can hold `_`: `('a_b', 'c')` and `('a', 'b_c')`. With one such column the other values are counted off from both ends, and no two keys give the same id.
+- Two tables where a value of one reads like the rest of the name of the other: `user (name text)` with the name `role_5` next to `user_role (id integer)` with the id 5.
+
+The sync logs once, as a warning:
+
+```
+Rows of table 'pair'; table 'user' and table 'user_role' get the same document id for some key values: the id is
+the table name and the primary key values joined by '_', so a value that contains '_' reads like two values or
+like a part of a table name. One document then replaces the other. Turn on 'Deconflicted document ids' to give
+every row its own id.
+```
+
+These tables are not refused because connectors with them sync today, and most never have such a value. Refusing them would stop every connector with a key of two text columns when it is upgraded. The warning is the reason to turn the setting on, at the cost described under [Changing it](#changing-it).
+
+What a key column can hold is taken from its type. In PostgreSQL integers, numbers, booleans, uuids and date and time types can't hold `_`, character types, `bytea`, arrays and every type the check does not know can. A table name part `role` can't be the value of an `integer` or `uuid` column, and a part of 12 characters can't be the value of a `varchar(10)`. The other connectors tell numbers from everything else.
 
 What the check costs: one catalog query in PostgreSQL, and in the other connectors one per table whose name continues the name of another table.
 
 What it does not cover:
 
-- **It refuses on possibility.** `user (role text, id integer)` next to `user_role (id integer)` fails although no row has the role `'role'` today. A row that gets it later would be lost without a word, which is what the check exists to prevent. A multi-tenant schema with keys such as `(tenant text, id)` next to tables named `<table>_<something>` with a one-column key will hit this.
+- **It refuses on possibility.** `user (role text, id integer)` next to `user_role (id integer)` fails although no row has the role `'role'` today. The released connectors sync these two tables, and lose a row without a word once it has that role. A multi-tenant schema with keys such as `(tenant text, id)` next to tables named `<table>_<something>` with a one-column key will hit this when it is upgraded.
+- **Advanced rule queries** are only compared with each other, part by part. A query with two id columns that hold text, or NULL in turns, is not warned about.
 - **Two connectors that write to one index** are not compared with each other. Neither are databases or schemas of different connectors, such as database `a` with schema `b_c` and database `a_b` with schema `c`.
 - **Tables that are not synced together.** A table that is added to the selection later is checked by the first sync that reads it.
 
 ## Tests
 
-- Unit tests run every source through the job runner with tables and an index in memory: the released ids of connectors that exist, deconflicted ids in full, incremental and streaming syncs, a changed setting in both directions, and the value a connector gets when the service prepares it. They are in `tests/sources/test_sql_checkpointing.py` (MySQL, SQL Server, Oracle), `test_postgresql_checkpointing.py`, `test_postgresql_streaming.py`, `test_mysql_streaming.py`, `test_mssql_cdc.py` and `tests/protocol/test_deconflicted_ids_default.py`.
-- `s15.py` of the [PostgreSQL harness](../../app/connectors_service/tests/sources/fixtures/postgresql/hardening/README.md) runs the same against PostgreSQL 17, Elasticsearch 8.19.14 and the service. The results are in [postgresql-test-report.md](postgresql-test-report.md#after-round-two-document-ids).
+- `tests/sources/test_released_document_ids.py` runs the table of [`fixtures/released_document_ids`](../../app/connectors_service/tests/sources/fixtures/released_document_ids) through every source with the setting off and expects the ids the released sources wrote: 58 rows of 16 tables per source, 9 rows of 3 advanced rule queries for PostgreSQL, MySQL and SQL Server, and the index and delete operations of a MySQL streaming sync.
+- Unit tests run every source through the job runner with tables and an index in memory: deconflicted ids in full, incremental and streaming syncs, a changed setting in both directions, the check and its warning, and the value a connector gets when the service prepares it. They are in `tests/sources/test_sql_checkpointing.py` (MySQL, SQL Server, Oracle), `test_postgresql_checkpointing.py`, `test_postgresql_streaming.py`, `test_mysql_streaming.py`, `test_mssql_cdc.py`, `test_generic_database.py` and `tests/protocol/test_deconflicted_ids_default.py`.
+- `s15.py` of the [PostgreSQL harness](../../app/connectors_service/tests/sources/fixtures/postgresql/hardening/README.md) runs against PostgreSQL 17, Elasticsearch 8.19.14 and the service. Its part `released` syncs a connector with the released service and then with this one. The results are in [postgresql-test-report.md](postgresql-test-report.md#after-round-two-document-ids).
 - MySQL, SQL Server and Oracle did not run against a database.

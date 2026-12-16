@@ -175,7 +175,7 @@ When a synced table is no longer listed and the user cannot see tables it has no
 
 Microsoft SQL Server makes readers wait for uncommitted rows unless `READ_COMMITTED_SNAPSHOT` is on. With the default a sync waits for a late commit, with snapshot reads `cursor_overlap` covers it as in PostgreSQL. A `rowversion` column works as a cursor column.
 
-With `deconflicted_ids` off, a sync of tables that can give rows the same document id fails before it reads, as for PostgreSQL.
+With `deconflicted_ids` off, a sync of tables that can give rows the same document id fails before it reads, as for PostgreSQL. The ids are then the ones of the released connectors, see [cdc/document-ids.md](cdc/document-ids.md#released-ids).
 
 ### Document ids
 

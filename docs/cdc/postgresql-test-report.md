@@ -454,6 +454,17 @@ The id scheme is decided: new connectors get deconflicted ids, connectors that e
 | `switch` | 4 tables, 2 streamed, 1 incremental, 1 full, with data and a running streaming job. The setting turned on and later off again while rows change | 33 | pass, see below |
 | `upgrade` | The same 4 tables synced and streamed by the service of commit `4a56b36d`, which has no such setting. That service is stopped, rows change, the service with the setting starts | 10 | pass: the field is added with `false`, the stream continues from its slot without a failed job, an incremental sync completes without a full sync before it, and a full sync of 16 rows deletes nothing |
 
+| `released` | 15 tables in a schema named `sales_eu`, one per key type (bigint, text, numeric, double precision, boolean, date, timestamp, timestamptz, time, uuid, bytea) and four composite keys, with values that hold `_`, `%`, `,`, the empty string, unicode and ids of 511, 512 and 513 bytes. 3 advanced rule queries with NULL in their id columns, on a second connector. Both synced by the service of the release (`main`, `5d613473`), then by this one with the setting off, then the tables with it on | 21 | pass, see below |
+
+What `released` saw:
+
+- The released service wrote 54 documents for 55 rows, because two rows of the table `pair` share an id, and 9 documents for the 11 rows of the queries. One id was over 512 bytes and hashed.
+- This service added the field with `false`. Its full syncs of both connectors changed 0 ids and deleted 0 documents, and logged the warning about `pair` once.
+- An incremental sync after every row changed indexed 54 documents under the same 54 ids.
+- A streaming job applied an update of every row to the same 54 ids, and the delete of one row in each of 14 tables removed 14 documents.
+- With the setting on, the full sync wrote 41 documents for the 41 rows left and deleted the 40 documents with released ids.
+- The released service fails the sync of a table with an `interval` column, so that type is not in the tables.
+
 What `switch` saw, the same in both directions:
 
 - The streaming job that followed the change failed with `StreamingResyncRequired` and the two streamed tables lost their positions.
