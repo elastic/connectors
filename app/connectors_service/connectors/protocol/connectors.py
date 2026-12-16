@@ -1175,6 +1175,8 @@ class SyncJobIndex(ESIndex):
 
     def __init__(self, elastic_config):
         super().__init__(index_name=JOBS_INDEX, elastic_config=elastic_config)
+        # Set once the connector API refused the streaming job type, so it is not asked for every job.
+        self._streaming_job_type_refused = False
 
     def _create_object(self, doc_source):  # pyright: ignore[reportIncompatibleMethodOverride]
         """
@@ -1189,7 +1191,9 @@ class SyncJobIndex(ESIndex):
         )
 
     async def create(self, connector, trigger_method, job_type):
-        use_api = self.feature_use_connectors_api
+        use_api = self.feature_use_connectors_api and not (
+            job_type == JobType.STREAMING and self._streaming_job_type_refused
+        )
         if use_api:
             try:
                 response = await self.api.connector_sync_job_create(
@@ -1203,6 +1207,7 @@ class SyncJobIndex(ESIndex):
                     raise
                 # An Elasticsearch without the streaming job type rejects it in the API and accepts the document.
                 use_api = False
+                self._streaming_job_type_refused = True
 
         if not use_api:
             filtering = connector.filtering.get_active_filter().transform_filtering()

@@ -2545,6 +2545,15 @@ async def test_create_streaming_job_writes_the_document_when_the_api_rejects_the
     assert job_id == "job-id"
     assert index_method.call_args.args[0]["job_type"] == "streaming"
 
+    # The API is not asked again for a type it refused.
+    await sync_job_index.create(
+        connector=connector,
+        trigger_method=JobTriggerMethod.ON_DEMAND,
+        job_type=JobType.STREAMING,
+    )
+    assert sync_job_index.api.connector_sync_job_create.await_count == 1
+    assert index_method.call_count == 2
+
     with pytest.raises(ApiError):
         await sync_job_index.create(
             connector=connector,

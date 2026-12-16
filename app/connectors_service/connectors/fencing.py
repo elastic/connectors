@@ -54,10 +54,6 @@ class StaleWriteError(StaleWorkerError):
         return None if match is None else int(match.group(1)) >> ELAPSED_BITS
 
 
-def write_epoch_of(version):
-    return version >> ELAPSED_BITS
-
-
 class WriteFence:
     """The lease and write epoch of one claim of a sync job.
 
