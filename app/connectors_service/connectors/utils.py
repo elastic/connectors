@@ -247,8 +247,9 @@ class MemQueue(asyncio.Queue):
                     # the call.  Wake up the next in line.
                     self._wakeup_next(self._putters)  # pyright: ignore
                 raise
-
-            await putter_timeout
+            finally:
+                # The timeout sleeps between its checks, a put that got its slot does not wait for that.
+                putter_timeout.cancel()
 
         super().put_nowait((item_size, item))
 
