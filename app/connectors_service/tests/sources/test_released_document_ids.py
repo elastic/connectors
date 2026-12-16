@@ -10,6 +10,7 @@
 
 import json
 import os
+from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from unittest.mock import patch
@@ -25,11 +26,12 @@ from connectors.sources.postgresql.cdc import StreamedTable
 from connectors.sources.shared.database.generic_database import (
     same_field_key_warning,
 )
+from tests.sources import test_mssql_cdc as mssql_cdc
 from tests.sources import test_postgresql_checkpointing as postgresql
 from tests.sources import test_postgresql_streaming as postgresql_streaming
 from tests.sources import test_sql_checkpointing as sql
 from tests.sources.fixtures.released_document_ids.cases import QUERIES, TABLES
-from tests.test_checkpointing import FakeElasticsearch
+from tests.test_checkpointing import FakeElasticsearch, until
 
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "released_document_ids")
 with open(os.path.join(FIXTURES, "ids.json")) as ids_file:
@@ -404,3 +406,32 @@ async def test_postgresql_streaming_of_key_columns_with_the_same_field_name(
         *((doc_id, OP_INDEX) for doc_id in indexed_ids),
         (deleted_id, OP_DELETE),
     ]
+
+
+@pytest.mark.parametrize(
+    "setting, full, streamed",
+    [
+        ({}, ["xe_dbo_t_7_7"], ["xe_dbo_t_7_7"]),
+        (ON, ["xe_dbo_t_1_7", "xe_dbo_t_2_7"], ["xe_dbo_t_1_7", "xe_dbo_t_3_7"]),
+    ],
+)
+async def test_mssql_streaming_of_key_columns_with_the_same_field_name(
+    es, setting, full, streamed
+):
+    database = mssql_cdc.FakeCdcDatabase()
+    database.data["t"] = twins(sql.FakeTable, sql.COLUMNS, int)
+    database.enable_cdc("t")
+    with contextmanager(mssql_cdc.sync.__wrapped__)(database) as sync:
+        await sync.full(**setting)
+        assert sorted(es.docs) == full
+
+        database.update("t", (1, 7), name="changed")
+        if setting:
+            database.delete("t", (2, 7))
+            database.insert("t", twin(3, 7))
+        _, task = sync.start(**setting)
+        await until(lambda: sync.caught_up("t"))
+        await mssql_cdc.stop(task)
+
+    assert sorted(es.docs) == streamed
+    assert es.docs[streamed[0]]["dbo_t_name"] == "changed"

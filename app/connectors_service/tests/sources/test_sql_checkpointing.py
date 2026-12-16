@@ -207,6 +207,9 @@ class FakeDatabase:
     async def existing_tables(self):
         return set(self.data) if self.sees_every_table else None
 
+    async def cdc_access(self):
+        return False, False, False
+
     async def get_last_update_time(self, table):
         return None
 
@@ -1207,7 +1210,7 @@ async def test_mysql_deletes_the_documents_of_a_deselected_stream(es, mysql):
     assert mysql.streams()[mysql.stream("b")]["state"] == {"retired": True}
 
 
-@pytest.fixture(params=[MYSQL], ids=lambda dialect: dialect.name)
+@pytest.fixture(params=[MYSQL, MSSQL], ids=lambda dialect: dialect.name)
 def selecting(request):
     with connector(request.param) as sync:
         yield sync

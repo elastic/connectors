@@ -4,6 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 
+from connectors.sources.mssql.cdc import lsn_text
 from connectors.sources.shared.database.generic_database import Queries
 from connectors.sources.shared.database.sql_source import (
     DATETIME,
@@ -127,6 +128,74 @@ class MSSQLQueries(Queries, SqlQueries):
         return (
             "SELECT o.name FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id "
             f"WHERE s.name = N'{schema}' AND o.type IN ('U', 'V')"
+        )
+
+    def text(self, value):
+        return "N'" + value.replace("'", "''") + "'"
+
+    def cdc_access(self):
+        """Query for whether the database has change data capture, whether the user may read the change tables and whether it may see the capture job"""
+        return (
+            "SELECT d.is_cdc_enabled, HAS_PERMS_BY_NAME(N'cdc', 'SCHEMA', 'SELECT'), "
+            "HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DATABASE STATE') "
+            "FROM sys.databases d WHERE d.database_id = DB_ID()"
+        )
+
+    def capture_instances(self, schema):
+        """Query to get the capture instances of the tables of a schema, for each table in the order they were created"""
+        return (
+            "SELECT t.name, ct.capture_instance, ct.start_lsn, t.modify_date FROM cdc.change_tables ct "
+            "JOIN sys.tables t ON t.object_id = ct.source_object_id "
+            "JOIN sys.schemas s ON s.schema_id = t.schema_id "
+            f"WHERE s.name = {self.text(schema)} ORDER BY t.name, ct.create_date, ct.start_lsn"
+        )
+
+    def captured_columns(self, capture_instance):
+        """Query to get the columns whose values a capture instance records, which leaves out computed columns"""
+        return (
+            "SELECT cc.column_name FROM cdc.change_tables ct "
+            "JOIN cdc.captured_columns cc ON cc.object_id = ct.object_id "
+            f"WHERE ct.capture_instance = {self.text(capture_instance)} AND cc.is_computed = 0 "
+            "ORDER BY cc.column_ordinal"
+        )
+
+    def capture_instance_start_lsn(self, capture_instance):
+        return f"SELECT start_lsn FROM cdc.change_tables WHERE capture_instance = {self.text(capture_instance)}"
+
+    def cdc_max_lsn(self):
+        """Query to get the commit LSN of the last captured transaction, its commit time in UTC and the seconds since then"""
+        return (
+            "SELECT m.lsn, DATEADD(minute, DATEDIFF(minute, GETDATE(), GETUTCDATE()), m.committed), "
+            "DATEDIFF(millisecond, m.committed, GETDATE()) / 1000.0 "
+            "FROM (SELECT l.lsn, sys.fn_cdc_map_lsn_to_time(l.lsn) AS committed "
+            "FROM (SELECT sys.fn_cdc_get_max_lsn() AS lsn) l) m"
+        )
+
+    def seconds_since_capture_scan(self):
+        """Query to get the seconds since the capture job last scanned the transaction log, NULL when it never did since the server started"""
+        return "SELECT DATEDIFF(second, MAX(end_time), GETDATE()) FROM sys.dm_cdc_log_scan_sessions"
+
+    def cdc_changes(self, capture_instance, columns, limit, position, to_lsn):
+        """Query to get one page of a change table after a position, in the order the changes were made.
+
+        The order is the clustered index of the change table, so a page is a seek.
+        """
+        lsn = lsn_text(position.lsn)
+        if position.row is None:
+            where = f"[__$start_lsn] > {lsn} AND [__$start_lsn] <= {lsn_text(to_lsn)}"
+        else:
+            row = position.row
+            seqval = lsn_text(row.seqval)
+            where = (
+                f"[__$start_lsn] = {lsn} AND [__$command_id] >= {int(row.command_id)} "
+                f"AND ([__$command_id] > {int(row.command_id)} OR [__$seqval] > {seqval} "
+                f"OR ([__$seqval] = {seqval} AND [__$operation] > {int(row.operation)}))"
+            )
+        names = "".join(f", {self.quote(column)}" for column in columns)
+        return (
+            f"SELECT TOP ({int(limit)}) [__$start_lsn], [__$command_id], [__$seqval], [__$operation]{names} "
+            f"FROM [cdc].{self.quote(capture_instance + '_CT')} WHERE {where} "
+            "ORDER BY [__$start_lsn], [__$command_id], [__$seqval], [__$operation]"
         )
 
     def ping(self):  # pyright: ignore[reportIncompatibleMethodOverride]

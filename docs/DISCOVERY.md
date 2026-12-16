@@ -112,6 +112,12 @@ The configured collection is one stream named `<database>.<collection>`, with `_
 
 Full syncs read the collection whatever is selected, also with an empty selection, so deselecting the collection deletes no documents. The selection only decides about streaming: with a selection, a streaming sync runs and is kept alive only if the stream is selected with the sync mode `streaming`. An empty selection therefore stops streaming.
 
+## Microsoft SQL Server
+
+Every table of the configured schema that the user may read and that has a primary key is a stream named `table:<schema>.<table>`. `incremental` and `default_cursor_field` are chosen as for PostgreSQL. `streaming` is offered when the table has a capture instance of change data capture and the user may read the `cdc` schema.
+
+A selection is followed as for MySQL. A stream selected as `streaming` is read by full syncs, skipped by incremental syncs and followed by a [streaming sync](cdc/mssql.md).
+
 ## Planned
 
 Decided on 16 December 2026. The code on this branch does not do this yet.

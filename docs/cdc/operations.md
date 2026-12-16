@@ -506,6 +506,7 @@ A source must take the time from the backend and only say "nothing left to read"
 | --- | --- | --- |
 | MongoDB | The cluster time in the resume token of the last event | The resume token of an empty batch, which is the newest oplog entry the server scanned. A replica set writes one at least every 10 seconds |
 | PostgreSQL | The timestamp of the commit message | The clock in a keepalive message, which the server sends when it has sent everything. The stream asks for one every 10 seconds |
+| SQL Server | The commit time of the last captured LSN (`sys.fn_cdc_map_lsn_to_time`) | The clock of the server, in the same statement, when a table is at the last captured LSN. The position has the time of the table that is furthest behind, and none until every table was at the last captured LSN once. This is the lag behind the change tables: a stopped capture job is not visible here, the stream warns about that separately |
 
 ### What the framework publishes
 
@@ -542,6 +543,8 @@ Measured, each source against its own server in Docker:
 | MongoDB frozen for 30 seconds | Last checkpoint up to 26 seconds old, lag up to 29.5 seconds, `lagging` and `stalled`, `healthy` afterwards |
 | PostgreSQL, idle and with 5 inserts per second | 1.2 to 10.1 and 0.4 to 10.1 seconds. A probe row was searchable 0.1 to 0.3 seconds after its insert |
 | PostgreSQL frozen for 40 seconds, threshold 15 seconds | The lag grew to 36 seconds, `lagging`, `healthy` afterwards |
+| SQL Server, idle and with 5 inserts per second | 0.0 to 2.0 and 0.0 to 0.1 seconds. A probe row was searchable 2.1 to 4.1 seconds after its insert: the capture job needs that long, and the lag does not count it |
+| SQL Server frozen for 40 seconds, threshold 15 seconds | The lag grew to 29 seconds, `lagging` and `stalled`, `healthy` afterwards |
 
 For MongoDB, PostgreSQL and MySQL the lag is an upper bound. It moves when a position is acknowledged, so it includes the distance between two positions, and when the stream is idle it is as old as the last sign of life of the backend: up to 10 seconds for MongoDB and PostgreSQL, 2 for MySQL. Documents are searchable sooner than the lag says. For SQL Server it is the lag behind the change tables, which the capture job fills a few seconds after a commit. Set the warning threshold well above these values.
 
