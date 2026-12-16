@@ -8,6 +8,7 @@ orchestrator, extractor and sink against an in-memory Elasticsearch."""
 
 import asyncio
 import copy
+import uuid
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -31,6 +32,8 @@ from connectors.sync_job_runner import SyncJobRunner
 from tests.fake_sources import FakeCheckpointingSource
 
 INDEX = "search-fake"
+OTHER_INDEX = "search-other"
+DESTINATION = "destination"
 PREVIOUS_SNAPSHOT = "previous-snapshot"
 BULK_OPTIONS = {
     "chunk_size": 4,
@@ -81,6 +84,8 @@ class FakeElasticsearch:
     """
 
     def __init__(self):
+        self.indices = {INDEX: uuid.uuid4().hex}
+        self.aliases = {}
         self.docs = {}
         self.searchable = {}
         self.bulk_requests = []
@@ -93,6 +98,12 @@ class FakeElasticsearch:
     def seed(self, docs):
         self.docs.update(copy.deepcopy(docs))
         self.searchable = copy.deepcopy(self.docs)
+
+    def replace_index(self, name):
+        """Deletes the index and its documents, and creates an empty one under `name`."""
+        self.indices = {name: uuid.uuid4().hex}
+        self.docs = {}
+        self.searchable = {}
 
     def hold(self, doc_id):
         self._held[doc_id] = asyncio.get_running_loop().create_future()
@@ -165,7 +176,14 @@ class FakeElasticsearch:
             yield doc_id, doc.get("_timestamp")
 
     async def get_index_or_alias(self, index, ignore_unavailable=False):
-        return {"mappings": {}}
+        return {"mappings": {}} if await self.get_index_uuids(index) else None
+
+    async def get_index_uuids(self, index):
+        name = self.aliases.get(index, index)
+        return {name: self.indices[name]} if name in self.indices else {}
+
+    async def create_content_index(self, index, language_code):
+        self.indices[index] = uuid.uuid4().hex
 
     async def ensure_content_index_id_mapping(self, index):
         pass
@@ -246,7 +264,10 @@ def source(monkeypatch):
 @pytest.fixture
 def es():
     fake = FakeElasticsearch()
-    with patch("connectors.es.sink.ESManagementClient", return_value=fake):
+    with (
+        patch("connectors.es.sink.ESManagementClient", return_value=fake),
+        patch("connectors.sync_job_runner.ESManagementClient", return_value=fake),
+    ):
         yield fake
 
 
@@ -269,6 +290,7 @@ def create_job(
     job_type=JobType.FULL,
     source_klass=FakeCheckpointingSource,
     filtering=None,
+    index_name=INDEX,
     **bulk_options,
 ):
     job_index = FakeIndex(
@@ -277,7 +299,7 @@ def create_job(
             "status": "pending",
             "connector": {
                 "id": "1",
-                "index_name": INDEX,
+                "index_name": index_name,
                 "service_type": source_klass.service_type,
                 "configuration": {},
                 "filtering": filtering or {},
@@ -333,6 +355,10 @@ def streams(connector_index):
     }
 
 
+def destination(es, index_name=INDEX):
+    return f"{index_name}/{es.indices[es.aliases.get(index_name, index_name)]}"
+
+
 def ids(table, *keys):
     return {f"{table}-{key}" for key in keys}
 
@@ -362,6 +388,7 @@ async def test_checkpoint_is_not_saved_past_an_unresolved_bulk_request(
     assert set(es.docs) == ids("t", 1, 2, 3, 4, 5, 6)
     assert es.written_ids() == ["t-3", "t-4", "t-5", "t-6"]
     assert checkpoint_state(connector_index) == {
+        "destination": destination(es),
         "streams": [{"stream": "t", "state": {"key": 6}, "complete": True}],
         "snapshot": None,
     }
@@ -454,6 +481,7 @@ async def test_resumed_snapshot_only_deletes_what_complete_streams_did_not_see(
         if doc_id in ids("a", 1, 2, 3, 4)
     } == {snapshot_id}
     assert checkpoint_state(connector_index) == {
+        "destination": destination(es),
         "streams": [
             {"stream": "a", "state": {"key": 4}, "complete": True},
             {"stream": "b", "state": {"key": 2}, "complete": False},
@@ -547,6 +575,7 @@ async def test_incremental_sync_keeps_an_unfinished_snapshot_intact(
         SNAPSHOT_FIELD: snapshot["id"],
     }
     assert checkpoint_state(connector_index) == {
+        "destination": destination(es),
         "streams": [{"stream": "t", "state": {"offset": 1}, "complete": False}],
         "snapshot": snapshot,
     }
@@ -675,11 +704,14 @@ def test_incremental_sync_starts_from_the_last_sync():
     cursor = {
         "own": "value",
         CHECKPOINT_KEY: {
+            "destination": DESTINATION,
             "streams": [{"stream": "t", "state": 1, "complete": True}],
             "snapshot": None,
         },
     }
-    checkpoints = SyncCheckpoints(cursor, JobType.INCREMENTAL, "fingerprint")
+    checkpoints = SyncCheckpoints(
+        cursor, JobType.INCREMENTAL, "fingerprint", DESTINATION
+    )
 
     assert checkpoints.streams == {"t": Checkpoint("t", 1, True)}
     assert checkpoints.snapshot_id is None
@@ -692,6 +724,7 @@ def test_incremental_sync_starts_from_the_last_sync():
     assert checkpoints.cursor() == {
         "own": "value",
         CHECKPOINT_KEY: {
+            "destination": DESTINATION,
             "streams": [{"stream": "t", "state": 2, "complete": False}],
             "snapshot": None,
         },
@@ -702,7 +735,7 @@ def test_incremental_sync_starts_from_the_last_sync():
 
 
 def test_sweep_query_covers_complete_streams():
-    checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint")
+    checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint", DESTINATION)
     stale = {"term": {SNAPSHOT_FIELD: checkpoints.snapshot_id}}
 
     assert checkpoints.sweep_query() == {"bool": {"must_not": [stale]}}
@@ -720,7 +753,7 @@ def test_sweep_query_covers_complete_streams():
 
 
 def test_nothing_is_swept_when_too_many_writes_failed():
-    checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint")
+    checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint", DESTINATION)
 
     with patch("connectors.checkpoints.MAX_UNWRITTEN_IDS", 2):
         for doc_id in ("1", "2", "2"):
@@ -734,13 +767,15 @@ def test_nothing_is_swept_when_too_many_writes_failed():
     assert checkpoints.sweep_query() is None
     assert checkpoints.cursor()[CHECKPOINT_KEY]["snapshot"]["sweepable"] is False
 
-    resumed = SyncCheckpoints(checkpoints.cursor(), JobType.FULL, "fingerprint")
+    resumed = SyncCheckpoints(
+        checkpoints.cursor(), JobType.FULL, "fingerprint", DESTINATION
+    )
     assert resumed.resumed
     assert resumed.sweep_query() is None
 
 
 async def test_sink_records_dropped_and_noop_documents_as_unwritten():
-    checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint")
+    checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint", DESTINATION)
     client = Mock()
     client.bulk_insert = AsyncMock(
         return_value={
@@ -785,7 +820,7 @@ async def test_sink_records_dropped_and_noop_documents_as_unwritten():
 
 
 async def test_extractor_records_failed_downloads_as_unwritten():
-    checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint")
+    checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint", DESTINATION)
     extractor = Extractor(None, Mock(), INDEX, checkpoints=checkpoints)
 
     await extractor._deferred_index(
@@ -799,7 +834,7 @@ async def test_extractor_records_failed_downloads_as_unwritten():
 
 
 async def test_checkpoint_is_queued_after_pending_downloads():
-    checkpoints = SyncCheckpoints(None, JobType.INCREMENTAL, "fingerprint")
+    checkpoints = SyncCheckpoints(None, JobType.INCREMENTAL, "fingerprint", DESTINATION)
     queued = []
     queue = Mock()
     queue.put = AsyncMock(side_effect=queued.append)
@@ -840,6 +875,7 @@ async def test_snapshot_ends_before_its_job_is_marked_as_completed(
 
     assert seen == [
         {
+            "destination": destination(es),
             "streams": [{"stream": "t", "state": {"key": 2}, "complete": True}],
             "snapshot": None,
         }
@@ -902,3 +938,195 @@ async def test_job_fails_when_its_final_cursor_is_not_saved(
 
     assert job_index.source["status"] == JobStatus.COMPLETED.value
     assert checkpoint_state(connector_index)["snapshot"] is None
+
+
+def _another_index(es):
+    es.replace_index(OTHER_INDEX)
+    return OTHER_INDEX
+
+
+def _recreated_index(es):
+    es.replace_index(INDEX)
+    return INDEX
+
+
+def _alias(es):
+    es.indices = {"backing-1": uuid.uuid4().hex}
+    es.aliases = {INDEX: "backing-1"}
+
+
+def _repointed_alias(es):
+    es.replace_index("backing-2")
+    es.aliases = {INDEX: "backing-2"}
+    return INDEX
+
+
+def _no_index(es):
+    es.indices = {}
+
+
+DESTINATION_CHANGES = pytest.mark.parametrize(
+    "prepare, change",
+    [
+        (None, _another_index),
+        (None, _recreated_index),
+        (_alias, _repointed_alias),
+        (_no_index, _recreated_index),
+    ],
+    ids=[
+        "another index",
+        "recreated index",
+        "repointed alias",
+        "recreated index that the interrupted sync created",
+    ],
+)
+
+
+async def interrupt_full_sync(es, connector_index, source):
+    """Leaves a snapshot in which `a` is complete and `b` is half read."""
+    source.tables = {"a": rows(1, 2), "b": rows(1, 2, 3, 4)}
+    es.hold("b-3")
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: "b" in snapshot_streams(connector_index))
+    await crash(job, connector_index, es)
+
+    assert snapshot_streams(connector_index) == {
+        "a": {"stream": "a", "state": {"key": 2}, "complete": True},
+        "b": {"stream": "b", "state": {"key": 2}, "complete": False},
+    }
+    es.bulk_requests.clear()
+
+
+@DESTINATION_CHANGES
+async def test_full_sync_reads_everything_into_a_changed_index(
+    es, connector_index, source, prepare, change
+):
+    if prepare:
+        prepare(es)
+    await interrupt_full_sync(es, connector_index, source)
+
+    index_name = change(es)
+    runner, job_index = await run_job(connector_index, index_name=index_name)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert not runner.checkpoints.resumed
+    assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2, 3, 4)
+    assert checkpoint_state(connector_index) == {
+        "destination": destination(es, index_name),
+        "streams": [
+            {"stream": "a", "state": {"key": 2}, "complete": True},
+            {"stream": "b", "state": {"key": 4}, "complete": True},
+        ],
+        "snapshot": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "prepare", [None, _alias, _no_index], ids=["index", "alias", "created by the sync"]
+)
+async def test_full_sync_resumes_on_an_unchanged_index(
+    es, connector_index, source, prepare
+):
+    if prepare:
+        prepare(es)
+    await interrupt_full_sync(es, connector_index, source)
+
+    runner, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert runner.checkpoints.resumed
+    assert es.written_ids() == ["b-3", "b-4"]
+    assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2, 3, 4)
+
+
+async def test_full_sync_does_not_resume_on_an_index_it_cannot_identify(
+    es, connector_index, source
+):
+    es.get_index_uuids = AsyncMock(return_value=None)
+    await interrupt_full_sync(es, connector_index, source)
+
+    runner, _ = await run_job(connector_index)
+
+    assert not runner.checkpoints.resumed
+    assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2, 3, 4)
+
+
+@DESTINATION_CHANGES
+async def test_incremental_sync_reads_everything_into_a_changed_index(
+    es, connector_index, source, prepare, change
+):
+    if prepare:
+        prepare(es)
+    source.tables = {"t": rows(1, 2)}
+    source.changes = [("t", 3, OP_INDEX, {}), ("t", 4, OP_INDEX, {})]
+    await run_job(connector_index)
+    await run_job(connector_index, job_type=JobType.INCREMENTAL)
+    assert streams(connector_index)["t"]["state"] == {"offset": 2}
+
+    index_name = change(es)
+    _, job_index = await run_job(
+        connector_index, job_type=JobType.INCREMENTAL, index_name=index_name
+    )
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert set(es.docs) == ids("t", 3, 4)
+    assert checkpoint_state(connector_index) == {
+        "destination": destination(es, index_name),
+        "streams": [{"stream": "t", "state": {"offset": 2}, "complete": False}],
+        "snapshot": None,
+    }
+
+
+async def test_incremental_sync_continues_on_an_unchanged_index(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2)}
+    source.changes = [("t", 3, OP_INDEX, {})]
+    await run_job(connector_index)
+    await run_job(connector_index, job_type=JobType.INCREMENTAL)
+
+    source.changes.append(("t", 4, OP_INDEX, {}))
+    es.bulk_requests.clear()
+    await run_job(connector_index, job_type=JobType.INCREMENTAL)
+
+    assert es.written_ids() == ["t-4"]
+
+
+@pytest.mark.parametrize("job_type", [JobType.FULL, JobType.INCREMENTAL])
+def test_checkpoints_of_another_destination_are_dropped(job_type):
+    cursor = {
+        "own": "value",
+        CHECKPOINT_KEY: {
+            "destination": "another",
+            "streams": [{"stream": "t", "state": 1, "complete": True}],
+            "snapshot": {
+                "id": "snapshot",
+                "fingerprint": "fingerprint",
+                "streams": [{"stream": "t", "state": 1, "complete": False}],
+                "unwritten_ids": ["1"],
+                "sweepable": True,
+                "written": True,
+            },
+        },
+    }
+    checkpoints = SyncCheckpoints(cursor, job_type, "fingerprint", DESTINATION)
+
+    assert checkpoints.invalidated
+    assert not checkpoints.resumed
+    assert checkpoints.streams == {}
+    assert checkpoints.unwritten_ids == set()
+    assert checkpoints.cursor() == {
+        "own": "value",
+        CHECKPOINT_KEY: {"destination": DESTINATION, "streams": [], "snapshot": None},
+    }
+
+
+def test_checkpoints_are_dropped_without_a_destination():
+    saved = SyncCheckpoints(None, JobType.FULL, "fingerprint", None)
+    saved.acknowledge(Checkpoint("t", 1), operations=1)
+
+    checkpoints = SyncCheckpoints(saved.cursor(), JobType.FULL, "fingerprint", None)
+
+    assert checkpoints.invalidated
+    assert not checkpoints.resumed
