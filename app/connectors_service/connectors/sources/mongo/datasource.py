@@ -17,6 +17,7 @@ from tempfile import NamedTemporaryFile
 from uuid import UUID
 
 import bson
+import pymongo
 from bson import (
     OLD_UUID_SUBTYPE,
     Binary,
@@ -52,6 +53,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.errors import (
     ConnectionFailure,
     CursorNotFound,
+    ExecutionTimeout,
     OperationFailure,
     PyMongoError,
 )
@@ -108,6 +110,9 @@ OPLOG_WINDOW_SHARE = 0.8
 OPLOG_RATE_SECONDS = 30
 
 CHANGE_STREAM_MAX_AWAIT_MS = 500
+# How long the server may take to answer one read of the change stream or of a full sync.
+# The driver only watches what the server sends, so it never notices a connection whose requests no longer arrive.
+READ_TIMEOUT_SECONDS = 120
 # A full sync reads its change stream between two chunks and does not wait there for changes.
 TAIL_MAX_AWAIT_MS = 1
 # How long the change stream is read after a chunk: this many times the time the chunk took, and at least the minimum.
@@ -154,6 +159,10 @@ BSON_TYPE_NAMES = (
 
 NO_ID = object()
 ID_ORDER = [("_id", 1)]
+NATURAL_ORDER = [("$natural", 1)]
+READ_ORDER_ID = "_id"
+READ_ORDER_NATURAL = "natural"
+READ_ORDERS = (READ_ORDER_ID, READ_ORDER_NATURAL)
 
 
 class StreamNotSelectedError(Exception):
@@ -394,7 +403,8 @@ class ChangeTail:
                     **start,
                 )
             while True:
-                change = await self._changes.try_next()
+                with pymongo.timeout(READ_TIMEOUT_SECONDS):
+                    change = await self._changes.try_next()
                 self._failing_since = None
                 token = self._changes.resume_token
                 if change is not None:
@@ -464,6 +474,7 @@ class MongoDataSource(BaseDataSource):
         self.password = self.configuration["password"]
         self.datetime_conversion = self.configuration["datetime_conversion"]
         self.tls_insecure = self.configuration["tls_insecure"]
+        self.read_order = self.configuration["read_order"]
         self.collection = None
         self._out_of_range_dates = 0
         self._out_of_range_documents = 0
@@ -557,6 +568,27 @@ class MongoDataSource(BaseDataSource):
                 "type": "str",
                 "ui_restrictions": ["advanced"],
                 "value": DEFAULT_DATETIME_CONVERSION,
+            },
+            "read_order": {
+                "display": "dropdown",
+                "label": "Full sync read order",
+                "options": [
+                    {"label": "By _id, resumable", "value": READ_ORDER_ID},
+                    {
+                        "label": "As stored, starts again when interrupted",
+                        "value": READ_ORDER_NATURAL,
+                    },
+                ],
+                "order": 11,
+                "required": False,
+                "tooltip": (
+                    "A full sync that reads by _id continues where it stopped when it is interrupted. "
+                    "For a collection with random _id values that does not fit into the memory of the server, "
+                    "that read is very slow. Reading the documents as they are stored is not."
+                ),
+                "type": "str",
+                "ui_restrictions": ["advanced"],
+                "value": READ_ORDER_ID,
             },
         }
 
@@ -837,21 +869,22 @@ class MongoDataSource(BaseDataSource):
         docs = []
         fetched = 0
         try:
-            # An answer can hold the bound alone, when that document is large.
-            async for raw in cursor:
-                batch = bson.decode_all(raw, collection.codec_options)
-                if (
-                    fetched == 0
-                    and batch
-                    and bson.encode({"_id": batch[0]["_id"]}) == bound
-                ):
-                    docs = batch[1:]
-                else:
-                    docs.extend(batch)
-                fetched += len(batch)
-                if docs:
-                    break
-            more = cursor.alive or fetched >= limit
+            with pymongo.timeout(READ_TIMEOUT_SECONDS):
+                # An answer can hold the bound alone, when that document is large.
+                async for raw in cursor:
+                    batch = bson.decode_all(raw, collection.codec_options)
+                    if (
+                        fetched == 0
+                        and batch
+                        and bson.encode({"_id": batch[0]["_id"]}) == bound
+                    ):
+                        docs = batch[1:]
+                    else:
+                        docs.extend(batch)
+                    fetched += len(batch)
+                    if docs:
+                        break
+                more = cursor.alive or fetched >= limit
         finally:
             await cursor.close()
 
@@ -878,7 +911,7 @@ class MongoDataSource(BaseDataSource):
                     after,
                     FULL_SYNC_CHECKPOINT_DOCUMENTS,
                 )
-            except (ConnectionFailure, CursorNotFound) as e:
+            except (ConnectionFailure, CursorNotFound, ExecutionTimeout) as e:
                 now = time.monotonic()
                 failing_since = failing_since or now
                 if now - failing_since >= FULL_SYNC_RETRY_SECONDS:
@@ -938,6 +971,13 @@ class MongoDataSource(BaseDataSource):
                 async for doc in self._unordered_docs(collection, filtering, session):
                     yield self._stream_doc(doc), None
                 yield Checkpoint(stream, None, complete=True)
+                return
+
+            if self.read_order == READ_ORDER_NATURAL:
+                async for item in self._natural_order_sync(
+                    collection, session, find_options, filtering, operation_time
+                ):
+                    yield item
                 return
 
             state = checkpoint.state if checkpoint is not None else None
@@ -1041,6 +1081,53 @@ class MongoDataSource(BaseDataSource):
             await session.end_session()
 
         yield Checkpoint(stream, final_state, complete=True)
+
+    async def _natural_order_sync(
+        self, collection, session, find_options, filtering, operation_time
+    ):
+        """Reads the collection as it is stored, with one cursor.
+
+        Nothing marks a place in that order, so the sync saves no progress and does not read the change stream: the oplog has to cover it.
+        """
+        stream = self._stream_name()
+        position = operation_time
+        if filtering is not None and filtering.has_advanced_rules():
+            position = None
+        guard = None
+        if position is not None:
+            try:
+                total = await collection.estimated_document_count()
+            except PyMongoError:
+                total = None
+            guard = OplogGuard(collection, stream, position, total, self._logger)
+            await guard.check(0)
+        read = 0
+        cursor = collection.find_raw_batches(
+            **find_options, hint=NATURAL_ORDER, session=session
+        )
+        try:
+            answers = aiter(cursor)
+            while True:
+                with pymongo.timeout(READ_TIMEOUT_SECONDS):
+                    raw = await anext(answers, None)
+                if raw is None:
+                    break
+                for doc in bson.decode_all(raw, collection.codec_options):
+                    yield self._stream_doc(doc), None
+                    read += 1
+                if guard is not None:
+                    await guard.check(read)
+        finally:
+            await cursor.close()
+        if guard is not None:
+            await guard.check(read, force=True)
+            if guard.lost:
+                position = None
+        yield Checkpoint(
+            stream,
+            {"cluster_time": position} if position is not None else None,
+            complete=True,
+        )
 
     @staticmethod
     def _advance_session(session, cluster_time):
@@ -1163,7 +1250,8 @@ class MongoDataSource(BaseDataSource):
             )
             try:
                 while changes.alive:
-                    change = await changes.try_next()
+                    with pymongo.timeout(READ_TIMEOUT_SECONDS):
+                        change = await changes.try_next()
                     failing_since = None
                     attempt = 0
                     if change is not None:
@@ -1247,6 +1335,10 @@ class MongoDataSource(BaseDataSource):
                 f"Invalid 'Out-of-range date handling' value '{self.datetime_conversion}'. "
                 f"Must be one of: {', '.join(DATETIME_CONVERSION_OPTIONS)}."
             )
+            raise ConfigurableFieldValueError(msg)
+
+        if self.read_order not in READ_ORDERS:
+            msg = f"Invalid 'Full sync read order' value '{self.read_order}'. Must be one of: {', '.join(READ_ORDERS)}."
             raise ConfigurableFieldValueError(msg)
 
         parsed_url = urllib.parse.urlparse(self.host)

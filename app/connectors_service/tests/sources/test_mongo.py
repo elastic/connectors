@@ -6,7 +6,7 @@
 import asyncio
 import copy
 import itertools
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from decimal import Decimal
 from unittest import mock
@@ -41,7 +41,12 @@ from connectors_sdk.source import (
     StreamingResyncRequired,
 )
 from elastic_transport import JsonSerializer
-from pymongo.errors import AutoReconnect, CursorNotFound, OperationFailure
+from pymongo.errors import (
+    AutoReconnect,
+    CursorNotFound,
+    ExecutionTimeout,
+    OperationFailure,
+)
 
 from connectors.sources.mongo import MongoAdvancedRulesValidator, MongoDataSource
 from connectors.sources.mongo.datasource import (
@@ -52,6 +57,7 @@ from connectors.sources.mongo.datasource import (
     FULL_SYNC_RETRY_SECONDS,
     ID_ORDER,
     OUT_OF_RANGE_DATE_WARNINGS,
+    READ_TIMEOUT_SECONDS,
     TAIL_END_SECONDS,
     TAIL_MAX_AWAIT_MS,
     MissingPrivilegeError,
@@ -80,6 +86,27 @@ STREAM = f"{DEFAULT_DATABASE}.{DEFAULT_COLLECTION}"
 DATASOURCE = "connectors.sources.mongo.datasource"
 
 
+@pytest.fixture
+def read_timeouts():
+    """The seconds of every `pymongo.timeout` block a read ran in."""
+    seconds = []
+    active = []
+
+    @contextmanager
+    def timeout(limit):
+        active.append(limit)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    def running():
+        seconds.append(active[-1] if active else None)
+
+    with mock.patch(f"{DATASOURCE}.pymongo.timeout", timeout):
+        yield seconds, running
+
+
 @asynccontextmanager
 async def create_mongo_source(
     host="mongodb://127.0.0.1:27021",
@@ -89,6 +116,7 @@ async def create_mongo_source(
     ssl_ca="",
     tls_insecure=False,
     datetime_conversion="DATETIME",
+    read_order="_id",
 ):
     async with create_source(
         MongoDataSource,
@@ -102,6 +130,7 @@ async def create_mongo_source(
         ssl_ca=ssl_ca,
         tls_insecure=tls_insecure,
         datetime_conversion=datetime_conversion,
+        read_order=read_order,
     ) as source:
         yield source
 
@@ -1123,7 +1152,7 @@ async def test_change_stream_is_opened_again_where_it_failed():
 
 
 @pytest.mark.asyncio
-async def test_change_stream_that_keeps_failing_fails_the_sync():
+async def test_change_stream_that_keeps_failing_fails_the_sync(read_timeouts):
     failure = OperationFailure("Could not find host matching read preference", 133)
     async with streaming_source([], {"resume_token": {"_data": "start"}}, failure) as (
         source,
@@ -1578,8 +1607,12 @@ class FakeCollection:
     def find_raw_batches(self, **kwargs):
         self.find_calls.append(kwargs)
         failure = self.failures.pop(0) if self.failures else None
+        docs = self._scan(None, kwargs)
         cursor = FakeRawCursor(
-            self._scan(None, kwargs), kwargs["limit"], kwargs["batch_size"], failure
+            docs,
+            kwargs.get("limit", len(docs)),
+            kwargs.get("batch_size", 2),
+            failure,
         )
         self.cursors.append(cursor)
         return cursor
@@ -1827,6 +1860,130 @@ async def test_chunk_is_read_on_when_the_first_answer_only_holds_the_saved_docum
 
 
 @pytest.mark.asyncio
+async def test_natural_order_reads_with_one_cursor_and_saves_no_progress():
+    docs = [{"_id": i} for i in (3, 1, 2)]
+    async with full_sync_source(docs, synced=STREAMED, read_order="natural") as (
+        source,
+        collection,
+    ):
+        session = source.client.start_session.return_value
+        items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["int:3", "int:1", "int:2"]
+    # The place in this order can't be saved, and the change stream is not read without it.
+    assert checkpoints_of(items) == [
+        Checkpoint(STREAM, {"cluster_time": [1700000000, 7]}, complete=True)
+    ]
+    assert collection.find_calls == [{"hint": [("$natural", 1)], "session": session}]
+    assert collection.cursors[0].batches == 2
+    collection.cursors[0].close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_natural_order_stores_no_position_when_it_left_the_oplog():
+    async with full_sync_source([{"_id": 1}], read_order="natural") as (source, _):
+        with mock.patch(f"{DATASOURCE}.OplogGuard") as guard_class:
+            guard_class.return_value.check = AsyncMock()
+            guard_class.return_value.lost = True
+            items = [item async for item in source.get_docs()]
+
+    assert items[-1] == Checkpoint(STREAM, None, complete=True)
+    assert guard_class.return_value.check.await_args.kwargs == {"force": True}
+
+
+@pytest.mark.asyncio
+async def test_natural_order_keeps_the_options_of_an_advanced_rule():
+    filtering = Filter(
+        {"advanced_snippet": {"value": {"find": {"projection": ["title"]}}}}
+    )
+    async with full_sync_source([{"_id": 1}], read_order="natural") as (source, c):
+        items = [item async for item in source.get_docs(filtering)]
+
+    assert c.find_calls[0]["projection"] == ["title"]
+    assert c.find_calls[0]["hint"] == [("$natural", 1)]
+    assert items[-1] == Checkpoint(STREAM, None, complete=True)
+
+
+@pytest.mark.asyncio
+async def test_validate_config_rejects_an_unknown_read_order():
+    async with create_mongo_source(read_order="random") as source:
+        with pytest.raises(ConfigurableFieldValueError, match="Full sync read order"):
+            await source.validate_config()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_order", ["_id", "natural"])
+async def test_every_read_of_a_full_sync_has_a_time_limit(read_timeouts, read_order):
+    seconds, running = read_timeouts
+    docs = [{"_id": i} for i in range(1, 6)]
+    polls = [change("update", 1, {"n": 1}), None, None, None, None]
+    changes = fake_changes(polls)
+    poll = changes.try_next
+
+    async def try_next():
+        running()
+        return await poll()
+
+    changes.try_next = try_next
+    async with tailing_source(docs, [changes], read_order=read_order) as (
+        source,
+        collection,
+        _,
+    ):
+        answer = FakeRawCursor.__aiter__
+
+        async def answers(cursor):
+            async for raw in answer(cursor):
+                running()
+                yield raw
+
+        with mock.patch.object(FakeRawCursor, "__aiter__", answers):
+            async for _ in source.get_docs():
+                pass
+
+    assert len(seconds) >= 3
+    assert set(seconds) == {READ_TIMEOUT_SECONDS}
+
+
+@pytest.mark.asyncio
+async def test_every_read_of_a_change_stream_has_a_time_limit(read_timeouts):
+    seconds, running = read_timeouts
+    async with streaming_source(
+        [change("insert", 1, {"n": 1}), None], {"resume_token": {"_data": "s"}}
+    ) as (source, _, changes):
+        poll = changes.try_next
+
+        async def try_next():
+            running()
+            return await poll()
+
+        changes.try_next = try_next
+        docs = source.get_docs_streaming()
+        async for item in docs:
+            if isinstance(item, Checkpoint):
+                break
+        await docs.aclose()
+
+    assert seconds == [READ_TIMEOUT_SECONDS, READ_TIMEOUT_SECONDS]
+
+
+@pytest.mark.asyncio
+async def test_chunk_that_runs_into_its_time_limit_is_read_again():
+    docs = [{"_id": i} for i in range(1, 4)]
+    failures = [None, ExecutionTimeout("operation exceeded time limit", 50)]
+    async with full_sync_source(docs, failures=failures) as (source, collection):
+        with mock.patch(f"{DATASOURCE}.asyncio.sleep", AsyncMock()):
+            items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["int:1", "int:2", "int:3"]
+    assert [call.get("min") for call in collection.find_calls[:3]] == [
+        None,
+        {"_id": 2},
+        {"_id": 2},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_view_is_read_without_an_order_and_without_checkpoints():
     docs = [{"_id": i} for i in range(1, 6)]
     async with full_sync_source(docs) as (source, collection):
@@ -1862,7 +2019,9 @@ async def test_read_that_loses_its_server_continues_after_the_last_document(fail
 
 
 @pytest.mark.asyncio
-async def test_read_that_keeps_failing_fails_the_sync_without_a_final_checkpoint():
+async def test_read_that_keeps_failing_fails_the_sync_without_a_final_checkpoint(
+    read_timeouts,
+):
     docs = [{"_id": i} for i in range(1, 6)]
     failures = [None] + [AutoReconnect("down")] * 20
     async with full_sync_source(docs, failures=failures) as (source, _):
@@ -2178,9 +2337,9 @@ STREAMED = {STREAM: Checkpoint(STREAM, {"resume_token": {"_data": "s"}}, complet
 
 
 @asynccontextmanager
-async def tailing_source(docs, streams, checkpoint=None, read_until=None):
+async def tailing_source(docs, streams, checkpoint=None, read_until=None, **config):
     """A full sync of a connector that streams. `streams` are the change streams it opens, in order."""
-    async with full_sync_source(docs, checkpoint, synced=STREAMED) as (
+    async with full_sync_source(docs, checkpoint, synced=STREAMED, **config) as (
         source,
         collection,
     ):
