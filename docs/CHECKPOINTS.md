@@ -95,8 +95,23 @@ What a full sync does with the documents of a table:
 | A read fails, for example a table named in `tables` that the user may not read | The sync fails and deletes nothing |
 | Has no primary key | Kept if the table was synced before, with a warning on every sync. A table that never had one is skipped |
 | `tables` is `*` and the user lost all privileges on the table, so `information_schema.tables` no longer lists it while `pg_class` does | Kept if the table was synced before, with a warning on every sync |
+| `tables` is `*` and the user has no `SELECT` privilege on the whole table, only on some columns or only other privileges | Skipped with a warning. Kept if the table was synced before |
 | Dropped, or removed from `tables` | Deleted |
 | Query of an advanced sync rule that is skipped because its id columns are missing | Kept |
+
+A table is read without the rows of tables that inherit from it (`FROM ONLY`), which are streams of their own.
+
+Values the documents can't hold as they are:
+
+| Value | Document |
+| --- | --- |
+| `interval` | ISO 8601 duration such as `P1DT2H3M4S`. The driver counts a month as 30 days |
+| Range and multirange | Object with `gte` or `gt` and `lte` or `lt`, `{"empty": true}` for an empty range |
+| Composite type | Object with the fields of the type |
+| `NaN`, `Infinity` in `real`, `double precision` and `numeric` | null |
+| Date and time values before year 1 or after year 9999, a `timestamptz` that passes year 9999 in UTC, the time `24:00` | null, with a warning. The driver can't decode them, and without this one such value fails every sync of its table |
+
+Sessions of the connector use `DateStyle` ISO, also for the queries of advanced sync rules. Positions are stored as text and have to read the same whatever the role is set to.
 
 While the documents of a table are kept, a full sync only deletes in the streams it read completely. Documents from before PostgreSQL saved checkpoints have no `_sync_stream` and are deleted by the first full sync that keeps no table. To delete kept documents, drop the table or list the tables to sync in `tables`.
 
@@ -118,9 +133,11 @@ An incremental sync does not see:
 
 - deleted rows, the next full sync deletes their documents
 - rows whose cursor column is `NULL` or did not change with the row
-- changes below a cursor value that lies in the future
+- changes below a cursor value in the future of a `timestamp` or `date` column, for at most 14 hours, see below
 - tables without a primary key or without a cursor column, which are skipped with a log message
 - advanced sync rules, an incremental sync with advanced rules reads nothing
+
+A cursor value that is saved must be one that later rows pass. The saved value of a `timestamptz` column is at most `now()`. The saved value of a `timestamp` or `date` column is at most the wall clock 14 hours ahead of UTC, because without a time zone the values can be the local time of any place. `NaN` and `Infinity` of a numeric column are never saved. Rows above the saved value are read again by every incremental sync until it has passed them. Without this, one row from a clock that runs fast, or with `infinity`, hides every later change of its table.
 
 A table without a saved position for its cursor column is read completely in cursor order. This applies to a new table and after the cursor column was changed.
 

@@ -14,7 +14,9 @@ The framework side is described in [README.md](README.md).
 | The user has `SELECT` on the tables | As for full syncs | The table is not in the catalog |
 | A publication for the streamed tables. The connector creates it if the user has `CREATE` on the database and owns the tables. Otherwise the owner or a superuser creates it once | PostgreSQL only lets the owner of a table publish it | The statement to run, for example `CREATE PUBLICATION "elastic_my_connector_1a2b3c4d" FOR TABLE "public"."orders"` |
 | Every streamed table has a primary key and a replica identity that contains it: `DEFAULT`, `FULL`, or `USING INDEX` on an index that includes the key columns | The primary key is the document id, and a delete only carries the replica identity | `ALTER TABLE "public"."orders" REPLICA IDENTITY DEFAULT` |
-| One free replication slot and one free WAL sender (`max_replication_slots`, `max_wal_senders`, 10 each by default) | One slot per connector, one connection while a job runs | "Increase max_replication_slots", "Increase max_wal_senders" |
+| A table with a `DEFERRABLE` primary key has `REPLICA IDENTITY FULL` | PostgreSQL does not use a deferrable key as replica identity | `ALTER TABLE "public"."orders" REPLICA IDENTITY FULL` |
+| The table is not unlogged and its primary key has no generated column | PostgreSQL does not log the changes of an unlogged table and does not publish generated columns | "it is unlogged", "its primary key has a generated column" |
+| Two free replication slots and one free WAL sender (`max_replication_slots`, `max_wal_senders`, 10 each by default) | One slot serves the stream, a full sync creates a second one and the first is dropped after it completed. One connection while a job runs | "Increase max_replication_slots", "Increase max_wal_senders" |
 | A primary, or a standby of PostgreSQL 16 or later | Older standbys can't decode | "Connect to the primary" |
 
 Strongly recommended: `max_slot_wal_keep_size`. Without it a slot that nobody reads keeps WAL until the disk of the server is full. With it PostgreSQL invalidates the slot instead, and the connector asks for a full sync. A full sync logs a warning when it is not set. Size it for the WAL of a full sync plus a comfortable outage of the service, and never below a few minutes of peak WAL, see "How far the slot trails".
@@ -33,24 +35,28 @@ Streaming needs selected streams. A connector without a selection does not strea
 
 ## Design
 
-### One slot and one publication per connector
+### One publication and two slot names per connector
 
-Both are named `elastic_<connector id>_<hash>`: the connector id in lower case with everything outside `a-z0-9_` replaced by `_`, cut to 32 characters, followed by the first 8 hex digits of the SHA-256 of the id. The name is a valid identifier for every connector id, two connectors never share one, and an operator can tell from `pg_replication_slots` which connector a slot belongs to.
+The publication is named `elastic_<connector id>_<hash>`: the connector id in lower case with everything outside `a-z0-9_` replaced by `_`, cut to 32 characters, followed by the first 8 hex digits of the SHA-256 of the id. The name is a valid identifier for every connector id, two connectors never share one, and an operator can tell from `pg_replication_slots` which connector a slot belongs to.
 
-The slot uses the `pgoutput` plugin, which is part of PostgreSQL. One slot serves all streamed tables of the connector, so there is one position, a WAL location (LSN). It is stored as `lsn` in the checkpoint state of every streamed table, next to the `oid` of the table and the names (`key`) and types (`key_types`) of its primary key columns as they were when the full sync read it.
+A slot has that name or that name followed by `_b`. One of them serves the stream. A full sync creates the other one, and the first is dropped when the first streaming job after that full sync starts. Outside a full sync a connector has one slot.
+
+A slot uses the `pgoutput` plugin, which is part of PostgreSQL. One slot serves all streamed tables of the connector, so there is one position, a WAL location (LSN). It is stored as `lsn` in the checkpoint state of every streamed table, next to the name of the `slot`, the `oid` of the table and the names (`key`) and types (`key_types`) of its primary key columns as they were when the full sync read it.
 
 ### Full sync: a snapshot at the start of the slot
 
 A full sync with tables selected for streaming:
 
 1. Checks the server, the user and the tables, and creates or updates the publication.
-2. Drops the slot of the previous full sync and creates a new one with `CREATE_REPLICATION_SLOT ... LOGICAL pgoutput` on a replication connection. PostgreSQL returns the consistent point of the slot and the name of a snapshot of the database at exactly that point.
+2. Creates the slot the stored positions do not use, with `CREATE_REPLICATION_SLOT ... LOGICAL pgoutput` on a replication connection. A leftover slot of that name is dropped first. PostgreSQL returns the consistent point of the slot and the name of a snapshot of the database at exactly that point.
 3. Reads every table of the sync in that snapshot: each page runs in a `REPEATABLE READ` transaction that starts with `SET TRANSACTION SNAPSHOT`. The replication connection stays open until the last table is read, because the snapshot exists as long as the session that exported it.
 4. Saves the consistent point as the position of every streamed table.
 
 The index then holds the database as it was at the consistent point, and the slot delivers every transaction that committed after it. Nothing is read twice and nothing falls between snapshot and stream. Deletes made while the full sync ran are in the slot, so no deleted row stays in the index.
 
-Every full sync replaces the slot. That keeps the rule simple (the position of a completed full sync is always the start of the current slot), repairs a lost slot, and means a scheduled full sync is the recovery from every resync error.
+Every full sync starts a new slot. That keeps the rule simple (the position of a completed full sync is always the start of its slot), repairs a lost slot, and means a scheduled full sync is the recovery from every resync error.
+
+The slot of the last completed full sync stays until the new positions are saved. A full sync that fails, or whose service is killed, therefore leaves the stream as it was: the streaming job continues from its stored position on its slot, and repeats the changes over whatever the failed full sync wrote. It drops the slot the failed full sync created, which would only retain WAL.
 
 The cost: the snapshot holds back vacuum for as long as the full sync reads, and the slot retains the WAL written since it was created until the first streaming job confirms it. Both are the cost of an initial snapshot in any change data capture. Schedule full syncs of large databases rarely when streaming is on.
 
@@ -60,7 +66,7 @@ Creating a slot waits for every transaction that was open when it was requested.
 
 A full sync that is interrupted continues from its saved checkpoints ([CHECKPOINTS.md](../CHECKPOINTS.md)). Its snapshot is gone with the connection, the slot is not. The resumed sync keeps the slot when it exists, is not invalidated and still starts at the position in the checkpoints. It reads the remaining rows as they are now, and streaming repeats every change since the start of the slot over them, which ends in the current rows.
 
-If the slot can't be kept, the resumed sync creates a new one and reads the streamed tables from their first row again. Rows that were read before the new slot starts could otherwise have changes that are in no slot.
+If the slot can't be kept, because it is gone, invalidated or was dropped by a streaming job that ran in between, the resumed sync creates a new one and reads the streamed tables from their first row again. Rows that were read before the new slot starts could otherwise have changes that are in no slot.
 
 The same fallback applies when the replication connection is lost during a full sync: the remaining pages are read without the snapshot and a warning is logged.
 
@@ -76,7 +82,7 @@ FROM (SELECT CAST(text_0 AS bigint) AS "_sync_key_0" FROM unnest(CAST(:key_0 AS 
 LEFT JOIN "public"."orders" AS t ON t."id" = k."_sync_key_0"
 ```
 
-A key with a row yields an index operation for the row as it is now. A key without a row yields a delete. The document and its id are built by the code of the full sync, from values the same driver decoded.
+A key with a row yields an index operation for the row as it is now. A key without a row yields a delete. An update can store an equal key in another form, such as numeric `1.0` as `1.00`, `citext` `'Abc'` as `'ABC'` or float `-0` as `0`. PostgreSQL logs it as a key change, both forms find the row, and the id of the form the row no longer has is deleted. The document and its id are built by the code of the full sync, from values the same driver decoded.
 
 Why the row is read again and the values in the change are not used:
 
@@ -120,12 +126,16 @@ PostgreSQL describes a table before its first change on a connection and again a
 | Change | Effect |
 | --- | --- |
 | Column added, dropped, renamed or changed in type, not part of the primary key | Streaming continues. Documents get the new shape when their row changes, all of them at the next full sync |
+| `VACUUM FULL`, `CLUSTER`, `REINDEX`, storage parameters | Streaming continues |
 | Table renamed or moved to another schema | `StreamingResyncRequired` for the table. Its documents belong to a stream that no longer exists |
-| Table dropped and created again under the same name | `StreamingResyncRequired`. The documents of the old rows have no delete in the log |
+| Table dropped and created again under the same name | `StreamingResyncRequired` within a minute. The documents of the old rows have no delete in the log |
 | Primary key changed to other columns, a key column renamed, or the type of a key column changed | `StreamingResyncRequired`. Document ids are built from the key |
 | Replica identity changed to one without the key | The job fails with the statement that fixes it. The position is kept |
-| Table removed from the publication | `StreamingResyncRequired` on the next start |
-| Table dropped | Not detected while streaming, a drop is not in the log. The next start asks for a full sync, which deletes its documents |
+| Table removed from the publication | `StreamingResyncRequired` within a minute |
+| Table dropped | `StreamingResyncRequired` within a minute. The next full sync deletes its documents |
+| Partition attached or detached | Streaming continues, a partition is a table of its own |
+
+A drop, a new table under an old name and a table that leaves the publication send no change. The job checks its tables against the catalog once a minute.
 
 A resync error names the affected tables and removes only their positions. The other tables continue to stream in the next job, the affected ones after the next full sync. The scheduler only starts a job while a table that is selected for streaming has a position.
 
@@ -150,7 +160,9 @@ When the replication connection fails or the server shuts down, the connector co
 | Another process reads the slot | `START_REPLICATION` fails with "replication slot is active". The job fails and is tried again. A full sync terminates the backend that still reads the slot of its connector before it replaces the slot |
 | A long transaction is open on the server | Changes of other transactions are still delivered. The WAL since the start of the long transaction is retained, as for every logical slot |
 | A transaction changes millions of rows | PostgreSQL decodes it at commit and spills to disk above `logical_decoding_work_mem`. The connector processes it in batches. The position moves when its commit is processed, so a job that restarts in the middle starts the transaction again |
-| A write is rejected by Elasticsearch | It is counted and skipped, the position moves on ([CHECKPOINTS.md](../CHECKPOINTS.md)). The next full sync writes the row again |
+| A write is rejected by Elasticsearch | It is counted and skipped, the position moves on ([CHECKPOINTS.md](../CHECKPOINTS.md)). The next full sync writes the row again. Ten rejected writes in a row end the job (`elasticsearch.bulk.error_monitor`), and the next job fails on the same changes until the rows or the mapping are repaired. The stream reads rows as they are, so repairing the rows in the database is enough |
+| A full sync fails or its service is killed | The stream continues from its slot and position. The slot the full sync created is dropped |
+| A row has a date or time value outside the range of Python | The value is indexed as null, see [CHECKPOINTS.md](../CHECKPOINTS.md) |
 | The connector user loses `SELECT` on a streamed table | The next start asks for a full sync of that table |
 
 ## Operations
@@ -190,17 +202,19 @@ DROP PUBLICATION "elastic_my_connector_1a2b3c4d";
 - Basic sync rules apply to the documents streaming writes. A row that stops matching is deleted from the index when it changes.
 - A document shows its row at the time the connector read it, which can be later than the change that triggered the read.
 - At-least-once: after a crash, changes since the last saved position are applied again.
-- Views, partitioned parents and tables without a primary key are not streamed. Partitions are streamed as the tables they are.
-- A dropped table keeps its documents until the next start or full sync.
+- Views, materialized views, foreign tables, partitioned parents, unlogged tables, tables without a primary key and tables whose primary key has a generated column are not streamed. Partitions and tables that inherit from another are streamed as the tables they are.
+- A dropped table keeps its documents until the next full sync.
+- Row-level security applies: the connector reads rows as its user, so a change of a row the user can't see deletes its document.
 - Changes that are not in the WAL of the published tables are not seen: rows changed while the table was out of the publication, and `ALTER TABLE` rewrites, which change no row.
-- Row filters and column lists of a publication someone else created are not checked. A row filter makes the connector miss changes.
+- A publication someone else created must not have a row filter and must not use `publish_via_partition_root`: the full sync and the streaming job fail with the reason. A column list has to contain the primary key.
 - Failover needs a full sync. Slots are not created with the failover option of PostgreSQL 17.
 - Logical decoding on a standby (PostgreSQL 16) is allowed by the checks and was not tested. The publication has to exist on the primary.
 - The replication connection supports password authentication only: no GSSAPI, SSPI or client certificates, and no channel binding. It sends a status update every 10 seconds, so `wal_sender_timeout` has to stay above that.
 - A numeric or other key whose driver value prints differently from its SQL text works, because both syncs build ids from the driver value. It is the reason the type of a key column can't change without a full sync.
 - Managed services were not tested. The checks accept `rds_replication` membership on Amazon RDS, the rest is expected to behave like PostgreSQL.
 - Several schemas need several connectors, as for full syncs. Each has its own slot.
-- Limits of the framework apply: takeover after a crash takes 60 seconds, a failing job is started again without backoff, and a hung worker is only fenced by the slot ([README.md](README.md)).
+- Limits of the framework apply: takeover after a crash takes 60 seconds, and a hung worker is only fenced by the slot ([README.md](README.md)).
+- Test results, including what was not tested, are in [postgresql-test-report.md](postgresql-test-report.md).
 
 ## Alternatives
 

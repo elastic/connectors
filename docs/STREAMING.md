@@ -18,7 +18,7 @@ Start one with `POST _connector/_sync_job {"id": "<connector id>", "job_type": "
 
 With `scheduling.streaming.enabled: true` on the connector document, the scheduler creates a streaming job whenever the connector has none, its last content sync completed and a position is stored. If the connector has selected streams, the position has to be that of a stream selected with the sync mode `streaming`. Disable the flag before canceling a job, otherwise the scheduler starts a new one.
 
-A running streaming job that finds the selected streams changed stops at its next checkpoint and is started again with the new selection.
+A streaming job runs with the sync rules and the configuration of the connector, not with the copy in its job document. A running streaming job that finds the selected streams, the active sync rules or the configuration changed stops at its next checkpoint and is started again with the new ones.
 
 ## Positions
 
