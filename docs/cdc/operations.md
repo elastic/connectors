@@ -111,6 +111,20 @@ MongoDB 7, 2,000 documents, 600 inserts, updates, replaces and deletes per secon
 
 Apart from the 3 runs at the default `index.gc_deletes`, which led to the longer setting, the 71 iterations with this change left no stale or resurrected document, over about 330,000 writes to MongoDB. The runs at 10 seconds are also the check that a low takeover timeout is safe.
 
+The proof ran again after the queue between source and sink stopped holding a put back for up to a second (see the [MongoDB test report](mongodb-test-report.md#repeated-writes-to-one-id)), which changes how much a worker holds when it hangs:
+
+| Scenario | Elasticsearch | Takeover timeout | Iterations | Stale or resurrected after A came back |
+| --- | --- | --- | --- | --- |
+| A is frozen with `SIGSTOP` | 8.19.14 | 10 s | 14 | None |
+| The same | 8.19.14 | 60 s | 3 | None |
+| The same | 9.7 prototype | 10 s | 6 | None |
+| Every request of A hangs in the proxy and is delivered after B converged | 8.19.14 | 10 s | 14 | None |
+| The same, delivered 90 seconds after B converged | 8.19.14 | 10 s | 3 | None |
+| The same | 9.7 prototype | 10 s | 6 | None |
+| A runs a full sync and is frozen until the job cleanup failed the job | 8.19.14 | 60 s (`idle_job_timeout`) | 3 | None |
+
+49 iterations, 44 late bulk requests of A rejected by version.
+
 `f1_fence.py` and `f4_idle.py` in the harness directory run these, see [Rerun](#rerun).
 
 Unit tests in `tests/test_fencing.py` cover what the live runs do not reach reliably: a lease that ended on the wall clock only, a worker frozen between reserving and registering its epoch, the retry of one operation of a bulk request, the lost counter, and a job the cleanup failed.
