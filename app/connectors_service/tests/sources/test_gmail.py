@@ -406,9 +406,9 @@ class TestGMailDataSource:
         rebuilt = _decode_attachment(doc["_attachment"])
 
         for noisy in _NOISY_HEADERS:
-            assert (
-                rebuilt[noisy] is None
-            ), f"Noisy header {noisy!r} leaked into the trimmed _attachment"
+            assert rebuilt[noisy] is None, (
+                f"Noisy header {noisy!r} leaked into the trimmed _attachment"
+            )
 
         assert rebuilt["Subject"] == expected_subject
         assert rebuilt["From"] == "sender@example.com"

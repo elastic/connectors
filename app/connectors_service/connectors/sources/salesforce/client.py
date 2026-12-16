@@ -21,7 +21,6 @@ from connectors.sources.salesforce.constants import (
     DESCRIBE_SOBJECT_ENDPOINT,
     FILE_ACCESS,
     OBJECT_READ_PERMISSION_USERS,
-    OFFSET,
     QUERY_ENDPOINT,
     RELEVANT_SOBJECT_FIELDS,
     RELEVANT_SOBJECTS,
@@ -37,6 +36,20 @@ from connectors.utils import (
     retryable,
 )
 
+# Keywords that can follow the object name in a SOQL FROM clause, so they are
+# not an alias
+SOQL_CLAUSE_KEYWORDS = {
+    "WHERE",
+    "WITH",
+    "GROUP",
+    "ORDER",
+    "LIMIT",
+    "OFFSET",
+    "FOR",
+    "UPDATE",
+    "USING",
+}
+
 # SOQL keywords are case-insensitive. Matching them as whole words keeps field
 # names such as Fields__c or Credit_Limit__c from being read as a FIELDS()
 # function or a LIMIT clause.
@@ -49,6 +62,35 @@ QUOTED_LITERAL_PATTERN = re.compile(r"'(?:\\.|[^'\\])*'")
 def mask_literals(query):
     """Blanks out quoted literals, keeping positions, so keyword checks skip them."""
     return QUOTED_LITERAL_PATTERN.sub(lambda match: " " * len(match.group()), query)
+
+
+def outer_clause_match(query, pattern):
+    """Return the last match of a LIMIT or OFFSET clause pattern that belongs
+    to the outer query, or None if the outer query has no such clause.
+
+    Matches inside parentheses (subqueries) or quoted literals are skipped.
+    """
+    masked_query = mask_literals(query)
+    depths = []
+    depth = 0
+    for char in masked_query:
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        depths.append(depth)
+    outer_matches = [
+        match for match in pattern.finditer(masked_query) if depths[match.start()] == 0
+    ]
+    return outer_matches[-1] if outer_matches else None
+
+
+def last_clause_value(query, pattern):
+    """Return the number in the outer query's LIMIT or OFFSET clause, or None."""
+    match = outer_clause_match(query, pattern)
+    if match is None:
+        return None
+    return int(re.search(r"\d+", match.group()).group(0))
 
 
 class RateLimitedException(Exception):
@@ -133,34 +175,92 @@ class SalesforceClient:
         if not FIELDS_FUNCTION_PATTERN.search(masked_query):
             return query
 
-        if not LIMIT_CLAUSE_PATTERN.search(masked_query):
-            return query + " LIMIT 200 OFFSET 0"
+        offset_clause = outer_clause_match(query, OFFSET_CLAUSE_PATTERN)
 
-        if not OFFSET_CLAUSE_PATTERN.search(masked_query):
+        if outer_clause_match(query, LIMIT_CLAUSE_PATTERN) is None:
+            if offset_clause is None:
+                return query + " LIMIT 200 OFFSET 0"
+            # LIMIT must come before the query's own OFFSET
+            start = offset_clause.start()
+            return f"{query[:start]}LIMIT 200 {query[start:]}"
+
+        if offset_clause is None:
             return query + " OFFSET 0"
 
         return query
 
-    def _add_last_modified_date(self, query):
-        lowered_query = query.lower()
-        if (
-            not ("fields(all)" in lowered_query or "fields(standard)" in lowered_query)
-            and "lastmodifieddate" not in lowered_query
-        ):
-            query = re.sub(
-                r"(?i)SELECT (.*) FROM", r"SELECT \1, LastModifiedDate FROM", query
-            )
+    def _split_select_clause(self, query):
+        """Split the field list of the outer SELECT clause of a SOQL query.
 
-        return query
+        Commas and FROM keywords inside parentheses (subqueries, functions)
+        or single-quoted string literals are skipped. Returns the selected
+        fields and the position of the outer FROM keyword, or (None, None) if
+        the query has no SELECT ... FROM.
+        """
+        select = re.match(r"(?i)\s*SELECT\s", query)
+        if not select:
+            return None, None
+
+        fields = []
+        depth = 0
+        field_start = select.end()
+        for token in re.finditer(
+            r"(?i)'(?:\\.|[^'\\])*'|[(),]|\bFROM\b", query[select.end() :]
+        ):
+            position = select.end() + token.start()
+            if token.group().startswith("'"):
+                continue
+            if token.group() == "(":
+                depth += 1
+            elif token.group() == ")":
+                depth -= 1
+            elif depth == 0:
+                fields.append(query[field_start:position].strip())
+                if token.group() != ",":
+                    return fields, position
+                field_start = position + 1
+
+        return None, None
+
+    def _outer_object_qualifiers(self, query, from_position):
+        """Return the lowercased object name and alias of the outer FROM clause"""
+        match = re.match(r"(?i)FROM\s+(\w+)(?:\s+(\w+))?", query[from_position:])
+        if not match:
+            return set()
+
+        qualifiers = {match.group(1).lower()}
+        alias = match.group(2)
+        if alias and alias.upper() not in SOQL_CLAUSE_KEYWORDS:
+            qualifiers.add(alias.lower())
+        return qualifiers
+
+    def _add_selected_field(self, query, field):
+        """Add a field to the outer SELECT clause unless it is already selected"""
+        lowered_query = query.lower()
+        if "fields(all)" in lowered_query or "fields(standard)" in lowered_query:
+            return query
+
+        fields, from_position = self._split_select_clause(query)
+        if fields is None:
+            return query
+
+        # `a.Id` in `SELECT a.Id FROM Account a` is the outer object's own
+        # field, unlike a relationship field such as `Owner.Id`.
+        qualifiers = self._outer_object_qualifiers(query, from_position)
+        for name in fields:
+            qualifier, _, unqualified = name.lower().rpartition(".")
+            if unqualified == field.lower() and (
+                not qualifier or qualifier in qualifiers
+            ):
+                return query
+
+        return f"{query[:from_position].rstrip()}, {field} {query[from_position:]}"
+
+    def _add_last_modified_date(self, query):
+        return self._add_selected_field(query=query, field="LastModifiedDate")
 
     def _add_id(self, query):
-        lowered_query = query.lower()
-        if not (
-            "fields(all)" in lowered_query or "fields(standard)" in lowered_query
-        ) and not re.search(r"\bid\b", lowered_query):
-            query = re.sub(r"(?i)SELECT (.*) FROM", r"SELECT \1, Id FROM", query)
-
-        return query
+        return self._add_selected_field(query=query, field="Id")
 
     async def get_sync_rules_results(self, rule):
         if rule["language"] == "SOQL":
@@ -476,37 +576,84 @@ class SalesforceClient:
                 url,
                 params=params,
             )
-            yield response.get("records")
+            records = response.get("records")
+            # Fetching the next page of this query invalidates the cursors of
+            # the subqueries in this page, so they are read to the end first.
+            await self._fetch_remaining_subquery_records(records)
+            yield records
             if not response.get("nextRecordsUrl"):
                 break
 
             url = f"{self.base_url}{response.get('nextRecordsUrl')}"
             params = None
 
+    async def _fetch_remaining_subquery_records(self, records):
+        """Completes the subquery results nested in records.
+
+        A subquery result is paged like a top-level one: when a record has more
+        children than the response holds, the nested result has `done: false`
+        and a `nextRecordsUrl` for the rest.
+        """
+        for record in records or []:
+            for subquery in record.values():
+                if not isinstance(subquery, dict) or not isinstance(
+                    subquery.get("records"), list
+                ):
+                    continue
+
+                child_records = subquery["records"]
+                await self._fetch_remaining_subquery_records(child_records)
+
+                while subquery.get("nextRecordsUrl"):
+                    # An error here, such as INVALID_QUERY_LOCATOR for an
+                    # expired cursor, fails the sync: indexing the record with
+                    # only some of its children would replace the full
+                    # document from an earlier sync.
+                    response = await self._get_json(
+                        f"{self.base_url}{subquery['nextRecordsUrl']}"
+                    )
+                    page = response.get("records") or []
+                    await self._fetch_remaining_subquery_records(page)
+                    child_records.extend(page)
+                    next_records_url = response.get("nextRecordsUrl")
+                    if next_records_url:
+                        subquery["nextRecordsUrl"] = next_records_url
+                    else:
+                        del subquery["nextRecordsUrl"]
+                        subquery["done"] = True
+
     async def _yield_soql_query_pages_with_fields_function(self, soql_query):
         """loops through SOQL query response pages and yields lists of records"""
 
         def modify_offset(query, new_offset):
-            offset_clause = OFFSET_CLAUSE_PATTERN.search(mask_literals(query))
+            offset_clause = outer_clause_match(query, OFFSET_CLAUSE_PATTERN)
             start, end = offset_clause.span()
             return f"{query[:start]}OFFSET {new_offset}{query[end:]}"
 
         url = f"{self.base_url}{QUERY_ENDPOINT}"
-        offset = OFFSET
+        # The first page starts at the query's OFFSET. Each page holds up to
+        # the query's LIMIT, but Salesforce returns at most one batch (2000
+        # records by default) per response, so the next page starts after the
+        # records actually returned.
+        offset = last_clause_value(soql_query, OFFSET_CLAUSE_PATTERN) or 0
 
         while True:
             response = await self._get_json(
                 url,
                 params={"q": soql_query},
             )
-            yield response.get("records", [])
+            records = response.get("records", [])
+            # As in _yield_non_bulk_query_pages, the subqueries in this page
+            # are read to the end before the next page is requested.
+            await self._fetch_remaining_subquery_records(records)
+            yield records
 
+            offset += len(records)
             # Note: we can't set offset more than 2000 if SOQL query contains `FIELDS` function
-            if not response.get("records") or offset > 2000:
+            if not records or offset > 2000:
                 break
 
             soql_query = modify_offset(soql_query, offset)
-            offset += OFFSET
 
     async def _yield_sosl_query_pages(self, sosl_query):
         """loops through SOSL query response pages and yields lists of records"""

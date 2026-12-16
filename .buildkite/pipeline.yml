@@ -3,7 +3,8 @@ definitions:
     - step: &test-agents
         agents:
           provider: "gcp"
-          machineType: "n1-standard-8"
+          diskType: "hyperdisk-balanced"
+          machineType: "n4d-standard-8"
           useVault: true
           image: family/enterprise-search-ubuntu-2204-connectors-py
   retries: &retries
@@ -73,7 +74,6 @@ steps:
       PYTHON_VERSION: "{{ matrix }}"
     timeout_in_minutes: 5
     matrix:
-      - "3.10"
       - "3.11"
 
   - label: ":shipit: Smoke test"
@@ -110,12 +110,12 @@ steps:
       PYTHON_VERSION: "{{ matrix }}"
     timeout_in_minutes: 45
     agents:
-      machineType: "n1-standard-8"
+      diskType: "hyperdisk-balanced"
+      machineType: "n4d-standard-8"
       provider: "gcp"
       useVault: true
       image: family/enterprise-search-ubuntu-2204-connectors-py
     matrix:
-      - "3.10"
       - "3.11"
 
   - label: ":shipit: FIPS Smoke test"
@@ -1074,7 +1074,6 @@ steps:
         matrix:
           setup:
             python_version:
-              - "3.10"
               - "3.11"
             package_path:
               - "app/connectors_service"
@@ -1093,7 +1092,7 @@ steps:
   # trailing comment -- it is used as an anchor to locate this exact line.
   - group: ":truck: Packaging and DRA"
     key: "mbp_dra_group"
-    if: "(build.branch == \"main\" || build.branch == \"9.5\" || build.branch == \"9.4\" || build.branch == \"8.19\" || build.branch == \"9.6\" || build.pull_request.labels includes \"ci:packaging\")" # Add new maintenance branches here
+    if: "(build.branch == \"main\" || build.branch == \"9.5\" || build.branch == \"8.19\" || build.branch == \"9.6\" || build.pull_request.labels includes \"ci:packaging\")" # Add new maintenance branches here
     depends_on:
       - "lint"
       - "unit_tests"

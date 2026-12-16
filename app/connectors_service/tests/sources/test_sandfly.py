@@ -35,8 +35,10 @@ from tests.sources.support import create_source
 SANDFLY_SERVER_URL = "https://blackbird.sandflysecurity.com/v4"
 URL_SANDFLY_LOGIN = SANDFLY_SERVER_URL + "/auth/login"
 URL_SANDFLY_LICENSE = SANDFLY_SERVER_URL + "/license"
-URL_SANDFLY_HOSTS = SANDFLY_SERVER_URL + "/hosts"
-URL_SANDFLY_SSH_SUMMARY = SANDFLY_SERVER_URL + "/sshhunter/summary"
+URL_SANDFLY_HOSTS = SANDFLY_SERVER_URL + "/hosts?page=1"
+URL_SANDFLY_HOSTS_PAGE2 = SANDFLY_SERVER_URL + "/hosts?page=2"
+URL_SANDFLY_SSH_SUMMARY = SANDFLY_SERVER_URL + "/sshhunter/summary?page=1"
+URL_SANDFLY_SSH_SUMMARY_PAGE2 = SANDFLY_SERVER_URL + "/sshhunter/summary?page=2"
 URL_SANDFLY_SSH_KEY1 = SANDFLY_SERVER_URL + "/sshhunter/key/1"
 URL_SANDFLY_SSH_KEY2 = SANDFLY_SERVER_URL + "/sshhunter/key/2"
 URL_SANDFLY_RESULTS = SANDFLY_SERVER_URL + "/results"
@@ -100,11 +102,46 @@ HOSTS_RESPONSE_DATA = {
     ],
 }
 
+HOSTS_MORE_RESPONSE_DATA = {
+    "more_results": True,
+    "total": 1,
+    "data": [
+        {
+            "host_id": "1001",
+            "hostname": "192.168.11.201",
+            "data": None,
+        },
+    ],
+}
+HOSTS_NO_MORE_RESPONSE_DATA = {
+    "more_results": False,
+    "total": 1,
+    "data": [
+        {
+            "host_id": "1002",
+            "hostname": "192.168.11.199",
+            "data": None,
+        },
+    ],
+}
+
 # SSH Keys Response Data
 SSH_SUMMARY_RESPONSE_DATA = {
     "more_results": False,
     "data": [
         {"id": "1"},
+        {"id": "2"},
+    ],
+}
+SSH_SUMMARY_MORE_RESPONSE_DATA = {
+    "more_results": True,
+    "data": [
+        {"id": "1"},
+    ],
+}
+SSH_SUMMARY_NO_MORE_RESPONSE_DATA = {
+    "more_results": False,
+    "data": [
         {"id": "2"},
     ],
 }
@@ -357,6 +394,70 @@ async def test_client_get_ssh_keys(sandfly_client, mock_responses):
         assert friendly in ("a b c", "d e f")
         key_value = key_item["key_value"]
         assert "KeyValue#" in key_value
+
+
+@pytest.mark.asyncio
+async def test_client_get_hosts_follows_more_results(sandfly_client, mock_responses):
+    mock_responses.post(
+        URL_SANDFLY_LOGIN,
+        status=200,
+        payload=TOKEN_RESPONSE_DATA,
+    )
+
+    mock_responses.get(
+        URL_SANDFLY_HOSTS,
+        status=200,
+        payload=HOSTS_MORE_RESPONSE_DATA,
+    )
+
+    mock_responses.get(
+        URL_SANDFLY_HOSTS_PAGE2,
+        status=200,
+        payload=HOSTS_NO_MORE_RESPONSE_DATA,
+    )
+
+    host_ids = [host_item["host_id"] async for host_item in sandfly_client.get_hosts()]
+
+    assert host_ids == ["1001", "1002"]
+
+
+@pytest.mark.asyncio
+async def test_client_get_ssh_keys_follows_more_results(sandfly_client, mock_responses):
+    mock_responses.post(
+        URL_SANDFLY_LOGIN,
+        status=200,
+        payload=TOKEN_RESPONSE_DATA,
+    )
+
+    mock_responses.get(
+        URL_SANDFLY_SSH_SUMMARY,
+        status=200,
+        payload=SSH_SUMMARY_MORE_RESPONSE_DATA,
+    )
+
+    mock_responses.get(
+        URL_SANDFLY_SSH_KEY1,
+        status=200,
+        payload=SSH_KEY1_RESPONSE_DATA,
+    )
+
+    mock_responses.get(
+        URL_SANDFLY_SSH_SUMMARY_PAGE2,
+        status=200,
+        payload=SSH_SUMMARY_NO_MORE_RESPONSE_DATA,
+    )
+
+    mock_responses.get(
+        URL_SANDFLY_SSH_KEY2,
+        status=200,
+        payload=SSH_KEY2_RESPONSE_DATA,
+    )
+
+    key_ids = [
+        key_item["id"] async for key_item, _more in sandfly_client.get_ssh_keys()
+    ]
+
+    assert key_ids == ["1", "2"]
 
 
 @pytest.mark.asyncio

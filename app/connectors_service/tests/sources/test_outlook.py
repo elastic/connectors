@@ -59,19 +59,21 @@ from exchangelib.util import to_xml
 from connectors.access_control import ACCESS_CONTROL
 from connectors.sources.exchange_server import client as exchange_client
 from connectors.sources.exchange_server.client import (
+    FOLDER_ITEMS_BATCH_SIZE,
     ExchangeUsers,
     InMemoryCAAdapter,
     SSLCertificateError,
     UsersFetchFailed,
     _discover_additional_mail_folders,
     _is_mail_folder,
-    _materialize_folder_items,
+    _iter_folder_items,
 )
 from connectors.sources.exchange_server.constants import (
     ARCHIVE_MAIL_OBJECT,
     INBOX_MAIL_OBJECT,
     MAIL_ATTACHMENT,
     MAIL_FIELDS,
+    MAIL_FIELDS_WITH_MIME_CONTENT,
     MAIL_OBJECT,
     RETRIES,
 )
@@ -762,6 +764,56 @@ async def test_get_users_for_cloud():
                     user_mails = [user["mail"] for user in response["value"]]
                     users.extend(user_mails)
                 assert users == ["test.user@gmail.com", "dummy.user@gmail.com"]
+
+
+@pytest.mark.asyncio
+@mock.patch("connectors.utils.time_to_sleep_between_retries", return_value=0)
+async def test_get_users_for_cloud_retries_failed_page_without_repeating_users(
+    _mock_time_to_sleep_between_retries,
+):
+    next_page_failures = [MockException(status=503)]
+
+    def flaky_next_page(url, headers):
+        if "$skipToken" in url and next_page_failures:
+            raise next_page_failures.pop()
+        return side_effect_function(url, headers)
+
+    async with create_outlook_source() as source:
+        users = []
+        with mock.patch(
+            "aiohttp.ClientSession.post",
+            return_value=get_json_mock(
+                mock_response={"access_token": "fake-token"}, status=200
+            ),
+        ):
+            with mock.patch("aiohttp.ClientSession.get", side_effect=flaky_next_page):
+                async for response in source.client._get_user_instance.get_users():
+                    users.extend(user["mail"] for user in response["value"])
+
+        assert users == ["test.user@gmail.com", "dummy.user@gmail.com"]
+
+
+@pytest.mark.asyncio
+async def test_get_users_for_cloud_fetches_token_for_each_page():
+    tokens = iter(["first-token", "second-token"])
+    authorizations = []
+
+    def token_response(*args, **kwargs):
+        return get_json_mock(mock_response={"access_token": next(tokens)}, status=200)
+
+    def record_authorization(url, headers):
+        authorizations.append(headers["Authorization"])
+        return side_effect_function(url, headers)
+
+    async with create_outlook_source() as source:
+        with mock.patch("aiohttp.ClientSession.post", side_effect=token_response):
+            with mock.patch(
+                "aiohttp.ClientSession.get", side_effect=record_authorization
+            ):
+                async for _ in source.client._get_user_instance.get_users():
+                    pass
+
+        assert authorizations == ["Bearer first-token", "Bearer second-token"]
 
 
 @pytest.mark.asyncio
@@ -1833,6 +1885,33 @@ async def test_get_mails_skips_additional_folder_that_cannot_be_fetched():
         assert {"constant": MAIL_OBJECT, "folder_name": "Restricted"} not in results
 
 
+@pytest.mark.asyncio
+async def test_get_mails_keeps_items_read_before_additional_folder_fails():
+    def failing_items():
+        for _ in range(FOLDER_ITEMS_BATCH_SIZE + 3):
+            yield build_mail_document()
+        access_denied_message = "access revoked mid-read"
+        raise ErrorAccessDenied(access_denied_message)
+
+    async with create_outlook_source(sync_all_mail_folders=True) as source:
+        account = MockAccount()
+        failing = typed_user_mail_folder(Folder, MAIL, folder_id="failing-id")
+        failing.name = "Projects"
+        failing.all.return_value = MagicMock()
+        failing.all.return_value.only.return_value = failing_items()
+        readable = typed_user_mail_folder(Folder, MAIL, folder_id="custom-id")
+        readable.name = "PRTG Done"
+        account.msg_folder_root.walk = MagicMock(return_value=[failing, readable])
+
+        results = [mail_type async for _, mail_type in source.client.get_mails(account)]
+
+        assert (
+            results.count({"constant": MAIL_OBJECT, "folder_name": "Projects"})
+            == FOLDER_ITEMS_BATCH_SIZE + 3
+        )
+        assert {"constant": MAIL_OBJECT, "folder_name": "PRTG Done"} in results
+
+
 def test_calendar_doc_formatter_handles_missing_organizer():
     calendar = build_calendar_document()
     calendar.organizer = None
@@ -2269,7 +2348,31 @@ async def test_get_mails_skips_non_mail_archive_folder():
         assert folders == ["inbox", "sent", "junk"]
 
 
-def test_materialize_folder_items_retries_on_mailbox_store_unavailable():
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "include_full_raw_message, expected_fields",
+    [(False, MAIL_FIELDS), (True, MAIL_FIELDS_WITH_MIME_CONTENT)],
+)
+async def test_get_mails_requests_mime_content_only_for_full_raw_message(
+    include_full_raw_message, expected_fields
+):
+    async with create_outlook_source() as source:
+        source.client.configuration = {
+            "include_full_raw_message": include_full_raw_message
+        }
+        with patch.object(
+            exchange_client, "_iter_folder_items", return_value=AsyncIterator([])
+        ) as iterate:
+            _ = [item async for item in source.client.get_mails(MockAccount())]
+
+        assert iterate.call_count
+        for call in iterate.call_args_list:
+            assert call.args[1] == expected_fields
+        assert ("mime_content" in expected_fields) is include_full_raw_message
+
+
+@pytest.mark.asyncio
+async def test_iter_folder_items_retries_on_mailbox_store_unavailable():
     folder = MagicMock()
     folder.name = "Inbox"
     attempts = 0
@@ -2285,14 +2388,15 @@ def test_materialize_folder_items_retries_on_mailbox_store_unavailable():
 
     folder.all.return_value.only.side_effect = only_side_effect
 
-    with patch("connectors.sources.exchange_server.client.time.sleep"):
-        items = _materialize_folder_items(folder, MAIL_FIELDS)
+    with patch("connectors.sources.exchange_server.client.asyncio.sleep", AsyncMock()):
+        items = [item async for item in _iter_folder_items(folder, MAIL_FIELDS)]
 
     assert items == [mail]
     assert attempts == RETRIES
 
 
-def test_materialize_folder_items_raises_after_retries_exhausted():
+@pytest.mark.asyncio
+async def test_iter_folder_items_raises_after_retries_exhausted():
     folder = MagicMock()
     folder.name = "Inbox"
     store_unavailable_message = "mailbox store unavailable"
@@ -2300,11 +2404,101 @@ def test_materialize_folder_items_raises_after_retries_exhausted():
         store_unavailable_message
     )
 
-    with patch("connectors.sources.exchange_server.client.time.sleep"):
+    with patch("connectors.sources.exchange_server.client.asyncio.sleep", AsyncMock()):
         with pytest.raises(ErrorMailboxStoreUnavailable):
-            _materialize_folder_items(folder, MAIL_FIELDS)
+            _ = [item async for item in _iter_folder_items(folder, MAIL_FIELDS)]
 
     assert folder.all.return_value.only.call_count == RETRIES
+
+
+@pytest.mark.asyncio
+async def test_iter_folder_items_reads_one_batch_at_a_time():
+    # A full folder must not be held in memory: only one batch is pulled from
+    # the exchangelib iterator before items are handed to the consumer.
+    pulled = 0
+
+    def lazy_items():
+        nonlocal pulled
+        for index in range(10):
+            pulled += 1
+            yield index
+
+    folder = MagicMock()
+    folder.all.return_value.only.return_value = lazy_items()
+
+    items = _iter_folder_items(folder, MAIL_FIELDS, batch_size=3)
+    assert await anext(items) == 0
+    assert pulled == 3
+
+    rest = [item async for item in items]
+    assert rest == list(range(1, 10))
+    assert pulled == 10
+
+
+@pytest.mark.asyncio
+async def test_iter_folder_items_yields_partial_batch_before_raising():
+    # The error is raised between batch boundaries: items 4 and 5 sit in the
+    # second, incomplete batch and must still be yielded.
+    def failing_items():
+        yield from range(1, 6)
+        access_denied_message = "access revoked mid-read"
+        raise ErrorAccessDenied(access_denied_message)
+
+    folder = MagicMock()
+    folder.all.return_value.only.return_value = failing_items()
+
+    seen = []
+    with pytest.raises(ErrorAccessDenied):
+        async for item in _iter_folder_items(folder, MAIL_FIELDS, batch_size=3):
+            seen.append(item)
+
+    assert seen == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.asyncio
+async def test_iter_folder_items_yields_partial_batch_before_restart():
+    def failing_items():
+        yield "first"
+        yield "second"
+        store_unavailable_message = "mailbox store unavailable"
+        raise ErrorMailboxStoreUnavailable(store_unavailable_message)
+
+    folder = MagicMock()
+    folder.name = "Inbox"
+    folder.all.return_value.only.side_effect = [
+        failing_items(),
+        iter(["first", "second", "third"]),
+    ]
+
+    with patch("connectors.sources.exchange_server.client.asyncio.sleep", AsyncMock()):
+        items = [
+            item async for item in _iter_folder_items(folder, MAIL_FIELDS, batch_size=3)
+        ]
+
+    assert items == ["first", "second", "first", "second", "third"]
+
+
+@pytest.mark.asyncio
+async def test_iter_folder_items_restarts_folder_after_mid_read_error():
+    def failing_items():
+        yield "first"
+        store_unavailable_message = "mailbox store unavailable"
+        raise ErrorMailboxStoreUnavailable(store_unavailable_message)
+
+    folder = MagicMock()
+    folder.name = "Inbox"
+    folder.all.return_value.only.side_effect = [
+        failing_items(),
+        iter(["first", "second"]),
+    ]
+
+    with patch("connectors.sources.exchange_server.client.asyncio.sleep", AsyncMock()):
+        items = [
+            item async for item in _iter_folder_items(folder, MAIL_FIELDS, batch_size=1)
+        ]
+
+    assert items == ["first", "first", "second"]
+    assert folder.all.return_value.only.call_count == 2
 
 
 @pytest.mark.asyncio

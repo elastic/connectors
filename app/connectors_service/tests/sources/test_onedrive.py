@@ -5,12 +5,17 @@
 #
 """Tests the OneDrive source class methods"""
 
+import json
 from contextlib import asynccontextmanager
 from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import pytest
-from aiohttp import StreamReader
-from aiohttp.client_exceptions import ClientPayloadError, ClientResponseError
+from aiohttp import RequestInfo, StreamReader
+from aiohttp.client_exceptions import (
+    ClientPayloadError,
+    ClientResponseError,
+    ServerDisconnectedError,
+)
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
 from connectors_sdk.source import ConfigurableFieldValueError, DataSourceConfiguration
 
@@ -23,8 +28,10 @@ from connectors.sources.onedrive.client import (
     AccessToken,
     InternalServerError,
     NotFound,
+    ThrottledError,
     TokenRetrievalError,
 )
+from connectors.sources.onedrive.constants import DEFAULT_RETRY_SECONDS
 from tests.commons import AsyncIterator
 from tests.sources.support import create_source
 
@@ -915,6 +922,178 @@ async def test_paginated_api_call_follows_next_link_after_empty_page():
         assert responses == [[{"id": "user-1"}]]
 
 
+USERS_URL = "https://graph.microsoft.com/v1.0/users"
+USERS_NEXT_PAGE_URL = "https://graph.microsoft.com/v1.0/users?$skiptoken=page-2"
+USER_1 = {"id": "user-1", "mail": "user1@example.com"}
+USER_2 = {"id": "user-2", "mail": "user2@example.com"}
+
+
+def _listing_error(status_code):
+    """An error raised by a Graph request once its retries are used up: an HTTP
+    status, or None for a request that got no response at all."""
+    if status_code is None:
+        return ServerDisconnectedError()
+    return ClientResponseError(
+        status=status_code,
+        request_info=RequestInfo(real_url="", method=None, headers=None, url=""),
+        history=None,
+    )
+
+
+def _expected_error(status_code):
+    return {
+        404: NotFound,
+        429: ThrottledError,
+        500: InternalServerError,
+        503: ThrottledError,
+    }.get(status_code, type(_listing_error(status_code)))
+
+
+def _graph_page(page):
+    response = AsyncMock()
+    response.__aenter__ = AsyncMock(return_value=page)
+    return response
+
+
+def _users_listing(fail_on_page, error):
+    """Two pages of users; the request for page `fail_on_page` raises `error`."""
+
+    def get(url, headers):
+        page = 2 if url == USERS_NEXT_PAGE_URL else 1
+        if page == fail_on_page:
+            raise error
+        if page == 1:
+            return _graph_page(
+                JSONAsyncMock(
+                    {"value": [USER_1], "@odata.nextLink": USERS_NEXT_PAGE_URL}
+                )
+            )
+        return _graph_page(JSONAsyncMock({"value": [USER_2]}))
+
+    return get
+
+
+async def _list_users_pages(source, get, pages):
+    with patch.object(AccessToken, "get", return_value="abc"):
+        with patch("aiohttp.ClientSession.get", side_effect=get):
+            async for page in source.client.paginated_api_call(USERS_URL):
+                pages.append(page)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [403, 404])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_paginated_api_call_skips_listing_that_cannot_be_read(status_code):
+    async with create_onedrive_source() as source:
+        pages = []
+        await _list_users_pages(
+            source, _users_listing(1, _listing_error(status_code)), pages
+        )
+
+    assert pages == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [400, 401, 429, 500, 502, 503, None])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+@patch("connectors.sources.onedrive.client.DEFAULT_RETRY_SECONDS", 0)
+async def test_paginated_api_call_raises_when_the_first_page_fails(status_code):
+    """Ending the listing would end the sync without it, and a full sync would
+    then delete every document it did not list."""
+    async with create_onedrive_source() as source:
+        pages = []
+        with pytest.raises(_expected_error(status_code)):
+            await _list_users_pages(
+                source, _users_listing(1, _listing_error(status_code)), pages
+            )
+
+    assert pages == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [403, 404, 429, 500, 503, None])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+@patch("connectors.sources.onedrive.client.DEFAULT_RETRY_SECONDS", 0)
+async def test_paginated_api_call_raises_when_a_later_page_fails(status_code):
+    """A listing that fails after its first page is never skipped: the sync would
+    end with part of it and a full sync would delete the rest."""
+    async with create_onedrive_source() as source:
+        pages = []
+        with pytest.raises(_expected_error(status_code)):
+            await _list_users_pages(
+                source, _users_listing(2, _listing_error(status_code)), pages
+            )
+
+    assert pages == [[USER_1]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_on_page", [1, 2])
+@pytest.mark.parametrize("status_code", [403, 404])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_list_users_raises_when_the_users_listing_is_unavailable(
+    status_code, fail_on_page
+):
+    """Every sync starts from the users list, so a 403 or 404 there must not read
+    as a tenant without users: a full sync would then delete the whole index."""
+    async with create_onedrive_source() as source:
+        users = []
+        with patch.object(AccessToken, "get", return_value="abc"):
+            with patch(
+                "aiohttp.ClientSession.get",
+                side_effect=_users_listing(fail_on_page, _listing_error(status_code)),
+            ):
+                with pytest.raises(_expected_error(status_code)):
+                    async for user in source.client.list_users():
+                        users.append(user)
+
+    assert users == ([] if fail_on_page == 1 else [USER_1])
+
+
+@pytest.mark.asyncio
+async def test_paginated_api_call_raises_when_a_page_body_is_incomplete():
+    class IncompletePage(JSONAsyncMock):
+        async def json(self):
+            msg = "Response payload is not completed"
+            raise ClientPayloadError(msg)
+
+    def get(url, headers):
+        if url == USERS_NEXT_PAGE_URL:
+            return _graph_page(IncompletePage({}))
+        return _users_listing(None, None)(url, headers)
+
+    async with create_onedrive_source() as source:
+        pages = []
+        with pytest.raises(ClientPayloadError):
+            await _list_users_pages(source, get, pages)
+
+    assert pages == [[USER_1]]
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+@patch("connectors.sources.onedrive.client.DEFAULT_RETRY_SECONDS", 0)
+async def test_get_docs_raises_when_listing_users_fails():
+    """Without the fix the sync listed the files of user-1 only, and a full sync
+    deleted the files of every other user."""
+    async with create_onedrive_source() as source:
+        with patch.object(AccessToken, "get", return_value="abc"):
+            with patch(
+                "aiohttp.ClientSession.get",
+                side_effect=_users_listing(2, _listing_error(503)),
+            ):
+                with patch.object(
+                    OneDriveDataSource,
+                    "json_batching",
+                    return_value=AsyncIterator([]),
+                ) as json_batching:
+                    with pytest.raises(ThrottledError):
+                        async for _ in source.get_docs():
+                            pass
+
+    json_batching.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_list_users():
     async with create_onedrive_source() as source:
@@ -1058,6 +1237,121 @@ async def test_json_batching():
                     result.append(file[0].get("id"))
 
     assert result == expected_result
+
+
+def _batch_post(batch_responses, sent_batches):
+    responses = iter(batch_responses)
+
+    async def post(url, payload=None):
+        sent_batches.append(json.loads(payload)["requests"])
+        yield JSONAsyncMock(next(responses))
+
+    return post
+
+
+def _file_page(request_id, file_id):
+    return {"id": request_id, "status": 200, "body": {"value": [{"id": file_id}]}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 503])
+async def test_json_batching_retries_throttled_request_after_retry_after(status):
+    # OneDrive answers a throttled request in a batch with 429 or 503 and a
+    # Retry-After header; the request has to be sent again after that delay.
+    throttled = {"id": "231", "status": status, "headers": {"Retry-After": "7"}}
+    sent_batches = []
+    async with create_onedrive_source() as source:
+        source.client.post = _batch_post(
+            [
+                {"responses": [_file_page("123", "file-1"), throttled]},
+                {"responses": [_file_page("231", "file-2")]},
+            ],
+            sent_batches,
+        )
+        with patch.object(source.client._sleeps, "sleep", AsyncMock()) as sleep:
+            files = [
+                response["body"]["value"][0]["id"]
+                async for response in source.json_batching(
+                    batched_apis=[
+                        source._prepare_batch("123", "users/123/drive/root/delta"),
+                        source._prepare_batch("231", "users/231/drive/root/delta"),
+                    ]
+                )
+            ]
+
+    assert files == ["file-1", "file-2"]
+    assert [[request["id"] for request in batch] for batch in sent_batches] == [
+        ["123", "231"],
+        ["231"],
+    ]
+    sleep.assert_awaited_once_with(7)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers, expected_sleep",
+    [
+        ([{"Retry-After": "7"}, {"Retry-After": "12"}], 12),
+        ([{"Retry-After": "12"}, {"Retry-After": "7"}], 12),
+        ([{}, {"Retry-After": "7"}], DEFAULT_RETRY_SECONDS),
+        ([{"Retry-After": "soon"}, {"Retry-After": "7"}], DEFAULT_RETRY_SECONDS),
+    ],
+)
+async def test_json_batching_waits_for_longest_retry_after(headers, expected_sleep):
+    throttled = [
+        {"id": request_id, "status": 429, "headers": header}
+        for request_id, header in zip(["123", "231"], headers, strict=False)
+    ]
+    sent_batches = []
+    async with create_onedrive_source() as source:
+        source.client.post = _batch_post(
+            [
+                {"responses": throttled},
+                {"responses": [_file_page("123", "file-1"), _file_page("231", "f-2")]},
+            ],
+            sent_batches,
+        )
+        with patch.object(source.client._sleeps, "sleep", AsyncMock()) as sleep:
+            [
+                _
+                async for _ in source.json_batching(
+                    batched_apis=[
+                        source._prepare_batch("123", "users/123/drive/root/delta"),
+                        source._prepare_batch("231", "users/231/drive/root/delta"),
+                    ]
+                )
+            ]
+
+    assert len(sent_batches) == 2
+    sleep.assert_awaited_once_with(expected_sleep)
+
+
+@pytest.mark.asyncio
+async def test_json_batching_does_not_retry_failed_request():
+    not_found = {
+        "id": "231",
+        "status": 404,
+        "body": {"error": {"code": "ResourceNotFound"}},
+    }
+    sent_batches = []
+    async with create_onedrive_source() as source:
+        source.client.post = _batch_post(
+            [{"responses": [_file_page("123", "file-1"), not_found]}], sent_batches
+        )
+        with patch.object(source.client._sleeps, "sleep", AsyncMock()) as sleep:
+            files = [
+                response["body"]["value"][0]["id"]
+                async for response in source.json_batching(
+                    batched_apis=[
+                        source._prepare_batch("123", "users/123/drive/root/delta"),
+                        source._prepare_batch("231", "users/231/drive/root/delta"),
+                    ]
+                )
+            ]
+
+    assert files == ["file-1"]
+    assert len(sent_batches) == 1
+    sleep.assert_not_awaited()
 
 
 @patch.object(OneDriveClient, "list_users", return_value=AsyncIterator(EXPECTED_USERS))
@@ -1363,6 +1657,37 @@ async def test_get_access_control_dls_enabled():
                     )
 
                 assert expected_user_access_control == user_access_control
+
+
+@pytest.mark.asyncio
+async def test_get_access_control_pages_groups_when_expand_is_truncated():
+    # Graph returns at most 20 items for $expand=transitiveMemberOf and no
+    # nextLink, so a user with exactly 20 expanded groups may be in more.
+    expanded_groups = [{"id": f"group-{i}"} for i in range(20)]
+    all_groups = [{"id": f"group-{i}"} for i in range(25)]
+    user = {
+        "mail": "AdeleV@w076v.onmicrosoft.com",
+        "id": "3fada5d6-125c-4aaa-bc23-09b5d301b2a7",
+        "userPrincipalName": "AdeleV@w076v.onmicrosoft.com",
+        "transitiveMemberOf": expanded_groups,
+    }
+
+    async with create_onedrive_source() as source:
+        source._dls_enabled = MagicMock(return_value=True)
+
+        with (
+            patch.object(
+                OneDriveClient, "list_users", return_value=AsyncIterator([user])
+            ),
+            patch.object(
+                OneDriveClient, "list_groups", return_value=AsyncIterator(all_groups)
+            ) as list_groups,
+        ):
+            user_docs = [user_doc async for user_doc in source.get_access_control()]
+
+        list_groups.assert_called_once_with(user_id=user["id"])
+        access_control = user_docs[0]["query"]["template"]["params"]["access_control"]
+        assert {f"group:group-{i}" for i in range(25)}.issubset(access_control)
 
 
 @patch.object(OneDriveClient, "list_users", return_value=AsyncIterator(EXPECTED_USERS))

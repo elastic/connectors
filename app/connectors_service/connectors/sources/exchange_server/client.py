@@ -6,9 +6,9 @@
 
 import asyncio
 import ssl
-import time
 from contextlib import aclosing
 from functools import cached_property
+from itertools import islice
 
 import requests.adapters
 from connectors_sdk.logger import logger
@@ -79,6 +79,7 @@ from exchangelib.items import Item, Message
 from exchangelib.protocol import BaseProtocol, NoVerifyHTTPAdapter
 from exchangelib.transport import GSSAPI as EWS_GSSAPI
 from ldap3 import GSSAPI, SAFE_SYNC, SASL, Connection, Server
+from ldap3.core.results import RESULT_REFERRAL, RESULT_SUCCESS
 
 from connectors.sources.exchange_server.auth import (
     AUTH_METHOD_KERBEROS,
@@ -91,6 +92,7 @@ from connectors.sources.exchange_server.constants import (
     CALENDAR_FIELDS,
     CONTACT_FOLDER_FIELDS,
     MAIL_FIELDS,
+    MAIL_FIELDS_WITH_MIME_CONTENT,
     MAIL_OBJECT,
     MAIL_TYPES,
     RETRIES,
@@ -113,6 +115,12 @@ FOLDER_SKIP_ERRORS = (ErrorFolderNotFound, ErrorManagedFolderNotFound)
 # Extra folders are opt-in and best effort, so any per-folder EWS fault skips
 # them. TransportError is the base class of those faults.
 EXTRA_MAIL_FOLDER_ERRORS = (TransportError,)
+
+LDAP_PAGE_SIZE = 1000
+PAGED_RESULTS_CONTROL_OID = "1.2.840.113556.1.4.319"
+
+# Items read per worker-thread call; matches exchangelib's GetItem chunk size.
+FOLDER_ITEMS_BATCH_SIZE = 100
 
 # Already synced with their own document type. Matched by class, not id: a
 # folder the mailbox denies GetFolder on resolves with id=None, and re-indexing
@@ -180,28 +188,76 @@ def _is_non_user_mail_folder(folder):
     return isinstance(folder, NON_USER_MAIL_FOLDERS)
 
 
-def _materialize_folder_items(folder, fields):
-    """List folder items with retries on transient mailbox store errors."""
+def _open_folder_items(folder, fields):
+    return iter(folder.all().only(*fields))
+
+
+def _next_folder_items(items, batch_size):
+    """Read up to batch_size items. Return (batch, error).
+
+    An error raised midway is returned, not raised, so the items read before
+    it are not lost.
+    """
+    batch = []
+    try:
+        for item in islice(items, batch_size):
+            batch.append(item)
+    except Exception as error:
+        return batch, error
+    return batch, None
+
+
+async def _iter_folder_items(folder, fields, batch_size=FOLDER_ITEMS_BATCH_SIZE):
+    """Yield folder items a batch at a time, reading each batch off the event loop.
+
+    Only one batch is held in memory: listing a whole folder keeps every
+    item, MIME content included, alive until the folder is done.
+
+    Items read before an error are yielded first, then the error is raised.
+    ErrorMailboxStoreUnavailable restarts the folder read after a backoff.
+    Items yielded before the restart are yielded again; the sink upserts them
+    by id.
+    """
     retry = 1
+    items = None
     while True:
         try:
-            return list(folder.all().only(*fields))
-        except ErrorMailboxStoreUnavailable:
-            if retry >= RETRIES:
-                raise
-            logger.warning(
-                "Mailbox store unavailable while reading folder %s; "
-                "retrying (%s of %s).",
-                getattr(folder, "name", "unknown"),
-                retry,
-                RETRIES,
+            if items is None:
+                items = await asyncio.to_thread(_open_folder_items, folder, fields)
+            batch, error = await asyncio.to_thread(
+                _next_folder_items, items, batch_size
             )
-            time.sleep(
-                time_to_sleep_between_retries(
-                    RetryStrategy.EXPONENTIAL_BACKOFF, RETRY_INTERVAL, retry
-                )
+        except ErrorMailboxStoreUnavailable as store_error:
+            batch, error = [], store_error
+
+        finished = not batch and error is None
+        item = None
+        for item in batch:
+            yield item
+        # Drop the batch before reading the next one, or both stay alive.
+        batch = item = None
+
+        if finished:
+            return
+        if error is None:
+            continue
+        if not isinstance(error, ErrorMailboxStoreUnavailable):
+            raise error
+        if retry >= RETRIES:
+            raise error
+        logger.warning(
+            "Mailbox store unavailable while reading folder %s; retrying (%s of %s).",
+            getattr(folder, "name", "unknown"),
+            retry,
+            RETRIES,
+        )
+        await asyncio.sleep(
+            time_to_sleep_between_retries(
+                RetryStrategy.EXPONENTIAL_BACKOFF, RETRY_INTERVAL, retry
             )
-            retry += 1
+        )
+        retry += 1
+        items = None
 
 
 def _is_mail_folder(folder):
@@ -256,7 +312,7 @@ def _tolerant_item_model_from_tag(cls, tag):
         return Item
 
 
-BaseFolder.item_model_from_tag = _tolerant_item_model_from_tag
+BaseFolder.item_model_from_tag = _tolerant_item_model_from_tag  # pyright: ignore[reportAttributeAccessIssue]
 
 
 class UsersFetchFailed(Exception):
@@ -349,17 +405,33 @@ class ExchangeUsers:
     def _ldap_search(self, search_query, search_filter):
         connection = self._create_ldap_connection()
         try:
-            has_value, _, response, _ = connection.search(
-                search_query,
-                search_filter,
-                attributes=["mail"],
-            )
+            users = []
+            cookie = None
+            while True:
+                has_value, result, response, _ = connection.search(
+                    search_query,
+                    search_filter,
+                    attributes=["mail"],
+                    paged_size=LDAP_PAGE_SIZE,
+                    paged_cookie=cookie,
+                )
+                result = result or {}
 
-            if not has_value:
-                msg = "Error while fetching users from Exchange Active Directory."
-                raise UsersFetchFailed(msg)
+                failed = result.get("result", RESULT_SUCCESS) not in (
+                    RESULT_SUCCESS,
+                    RESULT_REFERRAL,
+                )
+                if failed or not (has_value or users):
+                    msg = "Error while fetching users from Exchange Active Directory."
+                    raise UsersFetchFailed(msg)
 
-            return response
+                users.extend(response)
+                paged_control = result.get("controls", {}).get(
+                    PAGED_RESULTS_CONTROL_OID, {}
+                )
+                cookie = paged_control.get("value", {}).get("cookie")
+                if not cookie:
+                    return users
         finally:
             try:
                 connection.unbind()
@@ -510,7 +582,7 @@ class ExchangeServerClient:
             yield user
 
     async def ping(self):
-        # Only the first page is needed; close the generator instead of leaving
+        # Only the first user is needed; close the generator instead of leaving
         # it suspended.
         async with aclosing(self._get_user_instance.get_users()) as users:
             await anext(users)
@@ -531,13 +603,13 @@ class ExchangeServerClient:
 
         return await asyncio.to_thread(getattr, account, mail_type["folder"])
 
-    async def _fetch_folder_mails(self, folder_object):
-        # Materialize in the thread; lazy iteration would block the event loop.
-        return await asyncio.to_thread(
-            _materialize_folder_items, folder_object, MAIL_FIELDS
-        )
+    def _mail_fields(self):
+        if self.configuration.get("include_full_raw_message", False):
+            return MAIL_FIELDS_WITH_MIME_CONTENT
+        return MAIL_FIELDS
 
     async def get_mails(self, account):
+        mail_fields = self._mail_fields()
         synced_folder_ids = set()
         for mail_type in MAIL_TYPES:
             self._logger.debug(
@@ -561,7 +633,7 @@ class ExchangeServerClient:
             if sync_id is not None:
                 synced_folder_ids.add(sync_id)
 
-            for mail in await self._fetch_folder_mails(folder_object):
+            async for mail in _iter_folder_items(folder_object, mail_fields):
                 yield mail, mail_type
 
         if not self.sync_all_mail_folders:
@@ -587,20 +659,24 @@ class ExchangeServerClient:
                 f"Fetching additional mail folder {folder_name!r} for "
                 f"{account.primary_smtp_address}"
             )
-            # Guard the fetch, not the yields, which would also swallow errors
-            # raised by the consumer.
-            try:
-                mails = await self._fetch_folder_mails(folder_object)
-            except EXTRA_MAIL_FOLDER_ERRORS as error:
-                self._logger.warning(
-                    f"Could not fetch mail from folder {folder_name!r} for "
-                    f"{account.primary_smtp_address}, skipping: "
-                    f"{error.__class__.__name__}."
-                )
-                continue
-
-            for mail in mails:
-                yield mail, mail_type
+            async with aclosing(
+                _iter_folder_items(folder_object, mail_fields)
+            ) as mails:
+                while True:
+                    # Guard the fetch, not the yield, which would also swallow
+                    # errors raised by the consumer.
+                    try:
+                        mail = await anext(mails)
+                    except StopAsyncIteration:
+                        break
+                    except EXTRA_MAIL_FOLDER_ERRORS as error:
+                        self._logger.warning(
+                            f"Could not fetch mail from folder {folder_name!r} for "
+                            f"{account.primary_smtp_address}, skipping the rest "
+                            f"of the folder: {error.__class__.__name__}."
+                        )
+                        break
+                    yield mail, mail_type  # noqa: ASYNC119
 
     async def get_calendars(self, account):
         # Resolve the folder off the event loop (blocking call); skip if absent.
@@ -611,12 +687,7 @@ class ExchangeServerClient:
                 f"Could not resolve Calendar folder for {account.primary_smtp_address}, skipping."
             )
             return
-        # Materialize the queryset in the thread; lazy iteration would run the
-        # blocking EWS fetch back on the event loop.
-        calendars = await asyncio.to_thread(
-            _materialize_folder_items, folder, CALENDAR_FIELDS
-        )
-        for calendar in calendars:
+        async for calendar in _iter_folder_items(folder, CALENDAR_FIELDS):
             yield calendar
 
     async def get_child_calendars(self, account):
@@ -640,12 +711,7 @@ class ExchangeServerClient:
                     f"({type(child_calendar).__name__}) for {account.primary_smtp_address}"
                 )
                 continue
-            # Materialize the queryset in the thread; lazy iteration would run the
-            # blocking EWS fetch back on the event loop.
-            calendars = await asyncio.to_thread(
-                _materialize_folder_items, child_calendar, CALENDAR_FIELDS
-            )
-            for calendar in calendars:
+            async for calendar in _iter_folder_items(child_calendar, CALENDAR_FIELDS):
                 yield calendar, child_calendar
 
     async def get_tasks(self, account):
@@ -657,10 +723,7 @@ class ExchangeServerClient:
                 f"Could not resolve Tasks folder for {account.primary_smtp_address}, skipping."
             )
             return
-        # Materialize the queryset in the thread; lazy iteration would run the
-        # blocking EWS fetch back on the event loop.
-        tasks = await asyncio.to_thread(_materialize_folder_items, folder, TASK_FIELDS)
-        for task in tasks:
+        async for task in _iter_folder_items(folder, TASK_FIELDS):
             yield task
 
     async def get_contacts(self, account):
@@ -673,10 +736,5 @@ class ExchangeServerClient:
                 f"Could not resolve Contacts folder for {account.primary_smtp_address}, skipping."
             )
             return
-        # Materialize the queryset in the thread; lazy iteration would run the
-        # blocking EWS fetch back on the event loop.
-        contacts = await asyncio.to_thread(
-            _materialize_folder_items, folder, CONTACT_FOLDER_FIELDS
-        )
-        for contact in contacts:
+        async for contact in _iter_folder_items(folder, CONTACT_FOLDER_FIELDS):
             yield contact

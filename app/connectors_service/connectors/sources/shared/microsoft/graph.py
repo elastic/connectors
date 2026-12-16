@@ -363,7 +363,7 @@ class MicrosoftAPISession:
                 if absolute_url.endswith("/$batch"):  # response code of $batch lies
                     await self._check_batch_items_for_errors(absolute_url, resp)
                 yield resp
-        except aiohttp.client_exceptions.ClientOSError:
+        except aiohttp.client_exceptions.ClientOSError:  # pyright: ignore[reportAttributeAccessIssue]
             self._logger.warning(
                 "The Microsoft Graph API dropped the connection. It might indicate that the connector is making too many requests. Decrease concurrency settings, otherwise the Graph API may block this app."
             )
@@ -378,6 +378,13 @@ class MicrosoftAPISession:
         responses = body.get("responses", [])
         for response in responses:
             status = response.get("status", 200)
+            if status == 404:
+                # The resource of this one request is gone (e.g. a drive item
+                # deleted since it was listed). Raising would discard the
+                # responses of every other request in the batch, so leave it to
+                # the caller.
+                self._logger.debug(f"Batch request item not found: {response}")
+                continue
             if status != 200:
                 self._logger.warning(f"Batch request item failed with: {response}")
                 headers = response.get("headers", {})
@@ -386,7 +393,7 @@ class MicrosoftAPISession:
                     request_info=req_info,
                     headers=headers,
                     status=status,
-                    message=nested_get_from_dict(
+                    message=nested_get_from_dict(  # pyright: ignore[reportArgumentType]
                         response, ["body", "error", "message"]
                     ),
                     history=(batch_resp),
@@ -405,7 +412,7 @@ class MicrosoftAPISession:
                 headers=headers,
             ) as resp:
                 yield resp
-        except aiohttp.client_exceptions.ClientOSError:
+        except aiohttp.client_exceptions.ClientOSError:  # pyright: ignore[reportAttributeAccessIssue]
             self._logger.warning(
                 "Graph API dropped the connection. It might indicate, that connector makes too many requests - decrease concurrency settings, otherwise Graph API can block this app."
             )

@@ -17,7 +17,7 @@ These scripts can also be used as a starting place for adding Connectors to your
 
 ## Prerequisites
 * Linux or macOS (Although Windows can run the Connectors service, it is not currently supported via these scripts)
-* Python 3.10 or 3.11
+* Python 3.11
 * Docker with Docker Compose Installed
     * It is recommended to run Docker with at least 4GB of available RAM.
 * Curl 8.7.1 or higher
@@ -77,7 +77,7 @@ to `config.yml` in the directory.
 If you configured a new connector, you will need to go into Kibana to start or schedule a sync.
 Running the scripts, you can log in at http://localhost:5601/ with the username `elastic` and your password (`changeme` is the default, unless you specified a different `ELASTIC_PASSWORD` earlier).
 Then, to complete this in Kibana:
-* From the main menu, click _Search_ > _Content_ > _Connectors_
+* From the main menu, find _Content crawlers_ (Kibana 9.7 and later) or _Connectors_ (earlier versions) using the global search field
 * Click on your connector
 * Optionally, change the name or add a description
 * Click on the "Configuration" tab
@@ -96,8 +96,8 @@ use those instead. To do this and still use the `run-stack.sh` script:
 
 1. Run the stack without the connectors service:
     1. Run `./app/connectors_service/scripts/stack/run-stack.sh --no-connectors` to run the full stack without the Connectors service
-    2. From the main menu of Kibana, go to "Content", "Indices", and create a new index for your connector
-    3. Choose the "Connector" index type
+    2. From the main menu of Kibana, find _Content crawlers_ (Kibana 9.7 and later) or _Connectors_ (earlier versions) using the global search field
+    3. Click _New Content Crawler_ (_New Connector_ in earlier versions) and choose the self-managed option
     4. Select the connector type
     5. Set the index name
     6. Generate a new API Key, and copy it somewhere safe
@@ -105,7 +105,7 @@ use those instead. To do this and still use the `run-stack.sh` script:
     8. Copy the resulting connector_id, service_type, and api_key into a new entry in the `app/connectors_service/scripts/stack/connectors-config/config.yml` file
     9. Repeat as necessary for all the connectors you wish to create
 3. run `./app/connectors_service/scripts/stack/run-stack.sh --no-configuration --connectors-only` again to run the Connectors service without prompting for configuration. Once running:
-    1. From the main menu of Kibana, click _Search_ > _Content_ > _Connectors_
+    1. From the main menu of Kibana, find _Content crawlers_ (Kibana 9.7 and later) or _Connectors_ (earlier versions) using the global search field
     2. Click on your connector
     3. Click on the "Configuration" tab
     4. Complete the configuration and optionally start your sync

@@ -6,7 +6,8 @@
 
 import asyncio
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from functools import cached_property
 
 import aiohttp
@@ -20,11 +21,17 @@ from connectors_sdk.logger import logger
 from connectors.sources.outlook_cloud.constants import (
     CALENDAR_FIELDS,
     CALENDARS_PAGE_SIZE,
+    CONTACT_FIELDS,
+    CONTACTS_PAGE_SIZE,
     DEFAULT_MAIL_FOLDERS,
     DEFAULT_RETRY_SECONDS,
+    DEFAULT_TASK_LIST,
+    DISTRIBUTION_LIST_EXPAND,
+    DISTRIBUTION_LIST_FIELDS,
     EVENT_FIELDS,
     EVENTS_PAGE_SIZE,
     EXCLUDED_WELL_KNOWN_FOLDERS,
+    EXPAND_ATTACHMENTS,
     FOLDER_FIELDS,
     GRAPH_BASE_URL,
     GRAPH_HOST_URL,
@@ -41,6 +48,9 @@ from connectors.sources.outlook_cloud.constants import (
     REQUEST_TIMEOUT,
     RETRIES,
     RETRYABLE_STATUSES,
+    TASK_LISTS_PAGE_SIZE,
+    TASK_REQUEST_HEADERS,
+    TASKS_PAGE_SIZE,
     USER_FIELDS,
     USERS_PAGE_SIZE,
 )
@@ -68,6 +78,13 @@ class OutlookCloudClient:
         self.mail_folder_stats = Counter()
         # Calendar listings skipped (403/404) since the last reset.
         self.calendar_stats = Counter()
+        # Contact listings skipped (403/404) since the last reset.
+        self.contact_stats = Counter()
+        # Distribution list listings skipped (403/404) since the last reset.
+        self.distribution_list_stats = Counter()
+        # Users whose To Do tasks were refused (403/404), and tasks deleted before their
+        # attachments were listed (`attachments_gone`), since the last reset.
+        self.task_stats = Counter()
 
     def set_logger(self, logger_):
         self._logger = logger_
@@ -113,16 +130,18 @@ class OutlookCloudClient:
         )
         return first * 2 ** (attempt - 1)
 
-    async def _get(self, url, *, as_json=True):
+    async def _get(self, url, *, as_json=True, headers=None):
         """GET a Graph URL with retries. Returns JSON or raw bytes."""
         if not url.startswith(GRAPH_HOST_URL):
             msg = f"Refusing to send the Microsoft Graph access token to {url.split('?')[0]}"
             raise ValueError(msg)
         for attempt in range(1, RETRIES + 1):
             token = await self._token.get()
-            headers = {"Authorization": f"Bearer {token}"} | GRAPH_REQUEST_HEADERS
+            request_headers = {"Authorization": f"Bearer {token}"} | (
+                headers or GRAPH_REQUEST_HEADERS
+            )
             try:
-                async with self.session.get(url, headers=headers) as response:
+                async with self.session.get(url, headers=request_headers) as response:
                     if as_json:
                         return await response.json()
                     return await response.read()
@@ -143,14 +162,14 @@ class OutlookCloudClient:
             )
             await self._sleeps.sleep(delay)
 
-    async def _get_json(self, url):
+    async def _get_json(self, url, headers=None):
         """GET a Graph URL. Throttling, temporary server errors and network faults are retried, then raised.
 
         Raises:
             ValueError: the URL is not on Microsoft Graph. The access token is never sent elsewhere,
                 e.g. to a paging link (`@odata.nextLink`) that points to another host.
         """
-        return await self._get(url, as_json=True)
+        return await self._get(url, as_json=True, headers=headers)
 
     async def _get_bytes(self, url):
         return await self._get(url, as_json=False)
@@ -170,11 +189,11 @@ class OutlookCloudClient:
     async def _get_user_pages(self):
         """Yield one list of enabled users per Graph page."""
         filter_ = url_encode("accountEnabled eq true")
-        url = f"{GRAPH_BASE_URL}/users?$filter={filter_}&$select={USER_FIELDS}&$top={USERS_PAGE_SIZE}"
+        url = f"{GRAPH_BASE_URL}/users?$filter={filter_}&$select={','.join(USER_FIELDS)}&$top={USERS_PAGE_SIZE}"
         while url:
             page = await self._get_users_page(url)
-            yield page.get("value", [])
-            url = page.get("@odata.nextLink")
+            yield page.get("value", [])  # pyright: ignore[reportAttributeAccessIssue]
+            url = page.get("@odata.nextLink")  # pyright: ignore[reportAttributeAccessIssue]
 
     async def get_users(self):
         """Yield every enabled user (id, displayName, mail, jobTitle)."""
@@ -278,7 +297,7 @@ class OutlookCloudClient:
             if error.status == 404:
                 return None
             raise
-        folder_id = payload.get("id")
+        folder_id = payload.get("id")  # pyright: ignore[reportAttributeAccessIssue]
         return folder_id if isinstance(folder_id, str) and folder_id else None
 
     async def _resolve_well_known_folder_ids(self, user_id, well_known_names):
@@ -319,15 +338,15 @@ class OutlookCloudClient:
         folder_label = mail_type.get("folder_name") or mail_type["constant"]
         url = (
             f"{GRAPH_BASE_URL}/users/{user_id}/mailFolders/{url_encode(folder_segment)}/messages"
-            f"?$select={MESSAGE_FIELDS}&$top={MESSAGES_PAGE_SIZE}"
+            f"?$select={','.join(MESSAGE_FIELDS)}&$expand={EXPAND_ATTACHMENTS}&$top={MESSAGES_PAGE_SIZE}"
         )
         page = await self._get_page_or_skip(url, user_id, folder_label)
         if page is not None:
             self.mail_folder_stats["read"] += 1
         while page is not None:
-            for message in page.get("value") or []:
+            for message in page.get("value") or []:  # pyright: ignore[reportAttributeAccessIssue]
                 yield message
-            url = page.get("@odata.nextLink")
+            url = page.get("@odata.nextLink")  # pyright: ignore[reportAttributeAccessIssue]
             if not url:
                 return
             page = await self._get_page_or_skip(url, user_id, folder_label)
@@ -346,8 +365,8 @@ class OutlookCloudClient:
             page = await self._get_page_or_skip(url, user_id, folder_label)
             if page is None:
                 break
-            folders.extend(page.get("value") or [])
-            url = page.get("@odata.nextLink")
+            folders.extend(page.get("value") or [])  # pyright: ignore[reportAttributeAccessIssue]
+            url = page.get("@odata.nextLink")  # pyright: ignore[reportAttributeAccessIssue]
         return folders
 
     async def _walk_folders(
@@ -380,7 +399,7 @@ class OutlookCloudClient:
                 continue
             children = await self._list_folders(
                 f"{GRAPH_BASE_URL}/users/{user_id}/mailFolders/{url_encode(folder_id)}"
-                f"/childFolders?$select={FOLDER_FIELDS}&$top=100",
+                f"/childFolders?$select={','.join(FOLDER_FIELDS)}&$top=100",
                 user_id,
                 folder.get("displayName") or folder_id,
             )
@@ -411,7 +430,7 @@ class OutlookCloudClient:
             raise
 
         roots = await self._list_folders(
-            f"{GRAPH_BASE_URL}/users/{user_id}/mailFolders?$select={FOLDER_FIELDS}&$top=100",
+            f"{GRAPH_BASE_URL}/users/{user_id}/mailFolders?$select={','.join(FOLDER_FIELDS)}&$top=100",
             user_id,
             "mail folders",
         )
@@ -435,7 +454,7 @@ class OutlookCloudClient:
                 )
                 return
             yield page
-            url = page.get("@odata.nextLink")
+            url = page.get("@odata.nextLink")  # pyright: ignore[reportAttributeAccessIssue]
 
     async def get_events(self, user_id, calendar=None) -> AsyncIterator[dict]:
         """Yield events of the default calendar, or of `calendar`. Series are not expanded."""
@@ -446,10 +465,10 @@ class OutlookCloudClient:
             label = f"calendar {calendar.get('name')!r}"
         url = (
             f"{GRAPH_BASE_URL}/users/{user_id}/{calendar_path}/events"
-            f"?$select={EVENT_FIELDS}&$top={EVENTS_PAGE_SIZE}"
+            f"?$select={','.join(EVENT_FIELDS)}&$expand={EXPAND_ATTACHMENTS}&$top={EVENTS_PAGE_SIZE}"
         )
         async for page in self._get_calendar_pages(url, user_id, label):
-            for event in page.get("value") or []:
+            for event in page.get("value") or []:  # pyright: ignore[reportAttributeAccessIssue]
                 yield event
 
     async def get_child_calendars(self, user) -> AsyncIterator[dict]:
@@ -457,10 +476,142 @@ class OutlookCloudClient:
         mail = user["mail"].lower()
         url = (
             f"{GRAPH_BASE_URL}/users/{user['id']}/calendars"
-            f"?$select={CALENDAR_FIELDS}&$top={CALENDARS_PAGE_SIZE}"
+            f"?$select={','.join(CALENDAR_FIELDS)}&$top={CALENDARS_PAGE_SIZE}"
         )
         async for page in self._get_calendar_pages(url, user["id"], "calendars"):
-            for calendar in page.get("value") or []:
+            for calendar in page.get("value") or []:  # pyright: ignore[reportAttributeAccessIssue]
                 owner = ((calendar.get("owner") or {}).get("address") or "").lower()
                 if not calendar.get("isDefaultCalendar") and owner == mail:
                     yield calendar
+
+    async def _get_user_listing(
+        self, url, user_id, name, stats, headers=None
+    ) -> AsyncGenerator[dict, None]:
+        """Yield the `value` items of every page of a per-user listing.
+
+        A 403/404 on the first page is counted in `stats` and skips the listing. An error
+        on a later page is never skipped: a partial list would delete the rest on a full sync.
+
+        Raises:
+            ValueError: a page has no list in `value`.
+        """
+        first_page = True
+        while url:
+            try:
+                page = await self._get_json(url, headers=headers)
+            except ClientResponseError as error:
+                if error.status not in (403, 404) or not first_page:
+                    raise
+                stats["skipped"] += 1
+                self._logger.debug(
+                    f"Could not read {name} for user {user_id}, skipping: "
+                    f"{error.__class__.__name__} ({error.status})."
+                )
+                return
+            first_page = False
+            items = page.get("value")  # pyright: ignore[reportAttributeAccessIssue]
+            if not isinstance(items, list):
+                msg = f"unexpected {name} response"
+                raise ValueError(msg)
+            for item in items:
+                yield item
+            url = page.get("@odata.nextLink")  # pyright: ignore[reportAttributeAccessIssue]
+
+    async def get_contacts(self, user_id) -> AsyncIterator[dict]:
+        """Yield the contacts of the default contacts folder. 403/404 is logged and skips them."""
+        url = (
+            f"{GRAPH_BASE_URL}/users/{user_id}/contacts"
+            f"?$select={','.join(CONTACT_FIELDS)}&$top={CONTACTS_PAGE_SIZE}"
+        )
+        async for contact in self._get_user_listing(
+            url, user_id, "contacts", self.contact_stats
+        ):
+            yield contact
+
+    async def get_distribution_lists(self, user_id) -> AsyncIterator[dict]:
+        """Yield the personal distribution lists, members included. 403/404 on the first page skips them."""
+        url = (
+            f"{GRAPH_BASE_URL}/users/{user_id}/distributionLists"
+            f"?$select={','.join(DISTRIBUTION_LIST_FIELDS)}&$expand={DISTRIBUTION_LIST_EXPAND}"
+        )
+        async for distribution_list in self._get_user_listing(
+            url, user_id, "distribution lists", self.distribution_list_stats
+        ):
+            yield distribution_list
+
+    async def get_tasks(self, user_id) -> AsyncIterator[dict]:
+        """Yield the tasks of the default To Do list. A user without it, or without access, has none."""
+        lists_url = (
+            f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists?$top={TASK_LISTS_PAGE_SIZE}"
+        )
+        list_id = None
+        async with aclosing(
+            self._get_user_listing(
+                lists_url,
+                user_id,
+                "To Do lists",
+                self.task_stats,
+                headers=TASK_REQUEST_HEADERS,
+            )
+        ) as task_lists:
+            async for task_list in task_lists:
+                if task_list.get("wellknownListName") == DEFAULT_TASK_LIST:
+                    list_id = task_list.get("id")
+                    break
+        if not list_id:
+            return
+        tasks_url = (
+            f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists/{url_encode(list_id)}/tasks"
+            f"?$top={TASKS_PAGE_SIZE}"
+        )
+        async for task in self._get_user_listing(
+            tasks_url,
+            user_id,
+            "To Do tasks",
+            self.task_stats,
+            headers=TASK_REQUEST_HEADERS,
+        ):
+            task["_list_id"] = list_id
+            yield task
+
+    async def get_task_attachments(
+        self, user_id, list_id, task_id
+    ) -> AsyncIterator[dict]:
+        """Yield the attachment metadata of a task (taskFileAttachment, ...).
+
+        Raises:
+            ValueError: a page has no list in `value`.
+        """
+        url = (
+            f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists/{url_encode(list_id)}"
+            f"/tasks/{url_encode(task_id)}/attachments"
+        )
+        first_page = True
+        while url:
+            try:
+                page = await self._get_json(url, headers=TASK_REQUEST_HEADERS)
+            except ClientResponseError as error:
+                # The task can be deleted between its listing and this call. Not a To Do permission gap.
+                if error.status == 404 and first_page:
+                    self.task_stats["attachments_gone"] += 1
+                    self._logger.info(f"Task {task_id} is gone, no attachments.")
+                    return
+                raise
+            first_page = False
+            attachments = page.get("value")  # pyright: ignore[reportAttributeAccessIssue]
+            if not isinstance(attachments, list):
+                # A page without a list must not look like "no attachments": a full sync would delete them.
+                msg = "unexpected task attachments response"
+                raise ValueError(msg)
+            for attachment in attachments:
+                yield attachment
+            url = page.get("@odata.nextLink")  # pyright: ignore[reportAttributeAccessIssue]
+
+    async def get_attachment_content(self, url):
+        """The raw bytes of an attachment. None if it is gone (404)."""
+        try:
+            return await self._get_bytes(url)
+        except ClientResponseError as error:
+            if error.status == 404:
+                return None
+            raise

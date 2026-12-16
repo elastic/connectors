@@ -9,6 +9,7 @@ import os
 from enum import Enum
 from functools import cached_property
 from tempfile import NamedTemporaryFile
+from urllib.parse import quote
 
 import redis.asyncio as redis
 from connectors_sdk.logger import logger
@@ -71,6 +72,11 @@ class RedisClient:
                         exc_info=True,
                     )
 
+    def _credentials(self):
+        # Percent-encode the username and password so characters such as "/", "#",
+        # "?" or "%" are not parsed as part of the URL; redis-py unquotes them.
+        return f"{quote(self.username, safe='')}:{quote(self.password, safe='')}"
+
     @cached_property
     def _client(self):
         if self.ssl_enabled and self.mutual_tls_enabled:
@@ -78,18 +84,18 @@ class RedisClient:
             self.key_file = self.store_ssl_key(key=self.tls_keyfile, suffix=".key")
             query = f"ssl_certfile={self.cert_file}&ssl_keyfile={self.key_file}"
             self._redis_client = redis.from_url(
-                f"rediss://{self.username}:{self.password}@{self.host}:{self.port}?{query}",
+                f"rediss://{self._credentials()}@{self.host}:{self.port}?{query}",
                 decode_responses=True,
             )
         elif self.ssl_enabled:
             self._redis_client = redis.from_url(
-                f"rediss://{self.username}:{self.password}@{self.host}:{self.port}",
+                f"rediss://{self._credentials()}@{self.host}:{self.port}",
                 decode_responses=True,
             )
 
         else:
             self._redis_client = redis.from_url(
-                f"redis://{self.username}:{self.password}@{self.host}:{self.port}",
+                f"redis://{self._credentials()}@{self.host}:{self.port}",
                 decode_responses=True,
             )
         return self._redis_client
@@ -156,18 +162,18 @@ class RedisClient:
         """
         try:
             if key_type == KeyType.HASH.value:
-                return await self._client.hgetall(key)
+                return await self._client.hgetall(key)  # pyright: ignore[reportGeneralTypeIssues]
             elif key_type == KeyType.STREAM.value:
                 return await self._client.xread({key: "0"})
             elif key_type == KeyType.LIST.value:
-                return await self._client.lrange(key, 0, -1)
+                return await self._client.lrange(key, 0, -1)  # pyright: ignore[reportGeneralTypeIssues]
             elif key_type == KeyType.SET.value:
-                return await self._client.smembers(key)
+                return await self._client.smembers(key)  # pyright: ignore[reportGeneralTypeIssues]
             elif key_type == KeyType.ZSET.value:
                 return await self._client.zrange(key, 0, -1, withscores=True)
             elif key_type == KeyType.JSON.value:
                 value = await self._client.execute_command("JSON.GET", key)
-                return json.loads(value)
+                return json.loads(value)  # pyright: ignore[reportArgumentType]
             else:
                 value = await self._client.get(key)
                 if value is not None:

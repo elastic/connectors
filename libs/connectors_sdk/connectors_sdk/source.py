@@ -25,6 +25,7 @@ from connectors_sdk.filtering.validation import (
     BasicRuleAgainstSchemaValidator,
     BasicRuleNoMatchAllRegexValidator,
     BasicRulesSetSemanticValidator,
+    BasicRuleValidRegexValidator,
     FilteringValidator,
 )
 from connectors_sdk.logger import logger
@@ -133,7 +134,7 @@ class Field:
             # unsupported type
             return value
 
-        if isinstance(value, cast_type):
+        if isinstance(value, cast_type):  # pyright: ignore[reportArgumentType]
             return value
 
         # list requires special type casting
@@ -162,7 +163,7 @@ class Field:
         if value is None or value == "":
             return TYPE_DEFAULTS[cast_type]
 
-        return cast_type(value)
+        return cast_type(value)  # pyright: ignore[reportCallIssue]
 
     def is_value_empty(self):
         """Checks if the `value` field is empty or not.
@@ -466,6 +467,7 @@ class BaseDataSource:
         return [
             BasicRuleAgainstSchemaValidator,
             BasicRuleNoMatchAllRegexValidator,
+            BasicRuleValidRegexValidator,
             BasicRulesSetSemanticValidator,
         ]
 
@@ -799,7 +801,7 @@ class BaseDataSource:
                 temp_filename = async_buffer.name
                 yield async_buffer
         finally:
-            await async_buffer.close()
+            await async_buffer.close()  # pyright: ignore[reportPossiblyUnboundVariable]
             await self.remove_temp_file(temp_filename)
 
     async def download_to_temp_file(

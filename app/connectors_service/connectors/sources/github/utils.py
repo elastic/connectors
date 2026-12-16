@@ -9,6 +9,7 @@ from enum import Enum
 WILDCARD = "*"
 BLOB = "blob"
 FILE = "file"
+TREE = "tree"
 GITHUB_CLOUD = "github_cloud"
 GITHUB_SERVER = "github_server"
 PERSONAL_ACCESS_TOKEN = "personal_access_token"  # noqa: S105

@@ -8,6 +8,7 @@ import os
 import re
 from collections.abc import Iterable, Sized
 from datetime import datetime, timedelta
+from urllib.parse import quote, unquote, urlparse
 
 import aiohttp
 from connectors_sdk.logger import logger
@@ -38,6 +39,7 @@ from connectors.sources.sharepoint.sharepoint_online.constants import (
     GRAPH_API_AUTH_URL,
     GRAPH_API_URL,
     REST_API_AUTH_URL,
+    SITE_PAGES_LIST_NAME,
     WILDCARD,
 )
 from connectors.sources.sharepoint.sharepoint_online.utils import (
@@ -116,6 +118,10 @@ class DriveItemsPage(Iterable, Sized):
 
     def delta_link(self):
         return self._delta_link
+
+
+def _escape_odata_string(value):
+    return quote(str(value).replace("'", "''"), safe="' ")
 
 
 class SharepointOnlineClient:
@@ -533,7 +539,7 @@ class SharepointOnlineClient:
     async def site_list_has_unique_role_assignments(self, site_web_url, site_list_name):
         self._validate_sharepoint_rest_url(site_web_url)
 
-        url = f"{site_web_url}/_api/lists/GetByTitle('{site_list_name}')/HasUniqueRoleAssignments"
+        url = f"{site_web_url}/_api/lists/GetByTitle('{_escape_odata_string(site_list_name)}')/HasUniqueRoleAssignments"
 
         try:
             response = await self._rest_api_client.fetch(url)
@@ -546,7 +552,7 @@ class SharepointOnlineClient:
 
         expand = "Member/users,RoleDefinitionBindings"
 
-        url = f"{site_web_url}/_api/lists/GetByTitle('{site_list_name}')/roleassignments?$expand={expand}"
+        url = f"{site_web_url}/_api/lists/GetByTitle('{_escape_odata_string(site_list_name)}')/roleassignments?$expand={expand}"
 
         try:
             async for page in self._rest_api_client.scroll(url):
@@ -560,7 +566,7 @@ class SharepointOnlineClient:
     ):
         self._validate_sharepoint_rest_url(site_web_url)
 
-        url = f"{site_web_url}/_api/lists/GetByTitle('{site_list_name}')/items({list_item_id})/HasUniqueRoleAssignments"
+        url = f"{site_web_url}/_api/lists/GetByTitle('{_escape_odata_string(site_list_name)}')/items({list_item_id})/HasUniqueRoleAssignments"
 
         try:
             response = await self._rest_api_client.fetch(url)
@@ -580,7 +586,7 @@ class SharepointOnlineClient:
 
         expand = "Member/users,RoleDefinitionBindings"
 
-        url = f"{site_web_url}/_api/lists/GetByTitle('{site_list_name}')/items({list_item_id})/roleassignments?$expand={expand}"
+        url = f"{site_web_url}/_api/lists/GetByTitle('{_escape_odata_string(site_list_name)}')/items({list_item_id})/roleassignments?$expand={expand}"
 
         try:
             async for page in self._rest_api_client.scroll(url):
@@ -601,7 +607,7 @@ class SharepointOnlineClient:
         """
         self._validate_sharepoint_rest_url(site_web_url)
 
-        url = f"{site_web_url}/_api/lists/GetByTitle('{site_list_name}')/items({list_item_id})/FirstUniqueAncestorSecurableObject"
+        url = f"{site_web_url}/_api/lists/GetByTitle('{_escape_odata_string(site_list_name)}')/items({list_item_id})/FirstUniqueAncestorSecurableObject"
 
         try:
             response = await self._rest_api_client.fetch(url)
@@ -629,7 +635,7 @@ class SharepointOnlineClient:
 
         expand = "Member/users,RoleDefinitionBindings"
 
-        url = f"{site_web_url}/_api/lists/GetByTitle('{site_list_name}')/items({list_item_id})/FirstUniqueAncestorSecurableObject/roleassignments?$expand={expand}"
+        url = f"{site_web_url}/_api/lists/GetByTitle('{_escape_odata_string(site_list_name)}')/items({list_item_id})/FirstUniqueAncestorSecurableObject/roleassignments?$expand={expand}"
 
         try:
             async for page in self._rest_api_client.scroll(url):
@@ -651,7 +657,7 @@ class SharepointOnlineClient:
     async def site_list_item_attachments(self, site_web_url, list_title, list_item_id):
         self._validate_sharepoint_rest_url(site_web_url)
 
-        url = f"{site_web_url}/_api/lists/GetByTitle('{list_title}')/items({list_item_id})?$expand=AttachmentFiles"
+        url = f"{site_web_url}/_api/lists/GetByTitle('{_escape_odata_string(list_title)}')/items({list_item_id})?$expand=AttachmentFiles"
 
         try:
             list_item = await self._rest_api_client.fetch(url)
@@ -670,12 +676,34 @@ class SharepointOnlineClient:
             f"{attachment_absolute_path}/$value", async_buffer
         )
 
+    @staticmethod
+    def _site_pages_list_path(site_web_url):
+        # The Site Pages library title is localized (e.g. "Pages du site"), but its URL is always /SitePages
+        # site_web_url may already be percent-encoded (Graph webUrl), so decode before encoding once
+        web_path = unquote(urlparse(site_web_url).path.rstrip("/")).replace("'", "''")
+        web_path = quote(web_path, safe="/'")
+        return f"{site_web_url.rstrip('/')}/_api/web/GetList('{web_path}/SitePages')"
+
+    async def site_pages_list_title(self, site_web_url):
+        self._validate_sharepoint_rest_url(site_web_url)
+
+        try:
+            response = await self._rest_api_client.fetch(
+                f"{self._site_pages_list_path(site_web_url)}?$select=Title"
+            )
+            return response.get("Title") or SITE_PAGES_LIST_NAME
+        except NotFound:
+            self._logger.warning(
+                f"Could not resolve Site Pages library title at '{site_web_url}'; assuming '{SITE_PAGES_LIST_NAME}'"
+            )
+            return SITE_PAGES_LIST_NAME
+
     async def site_pages(self, site_web_url):
         self._validate_sharepoint_rest_url(site_web_url)
 
         # select = "Id,Title,LayoutWebpartsContent,CanvasContent1,Description,Created,AuthorId,Modified,EditorId"
         select = "*,EncodedAbsUrl"  # ^ is what we want, but site pages don't have consistent schemas, and this causes errors. Better to fetch all and slice
-        url = f"{site_web_url}/_api/web/lists/GetByTitle('Site%20Pages')/items?$select={select}"
+        url = f"{self._site_pages_list_path(site_web_url)}/items?$select={select}"
 
         try:
             async for page in self._rest_api_client.scroll(url):
@@ -700,12 +728,13 @@ class SharepointOnlineClient:
         except NotFound:
             # I'm not sure if site can have no pages, but given how weird API is I put this here
             # Just to be on a safe side
+            self._logger.warning(f"Site Pages library not found at '{site_web_url}'")
             return
 
     async def site_page_has_unique_role_assignments(self, site_web_url, site_page_id):
         self._validate_sharepoint_rest_url(site_web_url)
 
-        url = f"{site_web_url}/_api/web/lists/GetByTitle('Site Pages')/items('{site_page_id}')/HasUniqueRoleAssignments"
+        url = f"{self._site_pages_list_path(site_web_url)}/items('{site_page_id}')/HasUniqueRoleAssignments"
 
         try:
             response = await self._rest_api_client.fetch(url)
@@ -718,7 +747,7 @@ class SharepointOnlineClient:
 
         expand = "Member/users,RoleDefinitionBindings"
 
-        url = f"{site_web_url}/_api/web/lists/GetByTitle('Site Pages')/items('{site_page_id}')/roleassignments?$expand={expand}"
+        url = f"{self._site_pages_list_path(site_web_url)}/items('{site_page_id}')/roleassignments?$expand={expand}"
 
         try:
             async for page in self._rest_api_client.scroll(url):

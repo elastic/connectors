@@ -169,6 +169,15 @@ class NASDataSource(BaseDataSource):
                 "ui_restrictions": ["advanced"],
                 "value": False,
             },
+            "skip_extension_filter": {
+                "display": "toggle",
+                "label": "Attempt extraction for all file types",
+                "order": 10,
+                "tooltip": "Skips the file extension check, so every file within the size limit is downloaded and extraction is attempted. This can significantly slow down syncs.",
+                "type": "bool",
+                "ui_restrictions": ["advanced"],
+                "value": False,
+            },
         }
 
     def format_document(self, file):
@@ -184,12 +193,43 @@ class NASDataSource(BaseDataSource):
         }
         return document
 
+    def _list_directory(self, path):
+        # smbclient.scandir is a generator: it queries the server while it is
+        # iterated. Read the whole listing here, so that a caller can run all of
+        # it in a worker thread.
+        return list(
+            smbclient.scandir(
+                path=path,
+                username=self.username,
+                password=self.password,
+                port=self.port,
+                connection_cache=self._connection_cache,
+            )
+        )
+
     @retryable(
         retries=RETRIES,
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
         skipped_exceptions=[SMBOSError, SMBException],
     )
+    async def _scan_directory(self, path):
+        # Retry one directory at a time: retrying the whole traversal would start
+        # over from the top folder and yield every file found so far again.
+        try:
+            return await asyncio.to_thread(self._list_directory, path)
+        except SMBConnectionClosed as exception:
+            self._logger.exception(
+                f"Connection got closed. Error {exception}. Registering new session"
+            )
+            try:
+                await asyncio.to_thread(self.smb_connection.create_connection)
+            except (SMBOSError, SMBException) as reconnect_error:
+                # The callers skip a folder on any other SMB error. Keep this a
+                # closed connection, so it is retried and then fails the sync.
+                raise exception from reconnect_error
+            raise
+
     async def traverse_diretory(self, path):
         self._logger.debug(
             "Fetching the directory tree from remote server and content of directory on path"
@@ -201,29 +241,15 @@ class NASDataSource(BaseDataSource):
         while stack:
             current_path = stack.pop()
 
-            directory_info = []
             try:
-                directory_info = list(
-                    await asyncio.to_thread(
-                        partial(
-                            smbclient.scandir,
-                            path=current_path,
-                            username=self.username,
-                            password=self.password,
-                            port=self.port,
-                            connection_cache=self._connection_cache,
-                        ),
-                    )
-                )
+                directory_info = await self._scan_directory(current_path)
                 for file in directory_info:
                     yield self.format_document(file=file)
                     if file.is_dir():
                         stack.append(file.path)
-            except SMBConnectionClosed as exception:
-                self._logger.exception(
-                    f"Connection got closed. Error {exception}. Registering new session"
-                )
-                await asyncio.to_thread(self.smb_connection.create_connection)
+            except SMBConnectionClosed:
+                # Still closed after the retries in _scan_directory: fail the sync
+                # rather than skip the folder.
                 raise
             except (SMBOSError, SMBException) as exception:
                 self._logger.exception(
@@ -244,12 +270,6 @@ class NASDataSource(BaseDataSource):
                     break
         return match_with_previous_rules
 
-    @retryable(
-        retries=RETRIES,
-        interval=RETRY_INTERVAL,
-        strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
-        skipped_exceptions=[SMBOSError, SMBException],
-    )
     async def traverse_directory_for_syncrule(self, path, glob_pattern, indexed_rules):
         self._logger.debug(
             "Fetching the directory tree from remote server and content of directory on path"
@@ -261,19 +281,9 @@ class NASDataSource(BaseDataSource):
         has_wildcard = any(char in glob_pattern for char in WILDCARDS)
 
         while stack:
-            directory_info = []
             current_path = stack.pop()
             try:
-                directory_info = await asyncio.to_thread(
-                    partial(
-                        smbclient.scandir,
-                        path=current_path,
-                        port=self.port,
-                        username=self.username,
-                        password=self.password,
-                        connection_cache=self._connection_cache,
-                    ),
-                )
+                directory_info = await self._scan_directory(current_path)
                 for file in directory_info:
                     match_with_previous_rules = False
                     if file.is_dir() and has_wildcard:
@@ -288,11 +298,9 @@ class NASDataSource(BaseDataSource):
 
                     if not match_with_previous_rules and is_file_match:
                         yield self.format_document(file=file)
-            except SMBConnectionClosed as exception:
-                self._logger.exception(
-                    f"Connection got closed. Error {exception}. Registering new session"
-                )
-                await asyncio.to_thread(self.smb_connection.create_connection)
+            except SMBConnectionClosed:
+                # Still closed after the retries in _scan_directory: fail the sync
+                # rather than skip the folder.
                 raise
             except (SMBOSError, SMBException) as exception:
                 self._logger.exception(
@@ -394,7 +402,7 @@ class NASDataSource(BaseDataSource):
                 chunk = True
                 while chunk:
                     chunk = file.read(MAX_CHUNK_SIZE) or b""
-                    yield chunk
+                    yield chunk  # noqa: ASYNC119
         except SMBOSError as error:
             self._logger.error(
                 f"Cannot read the contents of file on path:{path}. Error {error}"
@@ -417,9 +425,17 @@ class NASDataSource(BaseDataSource):
         filename = file["title"]
         file_size = file["size"]
         file_extension = self.get_file_extension(filename)
-        if not self.can_file_be_downloaded(file_extension, filename, file_size):
+        if not self.configuration[
+            "skip_extension_filter"
+        ] and not self.is_valid_file_type(file_extension, filename):
             self._logger.warning(
-                f"File size {file['size']} of {file['title']} bytes is larger than {self.framework_config.max_file_size} bytes. Discarding the file content"
+                f"File {filename} has unsupported extension '{file_extension}'. Discarding the file content"
+            )
+            return
+
+        if not self.is_file_size_within_limit(file_size, filename):
+            self._logger.warning(
+                f"File size {file_size} of {filename} bytes is larger than {self.framework_config.max_file_size} bytes. Discarding the file content"
             )
             return
 
@@ -449,9 +465,10 @@ class NASDataSource(BaseDataSource):
                 connection_cache=self._connection_cache,
             ) as file:
                 descriptor = self.security_info.get_descriptor(
-                    file_descriptor=file.fd, info=SECURITY_INFO_DACL
+                    file_descriptor=file.fd,  # pyright: ignore[reportAttributeAccessIssue]
+                    info=SECURITY_INFO_DACL,
                 )
-                return descriptor.get_dacl()["aces"]
+                return descriptor.get_dacl()["aces"]  # pyright: ignore[reportOptionalSubscript]
         except SMBOSError as error:
             self._logger.error(
                 f"Cannot read the contents of file on path:{file_path}. Error {error}"
@@ -530,7 +547,7 @@ class NASDataSource(BaseDataSource):
 
         return groups_members
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         if not self._dls_enabled():
             self._logger.warning("DLS is not enabled. Skipping")
             return
@@ -629,7 +646,7 @@ class NASDataSource(BaseDataSource):
 
         return allow_permissions, deny_permissions
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch files and folders in async manner.
         Yields:
             dictionary: Dictionary containing the Network Drive files and folders as documents

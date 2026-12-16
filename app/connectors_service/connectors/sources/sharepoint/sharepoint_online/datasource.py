@@ -38,7 +38,6 @@ from connectors.sources.sharepoint.sharepoint_online.constants import (
     EXCLUDED_SHAREPOINT_LIST_NAMES,
     MAX_DOCUMENT_SIZE,
     SHAREPOINT_WEB_ODATA_TYPE,
-    SITE_PAGES_LIST_NAME,
     SPO_API_MAX_BATCH_SIZE,
     SPO_MAX_EXPAND_SIZE,
     TIMESTAMP_FORMAT,
@@ -577,7 +576,7 @@ class SharepointOnlineDataSource(BaseDataSource):
             "created_at": created_at,
         } | self.access_control_query(access_control)
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Yields an access control document for every user of a site.
         Note: this method will cache users and emails it has already and skip the ingestion for those.
 
@@ -827,6 +826,13 @@ class SharepointOnlineDataSource(BaseDataSource):
             drive_id, upsert_drive_items_ids
         ):
             drive_item_id = permissions_response.get("id")
+            if permissions_response.get("status") == 404:
+                # Deleted since the delta page was fetched
+                self._logger.debug(
+                    f"Skipping drive item {drive_item_id}: it no longer exists"
+                )
+                continue
+
             drive_item = upsert_ids_to_items.get(drive_item_id)
             permissions = nested_get_from_dict(
                 permissions_response, ["body", "value"], []
@@ -837,7 +843,7 @@ class SharepointOnlineDataSource(BaseDataSource):
                     drive_item, permissions, site_web_url, site_id=site_id
                 )
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         max_drive_item_age = None
 
         self.init_sync_cursor()
@@ -940,7 +946,7 @@ class SharepointOnlineDataSource(BaseDataSource):
                     )
                     yield site_page, None
 
-    async def get_docs_incrementally(self, sync_cursor, filtering=None):
+    async def get_docs_incrementally(self, sync_cursor, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         self._sync_cursor = sync_cursor
         timestamp = iso_zulu()
 
@@ -1575,6 +1581,7 @@ class SharepointOnlineDataSource(BaseDataSource):
     ):
         site_id = site["id"]
         url = site["webUrl"]
+        site_pages_list_title = None  # localized, resolved once per site when needed
         async for site_page in self.client.site_pages(url):
             if not check_timestamp or (
                 check_timestamp and site_page["Modified"] >= self.last_sync_time()
@@ -1641,12 +1648,16 @@ class SharepointOnlineDataSource(BaseDataSource):
                         self._dls_enabled()
                         and self.configuration["fetch_unique_page_permissions"]
                     ):
+                        if site_pages_list_title is None:
+                            site_pages_list_title = (
+                                await self.client.site_pages_list_title(url)
+                            )
                         # Page may inherit from a parent folder or list with unique permissions
                         inherited_access_control = (
                             await self._inherited_list_item_access_control(
                                 site_id,
                                 url,
-                                SITE_PAGES_LIST_NAME,
+                                site_pages_list_title,
                                 site_page["Id"],
                                 require_edit_access=not published,
                             )
@@ -1740,7 +1751,7 @@ class SharepointOnlineDataSource(BaseDataSource):
 
         if not has_download_url:
             self._logger.debug(
-                f"Not downloading file {drive_item['name']}: field \"@microsoft.graph.downloadUrl\" is missing"
+                f'Not downloading file {drive_item["name"]}: field "@microsoft.graph.downloadUrl" is missing'
             )
             return None
 
@@ -1752,7 +1763,7 @@ class SharepointOnlineDataSource(BaseDataSource):
 
         if "lastModifiedDateTime" not in drive_item:
             self._logger.debug(
-                f"Not downloading file {drive_item['name']}: field \"lastModifiedDateTime\" is missing"
+                f'Not downloading file {drive_item["name"]}: field "lastModifiedDateTime" is missing'
             )
             return None
 

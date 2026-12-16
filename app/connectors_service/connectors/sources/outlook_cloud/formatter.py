@@ -4,13 +4,25 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 
-from connectors.sources.outlook_cloud.constants import CALENDAR_OBJECT
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from connectors_sdk.logger import logger
+
+from connectors.sources.outlook_cloud.constants import (
+    CALENDAR_OBJECT,
+    CONTACT_OBJECT,
+    DISTRIBUTION_LIST_OBJECT,
+    FILE_ATTACHMENT_TYPES,
+    TASK_OBJECT,
+)
 from connectors.sources.outlook_cloud.mail_eml import _smtp_address
 from connectors.sources.outlook_cloud.utils import (
     graph_datetime_to_iso_utc,
     graph_event_type_to_legacy,
     graph_importance_to_legacy,
     graph_recurrence_to_legacy,
+    graph_task_status_to_legacy,
 )
 from connectors.utils import html_to_text
 
@@ -71,6 +83,122 @@ class OutlookCloudDocFormatter:
             )
         return document
 
+    @staticmethod
+    def file_attachments(attachments):
+        """File attachments with an id. Item and reference attachments are not indexed."""
+        if not isinstance(attachments, list):
+            return []
+        return [
+            attachment
+            for attachment in attachments
+            if isinstance(attachment, dict)
+            and attachment.get("id")
+            and attachment.get("@odata.type") in FILE_ATTACHMENT_TYPES
+        ]
+
+    @staticmethod
+    def add_attachments_field(document, attachments):
+        if attachments:
+            document["attachments"] = [
+                {"id": attachment["id"], "title": attachment.get("name")}
+                for attachment in attachments
+            ]
+
+    @staticmethod
+    def attachment_doc_formatter(attachment, attachment_type, parent_id):
+        return {
+            "_id": attachment["id"],
+            "title": attachment.get("name"),
+            "type": attachment_type,
+            "parent_id": parent_id,
+            "_timestamp": graph_datetime_to_iso_utc(
+                attachment.get("lastModifiedDateTime")
+            ),
+            "size": attachment.get("size"),
+        }
+
+    @staticmethod
+    def task_doc_formatter(task, owner):
+        return {
+            "_id": task["id"],
+            "_timestamp": graph_datetime_to_iso_utc(task.get("lastModifiedDateTime")),
+            "type": TASK_OBJECT,
+            "title": task.get("title"),
+            "owner": owner,
+            "start_date": _task_time(task.get("startDateTime")),
+            "due_date": _task_time(task.get("dueDateTime")),
+            "complete_date": _task_time(task.get("completedDateTime")),
+            "categories": list(task.get("categories") or []),
+            "importance": graph_importance_to_legacy(task.get("importance")),
+            "content": _message_text(task.get("body")),
+            "status": graph_task_status_to_legacy(task.get("status")),
+        }
+
+    @staticmethod
+    def contact_doc_formatter(contact):
+        phones = [
+            *(contact.get("businessPhones") or []),
+            *(contact.get("homePhones") or []),
+            contact.get("mobilePhone"),
+        ]
+        return {
+            "_id": contact["id"],
+            "_timestamp": graph_datetime_to_iso_utc(
+                contact.get("lastModifiedDateTime")
+            ),
+            "type": CONTACT_OBJECT,
+            "name": contact.get("displayName"),
+            "email_addresses": _addresses(contact.get("emailAddresses")),
+            "contact_numbers": [phone for phone in phones if phone],
+            "company_name": contact.get("companyName"),
+            "birthday": _birthday(contact.get("birthday")),
+        }
+
+    @staticmethod
+    def distribution_list_doc_formatter(distribution_list):
+        members = distribution_list.get("members")
+        # Rejected, not indexed as []: that would overwrite real members.
+        if not isinstance(members, list):
+            msg = "malformed distribution list"
+            raise ValueError(msg)
+        return {
+            "_id": distribution_list["id"],
+            "_timestamp": graph_datetime_to_iso_utc(
+                distribution_list.get("lastModifiedDateTime")
+            ),
+            "type": DISTRIBUTION_LIST_OBJECT,
+            "name": distribution_list.get("displayName"),
+            # Members are {"id": <email>, "displayName", "type": "oneOff", "memberId": ""}.
+            "email_addresses": _addresses(members),
+        }
+
+
+def _birthday(value):
+    """None when Graph has no birthday (empty, or the `0001-01-01` placeholder) or it cannot be read."""
+    if not value or str(value).startswith("0001-01-01"):
+        return None
+    try:
+        return graph_datetime_to_iso_utc(value)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _addresses(entries):
+    if not isinstance(entries, list):
+        return []
+    found = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        address = _smtp_address({"emailAddress": entry}) if "address" in entry else None
+        address = address or _smtp_address(entry)
+        member_id = entry.get("id")
+        if not address and isinstance(member_id, str) and "@" in member_id:
+            address = member_id
+        if address:
+            found.append(address)
+    return found
+
 
 def _meeting_type(event):
     """`Single`, `Recurring <pattern>`, or the legacy type without a pattern."""
@@ -84,6 +212,28 @@ def _meeting_type(event):
 def _event_time(date_time_zone):
     """A Graph `dateTimeTimeZone` (UTC via the Prefer header) as ISO UTC."""
     return graph_datetime_to_iso_utc((date_time_zone or {}).get("dateTime"))
+
+
+def _task_time(date_time_zone):
+    """A To Do `dateTimeTimeZone` as ISO UTC.
+
+    Unlike events, To Do returns the zone the task was stored in, not UTC.
+    shortcut: Windows zone names (no IANA match) give None rather than a wrong time; map them when #4359 shows they occur.
+    """
+    if not isinstance(date_time_zone, dict):
+        return None
+    zone = date_time_zone.get("timeZone")
+    utc_value = _event_time(date_time_zone)
+    if utc_value is None or zone in (None, "UTC"):
+        return utc_value
+    try:
+        local = datetime.strptime(utc_value, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=ZoneInfo(zone)
+        )
+    except (ValueError, KeyError, OSError, TypeError):
+        logger.debug(f"Dropping a task date: unknown time zone {zone!r}.")
+        return None
+    return local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _required_attendees(attendees):

@@ -25,14 +25,17 @@ from connectors.sources.onedrive.constants import (
     BASE_URL,
     BATCH,
     DEFAULT_PARALLEL_CONNECTION_COUNT,
+    DEFAULT_RETRY_SECONDS,
     DELTA,
     ENDPOINTS,
     FILE,
     FOLDER,
     GRAPH_API_MAX_BATCH_SIZE,
+    GRAPH_API_MAX_EXPAND_SIZE,
     ITEM_FIELDS,
     PING,
     RETRIES,
+    THROTTLED_STATUSES,
 )
 from connectors.sources.onedrive.validator import OneDriveAdvancedRulesValidator
 
@@ -249,7 +252,7 @@ class OneDriveDataSource(BaseDataSource):
 
         prefixed_groups = set()
         user_groups = user.get("transitiveMemberOf", [])
-        if len(user_groups) < 100:  # $expand param has a max of 100
+        if len(user_groups) < GRAPH_API_MAX_EXPAND_SIZE:
             for group in user_groups:
                 prefixed_groups.add(_prefix_group(group.get("id")))
         else:
@@ -269,7 +272,7 @@ class OneDriveDataSource(BaseDataSource):
             "created_at": user.get("createdDateTime", iso_utc()),
         } | es_access_control_query(access_control)
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         if not self._dls_enabled():
             self._logger.warning("DLS is not enabled. Skipping")
             return
@@ -345,8 +348,10 @@ class OneDriveDataSource(BaseDataSource):
             async for batch_response in self.client.post(batch_url, batch_request):
                 batch_response = await batch_response.json()
 
+            retry_after = 0
             for response in batch_response.get("responses", []):
-                if response.get("status", 200) == 200:
+                status = response.get("status", 200)
+                if status == 200:
                     yield response
 
                     if next_url := response.get("body", {}).get("@odata.nextLink"):
@@ -356,7 +361,7 @@ class OneDriveDataSource(BaseDataSource):
                                 request_id=response.get("id"), url=relative_url
                             )
                         )
-                elif response.get("status", 200) == 429:
+                elif status in THROTTLED_STATUSES:
                     request = (
                         self.lookup_request_by_id(requests, response.get("id")) or {}
                     )
@@ -368,6 +373,34 @@ class OneDriveDataSource(BaseDataSource):
                         )
                     else:
                         batched_apis.append(request)
+                        retry_after = max(
+                            retry_after, self._batch_retry_after(response)
+                        )
+                else:
+                    request = (
+                        self.lookup_request_by_id(requests, response.get("id")) or {}
+                    )
+                    self._logger.warning(
+                        f"Skipping batched request {request.get('url')}: Microsoft Graph returned status {status}. Response: {response.get('body')}"
+                    )
+
+            # Graph asks to wait for Retry-After before sending a throttled
+            # request again; resending it straight away is throttled again.
+            if retry_after:
+                self._logger.debug(
+                    f"Batched requests were throttled, retrying in {retry_after} seconds"
+                )
+                await self.client.sleep(retry_after)
+
+    def _batch_retry_after(self, response):
+        headers = {
+            name.lower(): value
+            for name, value in (response.get("headers") or {}).items()
+        }
+        try:
+            return int(headers["retry-after"])
+        except (KeyError, TypeError, ValueError):
+            return DEFAULT_RETRY_SECONDS
 
     def send_document_to_es(self, entity, download_url):
         entity = self.prepare_doc(entity)
@@ -396,7 +429,7 @@ class OneDriveDataSource(BaseDataSource):
 
         return self._prepare_batch(request_id=user_id, url=files_uri)
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch OneDrive objects in async manner
 
         Args:

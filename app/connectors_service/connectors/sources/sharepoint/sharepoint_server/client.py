@@ -376,11 +376,12 @@ class SharepointServerClient:
                     continue
 
                 for attachment_file in result.get("AttachmentFiles"):
+                    # The URL goes inside a quoted OData string literal, so an
+                    # apostrophe has to be doubled. quote() turns it into "%27",
+                    # so double it after quoting, as get_drive_items does.
                     file_relative_url = quote(
-                        attachment_file.get("ServerRelativeUrl").replace(
-                            "%27", "%27%27"
-                        )
-                    )
+                        attachment_file.get("ServerRelativeUrl")
+                    ).replace("%27", "%27%27")
 
                     attachment_data = await self.get_attachment(
                         site_url, file_relative_url
@@ -495,7 +496,7 @@ class SharepointServerClient:
                 site_list_name=site_list_name,
             )
         )
-        return role.get("value", False)
+        return role.get("value", False)  # pyright: ignore[reportAttributeAccessIssue]
 
     async def site_list_item_has_unique_role_assignments(
         self, site_url, site_list_name, list_item_id
@@ -509,7 +510,7 @@ class SharepointServerClient:
                 list_item_id=list_item_id,
             )
         )
-        return role.get("value", False)
+        return role.get("value", False)  # pyright: ignore[reportAttributeAccessIssue]
 
     async def site_list_item_role_assignments(
         self, site_url, site_list_name, list_item_id

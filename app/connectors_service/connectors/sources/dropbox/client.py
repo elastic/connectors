@@ -232,7 +232,7 @@ class DropboxClient:
                 async with self._get_session.post(
                     url=url, headers=headers, data=data
                 ) as response:
-                    yield response
+                    yield response  # noqa: ASYNC119
                     break
             # These errors are handled in `check_errors` method
             except (InvalidClientCredentialException, InvalidRefreshTokenException):
@@ -363,6 +363,18 @@ class DropboxClient:
             url_name=ENDPOINTS.get(EndpointName.FILE_MEMBERS_BATCH.value),
             data=data,
             breaking_field=None,
+        ):
+            yield result
+
+    async def list_file_permission_continue(self, cursor):
+        """Yield the remaining member pages of a file, from the cursor of
+        `list_file_members` or `list_file_members/batch`."""
+        async for result in self._paginated_api_call(
+            continue_endpoint=EndpointName.FILE_MEMBERS_CONTINUE.value,
+            base_url=BASE_URLS["FILES_FOLDERS_BASE_URL"],
+            url_name=ENDPOINTS.get(EndpointName.FILE_MEMBERS_CONTINUE.value),
+            data={BreakingField.CURSOR.value: cursor},
+            breaking_field=BreakingField.CURSOR.value,
         ):
             yield result
 

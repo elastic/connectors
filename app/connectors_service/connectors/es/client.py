@@ -116,7 +116,7 @@ class ESClient:
         es_logger = logging.getLogger("elastic_transport.node")
         set_extra_logger(
             es_logger,
-            log_level=logging.getLevelName(level),
+            log_level=logging.getLevelName(level),  # pyright: ignore[reportArgumentType]
             filebeat=logger.filebeat,  # pyright: ignore
         )
         self.max_wait_duration = config.get(
@@ -129,7 +129,7 @@ class ESClient:
             "backoff_multiplier", DEFAULT_ELASTICSEARCH_BACKOFF_MULTIPLIER
         )
 
-        options["headers"] = config.get("headers", {})
+        options["headers"] = dict(config.get("headers", {}))
         options["headers"]["user-agent"] = self.__class__.user_agent
         options["headers"]["X-elastic-product-origin"] = "connectors"
 

@@ -12,6 +12,8 @@ from connectors_sdk.logger import logger
 RETRIES = 3
 RETRY_INTERVAL = 2
 DEFAULT_RETRY_SECONDS = 30
+# OneDrive and SharePoint throttle with 503 as well as 429, both with Retry-After
+THROTTLED_STATUSES = (429, 503)
 FETCH_SIZE = 999
 DEFAULT_PARALLEL_CONNECTION_COUNT = 15
 REQUEST_TIMEOUT = 300
@@ -36,6 +38,11 @@ ENDPOINTS = {
 }
 
 GRAPH_API_MAX_BATCH_SIZE = 20
+
+# $expand on a directoryObject relationship (like a user's transitiveMemberOf)
+# returns at most 20 items and no @odata.nextLink, see
+# https://learn.microsoft.com/en-us/graph/known-issues#some-limitations-apply-to-query-parameters
+GRAPH_API_MAX_EXPAND_SIZE = 20
 
 if "OVERRIDE_URL" in os.environ:
     logger.warning("x" * 50)

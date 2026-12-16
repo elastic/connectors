@@ -30,7 +30,7 @@ clean:
 	.venv/bin/pip install ".[tests]"
 
 .venv/bin/pip-licenses: .venv/bin/python
-	.venv/bin/pip install pip-licenses
+	.venv/bin/pip install pip-licenses==5.5.5
 
 typecheck: install
 	.venv/bin/pyright connectors_sdk

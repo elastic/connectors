@@ -364,10 +364,16 @@ class SandflyClient:
                 yield result_item, more_results
 
     async def get_ssh_keys(self):
-        ssh_url = f"{self.server_url}/sshhunter/summary"
-        content = await self.client.content_get(url=ssh_url)
+        page = 1
+        more_results = True
 
-        if content is not None:
+        while more_results:
+            ssh_url = f"{self.server_url}/sshhunter/summary?page={page}"
+            content = await self.client.content_get(url=ssh_url)
+
+            if content is None:
+                break
+
             content_json = json.loads(content)
 
             more_results = content_json["more_results"]
@@ -381,16 +387,34 @@ class SandflyClient:
                 if key_details is not None:
                     yield json.loads(key_details), more_results
 
-    async def get_hosts(self):
-        hosts_url = f"{self.server_url}/hosts"
-        content = await self.client.content_get(url=hosts_url)
+            if not data_list:
+                break
 
-        if content is not None:
+            page += 1
+
+    async def get_hosts(self):
+        page = 1
+        more_results = True
+
+        while more_results:
+            hosts_url = f"{self.server_url}/hosts?page={page}"
+            content = await self.client.content_get(url=hosts_url)
+
+            if content is None:
+                break
+
             content_json = json.loads(content)
 
+            more_results = content_json.get("more_results", False)
             data_list = content_json["data"]
+
             for host in data_list:
                 yield host
+
+            if not data_list:
+                break
+
+            page += 1
 
     async def get_license(self):
         license_url = f"{self.server_url}/license"

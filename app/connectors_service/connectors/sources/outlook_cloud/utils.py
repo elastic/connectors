@@ -17,6 +17,14 @@ _GRAPH_DATETIME = re.compile(
 
 LEGACY_IMPORTANCE = {"low": "Low", "normal": "Normal", "high": "High"}
 
+LEGACY_TASK_STATUS = {
+    "notstarted": "NotStarted",
+    "inprogress": "InProgress",
+    "completed": "Completed",
+    "waitingonothers": "WaitingOnOthers",
+    "deferred": "Deferred",
+}
+
 LEGACY_EVENT_TYPE = {
     "singleInstance": "Single",
     "occurrence": "Occurrence",
@@ -59,8 +67,8 @@ _DAY_GROUPS = {
 def graph_datetime_to_iso_utc(value):
     """Convert a Graph timestamp to ``YYYY-MM-DDTHH:MM:SSZ`` (UTC).
 
-    Python 3.10's ``datetime.fromisoformat`` rejects ``Z`` and fractions that are not 3
-    or 6 digits long (Graph can send 7), so the string is normalized first.
+    Graph can send a trailing ``Z`` and fractions that are not 3 or 6 digits long
+    (it can send 7), so the string is normalized first.
     Empty values are returned unchanged. A string that is not a timestamp raises
     ValueError.
     """
@@ -86,6 +94,13 @@ def graph_importance_to_legacy(importance):
     if not isinstance(importance, str):
         return importance
     return LEGACY_IMPORTANCE.get(importance.lower(), importance)
+
+
+def graph_task_status_to_legacy(status):
+    """`notStarted` becomes `NotStarted`, as legacy Outlook indexes it. Unknown values pass through."""
+    if not isinstance(status, str):
+        return status
+    return LEGACY_TASK_STATUS.get(status.lower(), status)
 
 
 def graph_event_type_to_legacy(event_type):

@@ -4,17 +4,15 @@
     "local>elastic/renovate-config",
     "github>elastic/renovate-config:only-chainguard"
   ],
+  "timezone": "UTC",
   "schedule": [
-    "* * * * 0,6"
+    "before 4am on monday"
+  ],
+  "gitIgnoredAuthors": [
+    "elasticmachine@users.noreply.github.com"
   ],
   "labels": [
-    "renovate",
-    "auto-backport",
-    "v8.19.0",
-    "v9.4.0",
-    "v9.5.0",
-    "v9.6.0",
-    "v9.7.0"
+    "renovate"
   ],
   "packageRules": [
     {
@@ -22,6 +20,29 @@
       "matchPackageNames": [
         "/^cgr.dev//"
       ]
+    },
+    {
+      "description": "GitHub Actions: weekly, Monday before 4am UTC (own PRs, separate from Wolfi), newest version at least 14 days old, pinned to commit SHAs by the shared best-practices preset. Majors are allowed, that is how actions are versioned; review each PR.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "enabled": true,
+      "schedule": [
+        "before 4am on monday"
+      ],
+      "minimumReleaseAge": "14 days",
+      "internalChecksFilter": "strict"
+    },
+    {
+      "description": "GitHub Actions: do not update action inputs ('python-version') or runner labels ('runs-on'); Renovate extracts them as dependencies, but they are not versioned actions.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchDepTypes": [
+        "uses-with",
+        "github-runner"
+      ],
+      "enabled": false
     },
     {
       "matchPackageNames": [

@@ -243,7 +243,7 @@ class GMailDataSource(BaseDataSource):
 
         return document
 
-    async def get_access_control(self):
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Yields all users found in the Google Workspace associated with the configured service account.
 
         Yields:
@@ -300,7 +300,7 @@ class GMailDataSource(BaseDataSource):
 
         return message_doc_with_access_control
 
-    async def get_docs(self, filtering=None):
+    async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Yields messages for all users present in the Google Workspace.
         Includes spam and trash messages, if the corresponding configuration value is set to `True`.
 
