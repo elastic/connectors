@@ -98,7 +98,7 @@ class RejectedDocuments:
         return doc
 
     async def settle(self):
-        """A position that covers a rejected document is saved after its dead letter entry had a chance to be written."""
+        """Returns once the dead letter entry of every document rejected so far is written or counted as failed."""
         if self._dead_letter is not None:
             await self._dead_letter.drain()
 
