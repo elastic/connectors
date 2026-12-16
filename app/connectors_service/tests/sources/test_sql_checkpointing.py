@@ -42,6 +42,7 @@ from tests.test_checkpointing import (
     FakeIndex,
     checkpoint_state,
     crash,
+    destination,
     real_sleep,
     snapshot_streams,
     streams,
@@ -403,7 +404,10 @@ def small_pages():
 @pytest.fixture
 def es():
     fake = FakeElasticsearch()
-    with patch("connectors.es.sink.ESManagementClient", return_value=fake):
+    with (
+        patch("connectors.es.sink.ESManagementClient", return_value=fake),
+        patch("connectors.sync_job_runner.ESManagementClient", return_value=fake),
+    ):
         yield fake
 
 
@@ -473,6 +477,7 @@ async def test_full_sync_reads_every_table_as_a_stream(es, sync, database):
                 "complete": True,
             },
         ],
+        "destination": destination(es),
         "snapshot": None,
     }
 
