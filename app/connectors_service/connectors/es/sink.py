@@ -28,7 +28,7 @@ from collections import deque
 from connectors_sdk.filtering.basic_rule import BasicRuleEngine, parse
 from connectors_sdk.filtering.validation import Filter
 from connectors_sdk.logger import logger, tracer
-from connectors_sdk.source import Checkpoint
+from connectors_sdk.source import STREAM_FIELD, Checkpoint, StreamTruncated
 from connectors_sdk.utils import (
     iso_utc,
 )
@@ -51,6 +51,7 @@ from connectors.config import (
 )
 from connectors.es import TIMESTAMP_FIELD
 from connectors.es.management_client import ESManagementClient
+from connectors.fencing import VERSION_CONFLICT, VERSION_TYPE, StaleWriteError
 from connectors.protocol import JobType
 from connectors.protocol.connectors import (
     DELETED_DOCUMENT_COUNT,
@@ -104,6 +105,8 @@ SUCCESSFUL_RESULTS = ("created", "deleted", "updated", "noop")
 
 # Per-item bulk failures that should be retried (aligned with TransientElasticsearchRetrier).
 TRANSIENT_ITEM_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+# Seconds between two progress lines of a streaming sync.
+STREAMING_PROGRESS_INTERVAL = 60
 
 # Reuse the same serializer the elasticsearch client uses to send bulk
 # requests, so the cap check below sees byte-for-byte the wire payload
@@ -183,6 +186,8 @@ class Sink:
       final outcome -- default: `None`
     - `streaming` -- the source never ends, so the open batch is sent at
       every checkpoint -- default: `False`
+    - `fence` -- a `WriteFence` that is checked before every bulk request and
+      versions the operations -- default: `None`
     """
 
     def __init__(
@@ -201,11 +206,13 @@ class Sink:
         max_text_document_size=None,
         checkpoints=None,
         streaming=False,
+        fence=None,
     ):
         self.client = client
         self.queue = queue
         self.checkpoints = checkpoints
         self.streaming = streaming
+        self.fence = fence
         self._batch_num = 0
         self._operations = 0
         # ids of every dispatched batch whose bulk request has no final outcome yet, by batch number
@@ -239,16 +246,20 @@ class Sink:
     def _bulk_op(self, doc, operation=OP_INDEX):
         doc_id = doc["_id"]
         index = doc["_index"]
+        action = {"_index": index, "_id": doc_id}
 
-        if operation == OP_INDEX:
-            return [{operation: {"_index": index, "_id": doc_id}}, doc["doc"]]
         if operation == OP_UPDATE:
             return [
-                {operation: {"_index": index, "_id": doc_id}},
+                {operation: action},
                 {"doc": doc["doc"], "doc_as_upsert": True},
             ]
+        if self.fence is not None:
+            # The version is set when the batch is sent, see `_version_batch`.
+            action["version_type"] = VERSION_TYPE
+        if operation == OP_INDEX:
+            return [{operation: action}, doc["doc"]]
         if operation == OP_DELETE:
-            return [{operation: {"_index": index, "_id": doc_id}}]
+            return [{operation: action}]
 
         raise TypeError(operation)
 
@@ -282,6 +293,18 @@ class Sink:
             self._populate_stats(stats, res)
 
         return res
+
+    def _version_batch(self, batch):
+        """Gives the operations of a batch one version, so a retry of some of them is not older than the rest."""
+        if self.fence is None:
+            return
+        version = self.fence.version()
+        for line in batch:
+            if len(line) != 1:
+                continue
+            (action,) = line.values()
+            if isinstance(action, dict) and action.get("version_type") == VERSION_TYPE:
+                action["version"] = version
 
     def _map_id_to_op(self, operations):
         """
@@ -348,8 +371,26 @@ class Sink:
                 break
         return {"items": items, "errors": errors}
 
+    async def _bulk_insert(self, operations, pipeline_name):
+        if self.fence is None:
+            return await self.client.bulk_insert(operations, pipeline_name)
+        res = await self.client.bulk_insert(
+            operations, pipeline_name, before_send=self.fence.check
+        )
+        for item in res.get("items", []):
+            for op, result in item.items():
+                error = result.get("error")
+                if (
+                    op in (OP_INDEX, OP_DELETE)
+                    and result.get("status") == 409
+                    and isinstance(error, dict)
+                    and error.get("type") == VERSION_CONFLICT
+                ):
+                    raise StaleWriteError(result.get("_id"), error.get("reason"))
+        return res
+
     async def _bulk_insert_with_transient_item_retries(self, operations, pipeline_name):
-        res = await self.client.bulk_insert(operations, pipeline_name)
+        res = await self._bulk_insert(operations, pipeline_name)
         items = list(res.get("items", []))
         entries = self._split_operations(operations)
 
@@ -377,9 +418,9 @@ class Sink:
 
                 retried = self._retry_positions(entries, failed)
                 retry_ops = [line for i in retried for line in entries[i]]
-                retry_items = (
-                    await self.client.bulk_insert(retry_ops, pipeline_name)
-                ).get("items", [])
+                retry_items = (await self._bulk_insert(retry_ops, pipeline_name)).get(
+                    "items", []
+                )
                 if len(retry_items) != len(retried):
                     break
                 for i, item in zip(retried, retry_items, strict=True):
@@ -603,6 +644,7 @@ class Sink:
             async def _dispatch_batch():
                 nonlocal batch_ids, stats, bulk_size
                 await self._wait_for_ids(batch_ids)
+                self._version_batch(batch)
                 self._batch_num += 1
                 self._unresolved[self._batch_num] = batch_ids
                 await self.bulk_tasks.put(
@@ -702,6 +744,7 @@ class Sink:
 
             await self.bulk_tasks.join(raise_on_error=True)
             if len(batch) > 0:
+                self._version_batch(batch)
                 self._batch_num += 1
                 self._unresolved[self._batch_num] = batch_ids
                 await self._resolve_batch(self._batch_num, batch, stats)
@@ -760,6 +803,8 @@ class Extractor:
         self._logger = logger_ or logger
         self._canceled = False
         self.skip_unchanged_documents = skip_unchanged_documents
+        self._streaming = False
+        self._progress_logged_at = time.monotonic()
 
     async def _deferred_index(self, lazy_download, doc_id, doc, operation):
         try:
@@ -801,7 +846,7 @@ class Extractor:
 
     async def _sanitize(self, generator):
         async for item in generator:
-            if isinstance(item, Checkpoint):
+            if isinstance(item, (Checkpoint, StreamTruncated)):
                 yield item
             else:
                 doc, *other = item
@@ -814,6 +859,7 @@ class Extractor:
                 case JobType.FULL | JobType.INCREMENTAL if self.checkpoints is not None:
                     await self.get_docs_incrementally(sanitized_generator)
                 case JobType.STREAMING:
+                    self._streaming = True
                     await self.get_docs_incrementally(sanitized_generator)
                 case JobType.FULL:
                     await self.get_docs(sanitized_generator)
@@ -996,9 +1042,14 @@ class Extractor:
                     await self.put_doc(doc)
                     continue
 
+                if isinstance(doc, StreamTruncated):
+                    await lazy_downloads.join()
+                    await self._delete_stream_docs(doc.stream)
+                    continue
+
                 self.counters.increment(DOCS_EXTRACTED)
                 doc, lazy_download, operation = doc
-                if count % self.display_every == 0:
+                if self._progress_due(count):
                     self._log_progress()
 
                 doc_id = doc.pop("_id")
@@ -1066,13 +1117,30 @@ class Extractor:
             await self._delete_stale_snapshot_docs()
         await self.put_doc(END_DOCS)
 
-    async def _delete_stale_snapshot_docs(self):
-        """Deletes what a finished snapshot did not see: documents of completely
-        enumerated streams that were not written during the snapshot."""
+    async def _settled(self):
         # The sink resolves the future when everything queued so far has a final outcome.
         settled = asyncio.get_running_loop().create_future()
         await self.put_doc(settled)
         await settled
+
+    async def _delete_stream_docs(self, stream):
+        """Deletes every document of a stream the source reported as emptied."""
+        await self._settled()
+        # Without a refresh the search does not return the documents that were just written.
+        await self.client.refresh(self.index)
+        self._logger.info(f"Deleting the documents of stream '{stream}'")
+        async for doc_id in self.client.yield_document_ids(
+            self.index, {"term": {STREAM_FIELD: stream}}
+        ):
+            await self.put_doc(
+                {"_op_type": OP_DELETE, "_index": self.index, "_id": doc_id}
+            )
+            self.counters.increment(DELETES_QUEUED)
+
+    async def _delete_stale_snapshot_docs(self):
+        """Deletes what a finished snapshot did not see: documents of completely
+        enumerated streams that were not written during the snapshot."""
+        await self._settled()
 
         query = self.checkpoints.sweep_query()
         if query is None:
@@ -1178,6 +1246,16 @@ class Extractor:
             )
             self.counters.increment(DELETES_QUEUED)
 
+    def _progress_due(self, count):
+        if not self._streaming:
+            return count % self.display_every == 0
+        # A streaming sync never ends, a line per `display_every` documents would never end either.
+        now = time.monotonic()
+        if now - self._progress_logged_at < STREAMING_PROGRESS_INTERVAL:
+            return False
+        self._progress_logged_at = now
+        return True
+
     def _log_progress(
         self,
     ):
@@ -1259,6 +1337,22 @@ class SyncOrchestrator:
 
     async def prepare_checkpoint_fields(self, index_name):
         await self.es_management_client.ensure_checkpoint_fields_mapping(index_name)
+
+    async def keep_delete_versions(self, index_name, seconds):
+        """A write of a worker that lost its job is rejected on a deleted document for as long as the index keeps the version of the delete."""
+        try:
+            raised = await self.es_management_client.ensure_gc_deletes(
+                index_name, seconds
+            )
+        except Exception as e:
+            self._logger.warning(
+                f"Could not raise index.gc_deletes of '{index_name}' to {seconds} seconds: {e}"
+            )
+            return
+        if raised:
+            self._logger.info(
+                f"Raised index.gc_deletes of {', '.join(raised)} to {seconds} seconds"
+            )
 
     def done(self):
         """
@@ -1362,6 +1456,7 @@ class SyncOrchestrator:
         skip_unchanged_documents=False,
         enable_bulk_operations_logging=False,
         checkpoints=None,
+        fence=None,
     ):
         """Performs a batch of `_bulk` calls, given a generator of documents
 
@@ -1375,6 +1470,7 @@ class SyncOrchestrator:
         - content_extraction_enabled: if enabled, will download content -- default: `True`
         - options: dict of options (from `elasticsearch.bulk` in the config file)
         - checkpoints: the `SyncCheckpoints` of a data source that yields checkpoints -- default: `None`
+        - fence: the `WriteFence` of the job -- default: `None`
         """
         if self._extractor_task is not None or self._sink_task is not None:
             msg = "Async bulk task has already started."
@@ -1451,6 +1547,7 @@ class SyncOrchestrator:
             max_text_document_size=max_text_document_size,
             checkpoints=checkpoints,
             streaming=job_type == JobType.STREAMING,
+            fence=fence,
         )
         self._sink_task = asyncio.create_task(
             self._sink.run(), name=f"Sink for {job_type} sync to {index}"

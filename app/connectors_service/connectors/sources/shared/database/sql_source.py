@@ -222,8 +222,7 @@ class SqlDocumentIds(BaseDataSource):
         return {DECONFLICTED_IDS: True} if self._deconflicted_ids else {}
 
     def _full_sync_writes_ids(self):
-        # The cursor is saved with a partial update, which can't remove a key, so off is written out.
-        self._sync_cursor = {DECONFLICTED_IDS: self._deconflicted_ids}
+        self._sync_cursor = self._id_state() or None
         if any(
             isinstance(checkpoint.state, dict)
             and checkpoint.state != RETIRED
@@ -243,7 +242,8 @@ class SqlDocumentIds(BaseDataSource):
                 "An incremental sync would index rows under new ids next to the documents they already have, so nothing is synced. Run a full sync."
             )
             raise DocumentIdsChangedError(msg)
-        self._sync_cursor = {DECONFLICTED_IDS: self._deconflicted_ids}
+        # The cursor of a completed sync replaces the stored one.
+        self._sync_cursor = self._id_state() or None
 
     def _streaming_sync_keeps_ids(self, states):
         """Raises `StreamingResyncRequired` for the streams in `states`, stored states by stream, whose documents have ids of the other scheme."""

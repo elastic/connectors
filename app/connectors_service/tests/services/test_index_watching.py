@@ -6,6 +6,7 @@
 import asyncio
 import time
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -57,7 +58,7 @@ SERVICES = [
     pytest.param(
         StreamingSyncJobExecutionService,
         "connectors.services.job_execution",
-        IndexWatch(JOBS_INDEX, streaming_execution_wake_up_query([], ["1"])),
+        IndexWatch(JOBS_INDEX, streaming_execution_wake_up_query([], ["1"], 60)),
         id="sync_streaming",
     ),
     pytest.param(
@@ -78,7 +79,7 @@ def index_mock():
     index.close = AsyncMock()
     index.supported_connectors = Mock(side_effect=lambda **_: AsyncIterator([]))
     index.pending_jobs = Mock(side_effect=lambda **_: AsyncIterator([]))
-    index.stale_streaming_jobs = Mock(side_effect=lambda *_: AsyncIterator([]))
+    index.streaming_jobs = Mock(side_effect=lambda *_: AsyncIterator([]))
     return index
 
 
@@ -266,6 +267,26 @@ def job(job_type, status, job_id=None, **fields):
     )
 
 
+def checkpoint_stream(count):
+    """The writes of a worker to the one streaming job document of connector 1: saved positions and heartbeats."""
+    now = datetime.now(timezone.utc)
+    return [
+        job(
+            "streaming",
+            "in_progress",
+            job_id="1-streaming",
+            worker_id="worker",
+            write_epoch=3,
+            position={"lsn": n} if n % 2 else {"lsn": n - 1},
+            checkpointed_at=(now + timedelta(seconds=n)).isoformat(),
+            last_seen=(now + timedelta(seconds=n)).isoformat(),
+            lease_expires_at=(now + timedelta(seconds=n + 60)).isoformat(),
+            indexed_document_count=n * 10,
+        )
+        for n in range(count)
+    ]
+
+
 EXECUTION_SERVICES = [
     pytest.param(klass, "connectors.services.job_execution", id=klass.name)
     for klass in (
@@ -288,12 +309,8 @@ async def test_reports_of_a_running_streaming_job_wake_no_execution_service(
     service = make_service(service_klass)
     service.idling = 30
     service.service_config["long_poll_min_interval"] = 0.01
-    reports = [
-        job("streaming", "in_progress", indexed_document_count=count)
-        for count in range(20)
-    ]
 
-    assert await polls_while(service, indices, es, reports) == 0
+    assert await polls_while(service, indices, es, checkpoint_stream(20)) == 0
     assert len(es.searches) > 0
 
 
@@ -302,6 +319,16 @@ async def test_reports_of_a_running_streaming_job_wake_no_execution_service(
     [
         (StreamingSyncJobExecutionService, job("streaming", "pending"), 1),
         (StreamingSyncJobExecutionService, job("streaming", "suspended"), 1),
+        (
+            StreamingSyncJobExecutionService,
+            job("streaming", "canceling", last_seen="2026-01-01T00:00:00+00:00"),
+            1,
+        ),
+        (
+            StreamingSyncJobExecutionService,
+            job("streaming", "canceling", last_seen="2999-01-01T00:00:00+00:00"),
+            0,
+        ),
         (StreamingSyncJobExecutionService, job("full", "completed"), 1),
         (StreamingSyncJobExecutionService, job("full", "error"), 1),
         (StreamingSyncJobExecutionService, job("full", "pending"), 0),
@@ -324,6 +351,63 @@ async def test_execution_service_wakes_up_for_the_jobs_it_waits_for(
     service.idling = 30
 
     assert await polls_while(service, indices, es, [write]) == polls
+
+
+@pytest.mark.parametrize(
+    "indices", ["connectors.services.job_scheduling"], indirect=True
+)
+@pytest.mark.asyncio
+async def test_checkpoints_of_the_streaming_job_do_not_wake_the_scheduler(
+    indices, set_env
+):
+    es = FakeElasticsearch()
+    es.create(CONNECTORS_INDEX)
+    es.create(JOBS_INDEX)
+    service = make_service(JobSchedulingService)
+    service.idling = 30
+    service.service_config["long_poll_min_interval"] = 0.01
+
+    assert await polls_while(service, indices, es, checkpoint_stream(20)) == 0
+
+
+@pytest.mark.parametrize(
+    "indices", ["connectors.services.job_execution"], indirect=True
+)
+@pytest.mark.asyncio
+async def test_streaming_job_that_stops_and_starts_wakes_its_services_once_per_change(
+    indices, set_env
+):
+    """The document is the same through every status, so only its status tells the writes apart."""
+    es = FakeElasticsearch()
+    es.create(JOBS_INDEX)
+    service = make_service(StreamingSyncJobExecutionService)
+    service.idling = 30
+    service.service_config["long_poll_min_interval"] = 0.01
+    with (
+        patch("connectors.es.index_watcher.ESClient", return_value=fake_client(es)),
+        patch("connectors.es.index_watcher.VISIBILITY_DELAYS", (0,)),
+    ):
+        running = asyncio.ensure_future(service.run())
+        await asyncio.sleep(0.1)
+
+        async def polls_for(writes):
+            before = indices.supported_connectors.call_count
+            for index, source in writes:
+                es.write(index, source=source)
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.1)
+            return indices.supported_connectors.call_count - before
+
+        assert await polls_for(checkpoint_stream(5)) == 0
+        assert await polls_for([job("streaming", "suspended", "1-streaming")]) == 1
+        assert await polls_for(checkpoint_stream(5)) == 0
+        assert await polls_for([job("streaming", "error", "1-streaming")]) == 0
+        assert await polls_for([job("streaming", "pending", "1-streaming")]) == 1
+        assert await polls_for(checkpoint_stream(5)) == 0
+
+        service.stop()
+        with pytest.raises(asyncio.CancelledError):
+            await running
 
 
 def connector_document(**fields):

@@ -17,7 +17,7 @@ Elasticsearch answers when the index is written to, or when the timeout passes. 
 | Job scheduling | `.elastic-connectors` | connectors of this service with status `created` or `configured`, with edited sync rules, or whose `scheduling.streaming.enabled` or streams selected for streaming changed |
 | Content sync job execution | `.elastic-connectors-sync-jobs` | `full` and `incremental` jobs of this service's connectors that are not `in_progress` or `canceling`, and their `streaming` jobs that stopped |
 | Access control sync job execution | `.elastic-connectors-sync-jobs` | `access_control` jobs of this service's connectors that are not `in_progress` or `canceling` |
-| Streaming sync job execution | `.elastic-connectors-sync-jobs` | `streaming` jobs of this service's connectors that are `pending` or `suspended`, and their `full` and `incremental` jobs that ended |
+| Streaming sync job execution | `.elastic-connectors-sync-jobs` | `streaming` jobs of this service's connectors that are `pending` or `suspended`, or `canceling` without a worker, and their `full` and `incremental` jobs that ended |
 
 The scheduler only reads `.elastic-connectors`. It wakes up for the states it acts on right away: a new connector gets its configuration schema, a changed configuration is validated, edited sync rules are validated. Handling a connector moves it out of that state, so the scheduler's own writes don't wake it up. Sync bookkeeping and heartbeats on the connector document don't wake it up either, which keeps the number of pings to the data source where it was. Schedules are checked by the regular poll.
 
@@ -27,15 +27,32 @@ The job cleanup service works on a timer and does not long poll.
 
 ### Streaming
 
-A streaming job and the content syncs of its connector take turns, see [STREAMING.md](STREAMING.md), so each of the two services also wakes up when the other one is done:
+A connector has one streaming job, the document `<connector id>-streaming`, see [STREAMING.md](STREAMING.md). It is written in place through every status, so only the status of a write tells whether it matters.
 
-- The streaming service wakes up for a streaming job it can start (`pending` or `suspended`) and for a `full` or `incremental` job that ended as `completed`, `canceled` or `error`, because a streaming job does not start while a content sync is waiting or running.
-- The content service wakes up for a streaming job that is `suspended`, `canceled` or `error`, because a content sync does not start while the streaming job runs.
-- A running streaming job reports every few seconds. These writes keep the status `in_progress` and wake no service up.
+The streaming job and the content syncs of its connector take turns, so each of the two services also wakes up when the other one is done:
 
-The scheduler wakes up when `scheduling.streaming.enabled` of a connector is turned on or off, and when the streams in `selected_streams` with the sync mode `streaming` change. The fields are not mapped, so a query can't select them. The scheduler remembers the values it last acted on per connector, and the search after a write returns the values of the connectors that were written to. It wakes up when one differs. Its own writes, heartbeats and sync bookkeeping leave the values as they are.
+- The streaming service wakes up for a streaming job it can claim: one that is `pending` or `suspended`, and one that is `canceling` while its worker did not report for `service.streaming_takeover_timeout` seconds, which it claims to end it.
+- The streaming service wakes up for a `full` or `incremental` job that ended as `completed`, `canceled` or `error`, because the streaming job is not claimed while a content sync is waiting or running.
+- The content service wakes up for a streaming job that is `suspended`, `canceled` or `error`, because a content sync does not start while a worker holds the streaming job.
+- A worker saves the position of the job and renews its lease every few seconds. These writes keep the status `in_progress` and wake no service up. Each one costs the services that watch the index a small search, at most once per `service.long_poll_min_interval` and once per 5 intervals after a burst of 10.
+- While a streaming job runs the sync jobs index is written to all the time. A job that can start is then noticed within 5 seconds, where a quiet index takes about a second.
 
-The regular poll finds what depends on time passing: a streaming job whose worker stopped reporting is taken over at the first poll after 60 seconds without a report. The scheduler creates the streaming job of a connector at the first poll after its full sync completed.
+The scheduler moves the streaming job between the states no worker is in, and wakes up for what a user changes on the connector:
+
+| Change | Wakes the scheduler up |
+|---|---|
+| `scheduling.streaming.enabled` turned on or off, also by a worker that ends a canceled job | yes |
+| A stream selected for streaming, no longer selected, or its cursor field changed | yes |
+| Configuration saved, sync rules edited | yes, as for every connector |
+| `restart.next_attempt_at` of a failed job has passed | no, the first poll after it |
+| `release_at` of a job that was turned off has passed | no, the first poll after it |
+| A job whose worker stopped reporting is taken over, or ended when streaming is off | no, the first poll after its lease ran out |
+| The job document was deleted | no, the next poll creates it |
+| Pipeline or index name changed | no, the next poll |
+
+`scheduling.streaming.enabled` and `selected_streams` are not mapped, so a query can't select them. The scheduler remembers the values it last acted on per connector, and the search after a write returns the values of the connectors that were written to. It wakes up when one differs. Its own writes, heartbeats and sync bookkeeping leave the values as they are.
+
+A change that the scheduler turns into a status of the job reaches the streaming service through the job: turning streaming on moves the job from `canceled` to `pending`, which wakes the streaming service up.
 
 ## Settings
 

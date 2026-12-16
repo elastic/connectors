@@ -15,9 +15,13 @@ import functools
 from datetime import datetime, timezone
 
 from connectors_sdk.catalog import SYNC_MODE_STREAMING
+from elasticsearch import ConflictError
 
 from connectors.catalog import CatalogPublisher
-from connectors.config import DEFAULT_CATALOG_DISCOVERY_INTERVAL
+from connectors.config import (
+    DEFAULT_CATALOG_DISCOVERY_INTERVAL,
+    streaming_pause_retention,
+)
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
 from connectors.es.index_watcher import IndexWatch, IndexWatcher
@@ -35,8 +39,24 @@ from connectors.protocol import (
     scheduling_wake_up_query,
     supported_connectors_query,
 )
+from connectors.protocol.connectors import RUNNING_STATUSES
 from connectors.services.base import BaseService
+from connectors.streaming_state import (
+    SNAPSHOT_DONE,
+    after,
+    completed_snapshot,
+    event,
+    has_streaming_streams,
+    passed,
+    pending_stream,
+    plan_refresh,
+    release_resources,
+    streaming_enabled,
+)
 from connectors.utils import ConcurrentTasks, get_source_klass
+
+# The name under which a scheduler writes the streaming job while no worker holds it.
+SCHEDULER = "scheduler"
 
 STREAMING_SETTINGS_FIELDS = ("scheduling.streaming", "selected_streams")
 
@@ -74,6 +94,8 @@ class JobSchedulingService(BaseService):
                 "catalog_discovery_interval", DEFAULT_CATALOG_DISCOVERY_INTERVAL
             )
         )
+        # Connectors whose data source was told that streaming is off, so it is told once.
+        self._streaming_released = set()
 
     def stop(self):
         super().stop()
@@ -144,6 +166,7 @@ class JobSchedulingService(BaseService):
         source_klass = get_source_klass(self.source_list[connector.service_type])
         data_source = source_klass(connector.configuration)
         data_source.set_logger(connector.logger)
+        data_source.set_connector_id(connector.id)
 
         try:
             connector.log_debug("Validating configuration")
@@ -191,50 +214,167 @@ class JobSchedulingService(BaseService):
 
         await self._try_schedule_sync(connector, JobType.FULL)
 
-        if getattr(source_klass, "streaming_sync_enabled", False) and (
-            connector.streaming_sync_scheduling.get("enabled", False)
-        ):
-            await self._keep_streaming_sync_alive(connector)
+        if getattr(source_klass, "streaming_sync_enabled", False) is True:
+            try:
+                await self._manage_streaming_sync(connector, source_klass)
+            except ConflictError:
+                connector.log_debug(
+                    "The streaming sync changed while it was looked at, the next pass looks again"
+                )
+            except Exception as e:
+                connector.log_error(
+                    f"Failed to look after the streaming sync: {e}", exc_info=True
+                )
 
-    async def _keep_streaming_sync_alive(self, connector):
-        """Creates a streaming job if the connector has none and a full sync left a position to start from."""
+    async def _release(self, connector, source_klass, configuration=None):
+        return await release_resources(
+            source_klass,
+            configuration or connector.configuration,
+            connector.id,
+            connector.logger,
+        )
+
+    async def _content_sync_waiting_or_running(self, connector):
+        return await self.sync_job_index.content_sync_waiting_or_running(  # pyright: ignore
+            connector.id
+        )
+
+    async def _manage_streaming_sync(self, connector, source_klass):
+        """Creates the streaming job of a connector that streams and moves it between the states no worker is in."""
         try:
             await connector.reload()
         except DocumentNotFoundError:
             return
 
-        checkpoint = (connector.sync_cursor or {}).get("checkpoint") or {}
-        positions = [
-            stream
-            for stream in checkpoint.get("streams") or []
-            if stream.get("state") is not None
-        ]
-        if connector.last_sync_status != JobStatus.COMPLETED or not positions:
-            connector.log_debug("Streaming sync waits for a completed full sync")
+        wanted = streaming_enabled(connector) and has_streaming_streams(connector)
+        job = await self.sync_job_index.streaming_job(connector.id)  # pyright: ignore
+        created = False
+        if job is None:
+            if not wanted:
+                if connector.id not in self._streaming_released:
+                    # A new job has no position, so nothing can continue what an earlier one left on the backend.
+                    if await self._release(connector, source_klass):
+                        self._streaming_released.add(connector.id)
+                return
+            self._streaming_released.discard(connector.id)
+            job, created = await self.sync_job_index.create_streaming_job(connector)  # pyright: ignore
+            if created:
+                connector.log_info("Created the streaming sync job")
+                if not await self._content_sync_waiting_or_running(connector):
+                    # A job that is new has no position, so nothing continues from what the backend holds.
+                    await self._release(connector, source_klass)
+
+        running = job.status.value in RUNNING_STATUSES
+        if running and (wanted or not job.lease_expired()):
+            # A worker holds the job, or the next one takes it over.
             return
 
-        selected = connector.selected_streams
-        if selected is not None and not any(
-            stream.get("sync_mode") == SYNC_MODE_STREAMING for stream in selected
-        ):
-            connector.log_debug(
-                "Streaming sync waits for a stream that is selected with the sync mode 'streaming'"
+        # A job that was created here lost what it had, so it waits for the snapshots of the next full sync.
+        refresh = plan_refresh(job, connector, source_klass, forget=created)
+        if refresh.invalidated:
+            await self._release(connector, source_klass, job.configuration)
+        status = job.status
+        doc = dict(refresh.doc)
+        generation = job.generation
+        reasons = list(refresh.reasons)
+        to_status = status
+
+        if not wanted:
+            if status != JobStatus.CANCELED:
+                to_status = JobStatus.CANCELED
+                reasons.insert(0, "streaming was turned off")
+                doc.update(
+                    {
+                        "status": to_status.value,
+                        "canceled_at": after(0),
+                        "release_at": after(
+                            streaming_pause_retention(self.service_config, connector)
+                        ),
+                    }
+                )
+            if (
+                not has_streaming_streams(connector)
+                and not passed(job.release_at)
+                and (job.release_at is not None or self._holds_position(job))
+            ):
+                # Nothing can be resumed, so nothing is kept.
+                doc["release_at"] = after(0)
+        elif status == JobStatus.CANCELED:
+            to_status = JobStatus.PENDING
+            reasons.insert(0, "streaming was turned on")
+            doc.update({"status": to_status.value, "release_at": None})
+        elif (
+            status == JobStatus.ERROR
+            and refresh.startable()
+            and (
+                job.restart.get("next_attempt_at") is None
+                or passed(job.restart.get("next_attempt_at"))
             )
-            return
-
-        if await self.sync_job_index.streaming_sync_exists(  # pyright: ignore
-            connector.id
-        ) or await self.sync_job_index.content_sync_waiting_or_running(  # pyright: ignore
-            connector.id
         ):
-            return
+            to_status = JobStatus.PENDING
+            reasons.insert(
+                0,
+                f"attempt {int(job.restart.get('count') or 0) + 1} after the last failure",
+            )
+            doc["status"] = to_status.value
 
-        connector.log_info("Creating a streaming sync...")
-        await self.sync_job_index.create(  # pyright: ignore
-            connector=connector,
-            trigger_method=JobTriggerMethod.SCHEDULED,
-            job_type=JobType.STREAMING,
+        if refresh.changed or to_status == JobStatus.PENDING != status:
+            generation = refresh.new_generation(generation + 1)
+            doc.update(refresh.doc)
+        if doc or refresh.streams:
+            written = await job.take(
+                SCHEDULER,
+                doc=doc,
+                streams=refresh.streams or None,
+                event=event(
+                    generation, status.value, to_status.value, "; ".join(reasons)
+                )
+                if reasons
+                else None,
+                # Elasticsearch decides whether the lease of a worker that stopped reporting ran out.
+                claim=running,
+            )
+            if not written:
+                return
+            if reasons:
+                connector.log_info(
+                    f"Streaming sync is {to_status.value}: {'; '.join(reasons)}"
+                )
+
+        if not wanted and passed(job.release_at):
+            await self._release_paused_sync(connector, source_klass, job)
+
+    def _holds_position(self, job):
+        return job.position is not None or any(
+            stream.get("snapshot") == SNAPSHOT_DONE for stream in job.streams.values()
         )
+
+    async def _release_paused_sync(self, connector, source_klass, job):
+        """A streaming sync that stayed off past its deadline gives up its position and what the source holds for it."""
+        if await self._content_sync_waiting_or_running(connector):
+            return
+        if self._holds_position(job):
+            # Written before the release, so no worker continues from a position the backend no longer has.
+            snapshot_id, _, _ = completed_snapshot(connector)
+            await job.take(
+                SCHEDULER,
+                doc={"position": None, "checkpointed_at": None},
+                streams={
+                    name: pending_stream(stream.get("definition"), snapshot_id)
+                    for name, stream in job.streams.items()
+                },
+                event=event(
+                    job.generation,
+                    job.status.value,
+                    job.status.value,
+                    "it was not turned on again in time, its position and what the source held for it are released",
+                ),
+            )
+            connector.log_warning(
+                "The streaming sync was not turned on again in time. Releasing its position and what the data source holds for it, it needs a full sync to start again."
+            )
+        if await self._release(connector, source_klass):
+            await job.take(SCHEDULER, doc={"release_at": None})
 
     async def _run(self):
         """Main event loop."""

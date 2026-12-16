@@ -10,6 +10,7 @@ The state is stored under `CHECKPOINT_KEY` of the connector's `sync_cursor`:
     {
         "destination": "...",
         "streams": [{"stream": "...", "state": ..., "complete": true}],
+        "completed_snapshot": "...",
         "snapshot": {
             "id": "...",
             "fingerprint": "...",
@@ -20,8 +21,10 @@ The state is stored under `CHECKPOINT_KEY` of the connector's `sync_cursor`:
         }
     }
 
-`streams` is where the next incremental sync starts. `snapshot` is the progress
-of an unfinished full sync and is `null` otherwise. Streams are lists because
+`streams` is where the next incremental sync starts. `completed_snapshot` is the id
+of the full sync that last completed, by which a streaming job tells that `streams`
+has new snapshots to start from. `snapshot` is the progress of an unfinished full
+sync and is `null` otherwise. Streams are lists because
 Elasticsearch merges objects on a partial update and replaces lists.
 `destination` identifies the index that `streams` and `snapshot` were saved for.
 """
@@ -81,14 +84,15 @@ class SyncCheckpoints:
         cursor = dict(cursor or {})
         stored = cursor.pop(CHECKPOINT_KEY, None) or {}
         self.destination = destination
-        self.invalidated = bool(stored.get("streams") or stored.get("snapshot")) and (
-            destination is None or stored.get("destination") != destination
-        )
+        self.invalidated = any(
+            stored.get(key) for key in ("streams", "snapshot", "completed_snapshot")
+        ) and (destination is None or stored.get("destination") != destination)
         if self.invalidated:
             stored = {}
         self._source_cursor = cursor
         self._full = job_type == JobType.FULL
         self._committed = _load_streams(stored.get("streams"))
+        self._completed_snapshot = stored.get("completed_snapshot")
         self._snapshot = None
         self.resumed = False
         self.acknowledged_operations = 0
@@ -113,6 +117,13 @@ class SyncCheckpoints:
             )
             if not self.resumed:
                 self._snapshot = Snapshot(id=uuid.uuid4().hex, fingerprint=fingerprint)
+
+    def start_over(self):
+        """Gives up the unfinished snapshot: the full sync reads everything again."""
+        self._snapshot = Snapshot(
+            id=uuid.uuid4().hex, fingerprint=self._snapshot.fingerprint
+        )
+        self.resumed = False
 
     @property
     def is_snapshot(self):
@@ -183,6 +194,7 @@ class SyncCheckpoints:
     def final_cursor(self, source_cursor):
         """The sync cursor of a job that completed, which ends a snapshot."""
         if self._full:
+            self._completed_snapshot = self._snapshot.id
             return self._cursor(source_cursor, self._snapshot.streams, None)
         return self._cursor(source_cursor, self._committed, self._snapshot)
 
@@ -199,10 +211,11 @@ class SyncCheckpoints:
                 "sweepable": snapshot.sweepable,
                 "written": snapshot.written,
             }
-        return (source_cursor or {}) | {
-            CHECKPOINT_KEY: {
-                "destination": self.destination,
-                "streams": _dump_streams(streams),
-                "snapshot": snapshot,
-            }
+        checkpoint = {
+            "destination": self.destination,
+            "streams": _dump_streams(streams),
+            "snapshot": snapshot,
         }
+        if self._completed_snapshot is not None:
+            checkpoint["completed_snapshot"] = self._completed_snapshot
+        return (source_cursor or {}) | {CHECKPOINT_KEY: checkpoint}

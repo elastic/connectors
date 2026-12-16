@@ -30,6 +30,7 @@ from connectors_sdk.source import (
     Checkpoint,
     ConfigurableFieldValueError,
     StreamingResyncRequired,
+    StreamPosition,
 )
 from elastic_transport import JsonSerializer
 from pymongo.errors import OperationFailure
@@ -867,8 +868,17 @@ class FakeChangeStream:
         self.polls = list(polls)
         self.error = error
         self.alive = True
-        self.resume_token = None
         self.closed = False
+        self._opened = bool(polls) or error is None
+        self._resume_token = None
+
+    @property
+    def resume_token(self):
+        # Motor only has a token once the stream was opened.
+        if not self._opened:
+            msg = "'NoneType' object has no attribute 'resume_token'"
+            raise AttributeError(msg)
+        return self._resume_token
 
     async def try_next(self):
         if not self.polls:
@@ -878,7 +888,7 @@ class FakeChangeStream:
             return None
         change = self.polls.pop(0)
         position = change["_id"] if change else f"idle-{len(self.polls)}"
-        self.resume_token = {"_data": position}
+        self._resume_token = {"_data": position}
         return change
 
 
@@ -946,7 +956,7 @@ async def test_change_stream_events_become_operations_with_the_ids_of_a_full_syn
         ({"_id": 2, "title": "changed", "_sync_stream": STREAM}, None, "index"),
         ({"_id": "three", "title": "replaced", "_sync_stream": STREAM}, None, "index"),
         ({"_id": str(object_id), "_sync_stream": STREAM}, None, "delete"),
-        Checkpoint(STREAM, {"resume_token": {"_data": "idle-0"}}, complete=True),
+        StreamPosition({"resume_token": {"_data": "idle-0"}}),
     ]
     collection.watch.assert_called_once_with(
         full_document="updateLookup",
@@ -987,7 +997,7 @@ async def test_change_stream_yields_a_checkpoint_when_idle_and_during_a_burst():
             time.monotonic.side_effect = range(0, 100_000, 10)
             checkpoints = []
             async for item in source.get_docs_streaming():
-                if isinstance(item, Checkpoint):
+                if isinstance(item, StreamPosition):
                     checkpoints.append(item.state["resume_token"]["_data"])
 
     # The last one is the poll that finds the fake stream closed.
@@ -1234,3 +1244,19 @@ async def test_views_and_time_series_collections_are_not_streamed(collection_typ
 
     assert items[-1] == Checkpoint(STREAM, None, complete=True)
     assert catalog.streams[0].supported_sync_modes == ["full"]
+
+
+@pytest.mark.asyncio
+async def test_change_stream_continues_from_the_position_of_the_streaming_job():
+    async with streaming_source([None], {"cluster_time": [1600000000, 1]}) as (
+        source,
+        collection,
+        _,
+    ):
+        source.set_streaming_position({"resume_token": {"_data": "saved"}})
+        with pytest.raises(StreamingResyncRequired, match="was closed"):
+            async for _ in source.get_docs_streaming():
+                pass
+
+    assert collection.watch.call_args.kwargs["resume_after"] == {"_data": "saved"}
+    assert collection.watch.call_args.kwargs["start_at_operation_time"] is None

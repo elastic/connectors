@@ -16,7 +16,7 @@ from sqlalchemy.exc import ProgrammingError
 
 from connectors.checkpoints import SNAPSHOT_FIELD
 from connectors.es.sink import BULK_RESPONSES, RESULT_ERROR
-from connectors.protocol import Connector, JobStatus, JobType, SyncJob
+from connectors.protocol import Connector, JobStatus, JobType
 from connectors.sources.postgresql import PostgreSQLDataSource, PostgreSQLQueries
 from connectors.sources.postgresql.client import Column, TableSnapshot
 from connectors.sources.shared.database.generic_database import (
@@ -30,8 +30,10 @@ from tests.test_checkpointing import (
     FakeElasticsearch,
     FakeIndex,
     checkpoint_state,
+    connector_settings,
     crash,
     destination,
+    job_document,
     real_sleep,
     snapshot_streams,
     streams,
@@ -330,23 +332,22 @@ def configuration(**values):
 def create_job(
     connector_index, job_type=JobType.FULL, filtering=None, bulk=None, **config
 ):
-    job_index = FakeIndex(
+    connector_settings(connector_index, configuration(**config), filtering)
+    job_index, sync_job = job_document(
+        connector_index,
+        job_type,
         {
-            "job_type": job_type.value,
-            "status": "pending",
-            "connector": {
-                "id": "1",
-                "index_name": INDEX,
-                "service_type": "postgresql",
-                "configuration": configuration(**config),
-                "filtering": filtering or {},
-                "pipeline": {"name": "pipeline"},
-            },
-        }
+            "id": "1",
+            "index_name": INDEX,
+            "service_type": "postgresql",
+            "configuration": configuration(**config),
+            "filtering": filtering or {},
+            "pipeline": {"name": "pipeline"},
+        },
     )
     runner = SyncJobRunner(
         source_klass=PostgreSQLDataSource,
-        sync_job=SyncJob(job_index, {"_id": "job", "_source": job_index.source}),
+        sync_job=sync_job,
         connector=Connector(
             connector_index, {"_id": "1", "_source": connector_index.source}
         ),
@@ -412,6 +413,7 @@ async def test_full_sync_reads_every_table_as_a_stream(es, connector_index, data
         STREAM_FIELD: stream("a"),
     }
     assert checkpoint_state(connector_index) == {
+        "destination": destination(es),
         "streams": [
             {
                 "stream": stream("a"),
@@ -424,7 +426,6 @@ async def test_full_sync_reads_every_table_as_a_stream(es, connector_index, data
                 "complete": True,
             },
         ],
-        "destination": destination(es),
         "snapshot": None,
     }
 
@@ -1419,7 +1420,7 @@ async def test_ids_of_existing_connectors_are_the_released_ones(
         "xe_public_emp_table_west_8",
         "xe_public_site_north_7",
     }
-    assert id_scheme(connector_index) is False
+    assert id_scheme(connector_index) is None
     assert all(
         "deconflicted_ids" not in stream_["state"]
         for stream_ in streams(connector_index).values()
@@ -1513,7 +1514,7 @@ async def test_full_sync_after_the_id_setting_changed_leaves_one_document_per_ro
     await full_sync(connector_index, deconflicted_ids=after)
 
     assert set(es.docs) == ids_[after]
-    assert id_scheme(connector_index) is after
+    assert id_scheme(connector_index) == (after or None)
 
 
 async def test_interrupted_full_sync_starts_over_after_the_id_setting_changed(
