@@ -15,6 +15,7 @@ from connectors_sdk.logger import logger
 from connectors_sdk.source import (
     BaseDataSource,
     Checkpoint,
+    SnapshotRestartRequired,
     StreamingResyncRequired,
     StreamTruncated,
 )
@@ -809,6 +810,8 @@ class SyncJobRunner:
                 ):
                     sync_cursor = self.checkpoints.final_cursor(sync_cursor)
                 else:
+                    if isinstance(sync_error, SnapshotRestartRequired):
+                        self.checkpoints.discard_snapshot()
                     sync_cursor = self.checkpoints.cursor()
                     # `sync_done` only writes the cursor of a completed job.
                     await self.connector.update_sync_cursor(sync_cursor)

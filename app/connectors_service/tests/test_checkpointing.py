@@ -11,7 +11,12 @@ import copy
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from connectors_sdk.source import STREAM_FIELD, BaseDataSource, Checkpoint
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    BaseDataSource,
+    Checkpoint,
+    SnapshotRestartRequired,
+)
 
 from connectors.checkpoints import CHECKPOINT_KEY, SNAPSHOT_FIELD, SyncCheckpoints
 from connectors.es.sink import (
@@ -596,6 +601,42 @@ async def test_full_sync_starts_over(es, connector_index, source, resumed_job):
 
     assert es.written_ids() == ["t-1", "t-2", "t-3", "t-4", "t-9"]
     assert set(es.docs) == ids("t", 1, 2, 3, 4)
+    assert interrupted_snapshot not in {doc[SNAPSHOT_FIELD] for doc in es.docs.values()}
+
+
+class SourceThatCanNotContinue(FakeCheckpointingSource):
+    async def get_docs(self, filtering=None):
+        if self.checkpoint("t") is not None:
+            msg = "the position of the first attempt is gone"
+            raise SnapshotRestartRequired(msg)
+        async for item in super().get_docs(filtering):
+            yield item
+
+
+async def test_full_sync_starts_over_after_its_source_could_not_continue(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2, 3, 4)}
+    es.seed(previously_synced("t", 9))
+    es.hold("t-3")
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: "t" in snapshot_streams(connector_index))
+    await crash(job, connector_index, es)
+    interrupted_snapshot = es.docs["t-1"][SNAPSHOT_FIELD]
+
+    _, job_index = await run_job(connector_index, source_klass=SourceThatCanNotContinue)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "the position of the first attempt is gone" in job_index.source["error"]
+    assert checkpoint_state(connector_index)["snapshot"] is None
+    assert "t-9" in es.docs
+
+    # A row the interrupted sync wrote is deleted before the next one starts.
+    del source.tables["t"][1]
+    await run_job(connector_index, source_klass=SourceThatCanNotContinue)
+
+    assert set(es.docs) == ids("t", 2, 3, 4)
     assert interrupted_snapshot not in {doc[SNAPSHOT_FIELD] for doc in es.docs.values()}
 
 

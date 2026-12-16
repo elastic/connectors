@@ -427,6 +427,10 @@ class StreamingResyncRequired(Exception):
         )
 
 
+class SnapshotRestartRequired(Exception):
+    """Raised by `get_docs` when an interrupted full sync can't be continued. The sync fails and the next full sync starts from the beginning."""
+
+
 class BaseDataSource:
     """Base class, defines a loose contract."""
 
