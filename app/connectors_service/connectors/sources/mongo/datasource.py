@@ -818,7 +818,7 @@ class MongoDataSource(BaseDataSource):
     async def _chunk_after(self, collection, session, find_options, after, size):
         """Reads up to `size` documents in `_id` order, the ones after the `_id` `after` if it is not `NO_ID`.
 
-        Returns them and whether the collection may have more. One answer of the server is read, so a chunk never holds more than 16 MB.
+        Returns them and whether the collection may have more. It stops at the first answer of the server that holds such a document, so a chunk never holds more than 16 MB.
         """
         if isinstance(after, MaxKey):
             return [], False
@@ -833,23 +833,28 @@ class MongoDataSource(BaseDataSource):
         cursor = collection.find_raw_batches(
             **options, sort=ID_ORDER, hint=ID_ORDER, limit=limit, session=session
         )
+        bound = bson.encode({"_id": after}) if bounded else None
+        docs = []
+        fetched = 0
         try:
-            raw = b""
-            async for batch in cursor:
-                raw = batch
-                break
-            more = cursor.alive
+            # An answer can hold the bound alone, when that document is large.
+            async for raw in cursor:
+                batch = bson.decode_all(raw, collection.codec_options)
+                if (
+                    fetched == 0
+                    and batch
+                    and bson.encode({"_id": batch[0]["_id"]}) == bound
+                ):
+                    docs = batch[1:]
+                else:
+                    docs.extend(batch)
+                fetched += len(batch)
+                if docs:
+                    break
+            more = cursor.alive or fetched >= limit
         finally:
             await cursor.close()
 
-        docs = bson.decode_all(raw, collection.codec_options) if raw else []
-        more = more or len(docs) >= limit
-        if (
-            bounded
-            and docs
-            and bson.encode({"_id": docs[0]["_id"]}) == bson.encode({"_id": after})
-        ):
-            docs = docs[1:]
         if more or not bounded or (docs and isinstance(docs[-1]["_id"], MaxKey)):
             return docs, more
         # A scan of the `_id` index from a lower bound ends before MaxKey, one of a clustered collection includes it.

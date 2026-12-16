@@ -1516,19 +1516,27 @@ def test_position_keeps_the_bson_type_of_an_id(value):
 
 
 class FakeRawCursor:
-    """The first answer of the server to a `find`, as `find_raw_batches` returns it."""
+    """The answers of the server to a `find`, as `find_raw_batches` returns them."""
 
     def __init__(self, docs, limit, batch_size, failure):
-        self._batch = docs[: min(limit, batch_size)]
+        self._docs = docs[:limit]
+        self._batch_size = batch_size
         self._failure = failure
-        # The server closes a cursor that reached its limit or the end of the scan.
-        self.alive = len(self._batch) < min(limit, len(docs))
+        self.alive = True
+        self.batches = 0
         self.close = AsyncMock()
 
     async def __aiter__(self):
         if self._failure is not None:
             raise self._failure
-        yield b"".join(bson.encode(doc) for doc in self._batch)
+        position = 0
+        while self.alive:
+            batch = self._docs[position : position + self._batch_size]
+            position += len(batch)
+            self.batches += 1
+            # The server closes a cursor that reached its limit or the end of the scan.
+            self.alive = position < len(self._docs)
+            yield b"".join(bson.encode(doc) for doc in batch)
 
 
 class FakeCollection:
@@ -1542,6 +1550,7 @@ class FakeCollection:
         self.docs = docs
         self.failures = list(failures)
         self.find_calls = []
+        self.cursors = []
         self.codec_options = CodecOptions()
         self.estimated_document_count = AsyncMock(return_value=len(docs))
         self.database = MagicMock()
@@ -1569,9 +1578,11 @@ class FakeCollection:
     def find_raw_batches(self, **kwargs):
         self.find_calls.append(kwargs)
         failure = self.failures.pop(0) if self.failures else None
-        return FakeRawCursor(
+        cursor = FakeRawCursor(
             self._scan(None, kwargs), kwargs["limit"], kwargs["batch_size"], failure
         )
+        self.cursors.append(cursor)
+        return cursor
 
     async def _cursor(self, docs):
         for doc in docs:
@@ -1798,6 +1809,21 @@ async def test_advanced_rules_are_resumed_when_they_read_the_whole_collection(
         "limit": 2,
         "session": session,
     }
+
+
+@pytest.mark.asyncio
+async def test_chunk_is_read_on_when_the_first_answer_only_holds_the_saved_document():
+    # The server ends an answer at 16 MB, here at one document.
+    docs = [{"_id": i} for i in range(1, 5)]
+    filtering = Filter({"advanced_snippet": {"value": {"find": {"batch_size": 1}}}})
+    async with full_sync_source(docs) as (source, collection):
+        items = [item async for item in source.get_docs(filtering)]
+
+    assert doc_ids(items) == ["int:1", "int:2", "int:3", "int:4"]
+    assert [state.state["read"] for state in checkpoints_of(items)[:-1]] == [1, 2, 3, 4]
+    assert [cursor.batches for cursor in collection.cursors] == [1, 2, 2, 2]
+    for cursor in collection.cursors:
+        cursor.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
