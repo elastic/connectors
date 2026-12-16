@@ -346,10 +346,8 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_find_present():
         )
 
         with mock.patch.object(source, "get_client") as mock_client:
-            client_mock = mock_client.return_value
-            client_mock.admin.command = AsyncMock(return_value={})
-            database_mock = MagicMock()
-            client_mock.__getitem__.return_value = database_mock
+            client_mock = mock_client.return_value = mongo_client()
+            database_mock = client_mock.__getitem__.return_value
 
             collection_mock = MagicMock()
             collection_mock.find = AsyncIterator(items=[{"_id": 1}])
@@ -359,7 +357,9 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_find_present():
                 pass
 
             find_call_kwargs = collection_mock.find.call_kwargs
-            assert find_call_kwargs[0] == filtering.get_advanced_rules().get("find")
+            assert find_call_kwargs[0] == filtering.get_advanced_rules().get("find") | {
+                "session": client_mock.start_session.return_value
+            }
 
 
 @pytest.mark.asyncio
@@ -385,10 +385,8 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_aggregate_present(
         )
 
         with mock.patch.object(source, "get_client") as mock_client:
-            client_mock = mock_client.return_value
-            client_mock.admin.command = AsyncMock(return_value={})
-            database_mock = MagicMock()
-            client_mock.__getitem__.return_value = database_mock
+            client_mock = mock_client.return_value = mongo_client()
+            database_mock = client_mock.__getitem__.return_value
 
             collection_mock = MagicMock()
             collection_mock.aggregate = AsyncIterator(items=[{"_id": 1}])
@@ -400,7 +398,20 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_aggregate_present(
             aggregate_call_kwargs = collection_mock.aggregate.call_kwargs
             assert aggregate_call_kwargs[0] == filtering.get_advanced_rules().get(
                 "aggregate"
-            )
+            ) | {"session": client_mock.start_session.return_value}
+
+
+def mongo_client(ping_response=None, collection_type="collection"):
+    client = MagicMock()
+    client.admin.command = AsyncMock(return_value=ping_response or {})
+    client.start_session = AsyncMock()
+    client.__getitem__.return_value.list_collections = AsyncMock(
+        return_value=AsyncIterator(
+            items=[{"name": DEFAULT_COLLECTION, "type": collection_type}],
+            reusable=True,
+        )
+    )
+    return client
 
 
 def future_with_result(result):
@@ -783,8 +794,7 @@ async def test_get_client_when_pass_conflicting_values(host_value, ssl_value):
 
 @pytest.mark.asyncio
 async def test_one_client_serves_ping_validate_config_and_get_docs():
-    client = MagicMock()
-    client.admin.command = AsyncMock(return_value={})
+    client = mongo_client()
     database = client.__getitem__.return_value
     database.list_collection_names = AsyncMock(return_value=[DEFAULT_COLLECTION])
     database.__getitem__.return_value.find = AsyncIterator(items=[{"_id": 1}])
@@ -869,10 +879,10 @@ def change(operation_type, key, document=None, position=None):
 
 
 @asynccontextmanager
-async def streaming_source(polls, state, error=None):
+async def streaming_source(polls, state, error=None, collection_type="collection"):
     changes = FakeChangeStream(polls, error)
     changes.close = AsyncMock()
-    client = MagicMock()
+    client = mongo_client(collection_type=collection_type)
     collection = client.__getitem__.return_value.__getitem__.return_value
     collection.watch.return_value = changes
 
@@ -1032,11 +1042,9 @@ async def test_change_stream_needs_a_position_and_no_advanced_rules():
     ],
 )
 async def test_full_sync_ends_with_the_position_it_started_at(ping_response, position):
-    client = MagicMock()
-    client.admin.command = AsyncMock(return_value=ping_response)
-    client.__getitem__.return_value.__getitem__.return_value.find = AsyncIterator(
-        items=[{"_id": 1}]
-    )
+    client = mongo_client(ping_response)
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.find = AsyncIterator(items=[{"_id": 1}])
 
     async with create_mongo_source() as source:
         source.client = client
@@ -1046,6 +1054,12 @@ async def test_full_sync_ends_with_the_position_it_started_at(ping_response, pos
         ({"_id": 1, "_sync_stream": STREAM}, None),
         Checkpoint(STREAM, position, complete=True),
     ]
+    # The read waits for the start position on a secondary that is behind.
+    client.start_session.assert_awaited_once_with(causal_consistency=True)
+    session = client.start_session.return_value
+    client.admin.command.assert_awaited_once_with("ping", session=session)
+    assert collection.find.call_kwargs == [{"session": session}]
+    session.end_session.assert_awaited_once()
     assert MongoDataSource.features()["streaming_sync"] == {"enabled": True}
 
 
@@ -1058,8 +1072,7 @@ async def test_full_sync_ends_with_the_position_it_started_at(ping_response, pos
     ],
 )
 async def test_discover_returns_the_collection_as_one_stream(ping_response, modes):
-    client = MagicMock()
-    client.admin.command = AsyncMock(return_value=ping_response)
+    client = mongo_client(ping_response)
     collection = client.__getitem__.return_value.__getitem__.return_value
     collection.find = AsyncIterator(
         items=[
@@ -1131,3 +1144,77 @@ async def test_selection_decides_whether_the_collection_is_streamed(selected, st
                 async for _ in source.get_docs_streaming():
                     pass
             collection.watch.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collection_type", ["view", "timeseries"])
+async def test_change_stream_is_not_opened_on_a_view_or_time_series_collection(
+    collection_type,
+):
+    async with streaming_source(
+        [], {"cluster_time": [1700000000, 7]}, collection_type=collection_type
+    ) as (source, collection, _):
+        with pytest.raises(StreamingResyncRequired, match="opens no change stream"):
+            async for _ in source.get_docs_streaming():
+                pass
+
+    collection.watch.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "database, collection_name",
+    [
+        (DEFAULT_DATABASE, "system.views"),
+        (DEFAULT_DATABASE, "system.buckets.col"),
+        ("admin", DEFAULT_COLLECTION),
+        ("config", DEFAULT_COLLECTION),
+        ("local", "oplog.rs"),
+    ],
+)
+async def test_internal_collections_are_not_streamed(database, collection_name):
+    client = mongo_client({"operationTime": Timestamp(1700000000, 7)})
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.with_options.return_value = collection
+    collection.find = AsyncIterator(items=[{"_id": 1}], reusable=True)
+
+    async with create_mongo_source(
+        database=database, collection=collection_name
+    ) as source:
+        source.client = client
+        source.set_checkpoints(
+            {
+                f"{database}.{collection_name}": Checkpoint(
+                    f"{database}.{collection_name}",
+                    {"cluster_time": [1700000000, 7]},
+                    complete=True,
+                )
+            }
+        )
+        with pytest.raises(StreamingResyncRequired, match="opens no change stream"):
+            async for _ in source.get_docs_streaming():
+                pass
+        source.set_checkpoints({})
+        items = [item async for item in source.get_docs()]
+        catalog = await source.discover()
+
+    assert items[-1] == Checkpoint(f"{database}.{collection_name}", None, complete=True)
+    assert catalog.streams[0].supported_sync_modes == ["full"]
+    collection.watch.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collection_type", ["view", "timeseries"])
+async def test_views_and_time_series_collections_are_not_streamed(collection_type):
+    client = mongo_client({"operationTime": Timestamp(1700000000, 7)}, collection_type)
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.with_options.return_value = collection
+    collection.find = AsyncIterator(items=[{"_id": 1}], reusable=True)
+
+    async with create_mongo_source() as source:
+        source.client = client
+        items = [item async for item in source.get_docs()]
+        catalog = await source.discover()
+
+    assert items[-1] == Checkpoint(STREAM, None, complete=True)
+    assert catalog.streams[0].supported_sync_modes == ["full"]

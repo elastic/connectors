@@ -55,6 +55,9 @@ CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS = 2
 CHANGE_STREAM_UNRESUMABLE_CODES = (280, 286)
 CHANGE_STREAM_WRITES = ("insert", "update", "replace")
 CHANGE_STREAM_INVALIDATIONS = ("drop", "rename", "dropDatabase", "invalidate")
+# MongoDB opens no change stream on these databases and on `system.` collections.
+INTERNAL_DATABASES = ("admin", "config", "local")
+SYSTEM_COLLECTION_PREFIX = "system."
 DISCOVER_SAMPLE_DOCUMENTS = 100
 # The order matters: `bool` is an `int`, `Int64` is an `int` and `Binary` is `bytes`.
 BSON_TYPE_NAMES = (
@@ -316,12 +319,33 @@ class MongoDataSource(BaseDataSource):
         doc[STREAM_FIELD] = self._stream_name()
         return doc
 
-    async def _change_stream_start(self):
+    async def _is_collection(self):
+        """Views, time series collections and internal collections have no change stream."""
+        database = self.configuration["database"]
+        collection = self.configuration["collection"]
+        if database in INTERNAL_DATABASES or collection.startswith(
+            SYSTEM_COLLECTION_PREFIX
+        ):
+            return False
+        db = self.get_client()[database]
+        try:
+            found = await db.list_collections(
+                filter={"name": collection},
+                authorizedCollections=True,
+                nameOnly=True,
+            )
+            return all(
+                [info.get("type", "collection") == "collection" async for info in found]
+            )
+        except OperationFailure:
+            return True
+
+    async def _change_stream_start(self, session=None):
         """The position a change stream has to start from to see every write that a read started now can miss."""
-        response = await self.get_client().admin.command("ping")
+        response = await self.get_client().admin.command("ping", session=session)
         operation_time = response.get("operationTime")
         # Only replica set members report an operation time.
-        if operation_time is None:
+        if operation_time is None or not await self._is_collection():
             return None
         return {"cluster_time": [operation_time.time, operation_time.inc]}
 
@@ -329,28 +353,34 @@ class MongoDataSource(BaseDataSource):
         client = self.get_client()
         db = client[self.configuration["database"]]
         collection = db[self.configuration["collection"]]
-        change_stream_start = await self._change_stream_start()
 
-        if filtering and filtering.has_advanced_rules():
-            advanced_rules = filtering.get_advanced_rules()
+        # In a causally consistent session a secondary that is behind waits until it has caught up with the start position.
+        session = await client.start_session(causal_consistency=True)
+        try:
+            change_stream_start = await self._change_stream_start(session)
 
-            if "find" in advanced_rules:
-                find_kwargs = advanced_rules.get("find", {})
+            if filtering and filtering.has_advanced_rules():
+                advanced_rules = filtering.get_advanced_rules()
 
-                async for doc in collection.find(**find_kwargs):
+                if "find" in advanced_rules:
+                    find_kwargs = advanced_rules.get("find", {})
+
+                    async for doc in collection.find(**find_kwargs, session=session):
+                        yield self._stream_doc(doc), None
+
+                elif "aggregate" in advanced_rules:
+                    aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
+                    pipeline = aggregate_kwargs.pop("pipeline", [])
+
+                    async for doc in collection.aggregate(
+                        pipeline=pipeline, **aggregate_kwargs, session=session
+                    ):
+                        yield self._stream_doc(doc), None
+            else:
+                async for doc in collection.find(session=session):
                     yield self._stream_doc(doc), None
-
-            elif "aggregate" in advanced_rules:
-                aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
-                pipeline = aggregate_kwargs.pop("pipeline", [])
-
-                async for doc in collection.aggregate(
-                    pipeline=pipeline, **aggregate_kwargs
-                ):
-                    yield self._stream_doc(doc), None
-        else:
-            async for doc in collection.find():
-                yield self._stream_doc(doc), None
+        finally:
+            await session.end_session()
 
         yield Checkpoint(self._stream_name(), change_stream_start, complete=True)
 
@@ -426,12 +456,17 @@ class MongoDataSource(BaseDataSource):
         if not self._streaming_selected():
             msg = f"Stream '{stream}' is not selected with the sync mode 'streaming'."
             raise StreamNotSelectedError(msg)
+        if not await self._is_collection():
+            raise StreamingResyncRequired(
+                stream,
+                "MongoDB opens no change stream on a view, a time series collection or an internal collection",
+            )
         checkpoint = self.checkpoint(stream)
         state = checkpoint.state if checkpoint is not None else None
         if not state:
             raise StreamingResyncRequired(
                 stream,
-                "no full sync stored a change stream position, which needs a replica set",
+                "no full sync stored a change stream position, which needs a collection on a replica set or a sharded cluster",
             )
         cluster_time = state.get("cluster_time")
         db = self.get_client()[self.configuration["database"]]
