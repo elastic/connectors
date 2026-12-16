@@ -626,7 +626,7 @@ def streaming_connector(
 ):
     connector = mock_connector(service_type="fake_streaming")
     connector.id = "1"
-    connector.selected_streams = selected_streams or []
+    connector.selected_streams = selected_streams
     connector.streaming_sync_scheduling = {"enabled": True}
     connector.last_sync_status = last_sync_status
     connector.sync_cursor = {
@@ -665,6 +665,8 @@ async def test_streaming_sync_is_created_after_a_full_sync_stored_a_position(
 @pytest.mark.parametrize(
     "selected_streams, created",
     [
+        (None, True),
+        ([], False),
         ([{"name": "t", "sync_mode": "streaming"}], True),
         ([{"name": "t", "sync_mode": "full"}], False),
     ],

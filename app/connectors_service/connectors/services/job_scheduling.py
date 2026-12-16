@@ -184,7 +184,7 @@ class JobSchedulingService(BaseService):
             return
 
         selected = connector.selected_streams
-        if selected and not any(
+        if selected is not None and not any(
             stream.get("sync_mode") == SYNC_MODE_STREAMING for stream in selected
         ):
             connector.log_debug(

@@ -65,8 +65,17 @@ async def test_source_has_no_catalog_and_no_mappings_by_default():
 
 
 def test_source_has_no_selection_by_default():
-    assert source().selected_streams() == {}
+    assert source().selected_streams() is None
     assert source().selected_stream("table:public.orders") is None
+
+
+def test_empty_selection_is_a_selection_of_no_stream():
+    data_source = source()
+
+    data_source.set_selected_streams([])
+
+    assert data_source.selected_streams() == {}
+    assert data_source.selected_stream("table:public.orders") is None
 
 
 def test_selection_is_handed_over_as_stored_on_the_connector():
@@ -97,4 +106,4 @@ def test_selection_is_cleared():
 
     data_source.set_selected_streams(None)
 
-    assert data_source.selected_streams() == {}
+    assert data_source.selected_streams() is None

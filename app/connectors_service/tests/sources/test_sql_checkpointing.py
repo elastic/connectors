@@ -11,11 +11,11 @@ import asyncio
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from connectors_sdk.catalog import Field, Stream
-from connectors_sdk.source import STREAM_FIELD, DataSourceConfiguration
+from connectors_sdk.source import STREAM_FIELD, Checkpoint, DataSourceConfiguration
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.protocol import Connector, JobStatus, JobType, SyncJob
@@ -25,6 +25,7 @@ from connectors.sources.mysql.queries import MySQLQueries
 from connectors.sources.oracle import OracleDataSource, OracleQueries
 from connectors.sources.shared.database.generic_database import (
     configured_tables,
+    deconflicted_id,
     is_wildcard,
 )
 from connectors.sources.shared.database.sql_source import (
@@ -43,6 +44,7 @@ from tests.test_checkpointing import (
     FakeIndex,
     checkpoint_state,
     crash,
+    destination,
     real_sleep,
     snapshot_streams,
     streams,
@@ -201,6 +203,9 @@ class FakeDatabase:
     async def existing_tables(self):
         return set(self.data) if self.sees_every_table else None
 
+    async def begin_query_snapshot(self):
+        pass
+
     async def get_last_update_time(self, table):
         return None
 
@@ -318,6 +323,7 @@ class Sync:
             "fetch_size": 2,
             "cursor_column": "updated_at",
             "cursor_overlap": 0,
+            "deconflicted_ids": False,
         }
         for name, value in (defaults | self.dialect.configuration | values).items():
             config[name]["value"] = value
@@ -400,7 +406,10 @@ def small_pages():
 @pytest.fixture
 def es():
     fake = FakeElasticsearch()
-    with patch("connectors.es.sink.ESManagementClient", return_value=fake):
+    with (
+        patch("connectors.es.sink.ESManagementClient", return_value=fake),
+        patch("connectors.sync_job_runner.ESManagementClient", return_value=fake),
+    ):
         yield fake
 
 
@@ -476,6 +485,7 @@ async def test_full_sync_reads_every_table_as_a_stream(es, sync, database):
                 "complete": True,
             },
         ],
+        "destination": destination(es),
         "snapshot": None,
     }
 
@@ -705,6 +715,100 @@ async def test_full_sync_with_advanced_rules_reads_every_query_as_a_stream(
 
     assert database.read_ids == []
     assert set(es.docs) == sync.ids("a", 2, 3)
+
+
+QUERY_A = "select * from a"
+QUERY_B = "select * from b"
+TWO_ROWS = (["id", "name"], [(1, "one"), (2, "two")])
+
+
+def query_rules(*rules):
+    return {"advanced_snippet": {"value": list(rules)}}
+
+
+@pytest.mark.parametrize(
+    "rule, lose_id",
+    [
+        (
+            {"tables": ["a"], "query": QUERY_A, "id_columns": ["id"]},
+            lambda database: database.query_results.update(
+                {QUERY_A: (["name"], [("one",)])}
+            ),
+        ),
+        (
+            {"tables": ["a"], "query": QUERY_A},
+            lambda database: database.query_results.update(
+                {QUERY_A: (["name"], [("one",)])}
+            ),
+        ),
+        (
+            {"tables": ["a"], "query": QUERY_A},
+            lambda database: database.data.update({"a": table(1, key=())}),
+        ),
+    ],
+    ids=["id_column_not_in_query", "primary_key_not_in_query", "tables_without_key"],
+)
+async def test_query_without_its_id_columns_fails_the_sync_and_deletes_nothing(
+    es, sync, database, rule, lose_id
+):
+    if not sync.dialect.advanced_rules:
+        pytest.skip("no advanced sync rules")
+    database.data = {"a": table(1, 2), "b": table(1, 2)}
+    database.query_results = {QUERY_A: TWO_ROWS, QUERY_B: TWO_ROWS}
+    rules = query_rules({"tables": ["b"], "query": QUERY_B}, rule)
+    await sync.full(filtering=rules)
+    assert set(es.docs) == sync.ids("a", 1, 2) | sync.ids("b", 1, 2)
+
+    lose_id(database)
+    database.query_results[QUERY_B] = (["id", "name"], [(1, "one")])
+    job_index = await sync.run_job(filtering=rules)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert QUERY_A in job_index.source["error"]
+    assert "id columns" in job_index.source["error"]
+    assert job_index.source["deleted_document_count"] == 0
+    assert set(es.docs) == sync.ids("a", 1, 2) | sync.ids("b", 1, 2)
+
+    database.data["a"] = table(1, 2)
+    database.query_results[QUERY_A] = (["id", "name"], [(2, "two")])
+    await sync.full(filtering=rules)
+
+    assert set(es.docs) == sync.ids("a", 2) | sync.ids("b", 1)
+
+
+async def test_query_that_returns_no_rows_deletes_the_documents_it_wrote_before(
+    es, sync, database
+):
+    if not sync.dialect.advanced_rules:
+        pytest.skip("no advanced sync rules")
+    database.data = {"a": table(1, 2), "b": table(1, 2)}
+    database.query_results = {QUERY_A: TWO_ROWS, QUERY_B: TWO_ROWS}
+    rules = query_rules(
+        {"tables": ["a"], "query": QUERY_A, "id_columns": ["id"]},
+        {"tables": ["b"], "query": QUERY_B},
+    )
+    await sync.full(filtering=rules)
+
+    database.query_results[QUERY_A] = (["id", "name"], [])
+    await sync.full(filtering=rules)
+
+    assert set(es.docs) == sync.ids("b", 1, 2)
+
+
+async def test_incremental_sync_keeps_the_documents_of_a_query_without_its_id_columns(
+    es, sync, database
+):
+    if not sync.dialect.advanced_rules:
+        pytest.skip("no advanced sync rules")
+    database.data = {"a": table(1, 2)}
+    database.query_results = {QUERY_A: TWO_ROWS}
+    rules = query_rules({"tables": ["a"], "query": QUERY_A, "id_columns": ["id"]})
+    await sync.full(filtering=rules)
+
+    database.query_results[QUERY_A] = (["name"], [("one",)])
+    await sync.incremental(filtering=rules)
+
+    assert set(es.docs) == sync.ids("a", 1, 2)
 
 
 async def test_incremental_sync_reads_the_rows_above_the_cursor(es, sync, database):
@@ -1074,6 +1178,90 @@ async def test_mysql_deletes_the_documents_of_a_deselected_stream(es, mysql):
     assert mysql.streams()[mysql.stream("b")]["state"] == {"retired": True}
 
 
+@pytest.fixture(params=[MYSQL], ids=lambda dialect: dialect.name)
+def selecting(request):
+    with connector(request.param) as sync:
+        yield sync
+
+
+@pytest.mark.parametrize("stored", ["absent", None])
+async def test_missing_selection_syncs_the_configured_tables(es, selecting, stored):
+    database = selecting.database
+    database.data = {"a": table(1), "b": table(1), "c": table(1)}
+    if stored is None:
+        selecting.connector_index.source["selected_streams"] = None
+
+    await selecting.full(tables=["a", "b"])
+
+    assert set(es.docs) == selecting.ids("a", 1) | selecting.ids("b", 1)
+
+    database.data["a"].rows.append(row(2, updated_at=5))
+    await selecting.incremental(tables=["a", "b"])
+
+    assert set(es.docs) == selecting.ids("a", 1, 2) | selecting.ids("b", 1)
+
+
+async def test_empty_selection_selects_no_stream(es, selecting):
+    database = selecting.database
+    database.data = {"a": table(1), "b": table(1)}
+    select(selecting)
+
+    await selecting.full()
+
+    assert database.read_ids == []
+    assert es.docs == {}
+
+    await selecting.incremental()
+
+    assert database.read_ids == []
+    assert es.docs == {}
+
+
+async def test_deselecting_every_stream_deletes_their_documents_like_deselecting_one(
+    es, selecting
+):
+    database = selecting.database
+    database.data = {"a": table(1), "b": table(1)}
+    # A user who cannot see every table can still deselect all of them.
+    database.sees_every_table = False
+    await selecting.full()
+
+    select(selecting)
+    database.data["a"].rows.append(row(2, updated_at=5))
+    database.read_ids.clear()
+    await selecting.incremental()
+
+    assert database.read_ids == []
+    assert set(es.docs) == selecting.ids("a", 1) | selecting.ids("b", 1)
+
+    await selecting.full()
+
+    assert database.read_ids == []
+    assert es.docs == {}
+    assert {stream["state"]["retired"] for stream in selecting.streams().values()} == {
+        True
+    }
+
+
+async def test_empty_selection_does_not_resume_a_full_sync_without_a_selection(
+    es, mysql
+):
+    database = mysql.database
+    database.data = {"a": table(1, 2, 3, 4, 5, 6)}
+    es.hold(mysql.id("a", 5))
+    runner, _ = mysql.create_job()
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: mysql.stream("a") in snapshot_streams(mysql.connector_index))
+    await crash(job, mysql.connector_index, es)
+
+    select(mysql)
+    database.read_ids.clear()
+    await mysql.full()
+
+    assert database.read_ids == []
+    assert es.docs == {}
+
+
 async def test_mysql_keeps_the_documents_of_a_selected_table_it_can_no_longer_see(
     es, mysql
 ):
@@ -1189,3 +1377,379 @@ async def test_queries_whose_ids_can_collide_fail_the_sync(es, sync, database):
     assert job_index.source["status"] == JobStatus.ERROR.value
     assert "the query on a, b and the query on a_b" in job_index.source["error"]
     assert es.docs == {}
+
+
+RELEASED_IDS = {
+    "mysql": {"emp_table_7", "emp_table_west_7", "emp_table_west_8"},
+    "mssql": {
+        "xe_dbo_emp_table_7",
+        "xe_dbo_emp_table_west_7",
+        "xe_dbo_emp_table_west_8",
+    },
+    "oracle": {"xe_emp_table_7_", "xe_emp_table_west_7_", "xe_emp_table_west_8_"},
+}
+DECONFLICTED_IDS = {
+    "mysql": {"emp%5Ftable_7", "emp%5Ftable%5Fwest_7", "emp%5Ftable%5Fwest_8"},
+    "mssql": {
+        "xe_dbo_emp%5Ftable_7",
+        "xe_dbo_emp%5Ftable%5Fwest_7",
+        "xe_dbo_emp%5Ftable%5Fwest_8",
+    },
+    "oracle": {
+        "xe_emp%5Ftable_7_",
+        "xe_emp%5Ftable%5Fwest_7_",
+        "xe_emp%5Ftable%5Fwest_8_",
+    },
+}
+DECONFLICTED_FORMAT = {
+    "mysql": "{table}_{key}",
+    "mssql": "xe_dbo_{table}_{key}",
+    "oracle": "xe_{table}_{key}_",
+}
+ON = {"deconflicted_ids": True}
+
+
+def composite(*keys):
+    rows = [
+        {"area": area, "id": id_, "name": "row", "updated_at": 1} for area, id_ in keys
+    ]
+    return FakeTable(*rows, key=("area", "id"), columns=COMPOSITE)
+
+
+def id_tables():
+    """`emp_table` with the key 7 and `emp` with a key that reads like that table and key."""
+    return {
+        "emp_table": table(7),
+        "emp": composite(("table", 7)),
+        "emp_table_west": table(7, 8),
+    }
+
+
+def deconflicted(sync, table_name, *key):
+    return DECONFLICTED_FORMAT[sync.dialect.name].format(
+        table=table_name.replace("_", "%5F"),
+        key="_".join(str(value) for value in key),
+    )
+
+
+def id_scheme(sync):
+    return (sync.connector_index.source["sync_cursor"] or {}).get("deconflicted_ids")
+
+
+async def test_ids_of_existing_connectors_are_the_released_ones(es, sync, database):
+    database.data = {
+        "emp_table": table(7),
+        "emp_table_west": table(7, 8),
+        "site": composite(("north", 7)),
+    }
+
+    await sync.full()
+
+    site = {"mysql": "site_north_7", "mssql": "xe_dbo_site_north_7"}.get(
+        sync.dialect.name, "xe_site_north_7_"
+    )
+    assert set(es.docs) == RELEASED_IDS[sync.dialect.name] | {site}
+    assert id_scheme(sync) is False
+    assert all(
+        "deconflicted_ids" not in stream["state"] for stream in sync.streams().values()
+    )
+
+
+async def test_deconflicted_ids_sync_tables_whose_released_ids_collide(
+    es, sync, database
+):
+    database.data = id_tables()
+
+    job_index = await sync.run_job()
+    assert "table 'emp' and table 'emp_table'" in job_index.source["error"]
+    assert es.docs == {}
+
+    await sync.full(**ON)
+
+    assert set(es.docs) == DECONFLICTED_IDS[sync.dialect.name] | {
+        deconflicted(sync, "emp", "table", 7)
+    }
+    assert id_scheme(sync) is True
+    assert all(
+        stream["state"]["deconflicted_ids"] is True
+        for stream in sync.streams().values()
+    )
+
+
+async def test_incremental_sync_writes_the_deconflicted_ids_of_the_full_sync(
+    es, sync, database
+):
+    database.data = id_tables()
+    await sync.full(**ON)
+    synced = set(es.docs)
+
+    for fake_table in database.data.values():
+        for existing in fake_table.rows:
+            existing["updated_at"] = 2
+            existing["name"] = "changed"
+    database.data["emp"].rows.append(
+        {"area": "table_west", "id": 8, "name": "new", "updated_at": 3}
+    )
+    await sync.incremental(**ON)
+
+    added = deconflicted(sync, "emp", "table%5Fwest", 8)
+    assert set(es.docs) == synced | {added}
+    assert {
+        doc[sync.field(doc["Table" if "Table" in doc else "table"], "name")]
+        for doc in es.docs.values()
+    } == {"changed", "new"}
+    assert id_scheme(sync) is True
+    assert all(
+        stream["state"]["deconflicted_ids"] is True
+        for stream in sync.streams().values()
+    )
+
+
+async def test_deconflicted_ids_sync_queries_whose_released_ids_collide(
+    es, sync, database
+):
+    if not sync.dialect.advanced_rules:
+        pytest.skip("no advanced rules")
+    database.data = {"a": table(1), "b": table(1), "a_b": table(1)}
+    database.query_results = {
+        "select 1": (["id", "name"], [(1, "one")]),
+        "select 2": (["id", "name"], [(1, "two")]),
+    }
+    rules = [
+        {"tables": ["b", "a"], "query": "select 1", "id_columns": ["id"]},
+        {"tables": ["a_b"], "query": "select 2"},
+    ]
+
+    await sync.full(filtering={"advanced_snippet": {"value": rules}, "rules": []}, **ON)
+
+    names = "xe_dbo_" if sync.dialect.name == "mssql" else ""
+    assert set(es.docs) == {f"{names}a,b_1", f"{names}a%5Fb_1"}
+
+
+@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
+async def test_full_sync_after_the_id_setting_changed_leaves_one_document_per_row(
+    es, sync, database, before, after
+):
+    database.data = {"emp_table": table(7), "emp_table_west": table(7, 8)}
+    ids = {False: RELEASED_IDS, True: DECONFLICTED_IDS}
+
+    await sync.full(deconflicted_ids=before)
+    assert set(es.docs) == ids[before][sync.dialect.name]
+
+    await sync.full(deconflicted_ids=after)
+
+    assert set(es.docs) == ids[after][sync.dialect.name]
+    assert id_scheme(sync) is after
+
+
+@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
+async def test_incremental_sync_fails_until_a_full_sync_wrote_the_new_ids(
+    es, sync, database, before, after
+):
+    database.data = {"emp_table": table(7)}
+    await sync.full(deconflicted_ids=before)
+    docs = dict(es.docs)
+    cursor_before = sync.connector_index.source["sync_cursor"]
+    database.data["emp_table"].rows.append(row(8, updated_at=2))
+    database.read_ids.clear()
+
+    job_index = await sync.run_job(job_type=JobType.INCREMENTAL, deconflicted_ids=after)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert (
+        f"'Deconflicted document ids' is {'on' if after else 'off'} and no full sync has completed with that setting"
+        in job_index.source["error"]
+    )
+    assert "Run a full sync." in job_index.source["error"]
+    assert database.read_ids == []
+    assert es.docs == docs
+    assert sync.connector_index.source["sync_cursor"] == cursor_before
+
+    await sync.full(deconflicted_ids=after)
+    database.data["emp_table"].rows.append(row(9, updated_at=3))
+    await sync.incremental(deconflicted_ids=after)
+
+    expected = {False: sync.id, True: lambda *key: deconflicted(sync, *key)}[after]
+    assert set(es.docs) == {expected("emp_table", key) for key in (7, 8, 9)}
+
+
+async def test_first_sync_with_deconflicted_ids_has_to_be_a_full_sync(
+    es, sync, database
+):
+    database.data = {"a": table(1)}
+    es.seed({sync.id("a", 1): {"id": sync.id("a", 1)}})
+
+    job_index = await sync.run_job(job_type=JobType.INCREMENTAL, **ON)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "Run a full sync." in job_index.source["error"]
+    assert set(es.docs) == {sync.id("a", 1)}
+
+
+async def test_job_with_a_configuration_from_before_the_id_setting_does_not_sync(
+    es, sync, database
+):
+    database.data = {"emp_table": table(7)}
+    runner, job_index = sync.create_job()
+    del job_index.source["connector"]["configuration"]["deconflicted_ids"]
+
+    await runner.execute()
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "missing configuration fields: deconflicted_ids" in job_index.source["error"]
+    assert es.docs == {}
+
+
+def test_configuration_from_before_the_id_setting_means_released_ids(sync):
+    configuration = sync.configuration()
+    del configuration["deconflicted_ids"]
+
+    source = sync.dialect.source(DataSourceConfiguration(configuration))
+
+    assert source.configuration["deconflicted_ids"] is True
+    assert source._deconflicted_ids is False
+
+
+@pytest.mark.parametrize(
+    "state, setting, turned",
+    [
+        ({"pk": ["1"]}, True, "on"),
+        ({"pk": ["1"], "deconflicted_ids": True}, False, "off"),
+        ({"pk": ["1"], "deconflicted_ids": True}, True, None),
+        ({"pk": ["1"]}, False, None),
+        ({"retired": True}, True, None),
+        (None, True, None),
+    ],
+)
+def test_full_sync_says_when_it_changes_the_ids(sync, state, setting, turned):
+    source = sync.dialect.source(
+        DataSourceConfiguration(sync.configuration(deconflicted_ids=setting))
+    )
+    logger = Mock()
+    source.set_logger(logger)
+    source.set_checkpoints(
+        {}, synced_streams={"table:a": Checkpoint("table:a", state, complete=True)}
+    )
+
+    source._full_sync_writes_ids()
+
+    if turned is None:
+        logger.warning.assert_not_called()
+    else:
+        assert (
+            f"'Deconflicted document ids' was turned {turned} since the last full sync"
+            in logger.warning.call_args.args[0]
+        )
+
+
+async def test_interrupted_full_sync_after_the_id_setting_changed_is_continued(
+    es, sync, database
+):
+    database.data = {"emp_table": table(1, 2, 3, 4, 5, 6)}
+    await sync.full()
+    released = set(es.docs)
+    es.hold(deconflicted(sync, "emp_table", 5))
+
+    runner, _ = sync.create_job(**ON)
+    job = asyncio.create_task(runner.execute())
+    await until(
+        lambda: (
+            (
+                snapshot_streams(sync.connector_index).get(sync.stream("emp_table"))
+                or {}
+            ).get("state")
+            is not None
+        )
+    )
+    await crash(job, sync.connector_index, es)
+
+    assert released < set(es.docs)
+    assert id_scheme(sync) is False
+    job_index = await sync.run_job(job_type=JobType.INCREMENTAL, **ON)
+    assert "Run a full sync." in job_index.source["error"]
+
+    database.read_ids.clear()
+    await sync.full(**ON)
+
+    assert "emp_table_1" not in database.read_ids
+    assert database.read_ids[-1] == "emp_table_6"
+    assert set(es.docs) == {deconflicted(sync, "emp_table", key) for key in range(1, 7)}
+    assert id_scheme(sync) is True
+
+
+async def test_full_and_incremental_sync_hash_an_over_long_deconflicted_id_alike(
+    es, sync, database
+):
+    area = "é" * 300
+    database.data = {"emp_table": composite((area, 7), ("short", 8))}
+    names = {"mysql": [], "mssql": ["xe", "dbo"], "oracle": ["xe"]}[sync.dialect.name]
+    suffix = "_" if sync.dialect.name == "oracle" else ""
+    hashed = deconflicted_id(names, ["emp_table"], [area, 7], suffix)
+    assert hashed.startswith("hash:") and len(hashed) == 69
+
+    await sync.full(**ON)
+    assert set(es.docs) == {hashed, deconflicted(sync, "emp_table", "short", 8)}
+
+    for existing in database.data["emp_table"].rows:
+        existing["updated_at"] = 2
+        existing["name"] = "changed"
+    await sync.incremental(**ON)
+
+    assert set(es.docs) == {hashed, deconflicted(sync, "emp_table", "short", 8)}
+    assert es.docs[hashed][sync.field("emp_table", "name")] == "changed"
+
+
+async def test_sync_warns_about_released_ids_that_depend_on_key_values(
+    es, sync, database
+):
+    database.data = {
+        "pair": FakeTable(
+            {"area": "a_b", "code": "c", "id": 1, "name": "x", "updated_at": 1},
+            {"area": "a", "code": "b_c", "id": 2, "name": "y", "updated_at": 1},
+            key=("area", "code"),
+            columns={"area": str, "code": str} | COLUMNS,
+        ),
+        "user": FakeTable(
+            {"code": "role_5", "id": 5, "name": "a", "updated_at": 1},
+            key=("code",),
+            columns={"code": str} | COLUMNS,
+        ),
+        "user_role": table(5),
+        "plain": composite(("north", 1)),
+    }
+    warned = []
+    with patch.object(
+        sync.dialect.source,
+        "_warn_ambiguous_ids",
+        lambda self, names: warned.extend(names),
+    ):
+        await sync.full()
+        assert sorted(warned) == [
+            "table 'pair'",
+            "table 'user' and table 'user_role'",
+        ]
+        # Two rows of `pair` share an id, and so do the row of `user` and the row of `user_role`.
+        assert len(es.docs) == 3
+
+        warned.clear()
+        await sync.full(**ON)
+
+    assert warned == []
+    assert len(es.docs) == 5
+
+
+def test_warning_about_released_ids_is_logged_once_per_sync(sync):
+    source = sync.dialect.source(DataSourceConfiguration(sync.configuration()))
+    logger = Mock()
+    source.set_logger(logger)
+
+    source._warn_ambiguous_ids(["table 'pair'"])
+    source._warn_ambiguous_ids(["table 'pair'", "table 'other'"])
+    source._warn_ambiguous_ids(["table 'pair'"])
+
+    assert [
+        call.args[0].split(" get ")[0] for call in logger.warning.call_args_list
+    ] == [
+        "Rows of table 'pair'",
+        "Rows of table 'other'",
+    ]

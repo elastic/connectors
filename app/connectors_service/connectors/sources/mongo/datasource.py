@@ -40,7 +40,10 @@ from connectors_sdk.source import (
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.errors import OperationFailure
 
-from connectors.sources.mongo.validator import MongoAdvancedRulesValidator
+from connectors.sources.mongo.validator import (
+    MongoAdvancedRulesValidator,
+    check_find_options,
+)
 from connectors.utils import get_pem_format
 
 # Config value name -> pymongo enum. "DATETIME" is the legacy default (raises).
@@ -364,6 +367,7 @@ class MongoDataSource(BaseDataSource):
 
                 if "find" in advanced_rules:
                     find_kwargs = advanced_rules.get("find", {})
+                    check_find_options(find_kwargs)
 
                     async for doc in collection.find(**find_kwargs, session=session):
                         yield self._stream_doc(doc), None
@@ -416,7 +420,7 @@ class MongoDataSource(BaseDataSource):
     def _streaming_selected(self):
         """Full syncs read the collection whatever is selected, a selection only decides whether it is streamed."""
         selected = self.selected_streams()
-        if not selected:
+        if selected is None:
             return True
         stream = selected.get(self._stream_name())
         return stream is not None and stream.sync_mode == SYNC_MODE_STREAMING

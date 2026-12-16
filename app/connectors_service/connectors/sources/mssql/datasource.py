@@ -13,7 +13,10 @@ from connectors.sources.mssql.validator import MSSQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    QueryIdColumnsError,
+    Row,
     configured_tables,
+    document_id_configuration,
     hash_id,
     is_wildcard,
     map_column_names,
@@ -148,6 +151,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 "value": False,
             },
             **cursor_configuration(order=13),
+            **document_id_configuration(order=16),
         }
 
     async def validate_config(self):
@@ -193,21 +197,26 @@ class MSSQLDataSource(CheckpointedSqlSource):
             column_names=primary_key_columns, schema=self.schema, tables=tables
         )
 
+    async def _key_columns(self, tables):
+        """The key columns by the names of the database, in the order `get_primary_key` has their field names."""
+        columns = []
+        for table in tables:
+            columns.extend(await self.mssql_client.get_table_primary_key(table))
+        return sorted(columns)
+
     async def yield_rows_for_query(self, primary_key_columns, tables, query):
         streamer = self.mssql_client.data_streamer(query=query)
-        column_names = await anext(streamer)
+        columns = await anext(streamer)
         column_names = map_column_names(
-            column_names=column_names, schema=self.schema, tables=tables
+            column_names=columns, schema=self.schema, tables=tables
         )
 
-        if not set(primary_key_columns) - set(column_names):
-            async for row in streamer:
-                row = dict(zip(column_names, row, strict=True))
-                yield row
-        else:
-            self._logger.warning(
-                f"Skipping query {query} for tables {', '.join(tables)} as primary key column name is not present in query."
-            )
+        missing = set(primary_key_columns) - set(column_names)
+        if missing:
+            raise QueryIdColumnsError.not_returned(tables, query, missing)
+
+        async for row in streamer:
+            yield Row(column_names, columns, row)
 
     def _table_stream(self, table):
         return f"{TABLE_STREAM_PREFIX}{self.schema}.{table}"
@@ -219,14 +228,21 @@ class MSSQLDataSource(CheckpointedSqlSource):
         key = [column for column in columns if column.key_position is not None]
         return sorted(key, key=lambda column: column.name)
 
+    def _id_names(self):
+        return [self.database, self.schema]
+
+    def _doc_id(self, tables, row, key_names, key_columns=None):
+        if self._deconflicted_ids:
+            return self._deconflicted_id(tables, row, key_names, key_columns)
+        return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
+
     async def _doc_factory(self, client, table, columns):
         # Document ids have always been built from the key columns in alphabetical order.
+        key_columns = sorted(
+            column.name for column in columns if column.key_position is not None
+        )
         keys = map_column_names(
-            column_names=sorted(
-                column.name for column in columns if column.key_position is not None
-            ),
-            schema=self.schema,
-            tables=[table],
+            column_names=key_columns, schema=self.schema, tables=[table]
         )
         try:
             last_update_time = await client.get_table_last_update_time(table=table)
@@ -240,18 +256,19 @@ class MSSQLDataSource(CheckpointedSqlSource):
             names = map_column_names(
                 column_names=column_names, schema=self.schema, tables=[table]
             )
-            row = dict(zip(names, values, strict=True))
-            doc_id = f"{self.database}_{self.schema}_{hash_id([table], row, keys)}"
+            row = Row(names, column_names, values)
             return self.row2doc(
                 row=row,
-                doc_id=doc_id,
+                doc_id=self._doc_id([table], row, keys, key_columns),
                 table=table,
                 timestamp=last_update_time or iso_utc(),
             )
 
         return make_doc
 
-    async def fetch_documents_from_query(self, tables, query, id_columns):
+    async def fetch_documents_from_query(
+        self, tables, query, id_columns, id_column_names=None
+    ):
         """Fetches all the data from the given query and format them in Elasticsearch documents
 
         Args:
@@ -266,7 +283,10 @@ class MSSQLDataSource(CheckpointedSqlSource):
         )
         try:
             docs_generator = self._yield_docs_custom_query(
-                tables=tables, query=query, id_columns=id_columns
+                tables=tables,
+                query=query,
+                id_columns=id_columns,
+                id_column_names=id_column_names,
             )
             async for doc in docs_generator:
                 yield doc
@@ -276,17 +296,20 @@ class MSSQLDataSource(CheckpointedSqlSource):
             )
             raise
 
-    async def _yield_docs_custom_query(self, tables, query, id_columns=None):
+    async def _yield_docs_custom_query(
+        self, tables, query, id_columns=None, id_column_names=None
+    ):
+        """`id_column_names` are the id columns of the rule as it has them, `id_columns` their field names."""
         primary_key_columns = await self.get_primary_key(tables=tables)
+        key_columns = None
+        if self._deconflicted_ids:
+            key_columns = await self._key_columns(tables)
 
         if id_columns:
-            primary_key_columns = id_columns
+            primary_key_columns, key_columns = id_columns, id_column_names
 
         if not primary_key_columns:
-            self._logger.warning(
-                f"Skipping tables {', '.join(tables)} from database {self.database} since no primary key is associated with them. Assign primary key to the tables to index it in the next sync interval."
-            )
-            return
+            raise QueryIdColumnsError.no_key(tables, query)
 
         last_update_times = list(
             filter(
@@ -311,11 +334,12 @@ class MSSQLDataSource(CheckpointedSqlSource):
             tables=tables,
             query=query,
         ):
-            doc_id = f"{self.database}_{self.schema}_{hash_id(list(tables), row, primary_key_columns)}"
-
             yield self.serialize(
                 doc=self.row2doc(
-                    row=row, doc_id=doc_id, table=tables, timestamp=last_update_time
+                    row=row,
+                    doc_id=self._doc_id(tables, row, primary_key_columns, key_columns),
+                    table=tables,
+                    timestamp=last_update_time,
                 )
             )
 
@@ -341,6 +365,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
             The document of every row, and checkpoints from which an interrupted sync continues.
         """
         self._logger.info("Successfully connected to Microsoft SQL")
+        self._full_sync_writes_ids()
         read_streams = set()
         tables_can_be_hidden = False
         if filtering and filtering.has_advanced_rules():
@@ -375,7 +400,10 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 async for item in self._snapshot_query(
                     stream,
                     self.fetch_documents_from_query(
-                        tables=tables, query=query, id_columns=id_columns
+                        tables=tables,
+                        query=query,
+                        id_columns=id_columns,
+                        id_column_names=rule.get("id_columns"),
                     ),
                 ):
                     yield item
@@ -404,6 +432,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
         Yields:
             The document of every such row, and checkpoints from which the next incremental sync continues.
         """
+        self._incremental_sync_keeps_ids(sync_cursor)
         if filtering and filtering.has_advanced_rules():
             self._logger.warning(
                 "Incremental syncs do not run advanced sync rules. Changes are picked up by the next full sync."
