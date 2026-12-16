@@ -82,4 +82,6 @@ The service remembers the last checkpoints it saw per index, and the highest seq
 - A write that becomes searchable more than 2 seconds after it was acknowledged is found by the next regular poll.
 - Changes the service does not wake up for are found by the regular poll: a changed schedule, a connector in `error` that recovers, a job that became idle.
 - While the watched index is written to all the time, a new job can wait up to 5 seconds (5 minimum intervals).
+- A wait can end up to one second after `service.idling`, when Elasticsearch answers a held request late.
+- After Elasticsearch was unreachable or the index was deleted, the service notices work at the end of the current polling interval, and reacts right away again from then on.
 - The scheduler handles at most `service.max_concurrent_scheduling_tasks` (4) connectors per poll, as before. A service with more connectors than that can wake up for a changed connector and reach it a few polls later.
