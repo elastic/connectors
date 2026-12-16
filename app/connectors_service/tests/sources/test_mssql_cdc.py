@@ -736,6 +736,25 @@ async def test_streaming_needs_a_stream_selected_for_it(es, sync, database, orde
     )
 
 
+async def test_streaming_with_an_empty_selection_reads_no_change_table(
+    es, sync, database, orders
+):
+    await sync.full()
+    position = sync.position("orders")
+    sync.select()
+    database.insert("orders", row(4))
+
+    job_index, task = sync.start()
+    await until(lambda: task.done() or database.change_statements)
+    await stop(task)
+
+    assert database.change_statements == []
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "is selected with the sync mode 'streaming'" in job_index.source["error"]
+    assert sync.position("orders") == position
+    assert set(es.docs) == sync.ids("orders", 1, 2, 3)
+
+
 async def test_streaming_without_a_selection_needs_every_table_captured(
     es, sync, database, orders
 ):

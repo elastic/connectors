@@ -323,7 +323,7 @@ class MySqlDataSource(CheckpointedSqlSource):
 
     def _selected_tables(self):
         selected = self.selected_streams()
-        if not selected:
+        if selected is None:
             return None
         return {
             name.removeprefix(TABLE_STREAM_PREFIX): stream

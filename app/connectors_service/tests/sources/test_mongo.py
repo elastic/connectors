@@ -1301,7 +1301,8 @@ def test_bson_type_name(value, name):
 @pytest.mark.parametrize(
     "selected, streamed",
     [
-        ([], True),
+        (None, True),
+        ([], False),
         ([{"name": STREAM, "sync_mode": "streaming"}], True),
         ([{"name": STREAM, "sync_mode": "full"}], False),
         ([{"name": "other.col", "sync_mode": "streaming"}], False),
@@ -1790,6 +1791,17 @@ async def test_resume_position_is_the_id_as_it_was_read():
     )
     assert after == {"at": datetime(2020, 1, 1), "n": Int64(1)}
     assert isinstance(after["n"], Int64)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected", [None, []])
+async def test_full_sync_reads_the_collection_whatever_is_selected(selected):
+    async with full_sync_source([{"_id": 1}, {"_id": 2}]) as (source, _):
+        source.set_selected_streams(selected)
+        items = [item async for item in source.get_docs()]
+
+    assert len(doc_ids(items)) == 2
+    assert items[-1].complete
 
 
 @pytest.mark.asyncio

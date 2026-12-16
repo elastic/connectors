@@ -1086,6 +1086,90 @@ async def test_mysql_deletes_the_documents_of_a_deselected_stream(es, mysql):
     assert mysql.streams()[mysql.stream("b")]["state"] == {"retired": True}
 
 
+@pytest.fixture(params=[MYSQL, MSSQL], ids=lambda dialect: dialect.name)
+def selecting(request):
+    with connector(request.param) as sync:
+        yield sync
+
+
+@pytest.mark.parametrize("stored", ["absent", None])
+async def test_missing_selection_syncs_the_configured_tables(es, selecting, stored):
+    database = selecting.database
+    database.data = {"a": table(1), "b": table(1), "c": table(1)}
+    if stored is None:
+        selecting.connector_index.source["selected_streams"] = None
+
+    await selecting.full(tables=["a", "b"])
+
+    assert set(es.docs) == selecting.ids("a", 1) | selecting.ids("b", 1)
+
+    database.data["a"].rows.append(row(2, updated_at=5))
+    await selecting.incremental(tables=["a", "b"])
+
+    assert set(es.docs) == selecting.ids("a", 1, 2) | selecting.ids("b", 1)
+
+
+async def test_empty_selection_selects_no_stream(es, selecting):
+    database = selecting.database
+    database.data = {"a": table(1), "b": table(1)}
+    select(selecting)
+
+    await selecting.full()
+
+    assert database.read_ids == []
+    assert es.docs == {}
+
+    await selecting.incremental()
+
+    assert database.read_ids == []
+    assert es.docs == {}
+
+
+async def test_deselecting_every_stream_deletes_their_documents_like_deselecting_one(
+    es, selecting
+):
+    database = selecting.database
+    database.data = {"a": table(1), "b": table(1)}
+    # A user who cannot see every table can still deselect all of them.
+    database.sees_every_table = False
+    await selecting.full()
+
+    select(selecting)
+    database.data["a"].rows.append(row(2, updated_at=5))
+    database.read_ids.clear()
+    await selecting.incremental()
+
+    assert database.read_ids == []
+    assert set(es.docs) == selecting.ids("a", 1) | selecting.ids("b", 1)
+
+    await selecting.full()
+
+    assert database.read_ids == []
+    assert es.docs == {}
+    assert {stream["state"]["retired"] for stream in selecting.streams().values()} == {
+        True
+    }
+
+
+async def test_empty_selection_does_not_resume_a_full_sync_without_a_selection(
+    es, mysql
+):
+    database = mysql.database
+    database.data = {"a": table(1, 2, 3, 4, 5, 6)}
+    es.hold(mysql.id("a", 5))
+    runner, _ = mysql.create_job()
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: mysql.stream("a") in snapshot_streams(mysql.connector_index))
+    await crash(job, mysql.connector_index, es)
+
+    select(mysql)
+    database.read_ids.clear()
+    await mysql.full()
+
+    assert database.read_ids == []
+    assert es.docs == {}
+
+
 async def test_mysql_keeps_the_documents_of_a_selected_table_it_can_no_longer_see(
     es, mysql
 ):

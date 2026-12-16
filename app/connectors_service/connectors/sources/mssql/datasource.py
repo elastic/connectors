@@ -489,7 +489,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
 
     def _selected_tables(self):
         selected = self.selected_streams()
-        if not selected:
+        if selected is None:
             return None
         prefix = f"{TABLE_STREAM_PREFIX}{self.schema}."
         return {
