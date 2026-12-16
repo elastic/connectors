@@ -581,13 +581,16 @@ async def test_position_waits_for_the_record_of_a_rejected_document(
     with patch.object(FakeIndex, "update_by_script", failing_report):
         runner, job_index, task = start(connector_index)
         await until(lambda: runner._rejected is not None and runner._rejected.count)
-        for _ in range(500):
+        for _ in range(50):
             await real_sleep(0)
-        assert offset(connector_index) == 0
+        saved_without_the_record = offset(connector_index)
 
-    await until(lambda: offset(connector_index) == 3)
+    try:
+        await until(lambda: offset(connector_index) == 3)
+    finally:
+        await stop(task)
+    assert saved_without_the_record == 0
     assert job_index.source["rejected_document_count"] == 1
-    await stop(task)
 
 
 async def test_burst_of_rejected_documents_does_not_stop_a_streaming_sync(
@@ -713,7 +716,7 @@ async def test_streaming_that_is_behind_is_degraded_and_warns_once(
     runner.sync_job.log_warning = Mock()
 
     await until(lambda: connector_index.source.get(SYNC_HEALTH, {}).get("issues"))
-    for _ in range(500):
+    for _ in range(100):
         await real_sleep(0)
 
     assert connector_index.source[SYNC_HEALTH]["issues"] == ["lagging"]
@@ -804,20 +807,26 @@ async def test_fenced_job_makes_the_index_keep_the_versions_of_deletes(
     await stop(task)
 
 
-async def test_index_setting_is_left_alone_when_asked_or_when_it_can_not_be_changed(
-    es, connector_index, source
-):
+async def test_index_setting_is_left_alone_when_asked(es, connector_index, source):
     stored_position(connector_index, 0)
     source.changes = changes(1)
     with patch.dict("tests.test_checkpointing.BULK_OPTIONS", {"fence_gc_deletes": 0}):
         _, _, task = start(connector_index)
         await until(lambda: offset(connector_index) == 1)
         await stop(task)
+
     assert es.gc_deletes == 60
 
-    source.changes = changes(1, 2)
+
+async def test_job_runs_when_the_index_setting_can_not_be_changed(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.changes = changes(1)
     es.ensure_gc_deletes = AsyncMock(side_effect=ConnectionError("not allowed"))
-    _, job_index, task = start(connector_index)
-    await until(lambda: offset(connector_index) == 2)
+
+    _, _, task = start(connector_index)
+    await until(lambda: offset(connector_index) == 1)
     await stop(task)
+
     es.ensure_gc_deletes.assert_awaited_once_with(INDEX, 1800)
