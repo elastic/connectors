@@ -201,9 +201,6 @@ class FakeDatabase:
     async def existing_tables(self):
         return set(self.data) if self.sees_every_table else None
 
-    async def begin_query_snapshot(self):
-        pass
-
     async def get_last_update_time(self, table):
         return None
 
@@ -293,7 +290,7 @@ class FakeDatabase:
     async def get_column_names_for_query(self, query):
         return self.query_results[query][0]
 
-    async def yield_rows_for_query(self, query, primary_key_columns):
+    async def yield_rows_for_query(self, query):
         for row_ in self.query_results[query][1]:
             if isinstance(row_, Exception):
                 raise row_
@@ -301,7 +298,7 @@ class FakeDatabase:
 
     async def data_streamer(self, query):
         yield self.query_results[query][0]
-        async for row_ in self.yield_rows_for_query(query, None):
+        async for row_ in self.yield_rows_for_query(query):
             yield row_
 
 

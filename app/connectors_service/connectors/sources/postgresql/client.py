@@ -76,7 +76,8 @@ class PostgreSQLClient:
         self.tables = tables
         self.retry_count = retry_count
         self.fetch_size = fetch_size
-        self.advanced_rules_statement_timeout = advanced_rules_statement_timeout
+        # A job queued before the field existed has no value for it.
+        self.advanced_rules_statement_timeout = advanced_rules_statement_timeout or 0
         self.ssl_enabled = ssl_enabled
         self.ssl_ca = ssl_ca
         self.queries = PostgreSQLQueries()
