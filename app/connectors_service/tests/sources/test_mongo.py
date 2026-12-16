@@ -33,7 +33,7 @@ from bson.codec_options import CodecOptions
 from bson.decimal128 import Decimal128
 from bson.int64 import Int64
 from connectors_sdk.catalog import Field, SelectedStream, Stream
-from connectors_sdk.filtering.validation import Filter
+from connectors_sdk.filtering.validation import Filter, InvalidFilteringError
 from connectors_sdk.source import (
     DEFAULT_CONFIGURATION,
     STREAM_FIELD,
@@ -400,6 +400,7 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_find_present():
                             "skip": 1,
                             "limit": 10,
                             "no_cursor_timeout": True,
+                            "allow_partial_results": False,
                             "batch_size": 5,
                             "return_key": True,
                             "show_record_id": False,
@@ -426,6 +427,27 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_find_present():
             assert find_call_kwargs[0] == filtering.get_advanced_rules().get("find") | {
                 "session": client_mock.start_session.return_value
             }
+
+
+@pytest.mark.asyncio
+async def test_get_docs_rejects_saved_partial_results_rule_without_prior_validation():
+    filtering = Filter(
+        {"advanced_snippet": {"value": {"find": {"allow_partial_results": True}}}}
+    )
+    async with create_mongo_source() as source:
+        with mock.patch.object(source, "get_client") as mock_client:
+            client_mock = mock_client.return_value = mongo_client()
+            collection_mock = MagicMock()
+            collection_mock.find = AsyncIterator(items=[{"_id": 1}])
+            client_mock.__getitem__.return_value.__getitem__.return_value = (
+                collection_mock
+            )
+
+            with pytest.raises(InvalidFilteringError, match="allow_partial_results"):
+                async for _ in source.get_docs(filtering):
+                    pass
+
+            assert collection_mock.find.call_kwargs == []
 
 
 @pytest.mark.asyncio

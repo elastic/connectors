@@ -71,7 +71,10 @@ from connectors.sources.mongo.oplog import (
     duration,
     oplog_window,
 )
-from connectors.sources.mongo.validator import MongoAdvancedRulesValidator
+from connectors.sources.mongo.validator import (
+    MongoAdvancedRulesValidator,
+    check_find_options,
+)
 from connectors.utils import get_pem_format
 
 DATETIME_CONVERSION_OPTIONS = dict(DatetimeConversion.__members__)
@@ -1033,6 +1036,10 @@ class MongoDataSource(BaseDataSource):
             raise MissingPrivilegeError(msg) from e
 
     async def _full_sync(self, filtering) -> AsyncIterator:
+        if filtering is not None and filtering.has_advanced_rules():
+            # A rule saved before the validator rejected partial results is still stored as valid.
+            check_find_options(filtering.get_advanced_rules().get("find") or {})
+
         stream = self._stream_name()
 
         checkpoint = self.checkpoint(stream)
