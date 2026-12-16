@@ -264,7 +264,12 @@ async def changes():
         stop = rig.writers()
 
         section("A configuration field that keeps the position")
-        before = await job_is(rig, "in_progress")
+
+        async def _streaming():
+            doc = await job(rig)
+            return doc if doc["status"] == "in_progress" and doc["position"] else None
+
+        before = await wait_for("a saved position", _streaming, 120)
         await connector.reconfigure(fetch_size=77)
 
         async def _next_generation(generation=before["generation"]):
