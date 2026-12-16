@@ -501,3 +501,10 @@ def test_config_changed_when_connectors_did_not_change():
     }
 
     assert config_wrapper.config_changed(new_config) is False
+
+
+def test_agent_config_long_polls_by_default():
+    config_wrapper = prepare_config_wrapper()
+
+    assert config_wrapper.get()["service"]["long_poll"] is True
+    assert config_wrapper.get()["service"]["long_poll_min_interval"] == 1

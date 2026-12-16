@@ -80,6 +80,7 @@ class BaseService(metaclass=_Registry):
         self.connectors = self._parse_connectors()
         self.connector_index = None
         self.sync_job_index = None
+        self.index_watcher = None
         self.running = False
         self._sleeps = CancellableSleeps()
         self.errors = [0, time.time()]
@@ -87,6 +88,8 @@ class BaseService(metaclass=_Registry):
     def stop(self):
         self.running = False
         self._sleeps.cancel()
+        if self.index_watcher is not None:
+            self.index_watcher.cancel()
 
     async def _run(self):
         raise NotImplementedError()
