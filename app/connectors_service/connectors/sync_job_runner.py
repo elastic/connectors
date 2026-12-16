@@ -40,6 +40,7 @@ from connectors.config import (
     idle_job_timeout,
     streaming_takeover_timeout,
 )
+from connectors.dead_letter import dead_letter_queue
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
 from connectors.es.license import requires_platinum_license
@@ -285,6 +286,13 @@ class SyncJobRunner:
                     window=self.bulk_options.get("error_monitor", {}).get(
                         "error_window_seconds", DEFAULT_ERROR_WINDOW_SECONDS
                     ),
+                    dead_letter=dead_letter_queue(
+                        self.sync_job,
+                        self.connector,
+                        self.es_config,
+                        write_epoch=self._write_epoch(),
+                        continues=continues,
+                    ),
                 )
 
             if not await self.data_provider.changed():
@@ -388,6 +396,8 @@ class SyncJobRunner:
             self.sync_job.log_info("Job terminated. Cleaning up.")
             if self.sync_orchestrator is not None:
                 await self.sync_orchestrator.close()
+            if self._rejected is not None:
+                await self._rejected.close()
             if self.data_provider is not None:
                 await self.data_provider.close()
 
@@ -1089,6 +1099,7 @@ class SyncJobRunner:
 
         final = {}
         if self._rejected is not None:
+            await self._rejected.close()
             final["fields"] = self._rejected.to_doc() | {
                 SYNC_HEALTH: self._sync_health(sync_status)
             }

@@ -406,11 +406,11 @@ class Sink:
                     raise StaleWriteError(result.get("_id"), error.get("reason"))
         return res
 
-    def _stream_of(self, operations, doc_id):
+    def _document_of(self, operations, doc_id):
         for i, entry in enumerate(operations or []):
             action = entry.get(OP_INDEX) if len(entry) == 1 else None
             if isinstance(action, dict) and action.get("_id") == doc_id:
-                return operations[i + 1].get(STREAM_FIELD)
+                return operations[i + 1]
         return None
 
     async def _bulk_insert_with_transient_item_retries(self, operations, pipeline_name):
@@ -551,12 +551,14 @@ class Sink:
                         if status in INDEX_NOT_WRITABLE_STATUS_CODES:
                             msg = f"Index '{item[action_item].get('_index')}' can't be written. {message}"
                             raise IndexNotWritableError(msg)
+                        document = self._document_of(operations, doc_id)
                         self.rejected.add(
                             doc_id,
                             action_item,
-                            self._stream_of(operations, doc_id),
+                            (document or {}).get(STREAM_FIELD),
                             error,
                             status,
+                            document=document,
                         )
                     self.error_monitor.track_error(DocumentIngestionError(message))
                     if do_log:
@@ -752,6 +754,7 @@ class Sink:
                                     "type": DOCUMENT_TOO_LARGE,
                                     "reason": f"{serialized_size} bytes serialized, above elasticsearch.bulk.max_text_document_size",
                                 },
+                                document=doc["doc"],
                             )
                         continue
                 # Flush before adding if this doc would overflow either cap.
