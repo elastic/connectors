@@ -98,6 +98,7 @@ from connectors.sources.shared.database.generic_database import (
     ambiguous_key,
     ambiguous_pairs,
     check_document_ids,
+    check_fetch_size,
     configured_tables,
     hash_id,
     id_text,
@@ -352,6 +353,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
                 "required": False,
                 "type": "int",
                 "ui_restrictions": ["advanced"],
+                "validations": [{"type": "greater_than", "constraint": 0}],
             },
             "retry_count": {
                 "default_value": DEFAULT_RETRY_COUNT,
@@ -742,6 +744,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
 
     async def validate_config(self):
         await super().validate_config()
+        check_fetch_size(self.configuration["fetch_size"])
         self._table_cursor_columns()
 
     def _id_names(self):

@@ -53,7 +53,7 @@ class MySQLClient:
         self.password = password
         self.database = database
         self.max_pool_size = max_pool_size
-        self.fetch_size = fetch_size
+        self.fetch_size = DEFAULT_FETCH_SIZE if fetch_size is None else fetch_size
         self.ssl_enabled = ssl_enabled
         self.ssl_certificate = ssl_certificate
         self.connection_pool = None

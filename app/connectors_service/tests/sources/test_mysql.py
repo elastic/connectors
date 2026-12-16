@@ -939,6 +939,50 @@ async def test_validate_config_when_host_empty_then_raise_error():
             await source.validate_config()
 
 
+@pytest.mark.parametrize("fetch_size", [0, -1])
+@pytest.mark.parametrize("legacy_config", [False, True])
+@pytest.mark.asyncio
+async def test_validate_config_rejects_nonpositive_fetch_size(
+    fetch_size, legacy_config
+):
+    async with create_source(
+        MySqlDataSource,
+        host="db",
+        port=3306,
+        user="reader",
+        password="pw",
+        database=DATABASE,
+        fetch_size=fetch_size,
+    ) as source:
+        if legacy_config:
+            source.configuration.get_field("fetch_size").validations = []
+        with patch("aiomysql.create_pool") as pool:
+            with pytest.raises(ConfigurableFieldValueError) as error:
+                await source.validate_config()
+            pool.assert_not_called()
+        if legacy_config:
+            assert str(error.value) == (
+                f"'Rows fetched per request' (fetch_size) is {fetch_size} and must be greater than 0. "
+                "Set it to a positive number, or clear it to use the default of 5000."
+            )
+        else:
+            assert "should be greater than 0" in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_validate_config_uses_the_default_for_a_cleared_fetch_size():
+    async with create_source(
+        MySqlDataSource,
+        host="db",
+        port=3306,
+        user="reader",
+        password="pw",
+        database=DATABASE,
+        fetch_size=None,
+    ) as source:
+        assert source.mysql_client().fetch_size == 5000
+
+
 @pytest.mark.parametrize(
     "tables_present_in_source, advanced_rules, id_in_source, expected_validation_result",
     [

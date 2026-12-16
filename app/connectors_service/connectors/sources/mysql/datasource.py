@@ -45,6 +45,7 @@ from connectors.sources.mysql.streaming import (
 from connectors.sources.mysql.validator import MySQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
     QueryIdColumnsError,
+    check_fetch_size,
     configured_tables,
     is_wildcard,
 )
@@ -159,6 +160,7 @@ class MySqlDataSource(CheckpointedSqlSource):
                 "required": False,
                 "type": "int",
                 "ui_restrictions": ["advanced"],
+                "validations": [{"type": "greater_than", "constraint": 0}],
             },
             "retry_count": {
                 "default_value": RETRIES,
@@ -216,6 +218,7 @@ class MySqlDataSource(CheckpointedSqlSource):
             ConfigurableFieldDependencyError: A inter-field dependency is not met
         """
         await super().validate_config()
+        check_fetch_size(self.configuration["fetch_size"], default=DEFAULT_FETCH_SIZE)
         self._table_cursor_columns()
         await self._remote_validation()
 
