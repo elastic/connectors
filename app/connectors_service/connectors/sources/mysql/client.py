@@ -380,11 +380,11 @@ class MySQLClient:
                 raise
 
 
-def row2doc(row, column_names, primary_key_columns, table, timestamp):
+def row2doc(row, column_names, primary_key_columns, table, timestamp, make_id=None):
     row = dict(zip(column_names, row, strict=True))
     row.update(
         {
-            "_id": generate_id(table, row, primary_key_columns),
+            "_id": (make_id or generate_id)(table, row, primary_key_columns),
             "_timestamp": timestamp or iso_utc(),
             "Table": table,
         }

@@ -23,8 +23,13 @@ from connectors.sources.mssql import (
 )
 from connectors.sources.shared.database.generic_database import QueryIdColumnsError
 from connectors.sources.shared.database.sql_source import NUMERIC, OTHER, Column
-from tests.sources.support import create_source
+from tests.sources.support import create_source as create_source_with_defaults
 from tests.sources.test_generic_database import ConnectionSync, mock_sync_db_engine
+
+
+def create_source(klass, **extras):
+    return create_source_with_defaults(klass, **({"deconflicted_ids": False} | extras))
+
 
 MSSQL_CREATE_ENGINE = "connectors.sources.mssql.client.create_engine"
 

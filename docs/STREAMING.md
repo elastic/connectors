@@ -50,6 +50,8 @@ A running job checks the connector every 5 seconds and ends when a setting it wo
 
 A pending or suspended job whose configuration, sync rules or pipeline are outdated is canceled when a service picks it up.
 
+A changed setting that changes document ids needs a full sync before the stream can continue. The SQL sources then fail the new job with `StreamingResyncRequired`, see [cdc/document-ids.md](cdc/document-ids.md#changing-it).
+
 ## Positions
 
 The position of each stream is a checkpoint in `sync_cursor.checkpoint.streams` on the connector, saved at most every `elasticsearch.bulk.checkpoint.interval` seconds and when the job stops. Only positions whose operations all have a final outcome in Elasticsearch are saved, so a restarted job repeats operations and never skips one. Repeating is harmless: operations on one id are applied in order and deleting a missing document is not an error. A position past a rejected document is saved after the job document has the record of that document.

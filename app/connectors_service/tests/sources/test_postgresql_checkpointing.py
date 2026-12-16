@@ -11,7 +11,7 @@ import re
 from unittest.mock import patch
 
 import pytest
-from connectors_sdk.source import STREAM_FIELD
+from connectors_sdk.source import STREAM_FIELD, DataSourceConfiguration
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.checkpoints import SNAPSHOT_FIELD
@@ -308,6 +308,7 @@ def configuration(**values):
         "fetch_size": 2,
         "cursor_column": "updated_at",
         "cursor_overlap": 0,
+        "deconflicted_ids": False,
     }
     for name, value in (defaults | values).items():
         config[name]["value"] = value
@@ -1299,3 +1300,213 @@ async def test_queries_whose_ids_can_collide_fail_the_sync(
     assert "the query on a, b and the query on a_b" in job_index.source["error"]
     assert "'xe_public_a_b_1'" in job_index.source["error"]
     assert es.docs == {}
+
+
+ON = {"deconflicted_ids": True}
+
+
+def id_scheme(connector_index):
+    return (connector_index.source["sync_cursor"] or {}).get("deconflicted_ids")
+
+
+def keyed(*keys):
+    """A table with the key `(tenant, id)`."""
+    rows = [
+        {"tenant": tenant, "id": id_, "name": "a", "updated_at": 1}
+        for tenant, id_ in keys
+    ]
+    return FakeTable(*rows, key=("tenant", "id"), columns={"tenant": "text"} | COLUMNS)
+
+
+async def test_ids_of_existing_connectors_are_the_released_ones(
+    es, connector_index, database
+):
+    database.data = {
+        "emp_table": table(7),
+        "emp_table_west": table(7, 8),
+        "site": keyed(("north", 7)),
+    }
+
+    await full_sync(connector_index)
+
+    assert set(es.docs) == {
+        "xe_public_emp_table_7",
+        "xe_public_emp_table_west_7",
+        "xe_public_emp_table_west_8",
+        "xe_public_site_north_7",
+    }
+    assert id_scheme(connector_index) is None
+    assert all(
+        "deconflicted_ids" not in stream_["state"]
+        for stream_ in streams(connector_index).values()
+    )
+
+
+async def test_deconflicted_ids_sync_tables_whose_released_ids_collide(
+    es, connector_index, database
+):
+    database.data = colliding_tables() | {"user_role_x": keyed(("a_b", 1), ("50%,", 2))}
+
+    await full_sync(connector_index, **ON)
+
+    assert set(es.docs) == {
+        "xe_public_user_role_5",
+        "xe_public_user%5Frole_5",
+        "xe_public_user%5Frole%5Fx_a%5Fb_1",
+        "xe_public_user%5Frole%5Fx_50%25%2C_2",
+    }
+    assert es.docs["xe_public_user_role_5"]["table"] == "user"
+    assert es.docs["xe_public_user%5Frole_5"]["table"] == "user_role"
+    assert id_scheme(connector_index) is True
+    assert all(
+        stream_["state"]["deconflicted_ids"] is True
+        for stream_ in streams(connector_index).values()
+    )
+
+
+async def test_incremental_sync_writes_the_deconflicted_ids_of_the_full_sync(
+    es, connector_index, database
+):
+    database.data = colliding_tables()
+    await full_sync(connector_index, **ON)
+
+    for fake_table in database.data.values():
+        for existing in fake_table.rows:
+            existing["updated_at"] = 2
+            existing["name"] = "changed"
+    database.data["user"].rows.append(
+        {"tenant": "role_x", "id": 6, "name": "new", "updated_at": 3}
+    )
+    await incremental_sync(connector_index, **ON)
+
+    assert {
+        doc_id: doc[f"public_{doc['table']}_name"] for doc_id, doc in es.docs.items()
+    } == {
+        "xe_public_user_role_5": "changed",
+        "xe_public_user%5Frole_5": "changed",
+        "xe_public_user_role%5Fx_6": "new",
+    }
+    assert id_scheme(connector_index) is True
+    assert all(
+        stream_["state"]["deconflicted_ids"] is True
+        for stream_ in streams(connector_index).values()
+    )
+
+
+async def test_deconflicted_ids_sync_queries_whose_released_ids_collide(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1), "a_b": table(1)}
+    joined = {"tables": ["b", "a"], "query": "select 1", "id_columns": ["id"]}
+    single = {"tables": ["a_b"], "query": "select 2"}
+    database.query_results = {
+        "select 1": (QUERY_COLUMNS, [(1, "one")]),
+        "select 2": (QUERY_COLUMNS, [(1, "two")]),
+    }
+
+    await full_sync(connector_index, filtering=advanced_rules(joined, single), **ON)
+
+    assert set(es.docs) == {"xe_public_a,b_1", "xe_public_a%5Fb_1"}
+
+
+@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
+async def test_full_sync_after_the_id_setting_changed_leaves_one_document_per_row(
+    es, connector_index, database, before, after
+):
+    database.data = {"emp_table": table(7, 8), "plain": table(1)}
+    ids_ = {
+        False: {"xe_public_emp_table_7", "xe_public_emp_table_8", "xe_public_plain_1"},
+        True: {
+            "xe_public_emp%5Ftable_7",
+            "xe_public_emp%5Ftable_8",
+            "xe_public_plain_1",
+        },
+    }
+
+    await full_sync(connector_index, deconflicted_ids=before)
+    assert set(es.docs) == ids_[before]
+
+    await full_sync(connector_index, deconflicted_ids=after)
+
+    assert set(es.docs) == ids_[after]
+    assert id_scheme(connector_index) == (after or None)
+
+
+async def test_interrupted_full_sync_starts_over_after_the_id_setting_changed(
+    es, connector_index, database
+):
+    database.data = {"emp_table": table(1, 2, 3, 4, 5, 6)}
+    es.hold("xe_public_emp_table_5")
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(
+        lambda: (
+            (snapshot_streams(connector_index).get(stream("emp_table")) or {}).get(
+                "state"
+            )
+            is not None
+        )
+    )
+    await crash(job, connector_index, es)
+    database.read_ids.clear()
+
+    await full_sync(connector_index, **ON)
+
+    assert database.read_ids == [f"emp_table_{key}" for key in range(1, 7)]
+    assert set(es.docs) == {f"xe_public_emp%5Ftable_{key}" for key in range(1, 7)}
+
+
+@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
+async def test_incremental_sync_fails_until_a_full_sync_wrote_the_new_ids(
+    es, connector_index, database, before, after
+):
+    database.data = {"emp_table": table(7)}
+    await full_sync(connector_index, deconflicted_ids=before)
+    docs = dict(es.docs)
+    cursor_before = connector_index.source["sync_cursor"]
+    database.data["emp_table"].rows.append(row(8, updated_at=2))
+    database.read_ids.clear()
+
+    _, job_index = await run_job(
+        connector_index, job_type=JobType.INCREMENTAL, deconflicted_ids=after
+    )
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert (
+        f"'Deconflicted document ids' is {'on' if after else 'off'} and no full sync has completed with that setting"
+        in job_index.source["error"]
+    )
+    assert "Run a full sync." in job_index.source["error"]
+    assert database.read_ids == []
+    assert es.docs == docs
+    assert connector_index.source["sync_cursor"] == cursor_before
+
+    await full_sync(connector_index, deconflicted_ids=after)
+    database.data["emp_table"].rows.append(row(9, updated_at=3))
+    await incremental_sync(connector_index, deconflicted_ids=after)
+
+    table_name = "emp%5Ftable" if after else "emp_table"
+    assert set(es.docs) == {f"xe_public_{table_name}_{key}" for key in (7, 8, 9)}
+
+
+async def test_first_sync_with_deconflicted_ids_has_to_be_a_full_sync(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    es.seed(legacy("xe_public_a_1"))
+
+    _, job_index = await run_job(connector_index, job_type=JobType.INCREMENTAL, **ON)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "Run a full sync." in job_index.source["error"]
+    assert set(es.docs) == {"xe_public_a_1"}
+
+
+def test_configuration_from_before_the_id_setting_means_released_ids(database):
+    config = configuration()
+    del config["deconflicted_ids"]
+
+    source = PostgreSQLDataSource(DataSourceConfiguration(config))
+
+    assert source.configuration["deconflicted_ids"] is True
+    assert source._deconflicted_ids is False

@@ -1681,3 +1681,67 @@ async def test_streaming_checkpoints_of_a_table_that_is_caught_up_have_the_serve
     assert {c.source_time for c in checkpoints if c.source_time is not None} == {
         datetime(2026, 1, 2, 3, 4, 6, 500000, tzinfo=timezone.utc)
     }
+
+
+@pytest.fixture
+def order_items(database):
+    database.data["order_items"] = table(1, 2, 3)
+    database.enable_cdc("order_items")
+    return "order_items"
+
+
+async def test_streaming_writes_the_deconflicted_ids_of_a_full_sync(
+    es, sync, database, order_items
+):
+    await sync.full(deconflicted_ids=True)
+    assert set(es.docs) == {
+        "xe_dbo_order%5Fitems_1",
+        "xe_dbo_order%5Fitems_2",
+        "xe_dbo_order%5Fitems_3",
+    }
+    database.insert("order_items", row(4))
+    database.update("order_items", 2, name="changed")
+    database.delete("order_items", 1)
+    database.update("order_items", 3, in_place=True, id=30)
+
+    _, task = sync.start(deconflicted_ids=True)
+    await until(lambda: sync.caught_up("order_items"))
+    await stop(task)
+
+    assert set(es.docs) == {
+        "xe_dbo_order%5Fitems_2",
+        "xe_dbo_order%5Fitems_4",
+        "xe_dbo_order%5Fitems_30",
+    }
+    assert indexed(es) == {
+        doc_id.replace("order_items", "order%5Fitems"): doc
+        for doc_id, doc in sync.expected().items()
+    }
+    assert sync.state("order_items")["deconflicted_ids"] is True
+
+
+@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
+async def test_streaming_needs_a_full_sync_after_the_id_setting_changed(
+    es, sync, database, order_items, before, after
+):
+    await sync.full(deconflicted_ids=before)
+    docs = dict(es.docs)
+    database.insert("order_items", row(4))
+
+    error = await sync.failed(deconflicted_ids=after)
+
+    assert (
+        "Stream 'table:dbo.order_items' can't continue from the stored position: "
+        f"'Deconflicted document ids' was turned {'on' if after else 'off'} and the documents have the ids from before. Run a full sync."
+    ) in error
+    assert sync.state("order_items") is None
+    assert es.docs == docs
+
+    await sync.full(deconflicted_ids=after)
+    database.insert("order_items", row(5))
+    _, task = sync.start(deconflicted_ids=after)
+    await until(lambda: sync.caught_up("order_items"))
+    await stop(task)
+
+    table_name = "order%5Fitems" if after else "order_items"
+    assert set(es.docs) == {f"xe_dbo_{table_name}_{key}" for key in (1, 2, 3, 4, 5)}

@@ -45,7 +45,14 @@ from connectors.sources.mysql.streaming import (
     streaming_problems,
     uncommitted_transactions,
 )
-from tests.sources.test_sql_checkpointing import MYSQL, connector, row, table
+from connectors.sources.shared.database.generic_database import deconflicted_id
+from tests.sources.test_sql_checkpointing import (
+    MYSQL,
+    FakeTable,
+    connector,
+    row,
+    table,
+)
 from tests.test_checkpointing import FakeElasticsearch, real_sleep, until
 
 SERVER = "3e11fa47-71ca-11e1-9e33-c80aa9429562"
@@ -914,3 +921,114 @@ async def test_streaming_checkpoints_tell_how_far_the_binary_log_was_read(
 
     assert checkpoints[0].source_time == 1_700_000_000
     assert checkpoints[-1].source_time == 1_700_000_050.0
+
+
+async def test_streaming_writes_the_deconflicted_ids_of_a_full_sync(es, mysql):
+    mysql.database.data = {"order_items": table(1, 2, 3)}
+    await mysql.full(deconflicted_ids=True)
+    assert set(es.docs) == {
+        "order%5Fitems_1",
+        "order%5Fitems_2",
+        "order%5Fitems_3",
+    }
+    synced = dict(es.docs["order%5Fitems_2"])
+    FakeReader.script = [
+        changes(
+            "order_items",
+            RowChange(INSERT, None, row(4)),
+            RowChange(UPDATE, row(2), row(2)),
+            RowChange(DELETE, row(1), None),
+            RowChange(UPDATE, row(3), row(7, name="moved")),
+        ),
+        Commit(gtid(6)),
+    ]
+    _, task = start(mysql, deconflicted_ids=True)
+
+    await until(lambda: positions(mysql)["table:order_items"] == gtid(6))
+    assert set(es.docs) == {
+        "order%5Fitems_2",
+        "order%5Fitems_4",
+        "order%5Fitems_7",
+    }
+    streamed = dict(es.docs["order%5Fitems_2"])
+    streamed.pop("_timestamp")
+    synced.pop("_timestamp")
+    synced.pop("_sync_snapshot")
+    assert streamed == synced
+    assert mysql.streams()["table:order_items"]["state"]["deconflicted_ids"] is True
+
+    await stop(task)
+
+
+@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
+async def test_streaming_needs_a_full_sync_after_the_id_setting_changed(
+    es, mysql, before, after
+):
+    mysql.database.data = {"order_items": table(1, 2, 3)}
+    await mysql.full(deconflicted_ids=before)
+    docs = dict(es.docs)
+    FakeReader.script = [changes("order_items", RowChange(INSERT, None, row(4)))]
+
+    job_index, task = start(mysql, deconflicted_ids=after)
+    await task
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert (
+        "StreamingResyncRequired: Stream 'table:order_items' can't continue from the stored position: "
+        f"'Deconflicted document ids' was turned {'on' if after else 'off'} and the documents have the ids from before. Run a full sync."
+    ) == job_index.source["error"]
+    assert positions(mysql) == {"table:order_items": None}
+    assert FakeReader.opened == []
+    assert es.docs == docs
+
+    await mysql.full(deconflicted_ids=after)
+    FakeReader.script = [
+        changes("order_items", RowChange(INSERT, None, row(4))),
+        Commit(gtid(6)),
+    ]
+    _, task = start(mysql, deconflicted_ids=after)
+    await until(lambda: positions(mysql)["table:order_items"] == gtid(6))
+    await stop(task)
+
+    table_name = "order%5Fitems" if after else "order_items"
+    assert set(es.docs) == {f"{table_name}_{key}" for key in (1, 2, 3, 4)}
+
+
+async def test_streaming_hashes_an_over_long_deconflicted_id_as_the_full_sync_does(
+    es, mysql
+):
+    def item(area, name="row"):
+        return {"area": area, "id": 7, "name": name, "updated_at": 1}
+
+    long_area, other_area = "é" * 300, "€" * 200
+    mysql.database.data = {
+        "order_items": FakeTable(
+            item(long_area),
+            item(other_area),
+            key=("area", "id"),
+            columns={"area": str, "id": int, "name": str, "updated_at": int},
+        )
+    }
+    await mysql.full(deconflicted_ids=True)
+    updated, deleted = (
+        deconflicted_id([], ["order_items"], [area, 7])
+        for area in (long_area, other_area)
+    )
+    assert set(es.docs) == {updated, deleted}
+    assert updated.startswith("hash:") and deleted.startswith("hash:")
+
+    FakeReader.script = [
+        changes(
+            "order_items",
+            RowChange(UPDATE, item(long_area), item(long_area, "changed")),
+            RowChange(DELETE, item(other_area), None),
+            primary_key=("area", "id"),
+        ),
+        Commit(gtid(6)),
+    ]
+    _, task = start(mysql, deconflicted_ids=True)
+    await until(lambda: positions(mysql)["table:order_items"] == gtid(6))
+    await stop(task)
+
+    assert set(es.docs) == {updated}
+    assert es.docs[updated]["name"] == "changed"

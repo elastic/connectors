@@ -316,6 +316,8 @@ class Connector:
             "retry_count": 3,
             "ssl_enabled": False,
             "ssl_ca": "",
+            # The scenarios check the ids of connectors that exist, a connector created today gets the others.
+            "deconflicted_ids": False,
         } | config
 
     async def api(self, method, path, body=None):

@@ -245,7 +245,8 @@ The values still cross the network once per change, from the slot. A publication
 | Failover to a standby | The slot does not exist on the new primary: the same. If something copied the slot, the job continues when the new primary has everything the connector read, and asks for a full sync when it does not, see "Failover and restored servers" |
 | A connection stays open and delivers nothing | Noticed within the statement timeout or the network timeout, see "Connections that go silent". The sync fails or the stream connects again, nothing is deleted |
 | A transaction that wrote is open, or prepared and never finished, when a full sync creates its slot | The full sync waits, names the transaction in the log and fails after "Wait for open transactions". The stream continues |
-| Two tables of the connector can give rows the same document id | Every sync fails before it reads, with the names of the tables, see [document-ids.md](document-ids.md) |
+| Two tables of the connector can give rows the same document id, and "Deconflicted document ids" is off | Every sync fails before it reads, with the names of the tables, see [document-ids.md](document-ids.md) |
+| "Deconflicted document ids" was changed | The streaming job ends, the next one asks for a full sync, which indexes every row under its new id, deletes the documents with the old ids and creates a new slot, see [document-ids.md](document-ids.md#changing-it) |
 | A row has a value above "Largest column value" | Text is cut, other types are indexed as null, a warning names table and key, see "Wide rows" |
 | A worker that was replaced still reads the slot: it hangs, or the server has not noticed that its connection is gone | The job that starts terminates that backend (`pg_terminate_backend`) and reads the slot. Without this the new job fails with "replication slot is active" until `wal_sender_timeout` ends the old connection, 60 seconds by default and never when it is 0. A job that connects again after a lost connection only ends its own old backend, so a replaced worker that wakes up does not end its successor. Its writes are refused by the fence of the framework ([operations.md](operations.md)) |
 | A long transaction is open on the server | Changes of other transactions are still delivered. The WAL since the start of the long transaction is retained, as for every logical slot |
@@ -298,7 +299,7 @@ DROP PUBLICATION "elastic_my_connector_1a2b3c4d";
 - Changes that are not in the WAL of the published tables are not seen: rows changed while the table was out of the publication, and `ALTER TABLE` rewrites, which change no row.
 - A publication someone else created must not have a row filter and must not use `publish_via_partition_root`: the full sync and the streaming job fail with the reason. A column list has to contain the primary key.
 - Failover needs a full sync unless something copies the slot to the new primary. Slots are not created with the failover option of PostgreSQL 17. A server set back in time on its timeline is not detected.
-- Table names decide document ids, and a connector refuses tables whose ids can collide ([document-ids.md](document-ids.md)).
+- Table names decide document ids. A connector that existed before "Deconflicted document ids" refuses tables whose ids can collide, and turning the setting on costs a full sync ([document-ids.md](document-ids.md)).
 - Logical decoding on a standby (PostgreSQL 16) needs the publication on the primary and `hot_standby_feedback = on` on the standby.
 - The replication connection supports password authentication only: no GSSAPI, SSPI or client certificates, and no channel binding. It sends a status update every 10 seconds, so `wal_sender_timeout` has to stay above that.
 - A numeric or other key whose driver value prints differently from its SQL text works, because both syncs build ids from the driver value. It is the reason the type of a key column can't change without a full sync.
@@ -370,6 +371,6 @@ What the review did not find: a service on which the privilege check wrongly ref
 
 Decided on 16 December 2026. The code on this branch does not do this yet.
 
-- **Document ids.** Deconflicted ids are behind a flag per connector, on for new connectors and off for existing ones. See [document ids](document-ids.md#decision).
+- **Document ids.** Done, as the one change of this list. Deconflicted ids are behind a flag per connector, on for new connectors and off for existing ones. See [document ids](document-ids.md).
 - **Position.** The streaming position moves from `sync_cursor` on the connector to the streaming job document `<connector_id>-streaming`. See [Streaming syncs](../STREAMING.md#decided-changes).
 - **Stopping a stream.** A stopped stream keeps its position for 24 hours by default, then releases what it holds on the server. Here that is the replication slot and the publication, so a stopped stream retains WAL for at most that period.

@@ -439,3 +439,27 @@ What blocks it:
 5. **The id scheme** has to be decided before indices exist that a later change would rewrite.
 
 What speaks for it: the stream survived every failure that was thrown at it in both rounds without a wrong or lost document once the fixes were in, including 89 kills at named points, failover onto a standby that lagged, a frozen worker, invalidated slots and soaks of 240 and 90 minutes with a fault every seven minutes.
+
+## After round two: document ids
+
+The id scheme is decided: new connectors get deconflicted ids, connectors that exist keep the released ids and the check, and the setting can be changed at the cost of a full sync ([document-ids.md](document-ids.md)). That settles the first condition of the verdict for full and incremental syncs and blocker 5 for streaming.
+
+`s15.py` on PostgreSQL 17 with stock Elasticsearch 8.19.14, which needs `ALLOW_ES_VERSION_MISMATCH=true`. Tables have 3 to 5 rows, pages have 3.
+
+| Part | What ran | Checks | Result |
+| --- | --- | --- | --- |
+| `default` | 5 connectors prepared by the service: created with an empty configuration, synced before the field existed, configured and never synced, partial configuration without the field, partial configuration with the field on. A full sync of the first two | 11 | pass: `true`, `false`, `false`, `false`, `true`, and each wrote the ids of its value |
+| `collide` | 6 tables, among them `user` and `user_role`, `orders` and `orders_2024`, a table name with `%` and `_`, text keys with `_`, `,` and `%`. Setting on: 4 full syncs, 2 incremental syncs, 4 rounds of changes under one streaming job. Setting off: full and incremental sync, full sync of streamed tables | 26 | pass: index equals PostgreSQL after every step with the setting on, 18 documents for 18 rows. With it off all 3 syncs are refused and index nothing |
+| `schemas` | Table `b_c` of schema `a` and table `c` of schema `a_b`, one connector and index each, with the setting off and on | 10 | pass: the same 3 ids with it off, different ids with it on |
+| `switch` | 4 tables, 2 streamed, 1 incremental, 1 full, with data and a running streaming job. The setting turned on and later off again while rows change | 33 | pass, see below |
+| `upgrade` | The same 4 tables synced and streamed by the service of commit `4a56b36d`, which has no such setting. That service is stopped, rows change, the service with the setting starts | 10 | pass: the field is added with `false`, the stream continues from its slot without a failed job, an incremental sync completes without a full sync before it, and a full sync of 16 rows deletes nothing |
+
+What `switch` saw, the same in both directions:
+
+- The streaming job that followed the change failed with `StreamingResyncRequired` and the two streamed tables lost their positions.
+- The incremental sync failed with `DocumentIdsChangedError` and indexed nothing.
+- 20 seconds later, with rows still changing, every document still had an id of the old scheme: 12 of 12 before the first change, 14 of 14 before the second.
+- The full sync indexed every row and deleted every document with an old id: indexed 14 and deleted 12 when the setting was turned on, indexed 16 and deleted 14 when it was turned off. Afterwards the index had one document per row and no id of the old scheme.
+- A new streaming job started by itself and the index equalled PostgreSQL after each of 3 rounds of changes. The incremental sync completed.
+
+Not run against a database: a full sync that is interrupted after the setting changed, which unit tests cover. Not tested at all: the setting changed back after such a full sync, a table that a full sync keeps while the setting changes, larger tables, the other major versions, and the setting in Kibana.

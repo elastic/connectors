@@ -320,10 +320,23 @@ class Connector:
             "retry_count": 3,
             "ssl_enabled": False,
             "ssl_ca": "",
+            # The scenarios check the ids of connectors that exist, a connector created today gets the others.
+            "deconflicted_ids": False,
         } | config
 
     async def api(self, method, path, body=None):
         return await api(method, path, body, client=self.es)
+
+    def doc_id(self, table, key):
+        if self.values["deconflicted_ids"]:
+            parts = [self.database, self.schema, table.name, *key]
+            doc_id = "_".join(encode(part).replace(",", "%2C") for part in parts)
+            if len(doc_id.encode()) > 512:
+                return f"hash:{hashlib.sha256(doc_id.encode()).hexdigest()}"
+            return doc_id
+        return f"{self.database}_{self.schema}_{table.name}_" + "_".join(
+            encode(value) for value in key
+        )
 
     async def create(self, drop_index=True):
         quiet = self.es.options(ignore_status=404)
@@ -616,9 +629,7 @@ class Connector:
             d.rows = len(rows)
             expected = {}
             for row in rows:
-                doc_id = f"{self.database}_{self.schema}_{t.name}_" + "_".join(
-                    encode(row[k]) for k in t.key
-                )
+                doc_id = self.doc_id(t, [row[k] for k in t.key])
                 if len(doc_id.encode()) > 512:
                     # The framework hashes ids Elasticsearch would refuse.
                     doc_id = hashlib.md5(doc_id.encode("utf8")).hexdigest()

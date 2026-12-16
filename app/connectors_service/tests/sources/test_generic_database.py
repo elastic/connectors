@@ -5,6 +5,7 @@
 #
 """Tests the Generic Database source class methods"""
 
+import hashlib
 import random
 import threading
 from contextlib import contextmanager
@@ -27,6 +28,7 @@ from connectors.sources.shared.database.generic_database import (
     IdShape,
     check_document_ids,
     configured_tables,
+    deconflicted_id,
     fetch,
     hash_id,
     id_text,
@@ -559,3 +561,111 @@ def test_related_prefixes_are_those_one_continues():
 
     assert related_id_prefixes(prefixes) == {"user", "user_role"}
     assert related_id_prefixes({"a": "db_a", "b": "db_b"}) == set()
+
+
+@pytest.mark.parametrize(
+    "names, tables, key, expected_id",
+    [
+        (["db", "public"], ["user"], ["role", 5], "db_public_user_role_5"),
+        (["db", "public"], ["user_role"], [5], "db_public_user%5Frole_5"),
+        (["db"], ["orders"], [2024, 5], "db_orders_2024_5"),
+        (["db"], ["orders_2024"], [5], "db_orders%5F2024_5"),
+        (["a", "b_c"], ["t"], [1], "a_b%5Fc_t_1"),
+        (["a_b", "c"], ["t"], [1], "a%5Fb_c_t_1"),
+        (["db", "s"], ["b", "a"], [1], "db_s_a,b_1"),
+        (["db", "s"], ["a,b"], [1], "db_s_a%2Cb_1"),
+        (["db", "s"], ["a_b"], [1], "db_s_a%5Fb_1"),
+        (["db", "s"], ["t"], ["1_2", 3], "db_s_t_1%5F2_3"),
+        (["db", "s"], ["t"], [1, "2_3"], "db_s_t_1_2%5F3"),
+        (["db", "s"], ["t"], [None, 1], "db_s_t_%null_1"),
+        (["db", "s"], ["t"], ["%null", 1], "db_s_t_%25null_1"),
+        (["db", "s"], ["t"], ["", 1], "db_s_t__1"),
+        (["db", "s"], ["50%"], ["a,b"], "db_s_50%25_a%2Cb"),
+        (
+            ["db", "s"],
+            ["t"],
+            [UUID("123e4567-e89b-12d3-a456-426614174000"), date(2024, 1, 31)],
+            "db_s_t_123e4567-e89b-12d3-a456-426614174000_2024-01-31",
+        ),
+    ],
+)
+def test_deconflicted_id(names, tables, key, expected_id):
+    assert deconflicted_id(names, tables, key) == expected_id
+
+
+def decoded(doc_id, names):
+    """The names, tables and key values a deconflicted id was built from."""
+
+    def decode(part):
+        if part == "%null":
+            return None
+        return part.replace("%2C", ",").replace("%5F", "_").replace("%25", "%")
+
+    parts = doc_id.split("_")
+    return (
+        [decode(part) for part in parts[:names]],
+        [decode(table) for table in parts[names].split(",")],
+        [decode(part) for part in parts[names + 1 :]],
+    )
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_deconflicted_id_is_built_from_one_set_of_names_and_values(seed):
+    rng = random.Random(seed)
+    alphabet = ["a", "b", "1", "_", "%", ",", "5F", "2C", "25", "null", ""]
+
+    def text():
+        return "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 4)))
+
+    for _ in range(200):
+        names = [text() or "db", text() or "s"]
+        tables = sorted({text() or "t" for _ in range(rng.randint(1, 3))})
+        key = [rng.choice([None, text()]) for _ in range(rng.randint(1, 3))]
+
+        assert decoded(deconflicted_id(names, tables, key), len(names)) == (
+            names,
+            tables,
+            key,
+        )
+
+
+@pytest.mark.parametrize(
+    "key, size, hashed",
+    [
+        ("k" * 504, 511, False),
+        ("k" * 505, 512, False),
+        ("k" * 506, 513, True),
+        ("é" * 252, 511, False),
+        ("é" * 252 + "k", 512, False),
+        ("é" * 253, 513, True),
+        ("€" * 168, 511, False),
+        ("€" * 168 + "k", 512, False),
+        ("€" * 168 + "é", 513, True),
+        ("_" * 168, 511, False),
+        ("_" * 168 + "kk", 513, True),
+    ],
+)
+def test_deconflicted_id_over_the_size_limit_is_its_hash(key, size, hashed):
+    literal = "db_s_t_" + key.replace("_", "%5F")
+    assert len(literal.encode()) == size
+
+    doc_id = deconflicted_id(["db", "s"], ["t"], [key])
+
+    if hashed:
+        assert doc_id == f"hash:{hashlib.sha256(literal.encode()).hexdigest()}"
+        assert len(doc_id) == 69
+    else:
+        assert doc_id == literal
+
+
+def test_hashed_deconflicted_id_includes_the_suffix_and_equals_no_literal_id():
+    long_key = "k" * 600
+    with_suffix = deconflicted_id(["db"], ["t"], [long_key], "_")
+    without = deconflicted_id(["db"], ["t"], [long_key])
+    digest = with_suffix.removeprefix("hash:")
+
+    assert with_suffix != without
+    assert "_" not in with_suffix
+    # A row whose names and key spell a hashed id still gets an id with separators.
+    assert deconflicted_id([], [f"hash:{digest}"], [""]) == f"hash:{digest}_"
+    assert deconflicted_id([], ["hash"], [digest]) == f"hash_{digest}"
