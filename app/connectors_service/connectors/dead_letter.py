@@ -152,8 +152,7 @@ def index_template(data_stream):
         "index_patterns": [data_stream],
         "priority": TEMPLATE_PRIORITY,
         "version": TEMPLATE_VERSION,
-        # Hidden keeps the entries out of searches over a pattern like `search-*`.
-        "data_stream": {"hidden": True},
+        "data_stream": {},
         # A write never creates the data stream, the queue does.
         "allow_auto_create": False,
         "meta": {

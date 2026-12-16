@@ -212,7 +212,7 @@ async def main():
     )["data_streams"][0]
     check(
         stream["lifecycle"]["data_retention"] == "3d"
-        and stream["hidden"]
+        and not stream["hidden"]
         and stream["template"] == template_name("search-a-dlq"),
         f"key A set the retention: {stream['lifecycle']}",
     )

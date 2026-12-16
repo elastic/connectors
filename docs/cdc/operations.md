@@ -218,7 +218,7 @@ When a job needs a data stream that does not exist, it:
 2. Creates the data stream with `PUT _data_stream/<name>`. A document that is written never creates it: the template refuses that, and every bulk request has `require_data_stream`.
 3. Sets `dead_letter_retention` with `PUT _data_stream/<name>/_lifecycle` if it differs.
 
-The data stream is hidden so that a search over a pattern such as `search-*` does not return rejected documents next to the content. It is found by its name.
+The data stream is a regular, visible data stream. A search over a pattern that matches its name, such as `search-*` for `search-orders-dlq`, returns rejected documents next to the content. Configure another name when searches use such a pattern.
 
 The template has to stay while the data stream exists: Elasticsearch creates every new backing index from it at rollover, and refuses to delete it ("unable to remove composable templates [connectors-dlq-search-w-dlq] as they are in use by a data streams [search-w-dlq]", on 8.19.14). A job that finds the template with an older version, other patterns or another priority installs it again, if it may. If another template matches the name with a higher priority, the job reports that and creates nothing. A data stream of the name that was created from another template is left alone and reported.
 
@@ -275,7 +275,7 @@ PUT _index_template/connectors-dlq-orders-dlq
   "index_patterns": ["orders-dlq"],
   "priority": 1000,
   "version": 1,
-  "data_stream": { "hidden": true },
+  "data_stream": {},
   "allow_auto_create": false,
   "template": {
     "settings": { "number_of_shards": 1, "auto_expand_replicas": "0-1" },
@@ -322,7 +322,7 @@ The dead letter data stream 'orders-dlq' can't be used: The credentials of the c
 | API key of the connector | Reads and writes | Appends only. It can't search, overwrite or delete entries |
 | API key of another connector | No access | No access |
 | A role with `read` on the exact name `orders` | Reads | No access, until `orders-dlq` is granted too |
-| A role with `read` on a pattern such as `orders*` or `search-*` | Reads | Reads when it names the data stream. A search over the pattern does not return it, it is hidden |
+| A role with `read` on a pattern such as `orders*` or `search-*` | Reads | Reads, also through a search over the pattern |
 | `kibana_system`, the `fleet-server` account | As before | Only what their patterns cover: `content-*` for `fleet-server` on Elasticsearch 9 |
 
 So an entry is readable by whoever was granted the name, which for pattern grants is who reads the content index, and never by another connector. To let the readers of an exactly named content index read its rejected documents, add `{"names": ["orders-dlq"], "privileges": ["read"]}` to their role.
@@ -406,7 +406,7 @@ PostgreSQL 17 and Elasticsearch 8.19.14 with security, the service with an API k
 | Feature off: full sync of 300 rows, 31 rejected (10 mapping conflicts, 10 immense terms, 10 failures of a `convert` processor, 1 row of 1.5 MB above `max_text_document_size`) | 31 on the job, no data stream, no template, no `dead_letter` field |
 | Feature on, key as Kibana creates it | The sync completes with the same counts. `dead_letter_failed_count` 31, `dead_letter_error` names `create_doc` and `view_index_metadata` and the lines to add. No data stream, no index |
 | Feature on, key with the four index privileges, no template | The same, `dead_letter_error` names the template and `manage_index_templates` |
-| Template installed by an administrator | 31 entries, `dead_letter_document_count` 31, 31 different `dedupe_key`, lifecycle `data_retention: 7d`, hidden. Indexed and rejected counts equal to the run with the feature off |
+| Template installed by an administrator | 31 entries, `dead_letter_document_count` 31, 31 different `dedupe_key`, lifecycle `data_retention: 7d`. Indexed and rejected counts equal to the run with the feature off |
 | `dead_letter_retention: 3d` and `dead_letter_max_document_size: 2000` through the connector API | `GET _data_stream` shows `data_retention: 3d`. The 11 large documents are stored with at most 2000 bytes and their first fields |
 | Streaming: 20 rejected inserts, then a rejected update of one of them and of an indexed row | 22 on the job, 22 entries, both versions of the row that was rejected twice, the indexed row keeps its previous version |
 | Write block on the data stream while streaming, 15 rejected and 15 good rows | The job stays `in_progress`, the 15 good rows are indexed, `rejected_document_count` rises by 15, `dead_letter_failed_count` is 15, one warning. After the block is removed the next 5 are written |

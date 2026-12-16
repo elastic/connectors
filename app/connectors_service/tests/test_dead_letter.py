@@ -568,7 +568,7 @@ def test_template_is_an_append_only_data_stream_with_fixed_mappings():
     assert template["index_patterns"] == ["orders-dlq"]
     assert template_name("orders-dlq") == "connectors-dlq-orders-dlq"
     assert template["priority"] == 1000
-    assert template["data_stream"] == {"hidden": True}
+    assert template["data_stream"] == {}
     assert template["template"]["lifecycle"] == {"data_retention": "7d"}
     assert mappings["dynamic"] is False
     assert mappings["properties"]["document"] == {"type": "object", "enabled": False}

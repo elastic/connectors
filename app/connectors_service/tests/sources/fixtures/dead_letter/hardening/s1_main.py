@@ -246,7 +246,7 @@ async def main():
         hidden = (
             await es.indices.get_data_stream(name=c.stream_name, expand_wildcards="all")
         )["data_streams"][0]
-        check(hidden["hidden"] is True, "on: the data stream is hidden")
+        check(hidden["hidden"] is False, "on: the data stream is visible")
         mapping = await es.indices.get_mapping(
             index=c.stream_name, expand_wildcards="all"
         )
