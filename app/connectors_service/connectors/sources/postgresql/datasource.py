@@ -34,6 +34,7 @@ from connectors.sources.postgresql.validator import PostgreSQLAdvancedRulesValid
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    QueryIdColumnsError,
     hash_id,
     map_column_names,
 )
@@ -311,10 +312,7 @@ class PostgreSQLDataSource(BaseDataSource):
             primary_key_columns = id_columns
 
         if not primary_key_columns:
-            self._logger.warning(
-                f"Skipping tables {', '.join(tables)} from database {self.database} since no primary key is associated with them. Assign primary key to the tables to index it in the next sync interval."
-            )
-            return
+            raise QueryIdColumnsError.no_key(tables, query)
 
         last_update_times = []
         for table in tables:
@@ -409,14 +407,13 @@ class PostgreSQLDataSource(BaseDataSource):
             column_names=column_names, schema=self.schema, tables=tables
         )
 
-        if not set(primary_key_columns) - set(column_names):
-            async for row in streamer:
-                row = dict(zip(column_names, row, strict=True))
-                yield row
-        else:
-            self._logger.warning(
-                f"Skipping query {query} for tables {', '.join(tables)} as primary key column or unique ID column name is not present in query."
-            )
+        missing = set(primary_key_columns) - set(column_names)
+        if missing:
+            raise QueryIdColumnsError.not_returned(tables, query, missing)
+
+        async for row in streamer:
+            row = dict(zip(column_names, row, strict=True))
+            yield row
 
     async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch databases, tables and rows in async manner.

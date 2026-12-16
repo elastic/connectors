@@ -48,6 +48,7 @@ from connectors.sources.postgresql import (
     PostgreSQLDataSource,
     PostgreSQLQueries,
 )
+from connectors.sources.shared.database.generic_database import QueryIdColumnsError
 from tests.commons import AsyncIterator
 from tests.sources.support import create_source
 
@@ -689,6 +690,54 @@ async def test_yield_docs_custom_query_timestamp_across_tables(
             ]
 
     assert [doc["_timestamp"] for doc in docs] == [expected_timestamp]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "primary_key, id_columns, query_columns, message",
+    [
+        ([], None, ["ids", "names"], "have no primary key"),
+        (["public_emp_table_ids"], None, ["names"], "does not return its id columns"),
+        (
+            ["public_emp_table_ids"],
+            ["public_emp_table_names"],
+            ["ids"],
+            "does not return its id columns public_emp_table_names",
+        ),
+    ],
+)
+async def test_yield_docs_custom_query_fails_without_id_columns(
+    primary_key, id_columns, query_columns, message
+):
+    async def data_streamer(**kwargs):
+        yield query_columns
+        yield [1]
+
+    async with create_source(
+        PostgreSQLDataSource,
+        database="xe",
+        tables="*",
+        schema="public",
+        port=5432,
+    ) as source:
+        with (
+            patch.object(
+                source, "get_primary_key", AsyncMock(return_value=(primary_key, []))
+            ),
+            patch.object(
+                source.postgresql_client,
+                "get_table_last_update_time",
+                AsyncMock(return_value=None),
+            ),
+            patch.object(source.postgresql_client, "data_streamer", data_streamer),
+        ):
+            with pytest.raises(QueryIdColumnsError, match=message):
+                async for _ in source._yield_docs_custom_query(
+                    tables=[TABLE],
+                    query="select names from emp_table",
+                    id_columns=id_columns,
+                ):
+                    pass
 
 
 def test_table_primary_key_query():
