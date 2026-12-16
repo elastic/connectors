@@ -3,12 +3,12 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
-"""Mirrors the position, status and counters of every stream of a sync job to its sync job document."""
+"""Counts the operations of every stream of a sync job, and mirrors cursor, status and counters of the streams of a full or incremental job to its job document."""
 
 from connectors_sdk.source import STREAM_FIELD
 
 from connectors.es.sink import OP_DELETE
-from connectors.protocol import JobStatus, JobType
+from connectors.protocol import JobStatus
 from connectors.protocol.connectors import (
     DELETED_DOCUMENT_COUNT,
     INDEXED_DOCUMENT_COUNT,
@@ -32,8 +32,19 @@ class JobStreamReporter:
     def continue_counts(self):
         """A job that is resumed keeps counting where its last report ended."""
         self._counts = {
-            stream: {key: reported.get(key, 0) for key in STREAM_COUNTS}
+            stream: {key: reported.get(key) or 0 for key in STREAM_COUNTS}
             for stream, reported in self._sync_job.get("streams", default={}).items()
+        }
+
+    def counts(self, rejected):
+        """The counters of every stream, with the documents `rejected` by stream since the job continued."""
+        return {
+            stream: {key: counts.get(key, 0) for key in STREAM_COUNTS}
+            | {
+                REJECTED_DOCUMENT_COUNT: counts.get(REJECTED_DOCUMENT_COUNT, 0)
+                + rejected.get(stream, 0)
+            }
+            for stream, counts in self._counts.items()
         }
 
     def count(self, item):
@@ -50,14 +61,9 @@ class JobStreamReporter:
         counts = self._counts.setdefault(stream, {})
         counts[key] = counts.get(key, 0) + 1
 
-    def _fields(self, checkpoint, job_status, error, rejected):
+    def _fields(self, checkpoint, job_status, error):
         status = job_status
-        # The streams of a streaming job never complete, their checkpoints only mark positions.
-        if (
-            checkpoint.complete
-            and job_status != JobStatus.COMPLETED
-            and self._sync_job.job_type != JobType.STREAMING
-        ):
+        if checkpoint.complete and job_status != JobStatus.COMPLETED:
             status = JobStatus.COMPLETED
         counts = self._counts.get(checkpoint.stream, {})
         fields = {
@@ -69,25 +75,15 @@ class JobStreamReporter:
             fields["cursor"] = checkpoint.state
         if error is not None and status == JobStatus.ERROR:
             fields["error"] = str(error)
-        if rejected is not None:
-            fields[REJECTED_DOCUMENT_COUNT] = (
-                counts.get(REJECTED_DOCUMENT_COUNT, 0) + rejected
-            )
         return fields
 
-    async def report(self, checkpoints, job_status, error=None, rejected=None):
-        """Sends the streams that changed since the last report. Elasticsearch only accepts it while the job is running.
-
-        `rejected` is the number of documents Elasticsearch rejected in this run of the job.
-        It is only reported for a job with one stream because rejections are not tracked per stream.
-        """
+    async def report(self, checkpoints, job_status, error=None):
+        """Sends the streams that changed since the last report. Elasticsearch only accepts it while the job is running."""
         if not self._supported:
             return
 
-        if len(checkpoints) != 1:
-            rejected = None
         for checkpoint in checkpoints:
-            fields = self._fields(checkpoint, job_status, error, rejected)
+            fields = self._fields(checkpoint, job_status, error)
             if self._reported.get(checkpoint.stream) == fields:
                 continue
             try:

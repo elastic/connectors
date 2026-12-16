@@ -410,8 +410,38 @@ class Connector:
             selected.append(entry)
         await self.update({"selected_streams": selected})
 
-    async def set_streaming(self, enabled):
-        await self.update({"scheduling": {"streaming": {"enabled": enabled}}})
+    async def set_streaming(self, enabled, pause_retention=None):
+        """`pause_retention`: seconds a stream that is turned off keeps its position and its slot."""
+        streaming = {"enabled": enabled}
+        if pause_retention is not None:
+            streaming["pause_retention"] = pause_retention
+        await self.update({"scheduling": {"streaming": streaming}})
+
+    @property
+    def streaming_job_id(self):
+        return f"{self.cid}-streaming"
+
+    async def streaming_job(self):
+        """The one streaming job of the connector, `None` if it has none."""
+        try:
+            return (
+                await self.es.get(
+                    index=".elastic-connectors-sync-jobs", id=self.streaming_job_id
+                )
+            )["_source"]
+        except NotFoundError:
+            return None
+
+    async def health(self):
+        return ((await self.streaming_job()) or {}).get("sync_health") or {}
+
+    async def one_streaming_job(self, label):
+        """A connector has one streaming job document after any restart, takeover or change."""
+        jobs = await self.jobs("streaming")
+        check(
+            [job["id"] for job in jobs] == [self.streaming_job_id],
+            f"{label}: the connector has one streaming job, {self.streaming_job_id} ({[job['id'] for job in jobs]})",
+        )
 
     async def set_rules(self, advanced=None, basic=None):
         """Writes active filtering: advanced rules (a list of {tables, query}) and basic rules."""
@@ -517,29 +547,42 @@ class Connector:
         await self.set_streaming(True)
         return await self.wait_streaming(timeout)
 
-    async def stop_streaming(self, timeout=120):
-        await self.set_streaming(False)
-        for job in await self.jobs(
-            "streaming", ("pending", "in_progress", "suspended")
-        ):
-            try:
-                await self.api("PUT", f"/_connector/_sync_job/{job['id']}/_cancel")
-            except Exception as e:
-                log(f"cancel {job['id']}: {e}")
+    async def stop_streaming(self, timeout=120, pause_retention=0):
+        """Turns streaming off. Without a `pause_retention` the job gives up its position and its slot at once."""
+        await self.set_streaming(False, pause_retention)
 
-        async def _none():
-            return not await self.jobs(
-                "streaming", ("pending", "in_progress", "canceling")
+        async def _stopped():
+            job = await self.streaming_job()
+            return job is None or (
+                job["status"] == "canceled"
+                and (pause_retention or job.get("release_at") is None)
             )
 
-        await wait_for(f"{self.cid}: no streaming job", _none, timeout)
+        await wait_for(f"{self.cid}: the streaming job is stopped", _stopped, timeout)
 
     async def positions(self):
-        cursor = (await self.doc()).get("sync_cursor") or {}
-        return {
-            s["stream"]: s
-            for s in (cursor.get("checkpoint") or {}).get("streams") or []
-        }
+        """The state of every stream as the next sync continues it: a streamed one at the position of the streaming job."""
+        checkpoint = ((await self.doc()).get("sync_cursor") or {}).get(
+            "checkpoint"
+        ) or {}
+        positions = {s["stream"]: s for s in checkpoint.get("streams") or []}
+        job = await self.streaming_job() or {}
+        position = job.get("position")
+        for name, entry in (job.get("streams") or {}).items():
+            start = entry.get("start_position") or {}
+            if (
+                start.get("snapshot") != checkpoint.get("completed_snapshot")
+                and name in positions
+            ):
+                # The job takes the snapshot of the last full sync at its next claim.
+                continue
+            state = None
+            if entry.get("snapshot") == "done":
+                state = dict(start["state"])
+                if position and position.get("slot") == state.get("slot"):
+                    state |= {"lsn": position["lsn"], "timeline": position["timeline"]}
+            positions[name] = {"stream": name, "state": state, "complete": True}
+        return positions
 
     async def saved_lsn(self):
         lsns = [

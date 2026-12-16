@@ -24,6 +24,7 @@ from connectors_sdk.source import (
     Field,
     MalformedConfigurationError,
     StreamingResyncRequired,
+    StreamPosition,
     ValidationTypes,
 )
 from connectors_sdk.utils import Features
@@ -954,10 +955,27 @@ async def test_streaming_hooks_do_nothing_by_default():
     assert ds.connector_id is None
 
     ds.set_connector_id("connector-1")
-    await ds.checkpoints_saved([Checkpoint("orders", {"position": 1})])
+    await ds.position_saved({"position": 1})
     await ds.release_streaming_resources()
 
     assert ds.connector_id == "connector-1"
+    assert ds.position_safe_fields == ()
+
+
+def test_streaming_position_is_handed_to_the_source():
+    ds = DataSource(configuration=DataSourceConfiguration(CONFIG))
+    assert ds.streaming_position() is None
+
+    ds.set_streaming_position({"position": 1})
+
+    assert ds.streaming_position() == {"position": 1}
+
+
+def test_stream_position_source_time_is_not_part_of_its_identity():
+    position = StreamPosition({"lsn": "0/1"}, source_time=1_700_000_000)
+
+    assert position.source_time == 1_700_000_000
+    assert position == StreamPosition({"lsn": "0/1"})
 
 
 def test_checkpoint_source_time_is_not_part_of_its_identity():

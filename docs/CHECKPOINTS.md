@@ -62,20 +62,21 @@ Documents written by an incremental sync while a snapshot is unfinished get its 
 Checkpoints belong to the index they were saved for. They are stored with the connector's index name and the UUID of the index, which Elasticsearch changes when an index is deleted and created again. A sync whose index has another name or UUID drops the stored checkpoints and the unfinished snapshot:
 
 - a full sync starts a new snapshot and reads everything,
-- an incremental sync gets no checkpoints, so `self.checkpoint(stream)` returns `None` for every stream, as in the first sync of a connector,
-- a streaming sync gets no position, so its source raises `StreamingResyncRequired` and the job fails with "Run a full sync". The positions of the other index are removed when the job ends, whatever it ends with, so the scheduler creates no streaming job until a full sync has completed on the new index and stored a position for it.
+- an incremental sync gets no checkpoints, so `self.checkpoint(stream)` returns `None` for every stream, as in the first sync of a connector.
 
-`self.synced_streams()` is empty in all three, because the index has no documents of an earlier sync.
+`self.synced_streams()` is empty in both, because the index has no documents of an earlier sync. The id of the last completed full sync is dropped with the checkpoints, so a streaming job takes no snapshots from the cursor until a full sync completed on the new index.
+
+The position of a streaming sync is not in `sync_cursor`. It is on the streaming job document `<connector id>-streaming`, and every stream entry there names the destination of the full sync it starts from in `start_position.destination`. A streaming job that is claimed for an index with another destination fails once with "Run a full sync": its `position` is cleared and its streams go back to `snapshot: pending`, and it is not started again until a full sync completed on the new index. See [Another index](STREAMING.md#another-index).
 
 If the index name is an alias, the UUIDs of all its indices count, so pointing the alias to another index or adding an index to it drops the checkpoints. The same goes for the backing indices of a data stream, which change on every rollover.
 
 A sync that creates the index saves its checkpoints for the index it created. If Elasticsearch returns no UUID for an index, checkpoints are never reused. A sync that may not read the index fails before it loads the checkpoints and leaves them as they are.
 
-The index is looked up when a sync starts. If it is replaced while a sync runs, that sync does not notice and the next one drops the checkpoints.
+The index is looked up when a sync starts, and when a streaming job is claimed. If it is replaced while a sync runs, that sync does not notice and the next one drops the checkpoints.
 
 The destination is part of the checkpoint state, so it is saved with the write that saves the checkpoints. A worker that lost its job can't change it, see [Jobs that lost their worker](#jobs-that-lost-their-worker).
 
-Only checkpoints are bound to the index. What a source keeps in `self._sync_cursor` is passed on as before. What streaming left on the backend, such as a replication slot, stays until the full sync on the new index and the streaming sync after it replace it, or until streaming is turned off.
+Only checkpoints and the streaming position are bound to the index. What a source keeps in `self._sync_cursor` is passed on as before. What streaming left on the backend, such as a replication slot, stays until the full sync on the new index and the streaming sync after it replace it, or until streaming is turned off.
 
 ## Deleting documents
 

@@ -42,12 +42,13 @@ async def test_es_index_create_object_error(mock_responses):
 
 
 class FakeDocument:
-    pass
+    def __init__(self, doc_id=None):
+        self.id = doc_id
 
 
 class FakeIndex(ESIndex):
     def _create_object(self, doc):
-        return FakeDocument()
+        return FakeDocument(doc.get("_id"))
 
 
 @pytest.mark.asyncio
@@ -257,7 +258,7 @@ async def test_get_all_docs_with_error(mock_responses, patch_logger, patch_sleep
 
 
 @pytest.mark.asyncio
-async def test_get_all_docs(mock_responses):
+async def test_get_all_docs_with_a_sort_pages_by_offset(mock_responses):
     index = FakeIndex(index_name, config)
     total = 3
 
@@ -277,12 +278,54 @@ async def test_get_all_docs(mock_responses):
     )
 
     doc_count = 0
-    async for doc in index.get_all_docs(page_size=2):
+    async for doc in index.get_all_docs(sort=[{"created_at": "asc"}], page_size=2):
         assert isinstance(doc, FakeDocument)
         doc_count += 1
     assert doc_count == total
 
     await index.close()
+
+
+class WrittenWhileListed:
+    """A search over documents in the order of their last write, one of which is written again between two pages."""
+
+    def __init__(self, count):
+        self.seq_no = {str(number): number for number in range(count)}
+        self.searches = []
+
+    async def search(self, size, sort, search_after=None, **_):
+        assert sort == [{"_seq_no": "asc"}]
+        self.searches.append(search_after)
+        after = -1 if search_after is None else search_after[0]
+        hits = sorted(
+            (seq_no, doc_id) for doc_id, seq_no in self.seq_no.items() if seq_no > after
+        )[:size]
+        response = {
+            "hits": {
+                "total": {"value": len(self.seq_no)},
+                "hits": [
+                    {"_id": doc_id, "_seq_no": seq_no, "sort": [seq_no]}
+                    for seq_no, doc_id in hits
+                ],
+            }
+        }
+        if len(self.searches) == 1:
+            # A heartbeat of the first connector, which moves it behind all others.
+            self.seq_no["0"] = max(self.seq_no.values()) + 1
+        return response
+
+
+@pytest.mark.asyncio
+async def test_get_all_docs_misses_no_document_that_stays_while_others_are_written():
+    index = FakeIndex(index_name, config)
+    written = WrittenWhileListed(117)
+    index.client = Mock(search=written.search)
+
+    ids = [doc.id async for doc in index.get_all_docs(page_size=50)]
+
+    assert sorted(ids, key=int) == [str(number) for number in range(117)]
+    assert len(ids) == len(set(ids))
+    assert len(written.searches) == 3
 
 
 @pytest.mark.asyncio

@@ -145,18 +145,7 @@ async def test_unexpected_failure_of_a_report_does_not_raise():
     job.log_warning.assert_called_once()
 
 
-async def test_streams_of_a_streaming_job_keep_the_status_of_the_job():
-    job = sync_job(JobType.STREAMING)
-    reporter = JobStreamReporter(job)
-    checkpoints = [Checkpoint("a", {"token": 1}, complete=True)]
-
-    await reporter.report(checkpoints, JobStatus.IN_PROGRESS)
-    await reporter.report(checkpoints, JobStatus.SUSPENDED)
-
-    assert [body["status"] for body in reported(job)] == ["in_progress", "suspended"]
-
-
-async def test_resumed_job_continues_the_counts_it_reported():
+def test_resumed_job_continues_the_counts_it_stored():
     job = sync_job(
         JobType.STREAMING,
         streams={
@@ -165,43 +154,36 @@ async def test_resumed_job_continues_the_counts_it_reported():
                 "deleted_document_count": 2,
                 "rejected_document_count": 1,
                 "status": "suspended",
-            }
+            },
+            "b": {"indexed_document_count": None},
         },
     )
     reporter = JobStreamReporter(job)
     reporter.continue_counts()
     reporter.count(({"_id": 1, STREAM_FIELD: "a"}, None, OP_INDEX))
+    reporter.count(({"_id": 1, STREAM_FIELD: "c"}, None, OP_DELETE))
 
-    await reporter.report(
-        [Checkpoint("a", {"token": 2}, complete=True)],
-        JobStatus.IN_PROGRESS,
-        rejected=3,
-    )
-
-    assert reported(job) == [
-        {
-            "stream": "a",
-            "status": "in_progress",
+    assert reporter.counts({"a": 3}) == {
+        "a": {
             "indexed_document_count": 11,
             "deleted_document_count": 2,
             "rejected_document_count": 4,
-            "cursor": {"token": 2},
-        }
-    ]
-
-
-async def test_rejections_are_not_reported_for_several_streams():
-    job = sync_job()
-
-    await JobStreamReporter(job).report(
-        [Checkpoint("a", {}), Checkpoint("b", {})], JobStatus.IN_PROGRESS, rejected=3
-    )
-
-    assert all("rejected_document_count" not in body for body in reported(job))
+        },
+        "b": {
+            "indexed_document_count": 0,
+            "deleted_document_count": 0,
+            "rejected_document_count": 0,
+        },
+        "c": {
+            "indexed_document_count": 0,
+            "deleted_document_count": 1,
+            "rejected_document_count": 0,
+        },
+    }
 
 
 async def test_markers_between_operations_are_not_counted():
-    job = sync_job(JobType.STREAMING)
+    job = sync_job()
     reporter = JobStreamReporter(job)
 
     reporter.count(Checkpoint("a", {}))

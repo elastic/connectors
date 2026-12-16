@@ -49,6 +49,7 @@ from connectors_sdk.source import (
     MalformedConfigurationError,
     SnapshotRestartRequired,
     StreamingResyncRequired,
+    StreamPosition,
 )
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.errors import (
@@ -511,6 +512,7 @@ class MongoDataSource(BaseDataSource):
     advanced_rules_enabled = True
     checkpointing_enabled = True
     streaming_sync_enabled = True
+    position_safe_fields = ("password",)
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
@@ -903,6 +905,8 @@ class MongoDataSource(BaseDataSource):
         stream = self._stream_name()
         selected = (self.selected_streams() or {}).get(stream)
         if selected is not None and selected.sync_mode == SYNC_MODE_STREAMING:
+            return True
+        if self.streaming_position() is not None:
             return True
         last = self.synced_streams().get(stream)
         return (
@@ -1354,6 +1358,8 @@ class MongoDataSource(BaseDataSource):
                 stream,
                 "no full sync stored a change stream position, which needs a collection on a replica set or a sharded cluster",
             )
+        # Without a saved position the stream starts where the full sync read the collection.
+        state = self.streaming_position() or state
         cluster_time = state.get("cluster_time")
         position = {
             "resume_after": state.get("resume_token"),
@@ -1398,10 +1404,8 @@ class MongoDataSource(BaseDataSource):
                         >= CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS
                     )
                     if idle or unsaved_changes >= CHANGE_STREAM_CHECKPOINT_CHANGES:
-                        yield Checkpoint(
-                            stream,
+                        yield StreamPosition(
                             {"resume_token": token},
-                            complete=True,
                             source_time=_token_time(token),
                         )
                         unsaved_changes = 0

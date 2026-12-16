@@ -7,8 +7,9 @@
 a fault every few minutes, scheduled syncs, and an oracle check every five minutes.
 
 The connector reaches PostgreSQL (PGH_FAULT_PORT, container PGH_FAULT_CONTAINER) through `netproxy.Proxy`.
+With PGH_ES_CONTAINER set, the faults include restarts of that Elasticsearch container.
 
-python s13.py [minutes]
+python s13.py [minutes] [minutes between faults]
 """
 
 import asyncio
@@ -20,10 +21,12 @@ import time
 
 import asyncpg
 from f import FULL, INCREMENTAL, PORT, STREAMED, Rig, docker
-from h import LOGS, check, log, run, section
+from h import LOGS, check, es, log, run, section, wait_for
 from netproxy import Proxy
 
 MINUTES = float(sys.argv[1]) if len(sys.argv) > 1 else 240
+FAULT_EVERY = int(sys.argv[2]) if len(sys.argv) > 2 else 7
+ES_CONTAINER = os.environ.get("PGH_ES_CONTAINER")
 PROXY_PORT = int(os.environ.get("PGH_PROXY_PORT", "19692"))
 EVERYTHING = list(STREAMED | INCREMENTAL | FULL)
 rng = random.Random(13)
@@ -64,7 +67,7 @@ async def ddl(rig, n):
 async def fault(rig, proxy, n):
     """One failure. Returns what it was."""
     service = rig.service
-    kind = [
+    kinds = [
         "kill service",
         "terminate walsender",
         "restart postgres",
@@ -75,12 +78,29 @@ async def fault(rig, proxy, n):
         "kill service",
         "terminate walsender",
         "pause postgres",
-    ][n % 10]
+    ]
+    if ES_CONTAINER:
+        kinds[1:1] = ["restart elasticsearch"]
+        kinds[6:6] = ["kill service", "restart elasticsearch"]
+    kind = kinds[n % len(kinds)]
     count(kind)
     if kind == "kill service":
         service.kill()
         await rig.abandon_content_jobs()
         service.start()
+    elif kind == "restart elasticsearch":
+        docker("restart", "-t", "20", ES_CONTAINER, check_=False)
+
+        async def _answers():
+            try:
+                health = await es.cluster.health(
+                    index=".elastic-connectors*", wait_for_status="yellow", timeout="5s"
+                )
+                return not health["timed_out"]
+            except Exception:
+                return False
+
+        await wait_for("Elasticsearch to answer again", _answers, 300, 2)
     elif kind == "terminate walsender":
         await rig.admin.execute(
             "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE active_pid IS NOT NULL AND database = current_database()"
@@ -158,7 +178,7 @@ async def main():
             if minute % 4 == 2:
                 changes += 1
                 log(f"minute {minute}: {await ddl(rig, changes)}")
-            if minute % 7 == 3:
+            if minute % FAULT_EVERY == FAULT_EVERY // 2:
                 faults += 1
                 log(
                     f"minute {minute}: fault {faults}: {await fault(rig, proxy, faults)}"
@@ -195,9 +215,18 @@ async def main():
         await rig.streaming_recovers("the end")
         await rig.verify_all("the end of the soak")
         rig.check_monitor("the soak")
-        jobs = await connector.jobs("streaming")
+        await connector.one_streaming_job("the soak")
+        job = await connector.streaming_job()
         log(
-            f"streaming jobs over the soak: {len(jobs)}, failed: {[str(j.get('error'))[:120] for j in jobs if j['status'] == 'error']}"
+            f"the streaming job after the soak: generation {job['generation']}, write epoch {job['write_epoch']}, restart {job.get('restart')}, "
+            f"events {[(e['from'], e['to'], e['reason'][:60]) for e in job['events'][-6:]]}"
+        )
+        slots = await rig.admin.fetch(
+            "SELECT slot_name FROM pg_replication_slots WHERE database = current_database()"
+        )
+        check(
+            len(slots) <= 1,
+            f"the connector holds one replication slot ({[s['slot_name'] for s in slots]})",
         )
         log(f"totals: {rig.ops} write transactions, {dict(counts)}")
     finally:

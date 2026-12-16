@@ -18,7 +18,7 @@ from connectors_sdk.catalog import Field, Stream
 from connectors_sdk.source import STREAM_FIELD, Checkpoint, DataSourceConfiguration
 from sqlalchemy.exc import ProgrammingError
 
-from connectors.protocol import Connector, JobStatus, JobType, SyncJob
+from connectors.protocol import Connector, JobStatus, JobType
 from connectors.sources.mssql import MSSQLDataSource, MSSQLQueries
 from connectors.sources.mysql import MySqlDataSource
 from connectors.sources.mysql.queries import MySQLQueries
@@ -46,8 +46,11 @@ from tests.test_checkpointing import (
     connector_settings,
     crash,
     destination,
+    job_document,
     real_sleep,
     snapshot_streams,
+    streamed_states,
+    streaming_job,
     streams,
     until,
 )
@@ -335,27 +338,25 @@ class Sync:
         return config
 
     def create_job(self, job_type=JobType.FULL, filtering=None, **config):
-        job_index = FakeIndex(
-            {
-                "job_type": job_type.value,
-                "status": "pending",
-                "connector": {
-                    "id": "1",
-                    "index_name": INDEX,
-                    "service_type": self.dialect.name,
-                    "configuration": self.configuration(**config),
-                    "filtering": filtering or {},
-                    "pipeline": {"name": "pipeline"},
-                },
-            }
-        )
-        job_index.streaming_sync_running = AsyncMock(return_value=False)
         connector_settings(
             self.connector_index, self.configuration(**config), filtering
         )
+        job_index, sync_job = job_document(
+            self.connector_index,
+            job_type,
+            {
+                "id": "1",
+                "index_name": INDEX,
+                "service_type": self.dialect.name,
+                "configuration": self.configuration(**config),
+                "filtering": filtering or {},
+                "pipeline": {"name": "pipeline"},
+            },
+        )
+        job_index.streaming_sync_running = AsyncMock(return_value=False)
         runner = SyncJobRunner(
             source_klass=self.dialect.source,
-            sync_job=SyncJob(job_index, {"_id": "job", "_source": job_index.source}),
+            sync_job=sync_job,
             connector=Connector(
                 self.connector_index,
                 {"_id": "1", "_source": self.connector_index.source},
@@ -394,7 +395,32 @@ class Sync:
         return self.dialect.field_format.format(table=table_name, column=column)
 
     def streams(self):
-        return streams(self.connector_index)
+        """The state of every stream as the next sync continues it: a streamed one at the position of the streaming job."""
+        stored = streams(self.connector_index)
+        states, position = streamed_states(self.connector_index)
+        key = "cdc" if self.dialect is MSSQL else "binlog"
+        for name in stored:
+            if name not in states or not self.streamed(name):
+                continue
+            state = states[name]
+            if state is not None:
+                # What a full or incremental sync keeps for the stream stays in the cursor of the connector.
+                state = stored[name]["state"] | (
+                    {key: state[key]} if key in state else {}
+                )
+                at = (
+                    position.get(name)
+                    if position and self.dialect is MSSQL
+                    else position
+                )
+                if at is not None:
+                    state = state | {key: at}
+            stored[name] = stored[name] | {"state": state}
+        return stored
+
+    def streamed(self, name):
+        job = streaming_job(self.connector_index) or {}
+        return name in (job.get("streams") or {})
 
 
 @pytest.fixture(autouse=True)
@@ -436,6 +462,7 @@ def connector(dialect):
                 "sync_rules": {"basic": {"enabled": True}},
             },
             "sync_cursor": None,
+            "scheduling": {"streaming": {"enabled": True}},
         }
     )
     with (

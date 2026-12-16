@@ -43,6 +43,7 @@ DEFAULT_FENCE_GC_DELETES = 1800
 
 # --- Job liveness defaults -----------------------------------------------------------
 DEFAULT_STREAMING_TAKEOVER_TIMEOUT = 60
+DEFAULT_STREAMING_PAUSE_RETENTION = 24 * 60 * 60
 DEFAULT_IDLE_JOB_TIMEOUT = 300
 MIN_STREAMING_TAKEOVER_TIMEOUT = 5
 MIN_IDLE_JOB_TIMEOUT = 60
@@ -136,6 +137,7 @@ def _default_config():
             "job_cleanup_interval": 300,
             "idle_job_timeout": DEFAULT_IDLE_JOB_TIMEOUT,
             "streaming_takeover_timeout": DEFAULT_STREAMING_TAKEOVER_TIMEOUT,
+            "streaming_pause_retention": DEFAULT_STREAMING_PAUSE_RETENTION,
             "streaming_lag_warning_threshold": DEFAULT_STREAMING_LAG_WARNING_THRESHOLD,
             "log_level": "INFO",
             "fips_mode": False,
@@ -230,6 +232,19 @@ def streaming_takeover_timeout(service_config):
         DEFAULT_STREAMING_TAKEOVER_TIMEOUT,
         MIN_STREAMING_TAKEOVER_TIMEOUT,
     )
+
+
+def streaming_pause_retention(service_config, connector=None):
+    """Seconds a streaming sync that was turned off keeps its position and what the source holds for it."""
+    override = (
+        None
+        if connector is None
+        else connector.streaming_sync_scheduling.get("pause_retention")
+    )
+    if isinstance(override, (int, float)) and override >= 0:
+        return override
+    value = service_config.get("streaming_pause_retention")
+    return DEFAULT_STREAMING_PAUSE_RETENTION if value is None else value
 
 
 def idle_job_timeout(service_config):

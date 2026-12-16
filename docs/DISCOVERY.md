@@ -64,7 +64,7 @@ The catalog is written with `PUT _connector/{id}/_catalog`. If Elasticsearch doe
 | `selected_streams` | Meaning |
 | --- | --- |
 | Absent or `null` | No selection. The configuration of the source decides what to sync, as before stream selection existed |
-| `[]` | A selection of no stream. The SQL sources read nothing, and the next full sync deletes the documents of every stream that was synced before, exactly as for one deselected stream. MongoDB keeps reading its collection in full syncs. No streaming sync is created, and a running one is suspended |
+| `[]` | A selection of no stream. The SQL sources read nothing, and the next full sync deletes the documents of every stream that was synced before, exactly as for one deselected stream. MongoDB keeps reading its collection in full syncs. The streaming job is stopped as when streaming is turned off |
 | A list of streams | Only these streams are synced |
 
 To go back to the configuration, remove the field or set it to `null`.
@@ -94,7 +94,7 @@ With a selection:
 
 - The selection replaces the `tables` field, and `cursor_field` replaces `cursor_column` and `table_cursor_columns`. `cursor_overlap` still applies.
 - Advanced sync rules ignore the selection.
-- An empty selection (`[]`) selects no table. A full sync reads nothing and deletes the documents of every table that was synced before, an incremental sync reads nothing and deletes nothing, and a streaming sync fails before it opens a replication stream. Without a selection (the field is absent or `null`) the `tables` field decides.
+- An empty selection (`[]`) selects no table. A full sync reads nothing and deletes the documents of every table that was synced before, an incremental sync reads nothing and deletes nothing, and the streaming job is stopped as when streaming is turned off. Without a selection (the field is absent or `null`) the `tables` field decides.
 - Columns of selected tables are mapped before the sync: `smallint`, `integer`, `bigint` as `long`, `real`, `double precision`, `numeric` as `double`, `boolean` as `boolean`, `date` and `timestamp` as `date`, `uuid` as `keyword`. Other types are mapped dynamically.
 
 ## MySQL
@@ -110,7 +110,7 @@ A selection is followed as for PostgreSQL, also an empty one, with these differe
 
 The configured collection is one stream named `<database>.<collection>`, with `_id` as primary key. Its fields are the top-level fields of the first 100 documents with their BSON types. `streaming` is offered when the deployment is a replica set.
 
-Full syncs read the collection whatever is selected, also with an empty selection, so deselecting the collection deletes no documents. The selection only decides about streaming: with a selection, a streaming sync runs and is kept alive only if the stream is selected with the sync mode `streaming`. An empty selection therefore stops streaming, and a streaming sync fails before it opens a change stream.
+Full syncs read the collection whatever is selected, also with an empty selection, so deselecting the collection deletes no documents. The selection only decides about streaming: with a selection, a streaming sync runs and is kept alive only if the stream is selected with the sync mode `streaming`. An empty selection therefore stops streaming.
 
 ## Microsoft SQL Server
 

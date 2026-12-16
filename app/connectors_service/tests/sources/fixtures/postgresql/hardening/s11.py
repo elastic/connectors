@@ -109,6 +109,7 @@ async def zombie():
             )
             active = await connector.jobs("streaming", ("in_progress",))
             check(len(active) == 1, f"round {i}: one streaming job is in progress")
+            await connector.one_streaming_job(f"round {i}")
             await rig.owner.execute(
                 "UPDATE items SET v = 'after the wake-up' WHERE k IN (SELECT k FROM items ORDER BY k LIMIT 500)"
             )
@@ -177,10 +178,10 @@ async def rejected():
             after != before,
             f"the position moved past the rejected rows ({before} -> {after})",
         )
-        health = (await connector.raw()).get("sync_health") or {}
+        health = await connector.health()
         check(
             "rejected_documents" in (health.get("issues") or []),
-            f"sync_health of the connector reports rejected documents ({health.get('status')}, {health.get('issues')})",
+            f"sync_health of the streaming job reports rejected documents ({health.get('status')}, {health.get('issues')})",
         )
 
         section("The rows are repaired in the database")
@@ -224,7 +225,7 @@ async def lag():
     connector = rig.connector
 
     async def health():
-        return (await connector.raw()).get("sync_health") or {}
+        return await connector.health()
 
     async def sample(seconds):
         values = []
@@ -306,13 +307,16 @@ async def epochs():
     await rig.start()
     connector = rig.connector
     doc_id = f"{rig.db}_public_items_1"
+    epochs_seen = []
 
     async def version(label):
         doc = await connector.es.get(index=connector.index, id=doc_id)
-        epoch = (await connector.raw()).get("write_epoch")
+        connector_epoch = (await connector.raw()).get("write_epoch")
+        streaming_epoch = ((await connector.streaming_job()) or {}).get("write_epoch")
         log(
-            f"{label}: document version {doc['_version']}, write epoch of the connector {epoch}"
+            f"{label}: document version {doc['_version']} (epoch {doc['_version'] >> 38}), write epoch of the content syncs {connector_epoch}, of the streaming job {streaming_epoch}"
         )
+        epochs_seen.append((connector_epoch or 0, streaming_epoch or 0))
         return doc["_version"]
 
     try:
@@ -337,6 +341,16 @@ async def epochs():
             and versions[0] < versions[1] < versions[2] < versions[3],
             f"the version of a document grows with every job that writes it ({versions})",
         )
+        check(
+            all(
+                later[0] >= earlier[0] and later[1] >= earlier[1]
+                for earlier, later in zip(epochs_seen, epochs_seen[1:], strict=False)
+            )
+            and all(content % 2 == 0 for content, _ in epochs_seen)
+            and all(streaming % 2 == 1 for _, streaming in epochs_seen if streaming),
+            f"the write epochs of the content syncs and of the streaming job only go up and never meet ({epochs_seen})",
+        )
+        await connector.one_streaming_job("after full, streaming and incremental syncs")
         section("Delete and insert of one key, truncate and reload under the same keys")
         for _ in range(20):
             await rig.owner.execute(

@@ -6,11 +6,13 @@
 import asyncio
 import hashlib
 import json
+import socket
 import time
 import uuid
 from datetime import datetime, timezone
 
 import elasticsearch
+from connectors_sdk.catalog import SYNC_MODE_STREAMING
 from connectors_sdk.config import DataSourceFrameworkConfig
 from connectors_sdk.logger import logger
 from connectors_sdk.source import (
@@ -18,6 +20,7 @@ from connectors_sdk.source import (
     Checkpoint,
     SnapshotRestartRequired,
     StreamingResyncRequired,
+    StreamPosition,
     StreamTruncated,
 )
 from connectors_sdk.utils import iso_utc
@@ -30,7 +33,7 @@ from elasticsearch import (
 )
 
 from connectors.catalog import selection_fingerprint
-from connectors.checkpoints import CHECKPOINT_KEY, SyncCheckpoints
+from connectors.checkpoints import SyncCheckpoints
 from connectors.config import (
     DEFAULT_CHECKPOINT_INTERVAL,
     DEFAULT_CHECKPOINT_MAX_DOCS,
@@ -38,6 +41,7 @@ from connectors.config import (
     DEFAULT_FENCE_GC_DELETES,
     DEFAULT_STREAMING_LAG_WARNING_THRESHOLD,
     idle_job_timeout,
+    streaming_pause_retention,
     streaming_takeover_timeout,
 )
 from connectors.dead_letter import dead_letter_queue
@@ -46,16 +50,15 @@ from connectors.es.index import DocumentNotFoundError
 from connectors.es.license import requires_platinum_license
 from connectors.es.management_client import ESManagementClient
 from connectors.es.sink import (
-    BULK_RESPONSES,
     CREATES_QUEUED,
     DELETES_QUEUED,
     OP_INDEX,
-    RESULT_ERROR,
     UPDATES_QUEUED,
     SyncOrchestrator,
     UnsupportedJobType,
 )
 from connectors.fencing import (
+    ELAPSED_BITS,
     StaleWorkerError,
     StaleWriteError,
     WriteFence,
@@ -63,33 +66,52 @@ from connectors.fencing import (
     report_interval_for,
 )
 from connectors.job_streams import JobStreamReporter
-from connectors.protocol import JobStatus, JobTriggerMethod, JobType
+from connectors.protocol import JobStatus, JobType
 from connectors.protocol.connectors import (
     DELETED_DOCUMENT_COUNT,
     INDEXED_DOCUMENT_COUNT,
     INDEXED_DOCUMENT_VOLUME,
     RUNNING_STATUSES,
     ProtocolError,
+    error_message,
 )
 from connectors.rejections import (
     REJECTED_DOCUMENT_COUNT,
     REJECTED_DOCUMENTS,
     RejectedDocuments,
 )
+from connectors.streaming_state import (
+    JOB_COUNTERS,
+    MAX_COUNTER,
+    POSITION_STREAM,
+    RESTART_RESET_AFTER,
+    SNAPSHOT_PENDING,
+    STREAM_COUNTERS,
+    after,
+    destination_of,
+    event,
+    has_streaming_streams,
+    plan_refresh,
+    release_resources,
+    restart_delay,
+    saturate,
+    snapshot_of,
+    start_position,
+    streaming_enabled,
+    wanted_definitions,
+)
 from connectors.utils import truncate_id
 
 UTF_8 = "utf-8"
 
-BASIC_RULE_FIELDS = ("id", "policy", "field", "rule", "value", "order")
 # How long a streaming job that has to make way for a content sync waits for the next checkpoint of its source.
 STREAMING_STOP_TIMEOUT = 30
 JOB_REPORTING_INTERVAL = 10
 JOB_CHECK_INTERVAL = 5
 ES_ID_SIZE_LIMIT = 512
 SYNC_HEALTH = "sync_health"
-# Seconds between two writes of the health of a streaming job to the connector while nothing about it changes.
-HEALTH_PUBLISH_INTERVAL = 30
 HEALTH_LOG_INTERVAL = 60
+
 LAG_WARNING_INTERVAL = 300
 
 _RETRIABLE_INGESTION_STATS_ERRORS = (
@@ -128,10 +150,6 @@ class ConnectorJobCanceledError(Exception):
     pass
 
 
-class StreamPositionMovedError(Exception):
-    pass
-
-
 class StreamingJobTakenOverError(Exception):
     pass
 
@@ -140,7 +158,7 @@ class StreamingSettingsChangedError(Exception):
     pass
 
 
-class StreamingSelectionChangedError(Exception):
+class StreamingTurnedOffError(Exception):
     pass
 
 
@@ -196,9 +214,14 @@ class SyncJobRunner:
         self._persisted_checkpoints = (0, 0, time.monotonic())
         self._job_streams = JobStreamReporter(sync_job)
         self._start_time = None
-        # The stream positions of a streaming job as they are stored on the connector.
-        self._saved_streams = []
-        self._selection = None
+        self._saved_position = None
+        # The generation of the streaming job its reader was started with.
+        self._generation = None
+        self._counter_base = {}
+        self._reported_stream_counts = {}
+        self._counter_saturated = False
+        # The streaming job of the connector as a full or incremental sync found it.
+        self._streaming_job = None
         self._stopping = False
         self._stopping_since = 0.0
         # Tells this run of a job apart from a worker that takes the job over.
@@ -206,7 +229,6 @@ class SyncJobRunner:
         self._fence = None
         self._rejected = None
         self._rejected_reported = 0
-        self._health_published = (None, 0.0)
         self._health_logged_at = time.monotonic()
         self._lag_warned_at = None
         self.running = False
@@ -249,56 +271,9 @@ class SyncJobRunner:
             self.sync_job.log_debug("Instantiated data provider for the sync job.")
 
             if self.sync_job.is_content_sync():
-                self._selection = self.connector.selected_streams
-                self.data_provider.set_selected_streams(self._selection)
+                self.data_provider.set_selected_streams(self._streams_to_read())
 
-            self.checkpoints = await self._load_checkpoints()
-            if self.checkpoints is not None:
-                if self.checkpoints.invalidated:
-                    self.sync_job.log_info(
-                        f"The checkpoints were not saved for the current index {self.sync_job.index_name}, dropping them"
-                    )
-                self.data_provider.set_checkpoints(
-                    dict(self.checkpoints.streams),
-                    synced_streams=self.checkpoints.synced_streams,
-                )
-                if self.checkpoints.resumed:
-                    if await self.data_provider.can_continue_full_sync():
-                        self.sync_job.log_info(
-                            f"Resuming the unfinished full sync {self.checkpoints.snapshot_id}"
-                        )
-                    else:
-                        self.sync_job.log_info(
-                            f"The data source can't continue the unfinished full sync {self.checkpoints.snapshot_id}, starting over"
-                        )
-                        self.checkpoints.start_over()
-                        self.data_provider.set_checkpoints(
-                            dict(self.checkpoints.streams),
-                            synced_streams=self.checkpoints.synced_streams,
-                        )
-                self._saved_streams = self._stored_streams()
-                continues = self.sync_job.job_type == JobType.STREAMING
-                if continues:
-                    self._job_streams.continue_counts()
-                self._rejected = RejectedDocuments(
-                    self.sync_job.logger,
-                    stored={
-                        key: self.sync_job.get(key)
-                        for key in (REJECTED_DOCUMENT_COUNT, REJECTED_DOCUMENTS)
-                    }
-                    if continues
-                    else None,
-                    window=self.bulk_options.get("error_monitor", {}).get(
-                        "error_window_seconds", DEFAULT_ERROR_WINDOW_SECONDS
-                    ),
-                    dead_letter=dead_letter_queue(
-                        self.sync_job,
-                        self.connector,
-                        self.es_config,
-                        write_epoch=self._write_epoch(),
-                        continues=continues,
-                    ),
-                )
+            await self._prepare_checkpoints()
 
             if not await self.data_provider.changed():
                 self.sync_job.log_info("No change in remote source, skipping sync")
@@ -355,23 +330,14 @@ class SyncJobRunner:
                 f"This worker no longer runs the sync job, stopping without saving positions or job state. {reason}"
             )
             await self._stop_tasks()
-        except StreamingSettingsChangedError:
+        except StreamingSettingsChangedError as e:
             self.sync_job.log_info(
-                "The configuration, sync rules or pipeline of the connector changed, ending the streaming sync. The next one uses them."
+                f"Suspending the streaming sync to continue with the settings of the connector: {e}"
             )
-            await self._sync_done(sync_status=JobStatus.CANCELED)
-            await self._restart_on_demand_streaming_sync()
-        except StreamingSelectionChangedError:
-            # The selection is read from the connector when a job starts, so the same job continues with it.
-            self.sync_job.log_info(
-                "The selected streams changed, suspending the streaming sync to continue with the new selection."
-            )
-            await self._sync_done(sync_status=JobStatus.SUSPENDED)
-        except StreamPositionMovedError:
-            self.sync_job.log_warning(
-                "Another job moved the stream positions, suspending to continue from there."
-            )
-            await self._sync_done(sync_status=JobStatus.SUSPENDED)
+            await self._sync_done(sync_status=JobStatus.SUSPENDED, reason=str(e))
+        except StreamingTurnedOffError as e:
+            self.sync_job.log_info(f"Ending the streaming sync: {e}")
+            await self._sync_done(sync_status=JobStatus.CANCELED, reason=str(e))
         except StreamingStopTimeoutError:
             self.sync_job.log_warning(
                 f"The source did not reach a checkpoint within {STREAMING_STOP_TIMEOUT} seconds, suspending the streaming sync at its last one."
@@ -384,7 +350,13 @@ class SyncJobRunner:
         except ConnectorJobCanceledError:
             self.sync_job.log_warning("Caught signal to cancel the job.")
             self.sync_job.log_debug("with stack:", exc_info=True)
-            await self._sync_done(sync_status=JobStatus.CANCELED)
+            if self.sync_job.job_type == JobType.STREAMING:
+                await self._stop_tasks()
+                # Written first: if it fails the job stays canceling and the worker that takes it over tries again.
+                await self.connector.disable_streaming()
+            await self._sync_done(
+                sync_status=JobStatus.CANCELED, reason="canceled by the user"
+            )
         except ConnectorNotFoundError as e:
             self.sync_job.log_error(e, exc_info=True)
             await self._sync_done(sync_status=JobStatus.ERROR, sync_error=e)
@@ -405,6 +377,101 @@ class SyncJobRunner:
                 await self._rejected.close()
             if self.data_provider is not None:
                 await self.data_provider.close()
+
+    def _streams_to_read(self):
+        """The selection of the connector. A streaming job leaves out the streams that wait for their snapshot."""
+        selected = self.connector.selected_streams
+        if self.sync_job.job_type != JobType.STREAMING or selected is None:
+            return selected
+        started = self.sync_job.started_streams()
+        waiting = [
+            stream.get("name")
+            for stream in selected
+            if stream.get("sync_mode") == SYNC_MODE_STREAMING
+            and stream.get("name") not in started
+        ]
+        if waiting:
+            self.sync_job.log_info(
+                f"Not streaming {', '.join(waiting)} yet: streaming starts after the next full sync, which takes the snapshot"
+            )
+        return [stream for stream in selected if stream.get("name") not in waiting]
+
+    async def _prepare_checkpoints(self):
+        self.checkpoints = await self._load_checkpoints()
+        streaming = self.sync_job.job_type == JobType.STREAMING
+        if self.checkpoints is not None and streaming:
+            self._require_snapshots_of_destination()
+            self._saved_position = self.sync_job.position
+            self.data_provider.set_streaming_position(self._saved_position)
+            self.data_provider.set_checkpoints(
+                {
+                    name: Checkpoint(name, state, complete=True)
+                    for name, state in self.sync_job.started_streams().items()
+                }
+            )
+        elif self.checkpoints is not None:
+            if self.checkpoints.invalidated:
+                self.sync_job.log_info(
+                    f"The checkpoints were not saved for the current index {self.sync_job.index_name}, dropping them"
+                )
+            if self._streaming_job is not None:
+                self.data_provider.set_streaming_position(self._streaming_job.position)
+            self.data_provider.set_checkpoints(
+                dict(self.checkpoints.streams),
+                synced_streams=self.checkpoints.synced_streams,
+            )
+            if self.checkpoints.resumed:
+                if await self.data_provider.can_continue_full_sync():
+                    self.sync_job.log_info(
+                        f"Resuming the unfinished full sync {self.checkpoints.snapshot_id}"
+                    )
+                else:
+                    self.sync_job.log_info(
+                        f"The data source can't continue the unfinished full sync {self.checkpoints.snapshot_id}, starting over"
+                    )
+                    self.checkpoints.start_over()
+                    self.data_provider.set_checkpoints(
+                        dict(self.checkpoints.streams),
+                        synced_streams=self.checkpoints.synced_streams,
+                    )
+        if self.checkpoints is not None:
+            continues = streaming
+            if continues:
+                self._job_streams.continue_counts()
+            self._rejected = RejectedDocuments(
+                self.sync_job.logger,
+                stored={
+                    key: self.sync_job.get(key)
+                    for key in (REJECTED_DOCUMENT_COUNT, REJECTED_DOCUMENTS)
+                }
+                if continues
+                else None,
+                window=self.bulk_options.get("error_monitor", {}).get(
+                    "error_window_seconds", DEFAULT_ERROR_WINDOW_SECONDS
+                ),
+                dead_letter=dead_letter_queue(
+                    self.sync_job,
+                    self.connector,
+                    self.es_config,
+                    write_epoch=self._write_epoch(),
+                    continues=continues,
+                ),
+            )
+
+    def _require_snapshots_of_destination(self):
+        """The position follows snapshots that a full sync wrote to one index, so another index does not hold what it continues."""
+        destination = self.checkpoints.destination
+        moved = [
+            name
+            for name in self.sync_job.started_streams()
+            if destination is None
+            or destination_of(self.sync_job.streams[name]) != destination
+        ]
+        if moved:
+            raise StreamingResyncRequired(
+                moved,
+                f"the index {self.sync_job.index_name} is not the one the last full sync wrote to",
+            )
 
     async def _watch_job(self, job_type):
         """Returns when the extractor and the sink are done."""
@@ -453,6 +520,10 @@ class SyncJobRunner:
     def _write_epoch(self):
         return None if self._fence is None else self._fence.write_epoch
 
+    def _owner(self):
+        """The claim of this worker, which every write to the streaming job names."""
+        return self._worker_id, self._write_epoch()
+
     async def _start_fence(self, write_epoch, mark):
         """The job document names this worker by now. Everything read from the connector before this is outdated."""
         self._fence = WriteFence(
@@ -462,6 +533,8 @@ class SyncJobRunner:
             self.sync_job.logger,
         )
         self._fence.renewed(mark)
+        if self.sync_job.job_type == JobType.STREAMING:
+            return
         if not await self.connector.register_write_epoch(write_epoch):
             self._fence.lost = True
             msg = f"A later claim than write epoch {write_epoch} is registered on the connector"
@@ -469,14 +542,128 @@ class SyncJobRunner:
         if not await self.reload_connector():
             raise ConnectorNotFoundError(self.connector.id)
 
+    def _streaming_source(self):
+        return getattr(self.source_klass, "streaming_sync_enabled", False) is True
+
+    async def _highest_written_epoch(self):
+        """The write epoch of the highest version in the content index, 0 if it has none.
+
+        A streaming job that was deleted took its epoch with it, and the documents it wrote keep theirs.
+        """
+        try:
+            response = await self.sync_job.index.client.search(
+                index=self.sync_job.index_name,
+                size=1,
+                sort=[{"_version": "desc"}],
+                version=True,
+                source=False,
+                ignore_unavailable=True,
+            )
+        except _RETRIABLE_INGESTION_STATS_ERRORS as e:
+            self.sync_job.log_warning(
+                f"Could not read the highest document version of the index: {e}"
+            )
+            return 0
+        hits = response["hits"]["hits"]
+        return hits[0]["_version"] >> ELAPSED_BITS if hits else 0
+
     async def _fence_claimed_job(self):
-        write_epoch = await self.connector.reserve_write_epoch()
+        floor = 0
+        if self._streaming_source():
+            self._streaming_job = await self.sync_job.index.streaming_job(
+                self.connector.id
+            )
+            if self._streaming_job is not None:
+                # The writers of the streaming job count on its own document.
+                floor = self._streaming_job.write_epoch
+            if not floor:
+                floor = await self._highest_written_epoch()
+        write_epoch = await self.connector.reserve_write_epoch(floor=floor)
         mark = WriteFence.mark()
         await self.sync_job.adopt(self._worker_id, write_epoch, self._lease_timeout())
         await self._start_fence(write_epoch, mark)
 
+    def _streaming_counters(self):
+        """The counters of this generation of the streaming job, which stay within what their mapping holds."""
+        stats = (
+            {}
+            if self.sync_orchestrator is None
+            else self.sync_orchestrator.ingestion_stats()
+        )
+        counters = {
+            key: self._counter_base.get(key, 0) + stats.get(key, 0)
+            for key in (
+                INDEXED_DOCUMENT_COUNT,
+                INDEXED_DOCUMENT_VOLUME,
+                DELETED_DOCUMENT_COUNT,
+            )
+        }
+        return self._saturated(counters)
+
+    def _saturated(self, counters):
+        if not self._counter_saturated and any(
+            value > MAX_COUNTER for value in counters.values()
+        ):
+            self._counter_saturated = True
+            self.sync_job.log_warning(
+                f"A counter of the streaming sync passed {MAX_COUNTER}, which is the highest value its field holds. It stays there until the next generation of the job."
+            )
+        return {key: saturate(value) for key, value in counters.items()}
+
+    def _rejected_record(self):
+        record = self._rejected.to_doc()
+        return record | self._saturated(
+            {REJECTED_DOCUMENT_COUNT: record[REJECTED_DOCUMENT_COUNT]}
+        )
+
+    def _changed_stream_counts(self, status=None, error=None):
+        """The counters of the streams that counted since the last report, and with `status` every stream that is read."""
+        changes = {}
+        rejected = {} if self._rejected is None else self._rejected.by_stream
+        for stream, counts in self._job_streams.counts(rejected).items():
+            if stream not in self.sync_job.streams:
+                continue
+            counts = self._saturated(counts)
+            if self._reported_stream_counts.get(stream) != counts:
+                changes[stream] = dict(counts)
+        if status is not None:
+            for stream in self.sync_job.started_streams():
+                changes[stream] = changes.get(stream, {}) | {
+                    "status": status.value,
+                    "error": error,
+                }
+        return changes
+
+    async def _report_streaming_job(self):
+        mark = WriteFence.mark()
+        doc = self._streaming_counters() | {SYNC_HEALTH: self._sync_health()}
+        rejected_version = None
+        if self._rejected is not None:
+            if self._rejected.version != self._rejected_reported:
+                rejected_version = self._rejected.version
+                doc.update(self._rejected_record())
+        restart = self.sync_job.restart
+        if (
+            restart.get("count")
+            and time.time() - (self._start_time or time.time()) >= RESTART_RESET_AFTER
+        ):
+            doc["restart"] = restart | {"count": 0, "next_attempt_at": None}
+        streams = self._changed_stream_counts()
+        await self.sync_job.owner_write(
+            self._owner(),
+            doc=doc,
+            streams=streams or None,
+            lease_timeout=self._lease_timeout(),
+        )
+        self._reported_stream_counts.update(streams)
+        if rejected_version is not None:
+            self._rejected_reported = rejected_version
+        return mark
+
     async def _report_job(self):
         """Reports progress and health to the job document, which also renews the lease of the fence."""
+        if self.sync_job.job_type == JobType.STREAMING:
+            return await self._report_streaming_job()
         mark = WriteFence.mark()
         stats = (
             {}
@@ -569,30 +756,6 @@ class SyncJobRunner:
             "write_epoch": self._write_epoch(),
         }
 
-    async def _publish_health(self, job_status=JobStatus.IN_PROGRESS):
-        """Copies the health of a streaming job to the connector and logs it."""
-        if self.sync_job.job_type != JobType.STREAMING or self.checkpoints is None:
-            return
-        health = self._sync_health(job_status)
-        if job_status == JobStatus.IN_PROGRESS:
-            self._log_health(health)
-        state = (
-            health["status"],
-            tuple(health["issues"]),
-            health["lag_seconds"] is None,
-        )
-        published_state, published_at = self._health_published
-        now = time.monotonic()
-        if state == published_state and now - published_at < HEALTH_PUBLISH_INTERVAL:
-            return
-        try:
-            await self.connector.update_sync_health(health)
-            self._health_published = (state, now)
-        except Exception as e:
-            self.sync_job.log_warning(
-                f"Failed to write the sync health to the connector: {e}"
-            )
-
     def _log_health(self, health):
         now = time.monotonic()
         lag = health["lag_seconds"]
@@ -618,34 +781,6 @@ class SyncJobRunner:
             self._health_logged_at = now
             self.sync_job.log_info(f"Streaming sync health: {summary}")
 
-    async def _restart_on_demand_streaming_sync(self):
-        """The scheduler only replaces a streaming job that ended when the connector's streaming flag is set."""
-        if (
-            self.sync_job.get("trigger_method") != JobTriggerMethod.ON_DEMAND.value
-            or self.connector.streaming_sync_scheduling.get("enabled", False)
-        ):
-            return
-        if (
-            not await self.reload_sync_job()
-            or self.sync_job.status != JobStatus.CANCELED
-            or self._owned_by_another_worker()
-        ):
-            return
-        try:
-            job_id = await self.sync_job.index.create(
-                connector=self.connector,
-                trigger_method=JobTriggerMethod.ON_DEMAND,
-                job_type=JobType.STREAMING,
-            )
-            self.sync_job.log_info(
-                f"Created streaming sync {job_id} to continue with the changed settings"
-            )
-        except Exception as e:
-            self.sync_job.log_error(
-                f"Failed to create a streaming sync that continues with the changed settings: {e}",
-                exc_info=True,
-            )
-
     async def _load_checkpoints(self):
         if not self._checkpointing_source():
             return None
@@ -658,7 +793,9 @@ class SyncJobRunner:
             await client.close()
 
         return SyncCheckpoints(
-            self.connector.sync_cursor,
+            None
+            if self.sync_job.job_type == JobType.STREAMING
+            else self.connector.sync_cursor,
             self.sync_job.job_type,
             self._job_fingerprint(),
             destination,
@@ -728,10 +865,6 @@ class SyncJobRunner:
             msg = "A later claim of the connector is registered, its sync cursor was left alone."
             raise StaleWorkerError(msg)
 
-    def _stored_streams(self):
-        cursor = self.connector.sync_cursor or {}
-        return (cursor.get(CHECKPOINT_KEY) or {}).get("streams") or []
-
     async def _content_sync_waiting_or_running(self):
         return await self.sync_job.index.content_sync_waiting_or_running(
             self.connector.id
@@ -753,95 +886,150 @@ class SyncJobRunner:
                 exc_info=True,
             )
 
-    async def _checkpoints_saved(self):
+    async def _position_saved(self):
         try:
-            await self.data_provider.checkpoints_saved(
-                [
-                    Checkpoint(stream["stream"], stream["state"], stream["complete"])
-                    for stream in self._saved_streams
-                ]
-            )
+            await self.data_provider.position_saved(self._saved_position)
         except Exception as e:
             self.sync_job.log_warning(
-                f"The data source failed to handle the saved stream positions: {e}",
+                f"The data source failed to handle the saved position: {e}",
                 exc_info=True,
             )
 
-    async def _claim_streaming_sync(self):
-        """Claims the job for this worker and ends it when it has to wait or was replaced."""
-        # Reserved after the job was read, so the epoch is higher than that of whoever claimed the job before.
-        write_epoch = await self.connector.reserve_write_epoch()
-        mark = WriteFence.mark()
+    async def _release_outdated_resources(self):
+        await release_resources(
+            self.source_klass,
+            self.sync_job.configuration,
+            self.connector.id,
+            self.sync_job.logger,
+        )
+
+    async def _end_canceling_streaming_sync(self):
+        """The worker of a job the user canceled is gone, so the job is ended for it."""
+        await self.connector.disable_streaming()
         try:
-            await self.sync_job.claim_exclusively(
-                self._worker_id, write_epoch, self._lease_timeout()
+            ended = await self.sync_job.take(
+                self._worker_id,
+                doc={
+                    "status": JobStatus.CANCELED.value,
+                    "canceled_at": iso_utc(),
+                    "release_at": after(self._pause_retention()),
+                },
+                event=event(
+                    self.sync_job.generation,
+                    JobStatus.CANCELING.value,
+                    JobStatus.CANCELED.value,
+                    "canceled by the user, its worker was gone",
+                ),
+                claim=True,
             )
         except elasticsearch.ConflictError:
+            ended = False
+        if ended:
+            self.sync_job.log_info("Ended a canceled streaming sync without a worker")
+
+    def _pause_retention(self):
+        return streaming_pause_retention(self.service_config, self.connector)
+
+    async def _claim_streaming_sync(self):
+        """Claims the streaming job for this worker with the settings and the selection of the connector."""
+        job = self.sync_job
+        if job.status == JobStatus.CANCELING:
+            await self._end_canceling_streaming_sync()
+            return False
+
+        refresh = plan_refresh(job, self.connector, self.source_klass)
+        if refresh.invalidated:
+            await self._release_outdated_resources()
+        previous = job.status.value
+        taken_from = job.worker_id if previous in RUNNING_STATUSES else None
+        # Higher than what the content syncs of the connector reserved, and than what a job before this one wrote.
+        floor = self.connector.get("write_epoch_counter", default=0)
+        if not job.write_epoch:
+            floor = max(floor, await self._highest_written_epoch())
+        generation = job.generation
+        if refresh.changed:
+            generation = refresh.new_generation(generation + 1)
+        refresh.reading(JobStatus.IN_PROGRESS.value)
+        reason = (
+            f"claimed by worker {self._worker_id}"
+            if taken_from is None
+            else f"worker {self._worker_id} took it over from {taken_from}, which stopped reporting"
+        )
+        if refresh.changed:
+            reason += f"; {refresh.reason}"
+        mark = WriteFence.mark()
+        try:
+            write_epoch = await job.take(
+                self._worker_id,
+                floor,
+                doc=refresh.doc
+                | {
+                    "status": JobStatus.IN_PROGRESS.value,
+                    "started_at": iso_utc(),
+                    "worker_hostname": socket.gethostname(),
+                    "lease_timeout": self._lease_timeout(),
+                    "generation": generation,
+                    "error": None,
+                    "release_at": None,
+                },
+                streams=refresh.streams or None,
+                event=event(generation, previous, JobStatus.IN_PROGRESS.value, reason),
+                lease_timeout=self._lease_timeout(),
+                claim=True,
+            )
+        except elasticsearch.ConflictError:
+            write_epoch = None
+        if write_epoch is None:
             self.sync_job.log_info(
-                "Another worker claimed the streaming sync, leaving it alone"
+                "Another worker holds the streaming sync, leaving it alone"
             )
             return False
-        self.sync_job.log_debug("Successfully claimed the sync job.")
+        self.sync_job.log_info(
+            f"Claimed the streaming sync as worker {self._worker_id} with write epoch {write_epoch}"
+        )
+        self._generation = generation
+        self._counter_base = {key: job.get(key, default=0) for key in JOB_COUNTERS}
+        self._reported_stream_counts = {
+            name: {key: stream.get(key, 0) for key in STREAM_COUNTERS}
+            for name, stream in job.streams.items()
+        }
         await self._start_fence(write_epoch, mark)
-
-        if await self.sync_job.index.earlier_streaming_sync_exists(self.sync_job):
-            self.sync_job.log_info(
-                "The connector already has a streaming sync, canceling this one"
-            )
-            await self._sync_done(sync_status=JobStatus.CANCELED)
-            return False
-
-        if self._settings_changed():
-            raise StreamingSettingsChangedError
 
         # The job is in progress by now, so a content sync that starts later waits for it.
         if await self._content_sync_waiting_or_running():
             self.sync_job.log_info(
                 "A content sync is waiting or running, suspending the streaming sync until it is done"
             )
-            await self._sync_done(sync_status=JobStatus.SUSPENDED)
+            await self._sync_done(
+                sync_status=JobStatus.SUSPENDED,
+                reason="a content sync is waiting or running",
+            )
+            return False
+        if not job.started_streams():
+            self.sync_job.log_info(
+                "No stream has a snapshot yet, the streaming sync waits for a full sync"
+            )
+            await self._sync_done(
+                sync_status=JobStatus.SUSPENDED,
+                reason="no stream has a snapshot, a full sync takes them",
+            )
             return False
         return True
 
-    def _settings_changed(self):
-        """A job is created with a copy of the connector's settings, which a streaming job would use forever."""
-
-        def settings(configuration, filtering, pipeline):
-            # Elasticsearch formats the dates of a rule its own way in the copy, so only what a rule does is compared.
-            return json.dumps(
-                [
-                    {key: configuration[key] for key in configuration.to_dict()},
-                    [
-                        [rule.get(field) for field in BASIC_RULE_FIELDS]
-                        for rule in filtering.basic_rules
-                    ],
-                    filtering.get_advanced_rules(),
-                    dict(pipeline),
-                ],
-                sort_keys=True,
-                default=str,
-            )
-
-        return settings(
-            self.sync_job.configuration, self.sync_job.filtering, self.sync_job.pipeline
-        ) != settings(
-            self.connector.configuration,
-            self.connector.filtering.get_active_filter(),
-            self.connector.pipeline,
-        )
-
     async def _streaming_tick(self):
-        """Saves the acknowledged positions and makes way for a content sync."""
-        if self._settings_changed():
-            raise StreamingSettingsChangedError
+        """Saves the acknowledged position, follows the connector and makes way for a content sync."""
+        if not streaming_enabled(self.connector):
+            msg = "streaming was turned off"
+            raise StreamingTurnedOffError(msg)
+        if not has_streaming_streams(self.connector):
+            msg = "no stream is selected for streaming anymore"
+            raise StreamingTurnedOffError(msg)
 
-        if self.connector.selected_streams != self._selection:
-            raise StreamingSelectionChangedError
+        refresh = plan_refresh(self.sync_job, self.connector, self.source_klass)
+        if refresh.changed:
+            raise StreamingSettingsChangedError(refresh.reason)
 
-        if self._stored_streams() != self._saved_streams:
-            raise StreamPositionMovedError
-
-        # A source that waits for its server yields no checkpoint to stop at.
+        # A source that waits for its server yields no position to stop at.
         if (
             self._stopping
             and time.monotonic() - self._stopping_since >= STREAMING_STOP_TIMEOUT
@@ -849,90 +1037,173 @@ class SyncJobRunner:
             raise StreamingStopTimeoutError
 
         try:
-            await self._save_streaming_checkpoints()
+            await self._save_streaming_position()
             if not self._stopping and await self._content_sync_waiting_or_running():
                 self.sync_job.log_info(
-                    "A content sync is waiting, stopping at the next checkpoint"
+                    "A content sync is waiting, stopping at the next position"
                 )
                 self._stopping = True
                 self._stopping_since = time.monotonic()
         except _RETRIABLE_INGESTION_STATS_ERRORS as e:
             self.sync_job.log_warning(
-                f"Failed to save stream positions; will retry. Error: {e}",
+                f"Failed to save the position; will retry. Error: {e}",
                 exc_info=True,
             )
 
-    async def _save_streaming_checkpoints(self, force=False, status=None, error=None):
-        streams = self.checkpoints.cursor()[CHECKPOINT_KEY]["streams"]
+    def _acknowledged_position(self):
+        acknowledged = self.checkpoints.streams.get(POSITION_STREAM)
+        return self._saved_position if acknowledged is None else acknowledged.state
+
+    async def _save_streaming_position(self):
+        position = self._acknowledged_position()
         _, operations, persisted_at = self._persisted_checkpoints
         options = self.bulk_options.get("checkpoint", {})
-        if streams != self._saved_streams and (
-            force
-            or time.monotonic() - persisted_at
-            >= options.get("interval", DEFAULT_CHECKPOINT_INTERVAL)
-            or self.checkpoints.acknowledged_operations - operations
-            >= options.get("max_docs", DEFAULT_CHECKPOINT_MAX_DOCS)
+        if position == self._saved_position or (
+            time.monotonic() - persisted_at
+            < options.get("interval", DEFAULT_CHECKPOINT_INTERVAL)
+            and self.checkpoints.acknowledged_operations - operations
+            < options.get("max_docs", DEFAULT_CHECKPOINT_MAX_DOCS)
         ):
-            await self._save_cursor(self.checkpoints.cursor())
-            self._saved_streams = streams
-            self._persisted_checkpoints = (
-                self.checkpoints.version,
-                self.checkpoints.acknowledged_operations,
-                time.monotonic(),
-            )
-            await self._checkpoints_saved()
-        elif not force:
             return
 
-        await self._report_streams(status or JobStatus.IN_PROGRESS, error)
-
-    async def _report_streams(self, status, error=None):
-        rejected = (
-            self.sync_orchestrator.ingestion_stats().get(
-                f"{BULK_RESPONSES}.{RESULT_ERROR}", 0
-            )
-            if self.sync_orchestrator is not None
-            else 0
+        persisting = (
+            self.checkpoints.version,
+            self.checkpoints.acknowledged_operations,
+            time.monotonic(),
         )
-        await self._job_streams.report(
-            [
-                Checkpoint(stream["stream"], stream["state"], stream["complete"])
-                for stream in self._saved_streams
-            ],
-            status,
-            error,
-            rejected=rejected,
+        mark = WriteFence.mark()
+        doc = {"position": position, "checkpointed_at": iso_utc()}
+        rejected_version = self._rejected.version
+        if rejected_version != self._rejected_reported:
+            # The position only moves past a rejected document together with its record.
+            doc.update(self._rejected_record())
+        await self.sync_job.owner_write(
+            self._owner(), doc=doc, lease_timeout=self._lease_timeout()
         )
+        self._fence.renewed(mark)
+        self._rejected_reported = rejected_version
+        self._saved_position = position
+        self._persisted_checkpoints = persisting
+        await self._position_saved()
 
-    async def _streaming_sync_done(self, sync_status, sync_error):
-        if self.checkpoints is None:
-            return
-
+    async def _streaming_sync_done(self, sync_status, sync_error=None, reason=None):
+        """Ends this run of the streaming job with one write, which only applies while this worker holds the job."""
+        await self._stop_tasks()
+        job = self.sync_job
+        generation = job.generation if self._generation is None else self._generation
+        doc = {
+            "status": sync_status.value,
+            "error": None if sync_error is None else error_message(sync_error),
+            SYNC_HEALTH: self._sync_health(sync_status),
+        } | self._streaming_counters()
+        if self._rejected is not None:
+            doc.update(self._rejected_record())
+        streams = self._changed_stream_counts(
+            sync_status, doc["error"] if sync_status == JobStatus.ERROR else None
+        )
+        position = None
+        save_position = True
         if isinstance(sync_error, StreamingResyncRequired):
-            # Without a position the job is not started again before a full sync stored a new one.
             for stream in sync_error.streams:
-                self.checkpoints.acknowledge(
-                    Checkpoint(stream, None),
-                    self.checkpoints.acknowledged_operations,
-                )
-
-        if not await self.reload_connector():
-            return
-        moved = self._stored_streams() != self._saved_streams
-        if moved:
-            self.sync_job.log_warning(
-                "Not saving stream positions: another job changed them"
-            )
-            self._saved_streams = self._stored_streams()
-        try:
-            if moved:
-                await self._report_streams(sync_status, sync_error)
+                if stream in job.streams:
+                    # It keeps the id of the snapshot it had, so only a later full sync brings it back.
+                    streams[stream] = streams.get(stream, {}) | {
+                        "snapshot": SNAPSHOT_PENDING,
+                        "start_position": start_position(
+                            snapshot_of(job.streams[stream])
+                        ),
+                        "status": JobStatus.ERROR.value,
+                        "error": doc["error"],
+                    }
+            if not set(job.started_streams()) - set(sync_error.streams):
+                # No stream is left that the position is good for.
+                save_position = False
+                doc.update({"position": None, "checkpointed_at": None})
+        if save_position and self.checkpoints is not None:
+            position = self._acknowledged_position()
+            if position != self._saved_position:
+                doc.update({"position": position, "checkpointed_at": iso_utc()})
             else:
-                await self._save_streaming_checkpoints(
-                    force=True, status=sync_status, error=sync_error
+                position = None
+        if isinstance(sync_error, StaleWriteError):
+            newer = sync_error.newer_write_epoch()
+            if newer is not None:
+                # Another writer used higher epochs than the job knows, the next claim has to be above them.
+                doc["write_epoch"] = max(job.write_epoch, newer)
+        if sync_status == JobStatus.ERROR:
+            failures = job.restart.get("count", 0) + 1
+            doc["restart"] = {
+                "count": failures,
+                "next_attempt_at": after(restart_delay(failures)),
+                "last_error": doc["error"],
+                "last_error_at": iso_utc(),
+            }
+        if sync_status in (JobStatus.ERROR, JobStatus.CANCELED):
+            doc["completed_at"] = iso_utc()
+        if sync_status == JobStatus.CANCELED:
+            doc["canceled_at"] = iso_utc()
+            doc["release_at"] = after(self._pause_retention())
+        if self._fence is not None and await self.reload_connector():
+            try:
+                doc["total_document_count"] = saturate(
+                    await self.connector.document_count()
                 )
-        except (*_RETRIABLE_INGESTION_STATS_ERRORS, StaleWorkerError) as e:
-            self.sync_job.log_warning(f"Failed to save stream positions: {e}")
+            except Exception as e:
+                self.sync_job.log_debug(f"Could not count the documents: {e}")
+
+        if reason is None:
+            reason = doc["error"] or (
+                "a content sync is waiting"
+                if self._stopping
+                else "the service is shutting down"
+            )
+        change = event(generation, job.status.value, sync_status.value, reason)
+        try:
+            await job.owner_write(
+                self._owner(), doc=doc, streams=streams or None, event=change
+            )
+        except StaleWorkerError as e:
+            self.sync_job.log_warning(
+                f"This worker no longer runs the streaming sync, leaving its state alone. {e}"
+            )
+            return
+        except (*_RETRIABLE_INGESTION_STATS_ERRORS, elasticsearch.ConflictError) as e:
+            self.sync_job.log_error(
+                f"Failed to store the end of the streaming sync, another worker takes it over when its lease runs out: {e}"
+            )
+            return
+        if position is not None:
+            self._saved_position = position
+            await self._position_saved()
+
+        stats = (
+            {}
+            if self.sync_orchestrator is None
+            else self.sync_orchestrator.ingestion_stats()
+        )
+        self.sync_job.log_info(
+            f"Streaming sync ended with status {sync_status.value} -- "
+            f"created: {stats.get(CREATES_QUEUED, 0)} | "
+            f"updated: {stats.get(UPDATES_QUEUED, 0)} | "
+            f"deleted: {stats.get(DELETES_QUEUED, 0)} "
+            f"(took {int(time.time() - (self._start_time or time.time()))} seconds)"
+        )
+        self.log_counters(stats)
+
+    async def _create_streaming_job(self):
+        """The streaming job takes the snapshots of this full sync from the cursor of the connector.
+
+        A job that exists by then is not asked to release what this full sync prepared on the backend.
+        """
+        if not (
+            wanted_definitions(self.connector)
+            or (
+                streaming_enabled(self.connector)
+                and has_streaming_streams(self.connector)
+            )
+        ):
+            return
+        await self.sync_job.index.create_streaming_job(self.connector)
 
     def _data_source_framework_config(self):
         return DataSourceFrameworkConfig(
@@ -940,8 +1211,7 @@ class SyncJobRunner:
         )
 
     async def _report_job_streams(self, status, error=None):
-        # A streaming job reports the positions it saved, in `_report_streams`.
-        if self.checkpoints is not None and self.sync_job.job_type != JobType.STREAMING:
+        if self.checkpoints is not None:
             await self._job_streams.report(
                 list(self.checkpoints.streams.values()), status, error
             )
@@ -1098,7 +1368,11 @@ class SyncJobRunner:
             self._fence.lost or self.sync_job.status.value not in RUNNING_STATUSES
         )
 
-    async def _sync_done(self, sync_status, sync_error=None):
+    async def _sync_done(self, sync_status, sync_error=None, reason=None):
+        if self.sync_job.job_type == JobType.STREAMING:
+            await self._streaming_sync_done(sync_status, sync_error, reason)
+            return
+
         await self._stop_tasks()
         if await self._taken_over():
             self.sync_job.log_warning(
@@ -1122,11 +1396,6 @@ class SyncJobRunner:
             DELETED_DOCUMENT_COUNT: ingestion_stats.get(DELETED_DOCUMENT_COUNT, 0),
         }
 
-        if self.sync_job.job_type == JobType.STREAMING:
-            # Stream state can only be reported on a job that is still in progress.
-            await self._streaming_sync_done(sync_status, sync_error)
-            await self._publish_health(sync_status)
-
         final = {}
         if self._rejected is not None:
             await self._rejected.close()
@@ -1136,7 +1405,6 @@ class SyncJobRunner:
 
         if (
             self.checkpoints is not None
-            and self.sync_job.job_type != JobType.STREAMING
             and sync_status == JobStatus.COMPLETED
             and self.sync_orchestrator is not None
             and self.data_provider
@@ -1149,6 +1417,14 @@ class SyncJobRunner:
             except StaleWorkerError as e:
                 self.sync_job.log_warning(f"Not saving the sync cursor: {e}")
                 return
+            if self.sync_job.job_type == JobType.FULL and self._streaming_source():
+                try:
+                    await self._create_streaming_job()
+                except Exception as e:
+                    self.sync_job.log_error(
+                        f"Failed to create the streaming job for the snapshots of this full sync: {e}",
+                        exc_info=True,
+                    )
 
         if await self.reload_sync_job():
             if await self.reload_connector():
@@ -1167,10 +1443,7 @@ class SyncJobRunner:
             else:
                 await self.sync_job.done(ingestion_stats=persisted_stats, **final)
 
-        if (
-            self.sync_job.job_type != JobType.STREAMING
-            and await self.reload_connector()
-        ):
+        if await self.reload_connector():
             sync_cursor = (
                 None
                 if not self.data_provider  # If we failed before initializing the data provider, we don't need to change the cursor
@@ -1333,9 +1606,14 @@ class SyncJobRunner:
         docs = self.data_provider.get_docs_streaming(filtering=self.sync_job.filtering)
         try:
             async for item in docs:
-                if isinstance(item, Checkpoint):
-                    yield item
-                    # Everything yielded so far is covered by this checkpoint, so the job can end here.
+                if isinstance(item, StreamPosition):
+                    yield Checkpoint(
+                        POSITION_STREAM,
+                        item.state,
+                        complete=True,
+                        source_time=item.source_time,
+                    )
+                    # Everything yielded so far is covered by this position, so the job can end here.
                     if self._stopping:
                         return
                     continue
@@ -1413,7 +1691,8 @@ class SyncJobRunner:
             try:
                 if self._fence is not None:
                     await self._fence.renew()
-                    await self._publish_health()
+                    if self.sync_job.job_type == JobType.STREAMING:
+                        self._log_health(self._sync_health())
                     continue
 
                 if not await self.reload_sync_job() or self._owned_by_another_worker():

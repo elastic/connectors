@@ -33,7 +33,7 @@ from connectors.fencing import (
     lease_for,
     report_interval_for,
 )
-from connectors.protocol import Connector, JobStatus, JobTriggerMethod, JobType
+from connectors.protocol import JobStatus, JobType
 from connectors.protocol.connectors import ProtocolError
 from connectors.rejections import (
     DOCUMENT_TOO_LARGE,
@@ -52,12 +52,15 @@ from tests.test_checkpointing import (
     real_sleep,
     rows,
     run_job,
-    streams,
+    streaming_job,
     until,
 )
 from tests.test_streaming import (
     STREAM,
     FakeStreamingSource,
+    changed_by_another_process,
+    freeze,
+    position,
     start,
     stop,
     stored_position,
@@ -95,6 +98,7 @@ def fake_connector_index():
             "sync_cursor": None,
             "configuration": {},
             "pipeline": {"name": "pipeline"},
+            "scheduling": {"streaming": {"enabled": True}},
         }
     )
 
@@ -118,7 +122,7 @@ def fake_source(monkeypatch):
 
 
 def offset(connector_index):
-    return streams(connector_index)[STREAM]["state"]["offset"]
+    return (position(connector_index) or {}).get("offset", 0)
 
 
 def changes(*keys):
@@ -406,14 +410,17 @@ async def test_streaming_writes_with_the_write_epoch_of_its_claim(
     }
     assert job_index.source["write_epoch"] == 1
     assert job_index.source["lease_timeout"] == 60
-    assert connector_index.source["write_epoch"] == 1
+    assert job_index.source["lease_expires_at"] > job_index.source["last_seen"]
+    assert "write_epoch" not in connector_index.source
     await stop(task)
 
 
 async def test_every_claim_gets_a_higher_write_epoch(es, connector_index, source):
+    """The streaming job and the content syncs of a connector count on two documents and never share an epoch."""
     stored_position(connector_index, 0)
+    job = streaming_job(connector_index)
     _, _, task = start(connector_index)
-    await until(lambda: connector_index.source.get("write_epoch") == 1)
+    await until(lambda: job.get("write_epoch") == 1)
     await stop(task)
 
     source.tables = {STREAM: rows(1)}
@@ -423,6 +430,13 @@ async def test_every_claim_gets_a_higher_write_epoch(es, connector_index, source
     assert job_index.source["write_epoch"] == 2
     assert connector_index.source["write_epoch"] == 2
     assert es.versions["t-1"] >> ELAPSED_BITS == 2
+
+    _, _, task = start(connector_index)
+    await until(lambda: job["write_epoch"] == 3)
+    await stop(task)
+
+    await run_job(connector_index, source_klass=FakeStreamingSource)
+    assert connector_index.source["write_epoch"] == 4
 
 
 async def test_worker_that_lost_its_job_writes_nothing_more(
@@ -434,16 +448,17 @@ async def test_worker_that_lost_its_job_writes_nothing_more(
     runner, job_index, task = start(connector_index)
     await until(lambda: offset(connector_index) == 1)
     requests = len(es.bulk_requests)
-    cursor_writes = len(connector_index.cursor_writes())
 
-    job_index.source["worker_id"] = "the worker that took over"
+    changed_by_another_process(connector_index, worker_id="the worker that took over")
+    writes = len(connector_index.jobs.writes)
     runner._fence._renewed = expired()
     source.changes.extend(changes(2, 3))
     await asyncio.wait_for(task, timeout=10)
 
     assert len(es.bulk_requests) == requests
     assert "t-2" not in es.docs
-    assert len(connector_index.cursor_writes()) == cursor_writes
+    assert connector_index.jobs.writes[writes:] == []
+    assert offset(connector_index) == 1
     assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
     assert job_index.source["worker_id"] == "the worker that took over"
 
@@ -458,9 +473,11 @@ async def test_write_in_flight_of_a_worker_that_lost_its_job_is_rejected(
     await until(lambda: offset(connector_index) == 1)
 
     async def taken_over():
-        job_index.source["worker_id"] = "the worker that took over"
+        changed_by_another_process(
+            connector_index, worker_id="the worker that took over", write_epoch=3
+        )
         es.docs["t-2"] = {"title": "written by the new worker"}
-        es.versions["t-2"] = 2 << ELAPSED_BITS
+        es.versions["t-2"] = 3 << ELAPSED_BITS
 
     es.before_bulk = taken_over
     source.changes.extend(changes(2))
@@ -469,43 +486,34 @@ async def test_write_in_flight_of_a_worker_that_lost_its_job_is_rejected(
     assert es.docs["t-2"] == {"title": "written by the new worker"}
     assert offset(connector_index) == 1
     assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
+    assert job_index.source["write_epoch"] == 3
 
 
-async def test_position_is_not_saved_once_a_later_claim_is_registered(
+async def test_position_is_not_saved_on_a_job_another_worker_claimed(
     es, connector_index, source
 ):
+    """The worker still holds an acknowledged position when it finds out, and has no report or bulk request to send before it."""
     stored_position(connector_index, 0)
     source.changes = changes(1)
     runner, job_index, task = start(connector_index)
     await until(lambda: offset(connector_index) == 1)
 
-    connector_index.source["write_epoch"] = 2
+    thawed = freeze(runner)
     source.changes.extend(changes(2))
+    await until(lambda: runner._acknowledged_position() == {"offset": 2})
+    changed_by_another_process(connector_index, worker_id="the worker that took over")
+    thawed.set()
     await asyncio.wait_for(task, timeout=10)
 
     assert offset(connector_index) == 1
     assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
-
-
-async def test_worker_that_hung_while_claiming_does_not_start(
-    es, connector_index, source
-):
-    stored_position(connector_index, 0)
-    source.changes = changes(1)
-
-    with patch.object(Connector, "register_write_epoch", AsyncMock(return_value=False)):
-        runner, job_index, task = start(connector_index)
-        await asyncio.wait_for(task, timeout=10)
-
-    assert source.started_from == []
-    assert es.bulk_requests == []
-    assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
+    assert source.saved == [{"offset": 1}]
 
 
 async def test_job_outruns_versions_left_by_a_lost_epoch_counter(
     es, connector_index, source
 ):
-    """The connector was created again on an index that an earlier connector wrote with higher epochs."""
+    """The streaming job was created again for an index that an earlier one wrote with higher epochs."""
     es.seed(previously_synced(STREAM, 1))
     es.versions["t-1"] = 40 << ELAPSED_BITS
     stored_position(connector_index, 0)
@@ -517,12 +525,64 @@ async def test_job_outruns_versions_left_by_a_lost_epoch_counter(
     assert job_index.source["status"] == JobStatus.ERROR.value
     assert "a later claim of the connector wrote it" in job_index.source["error"]
     assert offset(connector_index) == 0
-    assert connector_index.source["write_epoch_counter"] == 40
+    assert job_index.source["write_epoch"] == 40
 
+    job_index.source["status"] = JobStatus.PENDING.value
     _, _, task = start(connector_index)
     await until(lambda: offset(connector_index) == 1)
     assert es.versions["t-1"] >> ELAPSED_BITS == 41
     await stop(task)
+
+
+async def test_job_that_was_created_again_writes_above_what_it_wrote_before(
+    es, connector_index, source
+):
+    """The epoch went with the deleted job document, the documents it wrote kept their versions."""
+    es.seed(previously_synced(STREAM, 1))
+    es.versions["t-1"] = 41 << ELAPSED_BITS
+    connector_index.jobs = None
+    stored_position(connector_index, 0)
+    connector_index.jobs.highest_version = es.versions["t-1"]
+    source.changes = changes(1)
+
+    _, job_index, task = start(connector_index)
+    await until(lambda: offset(connector_index) == 1)
+    await stop(task)
+
+    assert job_index.source["write_epoch"] == 43
+    assert es.versions["t-1"] >> ELAPSED_BITS == 43
+    assert "restart" not in job_index.source
+
+
+async def test_full_sync_after_a_deleted_streaming_job_writes_above_its_versions(
+    es, connector_index, source
+):
+    es.seed(previously_synced(STREAM, 1))
+    es.versions["t-1"] = 41 << ELAPSED_BITS
+    source.tables = {STREAM: rows(1)}
+    runner, job_index = create_job(connector_index, source_klass=FakeStreamingSource)
+    connector_index.jobs.highest_version = es.versions["t-1"]
+
+    await runner.execute()
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert es.versions["t-1"] >> ELAPSED_BITS == 42
+
+
+async def test_full_sync_outruns_the_versions_of_a_streaming_job_that_was_deleted(
+    es, connector_index, source
+):
+    es.seed(previously_synced(STREAM, 1))
+    es.versions["t-1"] = 41 << ELAPSED_BITS
+    source.tables = {STREAM: rows(1)}
+
+    _, job_index = await run_job(connector_index, source_klass=FakeStreamingSource)
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert connector_index.source["write_epoch_counter"] == 41
+
+    _, job_index = await run_job(connector_index, source_klass=FakeStreamingSource)
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert es.versions["t-1"] >> ELAPSED_BITS == 42
 
 
 async def test_full_sync_that_the_cleanup_failed_leaves_job_and_connector_alone(
@@ -588,7 +648,7 @@ async def test_position_waits_for_the_record_of_a_rejected_document(
     report = FakeIndex.update_by_script
 
     async def failing_report(self, doc_id, script, **kwargs):
-        if "rejected_documents" in script["params"].get("doc", {}):
+        if "rejected_documents" in (script["params"].get("doc") or {}):
             msg = "can't store the record"
             raise ProtocolError(msg)
         return await report(self, doc_id, script, **kwargs)
@@ -845,20 +905,20 @@ async def test_streaming_publishes_its_lag(es, connector_index, source):
     runner, job_index, task = start(connector_index)
 
     await until(lambda: job_index.source.get(SYNC_HEALTH, {}).get("lag_seconds"))
-    await until(lambda: SYNC_HEALTH in connector_index.source)
 
-    for health in (job_index.source[SYNC_HEALTH], connector_index.source[SYNC_HEALTH]):
-        assert 5 <= health["lag_seconds"] < 10
-        assert health["status"] == "healthy"
-        assert health["issues"] == []
-        assert health["job_id"] == "job"
-        assert health["write_epoch"] == 1
-        assert health["last_checkpoint_age_seconds"] < 5
-        assert health["source_time"] is not None
-        assert health["last_checkpoint_at"] is not None
+    health = job_index.source[SYNC_HEALTH]
+    assert 5 <= health["lag_seconds"] < 10
+    assert health["status"] == "healthy"
+    assert health["issues"] == []
+    assert health["job_id"] == "1-streaming"
+    assert health["write_epoch"] == 1
+    assert health["last_checkpoint_age_seconds"] < 5
+    assert health["source_time"] is not None
+    assert health["last_checkpoint_at"] is not None
     await stop(task)
-    assert connector_index.source[SYNC_HEALTH]["status"] == "stopped"
-    assert connector_index.source[SYNC_HEALTH]["job_status"] == "suspended"
+    assert job_index.source[SYNC_HEALTH]["status"] == "stopped"
+    assert job_index.source[SYNC_HEALTH]["job_status"] == "suspended"
+    assert SYNC_HEALTH not in connector_index.source
 
 
 async def test_streaming_that_is_behind_is_degraded_and_warns_once(
@@ -870,12 +930,12 @@ async def test_streaming_that_is_behind_is_degraded_and_warns_once(
     runner, job_index, task = start(connector_index)
     runner.sync_job.log_warning = Mock()
 
-    await until(lambda: connector_index.source.get(SYNC_HEALTH, {}).get("issues"))
+    await until(lambda: job_index.source.get(SYNC_HEALTH, {}).get("issues"))
     for _ in range(100):
         await real_sleep(0)
 
-    assert connector_index.source[SYNC_HEALTH]["issues"] == ["lagging"]
-    assert connector_index.source[SYNC_HEALTH]["status"] == "degraded"
+    assert job_index.source[SYNC_HEALTH]["issues"] == ["lagging"]
+    assert job_index.source[SYNC_HEALTH]["status"] == "degraded"
     warnings = [
         call.args[0]
         for call in runner.sync_job.log_warning.call_args_list
@@ -893,10 +953,10 @@ async def test_lag_is_unknown_when_the_source_does_not_report_it(
     source.changes = changes(1)
     runner, job_index, task = start(connector_index)
 
-    await until(lambda: SYNC_HEALTH in connector_index.source)
+    await until(lambda: SYNC_HEALTH in job_index.source)
 
-    assert connector_index.source[SYNC_HEALTH]["lag_seconds"] is None
-    assert connector_index.source[SYNC_HEALTH]["status"] == "healthy"
+    assert job_index.source[SYNC_HEALTH]["lag_seconds"] is None
+    assert job_index.source[SYNC_HEALTH]["status"] == "healthy"
     await stop(task)
 
 
@@ -919,37 +979,6 @@ def test_checkpoints_report_the_stream_that_is_furthest_behind():
         "state": {"p": 1},
         "complete": True,
     }
-
-
-@pytest.mark.parametrize(
-    "trigger_method, keep_alive, restarted",
-    [
-        (JobTriggerMethod.ON_DEMAND, False, True),
-        (JobTriggerMethod.ON_DEMAND, True, False),
-        (JobTriggerMethod.SCHEDULED, False, False),
-    ],
-)
-async def test_streaming_started_on_demand_continues_after_a_settings_change(
-    es, connector_index, source, trigger_method, keep_alive, restarted
-):
-    stored_position(connector_index, 0)
-    connector_index.source["scheduling"] = {"streaming": {"enabled": keep_alive}}
-    runner, job_index, task = start(connector_index)
-    job_index.source["trigger_method"] = trigger_method.value
-    job_index.create = AsyncMock(return_value="next job")
-    await until(lambda: job_index.source["status"] == JobStatus.IN_PROGRESS.value)
-
-    connector_index.source["pipeline"] = {"name": "another pipeline"}
-    await asyncio.wait_for(task, timeout=10)
-
-    assert job_index.source["status"] == JobStatus.CANCELED.value
-    assert job_index.create.await_count == restarted
-    if restarted:
-        assert job_index.create.await_args.kwargs["job_type"] == JobType.STREAMING
-        assert (
-            job_index.create.await_args.kwargs["trigger_method"]
-            == JobTriggerMethod.ON_DEMAND
-        )
 
 
 async def test_fenced_job_makes_the_index_keep_the_versions_of_deletes(
@@ -987,9 +1016,7 @@ async def test_job_runs_when_the_index_setting_can_not_be_changed(
     es.ensure_gc_deletes.assert_awaited_once_with(INDEX, 1800)
 
 
-@pytest.mark.parametrize(
-    "job_type", [JobType.FULL, JobType.INCREMENTAL, JobType.STREAMING]
-)
+@pytest.mark.parametrize("job_type", [JobType.FULL, JobType.INCREMENTAL])
 async def test_stale_worker_does_not_drop_the_checkpoints_of_a_changed_index(
     es, connector_index, source, job_type
 ):
@@ -1004,13 +1031,36 @@ async def test_stale_worker_does_not_drop_the_checkpoints_of_a_changed_index(
         return await lookup(index)
 
     es.get_index_uuids = _later_claim
-    if job_type == JobType.STREAMING:
-        runner, _, task = start(connector_index)
-        await asyncio.wait_for(task, timeout=10)
-    else:
-        runner, _ = await run_job(
-            connector_index, job_type=job_type, source_klass=FakeStreamingSource
-        )
+    runner, _ = await run_job(
+        connector_index, job_type=job_type, source_klass=FakeStreamingSource
+    )
 
     assert runner.checkpoints.invalidated
     assert connector_index.source["sync_cursor"] == saved
+
+
+async def test_stale_worker_does_not_drop_the_position_of_a_changed_index(
+    es, connector_index, source
+):
+    stored_position(connector_index, 1, position={"offset": 3})
+    es.replace_index(INDEX)
+    lookup = es.get_index_uuids
+
+    async def _later_claim(index):
+        changed_by_another_process(
+            connector_index,
+            worker_id="another worker",
+            write_epoch=streaming_job(connector_index)["write_epoch"] + 2,
+        )
+        return await lookup(index)
+
+    es.get_index_uuids = _later_claim
+    _, _, task = start(connector_index)
+    await asyncio.wait_for(task, timeout=10)
+
+    job = streaming_job(connector_index)
+    assert job["worker_id"] == "another worker"
+    assert job["status"] == JobStatus.IN_PROGRESS.value
+    assert job["position"] == {"offset": 3}
+    assert job["streams"][STREAM]["snapshot"] == "done"
+    assert source.started_from == []

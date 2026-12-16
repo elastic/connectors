@@ -47,6 +47,7 @@ from connectors_sdk.source import (
     Checkpoint,
     ConfigurableFieldValueError,
     StreamingResyncRequired,
+    StreamPosition,
     StreamTruncated,
 )
 from connectors_sdk.utils import iso_utc
@@ -257,6 +258,18 @@ class PostgreSQLDataSource(SqlDocumentIds):
     incremental_sync_enabled = True
     checkpointing_enabled = True
     streaming_sync_enabled = True
+    position_safe_fields = (
+        "password",
+        "fetch_size",
+        "retry_count",
+        "advanced_rules_statement_timeout",
+        "cursor_column",
+        "table_cursor_columns",
+        "cursor_overlap",
+        "query_timeout",
+        "network_timeout",
+        "slot_creation_timeout",
+    )
 
     def __init__(self, configuration):
         """Setup connection to the PostgreSQL database-server configured by user
@@ -1090,6 +1103,19 @@ class PostgreSQLDataSource(SqlDocumentIds):
         state = checkpoint.state if checkpoint is not None else None
         return state if isinstance(state, dict) and state.get("lsn") else None
 
+    def _streamed_state(self, stream):
+        """Where a streaming sync continues the table: at the saved position if it is in the slot the table was read with, otherwise where the full sync read it."""
+        state = self._streaming_state(stream)
+        position = self.streaming_position()
+        if (
+            state is not None
+            and isinstance(position, dict)
+            and position.get("lsn")
+            and position.get("slot") == state.get("slot")
+        ):
+            return state | {"lsn": position["lsn"], "timeline": position["timeline"]}
+        return state
+
     async def _streaming_snapshot(self):
         """Prepares the server for streaming the selected tables from the point at which this full sync reads them.
 
@@ -1192,7 +1218,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
         identities = await replication.table_identities()
         tables, unprepared = [], []
         for table, stream in selection.items():
-            state = self._streaming_state(stream)
+            state = self._streamed_state(stream)
             if state is None:
                 unprepared.append(stream)
                 continue
@@ -1331,33 +1357,25 @@ class PostgreSQLDataSource(SqlDocumentIds):
                         # A table that was dropped, created again or taken out of the publication sends no change that says so.
                         await self._streamed_tables()
                         checked = time.monotonic()
-                    lsn = format_lsn(event.lsn)
-                    for table in tables:
-                        yield Checkpoint(
-                            table.stream,
-                            table.state
-                            | {"lsn": lsn, "timeline": self._change_stream.timeline},
-                            complete=True,
-                            source_time=event.source_time,
-                        )
+                    yield StreamPosition(
+                        {
+                            "lsn": format_lsn(event.lsn),
+                            "timeline": self._change_stream.timeline,
+                            "slot": slot,
+                        },
+                        source_time=event.source_time,
+                    )
         finally:
             await events.aclose()
             self._change_stream = None
 
-    async def checkpoints_saved(self, checkpoints):
+    async def position_saved(self, position):
         """Lets the replication slot advance to the saved position, which releases the WAL before it."""
         stream = self._change_stream
-        if stream is None:
+        if stream is None or not isinstance(position, dict):
             return
-        positions = [
-            parse_lsn(checkpoint.state["lsn"])
-            for checkpoint in checkpoints
-            if checkpoint.stream in stream.streams
-            and isinstance(checkpoint.state, dict)
-            and checkpoint.state.get("lsn")
-        ]
-        if len(positions) == len(stream.streams):
-            stream.acknowledge(min(positions))
+        if position.get("lsn") and position.get("slot") == stream.slot:
+            stream.acknowledge(parse_lsn(position["lsn"]))
 
     async def release_streaming_resources(self):
         await self._replication.release()

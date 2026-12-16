@@ -28,8 +28,8 @@ A table that does not meet the requirements is not offered with the sync mode `s
 ## Turning it on
 
 1. Select the tables with the sync mode `streaming` (see [DISCOVERY.md](../DISCOVERY.md)). Tables with other sync modes are synced by full and incremental syncs as before.
-2. Run a full sync. It creates the publication and the slot and reads the tables.
-3. Start a streaming sync, or set `scheduling.streaming.enabled` on the connector to have the scheduler keep one running.
+2. Set `scheduling.streaming.enabled` on the connector. The scheduler creates the streaming job of the connector, `<connector id>-streaming`.
+3. Run a full sync. It creates the publication and the slot, reads the tables and leaves their snapshots on the streaming job. The streaming service then claims the job. The full sync can also run before the flag is set.
 
 Streaming needs selected streams. A connector without a selection does not stream, because nothing else tells a full sync to create a slot.
 
@@ -41,7 +41,7 @@ The publication is named `elastic_<connector id>_<hash>`: the connector id in lo
 
 A slot has that name or that name followed by `_b`. One of them serves the stream. A full sync creates the other one, and the first is dropped when the first streaming job after that full sync starts. Outside a full sync a connector has one slot.
 
-A slot uses the `pgoutput` plugin, which is part of PostgreSQL. One slot serves all streamed tables of the connector, so there is one position, a WAL location (LSN). It is stored as `lsn` in the checkpoint state of every streamed table, next to the name of the `slot`, the identifier of the database cluster (`system`) and the `timeline` the position is on, the `oid` of the table and the names (`key`) and types (`key_types`) of its primary key columns as they were when the full sync read it.
+A slot uses the `pgoutput` plugin, which is part of PostgreSQL. One slot serves all streamed tables of the connector, so there is one position, a WAL location (LSN). The streaming job stores it as `position`: `{"lsn", "timeline", "slot"}`. Where a full sync read a table is the `start_position` of its stream on the job: the `lsn` at which the slot starts, the name of the `slot`, the identifier of the database cluster (`system`) and the `timeline` the position is on, the `oid` of the table and the names (`key`) and types (`key_types`) of its primary key columns as they were when the full sync read it. A stream continues at `position` when that is in the slot of its start position, and at its start position otherwise, which is the case right after a full sync.
 
 ### Full sync: a snapshot at the start of the slot
 
@@ -50,13 +50,13 @@ A full sync with tables selected for streaming:
 1. Checks the server, the user and the tables, and creates or updates the publication.
 2. Creates the slot the stored positions do not use, with `CREATE_REPLICATION_SLOT ... LOGICAL pgoutput` on a replication connection. A leftover slot of that name is dropped first. PostgreSQL returns the consistent point of the slot and the name of a snapshot of the database at exactly that point.
 3. Reads every table of the sync in that snapshot: each page runs in a `REPEATABLE READ` transaction that starts with `SET TRANSACTION SNAPSHOT`. The replication connection stays open until the last table is read, because the snapshot exists as long as the session that exported it.
-4. Saves the consistent point as the position of every streamed table.
+4. Saves the consistent point with the checkpoint of every streamed table. The full sync leaves them in the cursor of the connector. The next claim of the streaming job takes them as the start positions of its streams and clears `position`.
 
 The index then holds the database as it was at the consistent point, and the slot delivers every transaction that committed after it. Nothing is read twice and nothing falls between snapshot and stream. Deletes made while the full sync ran are in the slot, so no deleted row stays in the index.
 
 Every full sync starts a new slot. That keeps the rule simple (the position of a completed full sync is always the start of its slot), repairs a lost slot, and means a scheduled full sync is the recovery from every resync error.
 
-The slot of the last completed full sync stays until the new positions are saved. A full sync that fails, or whose service is killed, therefore leaves the stream as it was: the streaming job continues from its stored position on its slot, and repeats the changes over whatever the failed full sync wrote. It drops the slot the failed full sync created, which would only retain WAL.
+The slot of the last completed full sync stays until the new start positions are stored. A full sync that fails, or whose service is killed, therefore leaves the stream as it was: the streaming job continues from its stored position on its slot, and repeats the changes over whatever the failed full sync wrote. It drops the slot the failed full sync created, which would only retain WAL.
 
 The cost: the snapshot holds back vacuum for as long as the full sync reads, and the slot retains the WAL written since it was created until the first streaming job confirms it. Both are the cost of an initial snapshot in any change data capture. Schedule full syncs of large databases rarely when streaming is on.
 
@@ -90,7 +90,7 @@ A full sync that is interrupted continues from its saved checkpoints ([CHECKPOIN
 
 If the slot can't be kept, because it is gone, invalidated, on a server that lacks its history, or was read by a streaming job that ran in between, the full sync does not continue. It starts over as a new full sync with a new slot and reads every table again. What the interrupted sync wrote can't be completed into a consistent copy: a row it read and that was deleted before the new slot starts is in no slot, and a continued sync does not delete documents it wrote itself.
 
-A streaming job that runs between a failed full sync and its resume has a position from before the new slot. It fails with "Run a full sync" and the positions are removed, so streaming is down until the full sync completed.
+A streaming job that runs between a failed full sync and its resume has a position from before the new slot. It fails with "Run a full sync" and its streams go back to `snapshot: pending`, so streaming is down until the full sync completed.
 
 The same fallback applies when the replication connection is lost during a full sync: the remaining pages are read without the snapshot and a warning is logged.
 
@@ -125,7 +125,7 @@ A position is only taken at the end of a transaction: the `end_lsn` of its `Comm
 
 When no streamed table changes, PostgreSQL sends keepalive messages with the end of the WAL it has read. Outside a transaction that is a valid position too, and the connector yields it. Without this an idle stream would pin the WAL that other tables and databases write.
 
-The slot only advances when the connector sends a standby status update, and the connector only reports positions that the framework saved: `checkpoints_saved` passes the saved LSN on as the flushed position. A status update is sent on every save, every 10 seconds, and when the server asks for one, always with the last saved LSN. `confirmed_flush_lsn` of the slot is therefore never ahead of `sync_cursor` on the connector, and a job that dies loses nothing.
+The slot only advances when the connector sends a standby status update, and the connector only reports positions that the framework saved: `position_saved` passes the saved LSN on as the flushed position. A status update is sent on every save, every 10 seconds, and when the server asks for one, always with the last saved LSN. `confirmed_flush_lsn` of the slot is therefore never ahead of `position` on the streaming job, and a job that dies loses nothing.
 
 On start, a slot whose `confirmed_flush_lsn` is ahead of the stored position means someone else moved the slot, or a full sync that did not complete replaced it. Changes between the two positions may be gone, so the job asks for a full sync.
 
@@ -133,12 +133,12 @@ On start, a slot whose `confirmed_flush_lsn` is ahead of the stored position mea
 
 An LSN only means something on the history it was read from. A standby that is promoted starts a new timeline at the point up to which it had replayed the log of the old primary. If the connector had read further than that, it holds a position, and documents, of changes the new primary never had. Once the new primary has written past that LSN on its own timeline, nothing about the number says so.
 
-A full sync therefore stores what `IDENTIFY_SYSTEM` reports with the positions: the system identifier of the cluster and the timeline. Every time a streaming job connects, it compares them with the server it reached:
+A full sync therefore stores what `IDENTIFY_SYSTEM` reports with the start positions: the system identifier of the cluster and the timeline. Every time a streaming job connects, it compares them with the server it reached:
 
 | The server reports | The job |
 | --- | --- |
 | The stored system identifier and timeline | continues |
-| A later timeline that left the stored one at or after the stored position (`TIMELINE_HISTORY`) | continues, and stores the new timeline with its next position. The log says so |
+| A later timeline that left the stored one at or after the stored position (`TIMELINE_HISTORY`) | continues, and stores the new timeline in its next `position`. The log says so |
 | A later timeline that left the stored one before the stored position | fails with `StreamingResyncRequired`: "the server left timeline 1 at 0/3BA5C30, before the stored position 0/411CEC8" |
 | A timeline whose history does not contain the stored one | the same |
 | Another system identifier: another cluster, or one restored from a dump | the same |
@@ -182,7 +182,7 @@ PostgreSQL describes a table before its first change on a connection and again a
 
 A drop, a new table under an old name and a table that leaves the publication send no change. The job checks its tables against the catalog once a minute.
 
-A resync error names the affected tables and removes only their positions. The other tables continue to stream in the next job, the affected ones after the next full sync. The scheduler only starts a job while a table that is selected for streaming has a position.
+A resync error names the affected tables and sets only their streams back to `snapshot: pending`. The other tables continue to stream from `position` when the scheduler starts the job again, the affected ones after the next full sync. When every table is affected, `position` is cleared. The scheduler only starts the job again while a table has a snapshot.
 
 ### Connection loss
 
@@ -198,7 +198,7 @@ A firewall, a load balancer or a failed host can drop a connection without closi
 | "Network timeout" (`network_timeout`) | 60 s | Every connection gets TCP keepalive: probes after half of this time without traffic, the connection is closed after the other half without an answer. On Linux, data that is sent and not acknowledged closes it after the same time (`TCP_USER_TIMEOUT`). Also the time to connect. 0 leaves it to the operating system, which notices after about two hours |
 | The same, on the replication connection of a streaming job | 60 s | The connector asks the server for a reply with every status update, every 10 seconds. A connection on which nothing arrives for the network timeout, or for `wal_sender_timeout` of the server if that is longer, is given up and the stream connects again |
 
-What happens then is what happens when a connection fails: a statement is tried again "Retries per request" times and the sync fails, a stream connects again and the job fails when it can't. Nothing is deleted, positions are kept, and the next job continues.
+What happens then is what happens when a connection fails: a statement is tried again "Retries per request" times and the sync fails, a stream connects again and the job fails when it can't. Nothing is deleted, the position is kept, and the next attempt of the job continues.
 
 Measured with a proxy that stops forwarding (statement timeout 8 s, network timeout 8 s, `wal_sender_timeout` 10 s, 2 retries): a silent replication connection was noticed after 10.5 s and the same job continued on a new connection. With every connection silent a streaming job failed after 23 s, with only the query connections silent after 26 s. With packets dropped by `iptables` on Linux and a statement timeout of 600 s, a full sync failed 30 s after the packets stopped, through keepalive alone.
 
@@ -239,7 +239,7 @@ The values still cross the network once per change, from the slot. A publication
 | The service is killed | The slot keeps everything after the last saved position. Another service takes the job over after 60 seconds without a report and continues from that position. Changes since then are applied again |
 | The service is stopped | The job is suspended at its last acknowledged position and continues on start |
 | Elasticsearch is slow or down | Nothing is acknowledged, the slot does not advance, WAL accumulates. Status updates keep the replication connection alive while nothing is read, and the job continues when Elasticsearch answers again. With several services, another one can try to take the job over after 60 seconds: it fails on the active slot and the job ends in `error` |
-| The slot falls more than `max_slot_wal_keep_size` behind | PostgreSQL invalidates it (`wal_status = lost`). The job fails with `StreamingResyncRequired`, the positions are removed, the next full sync creates a new slot |
+| The slot falls more than `max_slot_wal_keep_size` behind | PostgreSQL invalidates it (`wal_status = lost`). The job fails with `StreamingResyncRequired`, `position` is cleared and every stream waits for a snapshot, the next full sync creates a new slot |
 | The slot is dropped by someone | The same |
 | A slot on a standby is invalidated by a recovery conflict | The connection ends with "conflict with recovery", the job connects again, finds the slot invalidated and asks for a full sync. Set `hot_standby_feedback = on` on the standby |
 | Failover to a standby | The slot does not exist on the new primary: the same. If something copied the slot, the job continues when the new primary has everything the connector read, and asks for a full sync when it does not, see "Failover and restored servers" |
@@ -267,13 +267,15 @@ SELECT slot_name, active, wal_status,
 FROM pg_replication_slots WHERE slot_name LIKE 'elastic_%';
 ```
 
-- `active = false` with a growing `retained_wal` means no streaming job runs. Either start one or turn streaming off.
+- `active = false` with a growing `retained_wal` means the streaming job does not run. Look at its `status`, `restart` and `release_at` (`GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming`).
 - `lag` is what the connector has not confirmed. It includes up to `elasticsearch.bulk.checkpoint.interval` seconds (30) of changes that are indexed and not yet saved.
 - `wal_status = unreserved` means the slot is about to be invalidated. The job logs a warning when it starts in that state.
 
-**Pause and off are different.** Canceling the streaming job and clearing `scheduling.streaming.enabled` pauses streaming: slot and publication stay, the slot retains WAL, and streaming continues without a full sync as long as the slot is not invalidated. To turn streaming off, select another sync mode for the tables. The connector then drops the slot and the publication within a scheduler pass. If the publication was created by someone else, the connector logs the `DROP PUBLICATION` statement to run.
+**Turning streaming off is a pause with a deadline.** Clearing `scheduling.streaming.enabled`, or canceling the streaming job, ends the job as `canceled`. Slot and publication stay until `release_at` on the job, 24 hours later by default (`service.streaming_pause_retention`, or `scheduling.streaming.pause_retention` on the connector). The slot retains WAL meanwhile. Setting the flag again before the deadline continues from `position` in the same slot without a full sync, as long as the slot is not invalidated. After the deadline the connector drops the slot and the publication, and streaming needs a full sync. Selecting another sync mode for all tables drops them within a scheduler pass. If the publication was created by someone else, the connector logs the `DROP PUBLICATION` statement to run.
 
-**Leftovers.** The framework can't clean up after a connector that is deleted while none of its jobs runs, or whose configuration is pointed at another server ([README.md](README.md#cleanup-release_streaming_resources)). Find and remove what is left:
+**Changed configuration.** A change of `password`, `fetch_size`, `retry_count`, `advanced_rules_statement_timeout`, `cursor_column`, `table_cursor_columns`, `cursor_overlap`, `query_timeout`, `network_timeout` or `slot_creation_timeout` restarts the reader at its position in a new generation of the job. A change of any other field, such as host, database, schema or tables, clears the position: the connector drops slot and publication on the server the old configuration points at, and the next full sync creates them again.
+
+**Leftovers.** The framework can't clean up after a connector that is deleted while none of its jobs runs, or whose configuration is pointed at another server while the old one can't be reached ([README.md](README.md#cleanup-release_streaming_resources)). Find and remove what is left:
 
 ```sql
 SELECT slot_name, active, wal_status FROM pg_replication_slots WHERE slot_name LIKE 'elastic_%';
@@ -305,7 +307,7 @@ DROP PUBLICATION "elastic_my_connector_1a2b3c4d";
 - A numeric or other key whose driver value prints differently from its SQL text works, because both syncs build ids from the driver value. It is the reason the type of a key column can't change without a full sync.
 - Managed services were not tested, see "Managed services" for what a review of their documentation found.
 - Several schemas need several connectors, as for full syncs. Each has its own slot.
-- Limits of the framework apply: takeover after a crash takes `service.streaming_takeover_timeout` (60 seconds), a failing job is started again after a delay of 15 seconds to 15 minutes while the slot retains WAL, and a worker that can't reach Elasticsearch keeps the slot until it stops, so the worker that took its job over retries `retry_count` times and then fails ([README.md](README.md)).
+- Limits of the framework apply: takeover after a crash takes `service.streaming_takeover_timeout` (60 seconds), a failing job is started again after a delay of 15 seconds to 15 minutes (`restart.next_attempt_at` on the job) while the slot retains WAL, a paused job retains WAL until its deadline, and a worker that can't reach Elasticsearch keeps the slot until it stops, so the worker that took its job over retries `retry_count` times and then fails ([README.md](README.md)).
 - Through PgBouncer in transaction mode the connector needs prepared statement support: PgBouncer 1.21 or later with `max_prepared_statements` above 0. Without it statements fail now and then with "prepared statement does not exist": 3 of 8 syncs in one run, a stream that fell behind in another, nothing in a third, and never with it. Nothing is deleted by a sync that fails this way. Replication connections pass through PgBouncer 1.26.
 - One connector applies about 7,000 to 8,500 changes per second. A burst above that is applied later: after about ten million row changes in eight minutes the stream was still behind sixteen minutes after the writes stopped.
 - A row whose document exceeds the field limit of the index stops the streaming job, and every job after it, until the limit is raised or the row is changed. The framework treats that error as one that must not be skipped.
@@ -366,11 +368,3 @@ What the review did not find: a service on which the privilege check wrongly ref
 **Keeping the slot across full syncs** and storing `pg_current_wal_lsn()` as the start position, as the MongoDB connector does with its cluster time. Rejected because it gives up the exact snapshot for a replay window, and a lost slot would need its own recovery path.
 
 **Raising a resync error on `TRUNCATE`.** It needs no framework support, but a table that is truncated and reloaded every night would stop streaming every night.
-
-## Decided changes
-
-Decided on 16 December 2026. The code on this branch does not do this yet.
-
-- **Document ids.** Done, as the one change of this list. Deconflicted ids are behind a flag per connector, on for new connectors and off for existing ones. See [document ids](document-ids.md).
-- **Position.** The streaming position moves from `sync_cursor` on the connector to the streaming job document `<connector_id>-streaming`. See [Streaming syncs](../STREAMING.md#decided-changes).
-- **Stopping a stream.** A stopped stream keeps its position for 24 hours by default, then releases what it holds on the server. Here that is the replication slot and the publication, so a stopped stream retains WAL for at most that period.

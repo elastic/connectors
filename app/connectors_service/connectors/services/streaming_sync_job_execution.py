@@ -5,13 +5,21 @@
 #
 from functools import cached_property
 
-from connectors.config import streaming_takeover_timeout
-from connectors.protocol import JobType
+from connectors.protocol import JobStatus, JobType
+from connectors.protocol.connectors import RUNNING_STATUSES
 from connectors.services.job_execution import JobExecutionService
+from connectors.streaming_state import (
+    has_streaming_streams,
+    plan_refresh,
+    streaming_enabled,
+)
+from connectors.utils import get_source_klass
+
+CLAIMABLE = (JobStatus.PENDING, JobStatus.SUSPENDED)
 
 
 class StreamingSyncJobExecutionService(JobExecutionService):
-    """Runs streaming sync jobs, which stay in progress until they are canceled or the service stops."""
+    """Runs the streaming job of every connector, which stays in progress until it is turned off or the service stops."""
 
     name = "sync_streaming"
 
@@ -37,15 +45,29 @@ class StreamingSyncJobExecutionService(JobExecutionService):
         return self.service_config.get("max_concurrent_streaming_syncs")
 
     def should_execute(self, connector, sync_job):
+        if sync_job.status == JobStatus.CANCELING:
+            return True
+        if not (streaming_enabled(connector) and has_streaming_streams(connector)):
+            sync_job.log_debug("Streaming is off, the scheduler ends the job")
+            return False
+        source_klass = get_source_klass(self.source_list[sync_job.service_type])
+        if not plan_refresh(sync_job, connector, source_klass).startable():
+            sync_job.log_debug(
+                "No stream has a snapshot yet, the streaming sync waits for a full sync"
+            )
+            return False
         return True
 
     async def _jobs_to_run(self, connector_ids):
-        async for sync_job in super()._jobs_to_run(connector_ids):
-            yield sync_job
-        # These jobs were in progress when their worker died.
-        async for sync_job in self.sync_job_index.stale_streaming_jobs(
-            connector_ids, streaming_takeover_timeout(self.service_config)
-        ):
+        async for sync_job in self.sync_job_index.streaming_jobs(connector_ids):
+            if sync_job.status in CLAIMABLE:
+                yield sync_job
+                continue
+            if (
+                sync_job.status.value not in RUNNING_STATUSES
+                or not sync_job.lease_expired()
+            ):
+                continue
             task = self._job_tasks.get(sync_job.id)
             if task is not None and not task.done():
                 # A job this service runs could not report, for example while Elasticsearch was down.
@@ -57,8 +79,12 @@ class StreamingSyncJobExecutionService(JobExecutionService):
             yield sync_job
 
     async def _sync(self, sync_job):
-        if await self.sync_job_index.content_sync_waiting_or_running(
-            sync_job.connector_id
+        # Ending a canceled job writes no document, so it does not wait for a content sync.
+        if (
+            sync_job.status != JobStatus.CANCELING
+            and await self.sync_job_index.content_sync_waiting_or_running(
+                sync_job.connector_id
+            )
         ):
             sync_job.log_debug("A content sync is waiting or running, skip the job...")
             return

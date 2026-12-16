@@ -14,6 +14,7 @@ from connectors_sdk.source import (
     Checkpoint,
     ConfigurableFieldValueError,
     StreamingResyncRequired,
+    StreamPosition,
 )
 from connectors_sdk.utils import iso_utc
 
@@ -92,6 +93,7 @@ class MySqlDataSource(CheckpointedSqlSource):
     incremental_sync_enabled = True
     checkpointing_enabled = True
     streaming_sync_enabled = True
+    position_safe_fields = ("password", "fetch_size", "retry_count", "binlog_server_id")
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
@@ -531,7 +533,7 @@ class MySqlDataSource(CheckpointedSqlSource):
         """Follows the binary log from the position a full sync or an earlier streaming sync stored.
 
         Yields:
-            The index and delete operations of every row change, and after a transaction the position as checkpoint of every table.
+            The index and delete operations of every row change, and after a transaction the position.
         """
         if filtering is not None and filtering.has_advanced_rules():
             msg = "Streaming sync does not support advanced sync rules."
@@ -542,9 +544,13 @@ class MySqlDataSource(CheckpointedSqlSource):
             {self._table_stream(table): state for table, state in states.items()}
         )
         positions = []
-        for state in states.values():
-            if state[BINLOG_STATE] not in positions:
-                positions.append(state[BINLOG_STATE])
+        if self.streaming_position() is not None:
+            positions.append(self.streaming_position())
+        else:
+            # Without a saved position the log is read from where the full sync read the tables.
+            for state in states.values():
+                if state[BINLOG_STATE] not in positions:
+                    positions.append(state[BINLOG_STATE])
 
         async with self.mysql_client() as client:
             await self._check_table_ids(client, (await self._tables(client))[0])
@@ -568,17 +574,6 @@ class MySqlDataSource(CheckpointedSqlSource):
         )
 
         source_time = None
-
-        def checkpoints():
-            return [
-                Checkpoint(
-                    self._table_stream(table),
-                    state | {BINLOG_STATE: position},
-                    complete=True,
-                    source_time=source_time,
-                )
-                for table, state in states.items()
-            ]
 
         reader = BinlogReader(
             connection_settings=self._replication_settings(),
@@ -619,8 +614,7 @@ class MySqlDataSource(CheckpointedSqlSource):
                             or waited >= BINLOG_CHECKPOINT_SECONDS
                         )
                     if due:
-                        for checkpoint in checkpoints():
-                            yield checkpoint  # noqa: ASYNC119
+                        yield StreamPosition(position, source_time=source_time)  # noqa: ASYNC119
                         unsaved = 0
                         moved = False
                         last_checkpoint = time.monotonic()
