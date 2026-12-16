@@ -4,7 +4,7 @@ Full, checkpointed and streaming syncs of the MongoDB connector were run against
 
 ## Summary
 
-- 15 defects were found and fixed, 7 in the MongoDB source and 8 in the sync framework. Four of them lost or never indexed documents without an error, one hung a full sync forever.
+- 15 defects were found and fixed, 8 in the MongoDB source and 7 in the sync framework. Three of them lost changes or never indexed documents without an error (2, 3 and 7 below), one hung a full sync forever (1).
 - After the fixes every scenario below ends with an index that equals the collection, except where a documented limit applies.
 - Streaming is not production ready yet. The blockers are listed in [Verdict](#verdict).
 
