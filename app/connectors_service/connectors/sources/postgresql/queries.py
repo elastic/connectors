@@ -250,7 +250,7 @@ class PostgreSQLQueries(Queries):
 
     def table_identities(self, **kwargs):
         """Query to get name, oid, replica identity, primary key columns, replica identity index columns, persistence,
-        whether the primary key has a generated column and whether it is deferrable, for every table of the schema"""
+        whether the primary key has a generated column and whether it is deferrable, for every table of the schema or the one with `oid`"""
         index_columns = (
             "(SELECT array_agg(CAST(a.attname AS text) ORDER BY array_position(i.indkey, a.attnum)) "
             "FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
@@ -267,6 +267,7 @@ class PostgreSQLQueries(Queries):
             f"EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND NOT i.indimmediate) "
             f"FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
             f"WHERE n.nspname = {literal(kwargs['schema'])} AND c.relkind = 'r'"
+            + (f" AND c.oid = {int(kwargs['oid'])}" if kwargs.get("oid") else "")
         )
 
     def publication(self, **kwargs):

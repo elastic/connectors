@@ -226,8 +226,8 @@ class LogicalReplication:
             )
         return None
 
-    async def table_identities(self):
-        """The `TableIdentity` of every table of the schema by table name."""
+    async def table_identities(self, only_oid=None):
+        """The `TableIdentity` of every table of the schema by table name, or only of the table with the oid `only_oid`."""
         identities = {}
         for (
             table,
@@ -239,7 +239,9 @@ class LogicalReplication:
             generated_key,
             deferrable_key,
         ) in await self._rows(
-            self._client.queries.table_identities(schema=self._client.schema)
+            self._client.queries.table_identities(
+                schema=self._client.schema, oid=only_oid
+            )
         ):
             identities[table] = TableIdentity(
                 table,
@@ -747,7 +749,7 @@ class ChangeStream:
                 f"the table was renamed to '{relation.schema}.{relation.name}'",
             )
 
-        identity = (await self._replication.table_identities()).get(table.name)
+        identity = (await self._replication.table_identities(table.oid)).get(table.name)
         if identity is None or identity.oid != table.oid:
             raise StreamingResyncRequired(
                 table.stream, "the table was dropped or renamed"

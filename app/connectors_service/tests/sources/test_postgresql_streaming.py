@@ -170,6 +170,7 @@ class FakeReplicatedDatabase(FakeDatabase):
         self.row_filters = []
         self.wal_end = "FF/0"
         self.read_only = False
+        self.identity_lookups = 0
         # Oids of a partitioned table and of what is below it, by the oid of the partitioned table.
         self.partitions = {}
         self.oids = {}
@@ -208,19 +209,28 @@ class FakeReplicatedDatabase(FakeDatabase):
         queries = self.queries
         if query == queries.replication_settings():
             return [tuple(self.settings)]
+        identities = {
+            name: (
+                name,
+                self.oid(name),
+                self.replica_identities.get(name, "d"),
+                [column.name for column in self.key(name)] or None,
+                self.identity_columns.get(name),
+                self.persistence.get(name, "p"),
+                name in self.generated_keys,
+                name in self.deferrable_keys,
+            )
+            for name in self.data
+        }
         if query == queries.table_identities(schema=self.schema):
+            return list(identities.values())
+        if query.startswith(queries.table_identities(schema=self.schema)):
+            # The identity of one table, asked for when PostgreSQL describes it.
+            self.identity_lookups += 1
             return [
-                (
-                    name,
-                    self.oid(name),
-                    self.replica_identities.get(name, "d"),
-                    [column.name for column in self.key(name)] or None,
-                    self.identity_columns.get(name),
-                    self.persistence.get(name, "p"),
-                    name in self.generated_keys,
-                    name in self.deferrable_keys,
-                )
-                for name in self.data
+                row
+                for row in identities.values()
+                if query == queries.table_identities(schema=self.schema, oid=row[1])
             ]
         if query == queries.wal_end():
             return [(self.wal_end,)]
@@ -1242,6 +1252,24 @@ async def test_streaming_truncate_deletes_the_documents_of_that_table(
     await stop(task)
 
     assert set(es.docs) == ids("a", 7) | ids("b", 1, 2)
+
+
+async def test_streaming_looks_up_one_table_when_postgresql_describes_it(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1), "c": table(1)}
+    await prepared(es, connector_index, database, "a", "b", "c")
+    database.data["a"].rows[0]["name"] = "changed"
+    database.changes(
+        database.relation("a"),
+        *database.transaction(0x1100, update(database.oid("a"), ("1", "x", "1"))),
+    )
+    _, _, task = start_streaming(connector_index)
+
+    await streamed(connector_index, database, 0x1100)
+    await stop(task)
+
+    assert database.identity_lookups == 1
 
 
 async def test_streaming_skips_tables_it_does_not_stream(es, connector_index, database):
