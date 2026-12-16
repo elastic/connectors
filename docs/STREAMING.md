@@ -89,6 +89,7 @@ class MyDataSource(BaseDataSource):
 
 - Needs a replica set or sharded cluster. On a standalone server full syncs work as before and store no position.
 - The stream is `<database>.<collection>`. A full sync stores `{"cluster_time": [seconds, increment]}`, a streaming sync `{"resume_token": {...}}`.
+- A full sync is read in `_id` order and resumable. It keeps the position of its first attempt, and fails or stores no position when that position leaves the oplog before it ends.
 - Inserts, updates and replaces index the current document (`updateLookup`), deletes delete it.
 - Dropping or renaming the collection, and a resume token that is no longer in the oplog, need a full sync.
 - Advanced sync rules are not supported by streaming syncs. A full sync with advanced rules stores no position.

@@ -35,6 +35,7 @@ class MyDataSource(BaseDataSource):
 - An incremental sync must implement `get_docs_incrementally` and yields checkpoints the same way.
 - `self.synced_streams()` returns the checkpoints of the last sync by stream. A full sync uses it to decide about a stream it no longer reads: a complete checkpoint has its documents deleted, an incomplete one keeps them.
 - `self._sync_cursor` still works and is written when a sync completes.
+- Raise `SnapshotRestartRequired` from `get_docs` when an interrupted full sync can't be continued. The job fails, nothing is deleted, and the next full sync starts a new snapshot.
 
 A checkpoint covers everything yielded before it, in all streams. Yield one per page, not per document.
 
@@ -123,6 +124,10 @@ An incremental sync does not see:
 - advanced sync rules, an incremental sync with advanced rules reads nothing
 
 A table without a saved position for its cursor column is read completely in cursor order. This applies to a new table and after the cursor column was changed.
+
+## MongoDB
+
+The collection is one stream named `<database>.<collection>`. A full sync reads it in `_id` order and checkpoints `{"cluster_time": ..., "after": "<_id as canonical Extended JSON>", "read": <documents>}` every 1000 documents. An interrupted full sync continues after `after`, with the `cluster_time` of its first attempt. Queries of advanced rules with a filter and pipelines are run again from the start. See [cdc/mongodb.md](cdc/mongodb.md#full-sync).
 
 ## MySQL, Microsoft SQL Server and Oracle
 
