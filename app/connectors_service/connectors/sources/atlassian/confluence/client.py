@@ -7,7 +7,7 @@ import os
 from urllib.parse import quote
 
 import aiohttp
-from aiohttp import ClientResponseError, ServerDisconnectedError
+from aiohttp import ClientPayloadError, ClientResponseError, ServerDisconnectedError
 from connectors_sdk.logger import logger
 
 from connectors.sources.atlassian.confluence.constants import (
@@ -261,6 +261,11 @@ class ConfluenceClient:
                     f"Internal Server Error occurred during paginated GET request to API endpoint {url}"
                 )
                 raise
+            except ClientPayloadError:
+                self._logger.error(
+                    f"Response payload could not be read during paginated GET request to API endpoint {url}"
+                )
+                raise
             except Exception as exception:
                 self._logger.warning(
                     f"Skipping data for type {url_name} from {url}. Exception: {exception}."
@@ -291,6 +296,11 @@ class ConfluenceClient:
                 url_kwargs["start"] = start
                 if len(json_response.get("results", [])) < LIMIT:
                     break
+            except ClientPayloadError:
+                self._logger.error(
+                    f"Response payload could not be read during paginated GET request to API endpoint {url}"
+                )
+                raise
             except Exception as exception:
                 self._logger.warning(
                     f"Skipping data for type {url_name} from {url}. Exception: {exception}."

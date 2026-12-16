@@ -40,6 +40,7 @@ from connectors.sources.atlassian.confluence.constants import (
     CONFLUENCE_SERVER,
     CONTENT_QUERY_CLOUD,
     CONTENT_QUERY_DATA_CENTER,
+    LIMIT,
     SPACE_QUERY_CLOUD,
     SPACE_QUERY_DATA_CENTER,
 )
@@ -1225,6 +1226,57 @@ async def test_search_by_query_encodes_the_query(data_source, cql):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("data_source", [CONFLUENCE_CLOUD, CONFLUENCE_DATA_CENTER])
+async def test_search_by_query_raises_when_a_page_cannot_be_read(data_source):
+    """A page whose body is cut off must fail the sync. Treating it as the last page
+    would end the sync early, and the documents after it would be deleted."""
+    first_page = {
+        "results": [{"title": f"Page {i}"} for i in range(LIMIT)],
+        "_links": {"next": "/rest/api/search?cql=type%3Dpage&cursor=abc"},
+    }
+    broken_page = AsyncMock()
+    broken_page.json.side_effect = aiohttp.ClientPayloadError(
+        "Response payload is not completed"
+    )
+
+    async with create_confluence_source(data_source=data_source) as source:
+        source.confluence_client._get_session().get = AsyncMock(
+            side_effect=[JSONAsyncMock(first_page), broken_page]
+        )
+        documents = []
+        with pytest.raises(aiohttp.ClientPayloadError):
+            async for document in source.confluence_client.search_by_query(
+                query="type=page"
+            ):
+                documents.append(document)
+
+    assert len(documents) == LIMIT
+
+
+@pytest.mark.asyncio
+async def test_fetch_spaces_raises_when_a_page_cannot_be_read():
+    first_page = {
+        "results": [{"key": "DEMO"}],
+        "_links": {"next": "/rest/api/space?limit=100&start=100"},
+    }
+    broken_page = AsyncMock()
+    broken_page.json.side_effect = aiohttp.ClientPayloadError(
+        "Response payload is not completed"
+    )
+
+    async with create_confluence_source(data_source=CONFLUENCE_CLOUD) as source:
+        source.confluence_client._get_session().get = AsyncMock(
+            side_effect=[JSONAsyncMock(first_page), broken_page]
+        )
+        spaces = []
+        with pytest.raises(aiohttp.ClientPayloadError):
+            async for space in source.confluence_client.fetch_spaces():
+                spaces.append(space)
+
+    assert spaces == [{"key": "DEMO"}]
+
+
+@pytest.mark.asyncio
 async def test_download_attachment():
     # Setup
     async with create_confluence_source() as source:
@@ -1441,6 +1493,36 @@ async def test_get_docs_uses_correct_content_query_for_data_source_type(
             assert all("space.permissions" in query for query in content_queries)
         else:
             assert all("space.permissions" not in query for query in content_queries)
+
+
+@pytest.mark.asyncio
+@freeze_time("2024-04-02T09:53:15.818621+00:00")
+async def test_get_docs_raises_when_a_page_listing_cannot_be_read():
+    """The page and blog post listings run in self.fetchers. A listing that
+    stops part-way must fail the sync instead of letting it complete with the
+    rest of the space missing (#2393)."""
+
+    async def broken_listing(api_query):
+        msg = "Response payload is not completed"
+        raise aiohttp.ClientPayloadError(msg)
+        yield  # pragma: no cover
+
+    async with create_confluence_source() as source:
+        source.confluence_client.data_source_type = CONFLUENCE_CLOUD
+        source.confluence_client.fetch_spaces = MagicMock(
+            return_value=AsyncIterator([copy(SPACE)])
+        )
+        with mock.patch.object(
+            ConfluenceDataSource,
+            "fetch_documents",
+            side_effect=[AsyncIterator([]), broken_listing("page")],
+        ):
+            documents = []
+            with pytest.raises(aiohttp.ClientPayloadError):
+                async for document, _ in source.get_docs():
+                    documents.append(document)
+
+        assert [document["type"] for document in documents] == ["Space"]
 
 
 @pytest.mark.asyncio
