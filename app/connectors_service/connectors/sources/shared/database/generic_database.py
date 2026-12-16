@@ -4,6 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import asyncio
+import hashlib
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -19,6 +20,8 @@ DEFAULT_FETCH_SIZE = 50
 DEFAULT_RETRY_COUNT = 3
 DEFAULT_WAIT_MULTIPLIER = 2
 DECONFLICTED_IDS_LABEL = "Deconflicted document ids"
+# The most bytes Elasticsearch takes as a document id.
+ID_SIZE_LIMIT = 512
 
 
 def configured_tables(tables):
@@ -92,8 +95,10 @@ def encode_id_part(value):
     return str(value).replace("%", "%25").replace("_", "%5F").replace(",", "%2C")
 
 
-def deconflicted_id(names, tables, key_values):
+def deconflicted_id(names, tables, key_values, suffix=""):
     """An id that splits into its parts in one way, so rows of different tables never share one.
+
+    An id over `ID_SIZE_LIMIT` bytes becomes `hash:<SHA-256 of that id>`, which no other id equals: every other id has a `_`.
 
     Example:
         names: db, public
@@ -101,13 +106,20 @@ def deconflicted_id(names, tables, key_values):
         key values: 5
         db_public_user%5Frole_5
     """
-    return "_".join(
-        [
-            *(encode_id_part(name) for name in names),
-            ",".join(encode_id_part(table) for table in sorted(tables)),
-            *(encode_id_part(value) for value in key_values),
-        ]
+    doc_id = (
+        "_".join(
+            [
+                *(encode_id_part(name) for name in names),
+                ",".join(encode_id_part(table) for table in sorted(tables)),
+                *(encode_id_part(value) for value in key_values),
+            ]
+        )
+        + suffix
     )
+    encoded = doc_id.encode("utf-8")
+    if len(encoded) > ID_SIZE_LIMIT:
+        return f"hash:{hashlib.sha256(encoded).hexdigest()}"
+    return doc_id
 
 
 class DocumentIdCollisionError(Exception):

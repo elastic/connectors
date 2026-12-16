@@ -166,6 +166,8 @@ class DocumentIdsChangedError(Exception):
 class SqlDocumentIds(BaseDataSource):
     """Builds the document ids of a SQL source and keeps the two schemes out of one index."""
 
+    _id_suffix = ""
+
     @classmethod
     def existing_connector_values(cls):
         return {DECONFLICTED_IDS: False}
@@ -183,7 +185,10 @@ class SqlDocumentIds(BaseDataSource):
 
     def _deconflicted_id(self, tables, row, key_names):
         return deconflicted_id(
-            self._id_names(), tables, [row.get(name) for name in key_names]
+            self._id_names(),
+            tables,
+            [row.get(name) for name in key_names],
+            self._id_suffix,
         )
 
     def _id_state(self):

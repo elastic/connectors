@@ -5,6 +5,7 @@
 #
 """Tests the Generic Database source class methods"""
 
+import hashlib
 import random
 import threading
 from contextlib import contextmanager
@@ -626,3 +627,45 @@ def test_deconflicted_id_is_built_from_one_set_of_names_and_values(seed):
             tables,
             key,
         )
+
+
+@pytest.mark.parametrize(
+    "key, size, hashed",
+    [
+        ("k" * 504, 511, False),
+        ("k" * 505, 512, False),
+        ("k" * 506, 513, True),
+        ("é" * 252, 511, False),
+        ("é" * 252 + "k", 512, False),
+        ("é" * 253, 513, True),
+        ("€" * 168, 511, False),
+        ("€" * 168 + "k", 512, False),
+        ("€" * 168 + "é", 513, True),
+        ("_" * 168, 511, False),
+        ("_" * 168 + "kk", 513, True),
+    ],
+)
+def test_deconflicted_id_over_the_size_limit_is_its_hash(key, size, hashed):
+    literal = "db_s_t_" + key.replace("_", "%5F")
+    assert len(literal.encode()) == size
+
+    doc_id = deconflicted_id(["db", "s"], ["t"], [key])
+
+    if hashed:
+        assert doc_id == f"hash:{hashlib.sha256(literal.encode()).hexdigest()}"
+        assert len(doc_id) == 69
+    else:
+        assert doc_id == literal
+
+
+def test_hashed_deconflicted_id_includes_the_suffix_and_equals_no_literal_id():
+    long_key = "k" * 600
+    with_suffix = deconflicted_id(["db"], ["t"], [long_key], "_")
+    without = deconflicted_id(["db"], ["t"], [long_key])
+    digest = with_suffix.removeprefix("hash:")
+
+    assert with_suffix != without
+    assert "_" not in with_suffix
+    # A row whose names and key spell a hashed id still gets an id with separators.
+    assert deconflicted_id([], [f"hash:{digest}"], [""]) == f"hash:{digest}_"
+    assert deconflicted_id([], ["hash"], [digest]) == f"hash_{digest}"

@@ -330,7 +330,10 @@ class Connector:
     def doc_id(self, table, key):
         if self.values["deconflicted_ids"]:
             parts = [self.database, self.schema, table.name, *key]
-            return "_".join(encode(part).replace(",", "%2C") for part in parts)
+            doc_id = "_".join(encode(part).replace(",", "%2C") for part in parts)
+            if len(doc_id.encode()) > 512:
+                return f"hash:{hashlib.sha256(doc_id.encode()).hexdigest()}"
+            return doc_id
         return f"{self.database}_{self.schema}_{table.name}_" + "_".join(
             encode(value) for value in key
         )

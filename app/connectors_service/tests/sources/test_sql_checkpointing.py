@@ -25,6 +25,7 @@ from connectors.sources.mysql.queries import MySQLQueries
 from connectors.sources.oracle import OracleDataSource, OracleQueries
 from connectors.sources.shared.database.generic_database import (
     configured_tables,
+    deconflicted_id,
     is_wildcard,
 )
 from connectors.sources.shared.database.sql_source import (
@@ -1500,3 +1501,25 @@ async def test_interrupted_full_sync_after_the_id_setting_changed_is_continued(
     assert database.read_ids[-1] == "emp_table_6"
     assert set(es.docs) == {deconflicted(sync, "emp_table", key) for key in range(1, 7)}
     assert id_scheme(sync) is True
+
+
+async def test_full_and_incremental_sync_hash_an_over_long_deconflicted_id_alike(
+    es, sync, database
+):
+    area = "é" * 300
+    database.data = {"emp_table": composite((area, 7), ("short", 8))}
+    names = {"mysql": [], "mssql": ["xe", "dbo"], "oracle": ["xe"]}[sync.dialect.name]
+    suffix = "_" if sync.dialect.name == "oracle" else ""
+    hashed = deconflicted_id(names, ["emp_table"], [area, 7], suffix)
+    assert hashed.startswith("hash:") and len(hashed) == 69
+
+    await sync.full(**ON)
+    assert set(es.docs) == {hashed, deconflicted(sync, "emp_table", "short", 8)}
+
+    for existing in database.data["emp_table"].rows:
+        existing["updated_at"] = 2
+        existing["name"] = "changed"
+    await sync.incremental(**ON)
+
+    assert set(es.docs) == {hashed, deconflicted(sync, "emp_table", "short", 8)}
+    assert es.docs[hashed][sync.field("emp_table", "name")] == "changed"

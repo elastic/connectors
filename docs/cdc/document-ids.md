@@ -21,7 +21,7 @@ Key values are encoded: `%` becomes `%25`, `_` becomes `%5F`, NULL becomes `%nul
 
 One document replaces the other without an error, in full, incremental and streaming syncs. A full sync then deletes neither, so the index has one document for two rows. Round one of the PostgreSQL hardening showed it with 1 of 3 rows left ([postgresql-test-report.md](postgresql-test-report.md)).
 
-Ids of more than 512 bytes are replaced by their MD5 hash in the framework. Equal ids have equal hashes, so that changes nothing.
+Ids of more than 512 bytes are replaced by their MD5 hash in the framework. Equal ids have equal hashes, so that changes nothing. A released id never equals the hash of another one, because every id has a `_` and a hash has none. Two ids of more than 512 bytes share a document only if their MD5 hashes are equal, which someone who chooses key values can arrange.
 
 The encoding of key values is newer than the last release, which joined them as they are and left NULL out. Ids of keys without `_`, `%` and NULL are the released ones.
 
@@ -43,6 +43,8 @@ encode  = "%" -> "%25", "_" -> "%5F", "," -> "%2C", NULL -> "%null"
 | Oracle | `encode(database)_tables_encode(key 1)_..._`, with the `_` at the end that the released ids have |
 
 The table `user_role` gets `db_public_user%5Frole_5`, the row `('role', 5)` of `user` keeps `db_public_user_role_5`. The key columns are in the order the released ids have them.
+
+An id of more than 512 bytes, the most Elasticsearch takes, becomes `hash:<SHA-256 of the id>`, 69 characters. The connector builds it with the id, so full, incremental and streaming syncs and deletes get the same one, and the framework has nothing left to hash. No id that is written out equals a hashed one, because it has a `_`.
 
 Why this scheme:
 

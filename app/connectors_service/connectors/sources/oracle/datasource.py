@@ -33,6 +33,7 @@ class OracleDataSource(CheckpointedSqlSource):
     service_type = "oracle"
     incremental_sync_enabled = True
     checkpointing_enabled = True
+    _id_suffix = "_"
 
     def __init__(self, configuration):
         """Setup connection to the Oracle database-server configured by user
@@ -200,7 +201,7 @@ class OracleDataSource(CheckpointedSqlSource):
 
     def _doc_id(self, table, row, key_names):
         if self._deconflicted_ids:
-            return f"{self._deconflicted_id([table], row, key_names)}_"
+            return self._deconflicted_id([table], row, key_names)
         keys_value = "".join(f"{encode_id_value(row.get(key))}_" for key in key_names)
         return f"{self.database}_{table}_{keys_value}"
 

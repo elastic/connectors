@@ -49,6 +49,7 @@ from connectors.sources.postgresql.replication import (
     XLogData,
     format_lsn,
 )
+from connectors.sources.shared.database.generic_database import deconflicted_id
 from tests.sources.test_postgresql_checkpointing import (
     COLUMNS,
     TABLE_SNAPSHOT,
@@ -3161,3 +3162,47 @@ async def test_streaming_needs_a_full_sync_after_the_id_setting_changed(
         f"xe_public_{table_name}_3",
         "xe_public_plain_1",
     }
+
+
+async def test_streaming_hashes_an_over_long_deconflicted_id_as_the_full_sync_does(
+    es, connector_index, database
+):
+    def item(tenant, name="a"):
+        return {"tenant": tenant, "id": 5, "name": name, "updated_at": 1}
+
+    long_tenant, other_tenant = "é" * 300, "€" * 200
+    database.data = {
+        "user": FakeTable(
+            item(long_tenant),
+            item(other_tenant),
+            key=("tenant", "id"),
+            columns={"tenant": "text"} | COLUMNS,
+        )
+    }
+    select(connector_index, streaming=["user"])
+    await full_sync(connector_index, deconflicted_ids=True)
+    updated, deleted = (
+        deconflicted_id(["xe", "public"], ["user"], [tenant, 5])
+        for tenant in (long_tenant, other_tenant)
+    )
+    assert set(es.docs) == {updated, deleted}
+    assert updated.startswith("hash:") and deleted.startswith("hash:")
+
+    rows = database.data["user"].rows
+    rows[0]["name"] = "changed"
+    rows.pop(1)
+    oid = database.oid("user")
+    database.changes(
+        database.relation("user"),
+        *database.transaction(
+            0x1100,
+            update(oid, (long_tenant, "5", "changed", "1")),
+            delete(oid, other_tenant, "5", None, None),
+        ),
+    )
+    _, _, task = start_streaming(connector_index, deconflicted_ids=True)
+    await streamed(connector_index, database, 0x1100)
+    await stop(task)
+
+    assert set(es.docs) == {updated}
+    assert es.docs[updated]["public_user_name"] == "changed"
