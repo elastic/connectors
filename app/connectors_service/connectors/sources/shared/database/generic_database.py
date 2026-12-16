@@ -46,7 +46,7 @@ def configured_tables(tables):
 
 def check_fetch_size(fetch_size):
     """A read with a fetch size of 0 returns no rows without an error, and the sync then deletes every document."""
-    if fetch_size <= 0:
+    if fetch_size is not None and fetch_size <= 0:
         msg = f"'Rows fetched per request' (fetch_size) is {fetch_size} and must be greater than 0. Set it to a positive number, or clear it to use the default of {DEFAULT_FETCH_SIZE}."
         raise ConfigurableFieldValueError(msg)
 
