@@ -76,6 +76,8 @@ from tests.test_checkpointing import (
 )
 
 NAME = object_name("1")
+OTHER = f"{NAME}_b"
+SLOTS = (NAME, OTHER)
 QUIET = None
 FIRST_LSN = 0x1000
 
@@ -102,9 +104,14 @@ class FakeConnection:
 
     async def query(self, sql):
         database = self.database
-        assert sql == f'CREATE_REPLICATION_SLOT "{NAME}" LOGICAL pgoutput'
+        (name,) = [
+            name
+            for name in SLOTS
+            if sql == f'CREATE_REPLICATION_SLOT "{name}" LOGICAL pgoutput'
+        ]
         if database.slot_error is not None:
             raise database.slot_error
+        database.current = name
         database.slot = {
             "confirmed_flush_lsn": format_lsn(database.next_lsn),
             "wal_status": "reserved",
@@ -119,7 +126,9 @@ class FakeConnection:
         ]
 
     async def start_replication(self, slot, lsn, publication):
-        assert (slot, publication) == (NAME, NAME)
+        assert publication == NAME
+        assert slot in self.database.slots
+        self.database.current = slot
         self.database.started_from.append(format_lsn(lsn))
         self.streaming = True
 
@@ -159,7 +168,9 @@ class FakeReplicatedDatabase(FakeDatabase):
         self.partitions = {}
         self.oids = {}
         self.publication = None
-        self.slot = None
+        # Slots by name. `slot` is the one that was created or read last.
+        self.slots = {}
+        self.current = NAME
         self.slot_error = None
         self.connect_error = None
         self.next_lsn = FIRST_LSN
@@ -220,20 +231,38 @@ class FakeReplicatedDatabase(FakeDatabase):
             return [(self.publication["all"], self.publication["complete"])]
         if query == queries.publication_tables(name=NAME):
             return sorted(self.publication["tables"])
-        if query == queries.replication_slot(name=NAME):
-            return [] if self.slot is None else [(json.dumps(self.slot),)]
-        if query == queries.drop_replication_slot(name=NAME):
-            if self.slot is None:
-                raise ProgrammingError(
-                    query, None, ServerError("42704", "slot does not exist")
-                )
-            self.slot = None
-            self.executed.append("drop slot")
-            return [("",)]
+        for name in SLOTS:
+            if query == queries.replication_slot(name=name):
+                slot = self.slots.get(name)
+                return [] if slot is None else [(json.dumps(slot),)]
+            if query == queries.drop_replication_slot(name=name):
+                if name not in self.slots:
+                    raise ProgrammingError(
+                        query, None, ServerError("42704", "slot does not exist")
+                    )
+                del self.slots[name]
+                self.executed.append("drop slot" if name == NAME else "drop other slot")
+                return [("",)]
         assert query.startswith("SELECT pg_terminate_backend(")
-        self.terminated.append(self.slot["active_pid"])
-        self.slot["active_pid"] = None
+        (slot,) = [
+            slot
+            for slot in self.slots.values()
+            if query == queries.terminate_backend(pid=slot["active_pid"])
+        ]
+        self.terminated.append(slot["active_pid"])
+        slot["active_pid"] = None
         return [(True,)]
+
+    @property
+    def slot(self):
+        return self.slots.get(self.current)
+
+    @slot.setter
+    def slot(self, value):
+        if value is None:
+            self.slots.pop(self.current, None)
+        else:
+            self.slots[self.current] = value
 
     async def execute(self, statement):
         if statement.startswith(self.denied_statements or "none"):
@@ -432,6 +461,7 @@ async def test_full_sync_reads_in_the_snapshot_of_a_new_slot(
         "pk": ["3"],
         "cursor": None,
         "lsn": "0/1000",
+        "slot": NAME,
         "oid": database.oid("a"),
         "key": ["id"],
         "key_types": ["integer"],
@@ -750,22 +780,88 @@ async def test_full_sync_leaves_a_publication_of_all_tables_alone(
     assert database.executed == []
 
 
-async def test_full_sync_replaces_the_slot_of_the_previous_one(
+async def test_full_sync_creates_the_slot_the_stream_does_not_use(
     es, connector_index, database
 ):
     database.data = {"a": table(1, 2)}
     select(connector_index, streaming=["a"])
     await full_sync(connector_index)
-    # A job that was replaced still reads the slot.
-    database.slot["active_pid"] = 4711
     database.next_lsn = 0x2000
+
+    await full_sync(connector_index)
+
+    # Until the second full sync completed, the stream could continue from the slot of the first.
+    assert set(database.slots) == {NAME, OTHER}
+    assert database.slots[NAME]["confirmed_flush_lsn"] == "0/1000"
+    assert streams(connector_index)[stream("a")]["state"]["slot"] == OTHER
+    assert position(connector_index, "a") == "0/2000"
+    assert database.snapshots[-1] == "snapshot-2"
+
+    database.next_lsn = 0x3000
+    await full_sync(connector_index)
+
+    assert streams(connector_index)[stream("a")]["state"]["slot"] == NAME
+    assert database.slots[NAME]["confirmed_flush_lsn"] == "0/3000"
+    assert database.executed.count("drop slot") == 1
+
+
+async def test_failed_full_sync_leaves_the_slot_of_the_stream_alone(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2)}
+    await prepared(es, connector_index, database, "a")
+    database.next_lsn = 0x2000
+    database.failing = {"a": Exception("connection lost")}
+
+    assert "connection lost" in await failed_full_sync(connector_index)
+
+    assert database.slots[NAME]["confirmed_flush_lsn"] == "0/1000"
+    assert position(connector_index, "a") == "0/1000"
+
+    database.failing = {}
+    database.data["a"].rows[0]["name"] = "changed"
+    database.changes(
+        database.relation("a"),
+        *database.transaction(0x1100, update(database.oid("a"), ("1", "x", "1"))),
+    )
+    _, job_index, task = start_streaming(connector_index)
+    await streamed(connector_index, database, 0x1100)
+    await stop(task)
+
+    assert es.docs["xe_public_a_1"]["public_a_name"] == "changed"
+    assert job_index.source["status"] == JobStatus.SUSPENDED.value
+    # What the failed full sync left behind would only retain WAL.
+    assert set(database.slots) == {NAME}
+    assert database.started_from == ["0/1000"]
+
+
+async def test_full_sync_replaces_a_slot_someone_still_reads(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2)}
+    select(connector_index, streaming=["a"])
+    database.slots[NAME] = {"active_pid": 4711, "wal_status": "reserved"}
 
     await full_sync(connector_index)
 
     assert database.terminated == [4711]
     assert database.executed.count("drop slot") == 1
-    assert position(connector_index, "a") == "0/2000"
-    assert database.snapshots[-1] == "snapshot-2"
+    assert position(connector_index, "a") == "0/1000"
+
+
+async def test_streaming_needs_a_full_sync_when_positions_belong_to_different_slots(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1)}
+    await prepared(es, connector_index, database, "a", "b")
+    stored = connector_index.source["sync_cursor"]["checkpoint"]["streams"]
+    next(s for s in stored if s["stream"] == stream("b"))["state"]["slot"] = OTHER
+
+    error = await failed_streaming(connector_index)
+
+    assert "do not belong to one replication slot" in error
+    assert position(connector_index, "a") is None
+    assert position(connector_index, "b") is None
 
 
 @pytest.mark.parametrize(
@@ -921,6 +1017,7 @@ async def test_streaming_writes_the_documents_a_full_sync_writes(
         "pk": ["3"],
         "cursor": None,
         "lsn": "0/1200",
+        "slot": NAME,
         "oid": database.oid("a"),
         "key": ["id"],
         "key_types": ["integer"],
@@ -1175,6 +1272,7 @@ def change_stream(database, batch_size=10, retry_count=0, start=FIRST_LSN):
         LogicalReplication(database, "1", Mock()),
         database,
         tables,
+        NAME,
         start,
         batch_size=batch_size,
         retry_count=retry_count,
@@ -1650,12 +1748,12 @@ async def test_dropping_a_slot_that_just_disappeared_is_not_an_error(database):
     replication = LogicalReplication(database, "1", Mock())
     database.slot = {"active_pid": None}
 
-    async def _vanished():
+    async def _vanished(name):
         slot, database.slot = database.slot, None
         return slot
 
     with patch.object(replication, "slot", _vanished):
-        assert await replication.drop_slot() is False
+        assert await replication.drop_slot(NAME) is False
 
 
 async def test_discover_offers_streaming_for_tables_that_can_be_streamed(database):
@@ -1957,7 +2055,7 @@ async def test_dropping_a_slot_waits_for_its_reader_to_go(database):
     database.slot = {"active_pid": 4711}
     seen = []
 
-    async def _slot():
+    async def _slot(name):
         seen.append(database.slot and dict(database.slot))
         if len(seen) == 3:
             database.slot["active_pid"] = None
@@ -1968,7 +2066,7 @@ async def test_dropping_a_slot_waits_for_its_reader_to_go(database):
 
     with patch.object(replication, "slot", _slot):
         with patch.object(database, "rows", side_effect=_terminate) as rows:
-            assert await replication.drop_slot() is True
+            assert await replication.drop_slot(NAME) is True
 
     assert len(seen) == 3
     assert rows.await_count == 2
@@ -1979,7 +2077,7 @@ async def test_dropping_a_slot_waits_for_its_reader_to_go(database):
     [
         (
             "drop slot",
-            lambda replication: replication.drop_slot(),
+            lambda replication: replication.drop_slot(NAME),
         ),
         (
             "DROP PUBLICATION",

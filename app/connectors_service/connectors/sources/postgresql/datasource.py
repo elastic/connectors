@@ -145,11 +145,12 @@ def guess_cursor_column(columns):
 class StreamingSnapshot:
     """What a full sync hands to the streaming syncs that follow it.
 
-    `lsn` is the consistent point of the replication slot. `exported` is the snapshot of the
+    `lsn` is the consistent point of the replication slot `slot`. `exported` is the snapshot of the
     database at that point, which exists while `connection` is open.
     """
 
     lsn: str
+    slot: str
     tables: dict
     exported: ExportedSnapshot | None = None
     connection: object | None = None
@@ -157,7 +158,7 @@ class StreamingSnapshot:
     def state(self, table):
         if table not in self.tables:
             return {}
-        return {"lsn": self.lsn} | self.tables[table]
+        return {"lsn": self.lsn, "slot": self.slot} | self.tables[table]
 
     def close(self):
         if self.connection is not None:
@@ -922,29 +923,40 @@ class PostgreSQLDataSource(BaseDataSource):
         await replication.check_row_filters(set(tables))
 
         positions = {
-            state["lsn"]
+            (state["lsn"], state.get("slot"))
             for state in map(self._streaming_state, selection.values())
             if state is not None
         }
         if len(positions) == 1:
-            (lsn,) = positions
-            if await replication.slot_serves(parse_lsn(lsn)):
+            ((lsn, slot),) = positions
+            if await replication.slot_serves(slot, parse_lsn(lsn)):
                 self._logger.info(
-                    f"Continuing with replication slot '{replication.name}' of the interrupted full sync. "
+                    f"Continuing with replication slot '{slot}' of the interrupted full sync. "
                     "Its snapshot is gone, so the remaining rows are read as they are now and streaming repeats the changes made since."
                 )
-                return StreamingSnapshot(lsn, tables)
+                return StreamingSnapshot(lsn, slot, tables)
 
         # Rows that were read before the new slot starts can have changed since, unseen by it.
         for stream in selection.values():
             self._checkpoints.pop(stream, None)
-        connection, lsn, snapshot = await replication.create_slot()
+        # The slot of the last completed full sync stays: if this sync fails, the stream continues from it.
+        slot = replication.other_slot(self._stored_slot(selection.values()))
+        connection, lsn, snapshot = await replication.create_slot(slot)
         self._logger.info(
-            f"Reading the tables in the snapshot of replication slot '{replication.name}' at {format_lsn(lsn)}"
+            f"Reading the tables in the snapshot of replication slot '{slot}' at {format_lsn(lsn)}"
         )
         return StreamingSnapshot(
-            format_lsn(lsn), tables, ExportedSnapshot(snapshot), connection
+            format_lsn(lsn), slot, tables, ExportedSnapshot(snapshot), connection
         )
+
+    def _stored_slot(self, streams):
+        """The slot the positions of the last completed sync belong to, `None` if it stored none."""
+        synced = self.synced_streams()
+        for stream in streams:
+            state = synced[stream].state if stream in synced else None
+            if isinstance(state, dict) and state.get("lsn"):
+                return state.get("slot")
+        return None
 
     async def _streamed_tables(self):
         """The tables a streaming sync reads: selected for streaming and prepared by a full sync."""
@@ -1049,14 +1061,24 @@ class PostgreSQLDataSource(BaseDataSource):
 
         tables = await self._streamed_tables()
         replication = self._replication
+        slots = {table.state.get("slot") for table in tables}
+        if len(slots) > 1 or not slots <= set(replication.slots):
+            raise StreamingResyncRequired(
+                [table.stream for table in tables],
+                "the positions do not belong to one replication slot of the connector",
+            )
+        (slot,) = slots
+        # What a full sync that did not complete, or the full sync before the last, left behind only retains WAL.
+        await replication.drop_slot(replication.other_slot(slot))
         start = min(parse_lsn(table.state["lsn"]) for table in tables)
         self._logger.info(
-            f"Streaming the changes of {len(tables)} tables from replication slot '{replication.name}' at {format_lsn(start)}"
+            f"Streaming the changes of {len(tables)} tables from replication slot '{slot}' at {format_lsn(start)}"
         )
         self._change_stream = ChangeStream(
             replication,
             self.postgresql_client,
             tables,
+            slot,
             start,
             retry_count=self.postgresql_client.retry_count,
             logger_=self._logger,

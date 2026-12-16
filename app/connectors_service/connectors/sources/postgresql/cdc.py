@@ -181,6 +181,8 @@ class LogicalReplication:
         self._client = client
         self._logger = logger_
         self.name = object_name(connector_id) if connector_id else None
+        # A full sync creates the slot that is not in use, so the other one serves the stream until that sync completed.
+        self.slots = (self.name, f"{self.name}_b") if self.name else ()
 
     async def _rows(self, query):
         return await self._client.rows(query)
@@ -344,48 +346,53 @@ class LogicalReplication:
                 f"Publication '{self.name}' contains tables that are not streamed, their changes are skipped"
             )
 
-    async def slot(self):
+    def other_slot(self, name):
+        """The slot a full sync creates while `name` keeps serving the stream of the last one."""
+        first, second = self.slots
+        return second if name == first else first
+
+    async def slot(self, name):
         """The row of the slot in `pg_replication_slots`, `None` if it does not exist."""
-        rows = await self._rows(self._client.queries.replication_slot(name=self.name))
+        rows = await self._rows(self._client.queries.replication_slot(name=name))
         return json.loads(rows[0][0]) if rows else None
 
-    async def _slot_problem(self, lsn):
+    async def _slot_problem(self, name, lsn):
         """Why the slot can't deliver every change committed after `lsn`, `None` if it can."""
-        slot = await self.slot()
+        slot = await self.slot(name)
         if slot is None:
-            return f"replication slot '{self.name}' does not exist"
+            return f"replication slot '{name}' does not exist"
         reason = slot.get("invalidation_reason")
         if slot.get("wal_status") == "lost" or reason or slot.get("conflicting"):
             return (
-                f"replication slot '{self.name}' was invalidated ({reason or 'its WAL was removed'}), "
+                f"replication slot '{name}' was invalidated ({reason or 'its WAL was removed'}), "
                 "PostgreSQL no longer has the changes it kept for the slot"
             )
         confirmed = slot.get("confirmed_flush_lsn")
         if confirmed is not None and parse_lsn(confirmed) > lsn:
-            return f"replication slot '{self.name}' is at {confirmed}, after the stored position {format_lsn(lsn)}"
+            return f"replication slot '{name}' is at {confirmed}, after the stored position {format_lsn(lsn)}"
         if slot.get("wal_status") == "unreserved":
             self._logger.warning(
-                f"Replication slot '{self.name}' is more than max_slot_wal_keep_size behind and will be invalidated at the next checkpoint of the server"
+                f"Replication slot '{name}' is more than max_slot_wal_keep_size behind and will be invalidated at the next checkpoint of the server"
             )
         return None
 
-    async def check_slot(self, lsn, streams):
+    async def check_slot(self, name, lsn, streams):
         """Raises `StreamingResyncRequired` if the slot can't deliver every change committed after `lsn`."""
-        problem = await self._slot_problem(lsn)
+        problem = await self._slot_problem(name, lsn)
         if problem is not None:
             raise StreamingResyncRequired(streams, problem)
 
-    async def slot_serves(self, lsn):
-        return await self._slot_problem(lsn) is None
+    async def slot_serves(self, name, lsn):
+        return name in self.slots and await self._slot_problem(name, lsn) is None
 
-    async def create_slot(self):
+    async def create_slot(self, name):
         """Creates the slot and returns an open replication connection, the consistent point of the slot
         and the name of a snapshot of the database at that point.
 
         The snapshot can be imported until the connection is closed.
         """
-        await self.drop_slot()
-        self._logger.info(f"Creating replication slot '{self.name}'")
+        await self.drop_slot(name)
+        self._logger.info(f"Creating replication slot '{name}'")
         try:
             connection = await self._client.replication_connection()
         except ReplicationServerError as e:
@@ -396,14 +403,14 @@ class LogicalReplication:
         try:
             rows = await asyncio.wait_for(
                 connection.query(
-                    f"CREATE_REPLICATION_SLOT {quote_identifier(self.name)} LOGICAL pgoutput"
+                    f"CREATE_REPLICATION_SLOT {quote_identifier(name)} LOGICAL pgoutput"
                 ),
                 SLOT_CREATION_TIMEOUT,
             )
         except asyncio.TimeoutError as e:
             connection.close()
             msg = (
-                f"PostgreSQL did not create replication slot '{self.name}' within {SLOT_CREATION_TIMEOUT} seconds. "
+                f"PostgreSQL did not create replication slot '{name}' within {SLOT_CREATION_TIMEOUT} seconds. "
                 "It waits for every transaction that was open when the slot was requested, "
                 "look for a long-running transaction in pg_stat_activity."
             )
@@ -411,7 +418,7 @@ class LogicalReplication:
         except ReplicationServerError as e:
             connection.close()
             if e.sqlstate == CONFIGURATION_LIMIT_EXCEEDED:
-                msg = f"PostgreSQL can't create replication slot '{self.name}': {e}. Increase max_replication_slots or drop a slot that is no longer used."
+                msg = f"PostgreSQL can't create replication slot '{name}': {e}. Increase max_replication_slots or drop a slot that is no longer used."
                 raise StreamingSetupError(msg) from e
             raise
         except BaseException:
@@ -423,40 +430,41 @@ class LogicalReplication:
             rows[0]["snapshot_name"],
         )
 
-    async def drop_slot(self):
-        slot = await self.slot()
+    async def drop_slot(self, name):
+        slot = await self.slot(name)
         if slot is None:
             return False
 
         if slot.get("active_pid"):
             # Only a job of this connector reads the slot, and one that still does was replaced.
             self._logger.warning(
-                f"Replication slot '{self.name}' is still read by backend {slot['active_pid']}, terminating it"
+                f"Replication slot '{name}' is still read by backend {slot['active_pid']}, terminating it"
             )
             await self._rows(
                 self._client.queries.terminate_backend(pid=int(slot["active_pid"]))
             )
             deadline = time.monotonic() + SLOT_RELEASE_TIMEOUT
             while time.monotonic() < deadline:
-                slot = await self.slot()
+                slot = await self.slot(name)
                 if slot is None or not slot.get("active_pid"):
                     break
                 await asyncio.sleep(0.2)
 
         try:
-            await self._rows(self._client.queries.drop_replication_slot(name=self.name))
+            await self._rows(self._client.queries.drop_replication_slot(name=name))
         except ProgrammingError as e:
             if sqlstate(e) != UNDEFINED_OBJECT:
                 raise
             return False
-        self._logger.info(f"Dropped replication slot '{self.name}'")
+        self._logger.info(f"Dropped replication slot '{name}'")
         return True
 
     async def release(self):
-        """Drops the slot and the publication, if they exist."""
+        """Drops the slots and the publication, if they exist."""
         if self.name is None:
             return
-        await self.drop_slot()
+        for name in self.slots:
+            await self.drop_slot(name)
         if await self._rows(self._client.queries.publication(name=self.name)):
             try:
                 await self._client.execute(
@@ -484,12 +492,14 @@ class ChangeStream:
         replication,
         client,
         tables,
+        slot,
         start_lsn,
         retry_count,
         logger_,
         batch_size=KEY_BATCH_SIZE,
     ):
         self._replication = replication
+        self._slot = slot
         self._client = client
         self._tables = {table.oid: table for table in tables}
         self._names = {table.name: table for table in tables}
@@ -525,11 +535,11 @@ class ChangeStream:
             self._send_status()
 
     async def _open(self):
-        await self._replication.check_slot(self._position, self.streams)
+        await self._replication.check_slot(self._slot, self._position, self.streams)
         connection = await self._client.replication_connection()
         try:
             await connection.start_replication(
-                self._replication.name, self._position, self._replication.name
+                self._slot, self._position, self._replication.name
             )
         except BaseException:
             connection.close()
