@@ -51,6 +51,7 @@ from connectors.sources.shared.database.generic_database import (
     ID_NUMBER,
     ID_TEMPORAL,
     ID_UUID,
+    RETIRED,
     QueryIdColumnsError,
     SqlDocumentIds,
     configured_tables,
@@ -66,8 +67,6 @@ QUERY_STREAM_PREFIX = "query:"
 CHECKPOINT_ROWS = 1000
 DEFAULT_CURSOR_OVERLAP = 300
 OVERLAP_CATEGORIES = (DATETIME_CATEGORY, NUMERIC_CATEGORY)
-# State of a stream whose documents a full sync deleted, the next one forgets the stream.
-RETIRED = {"retired": True}
 INTEGER_TYPES = ("smallint", "integer", "bigint")
 FLOAT_TYPES = ("real", "double precision", "numeric")
 CHARACTER_TYPE = re.compile(r"character(?: varying)?\((\d+)\)")
@@ -502,13 +501,18 @@ class PostgreSQLDataSource(SqlDocumentIds):
                 yield doc, None
                 unsaved += 1
                 if unsaved == CHECKPOINT_ROWS:
-                    yield Checkpoint(stream, {"pk": position, "cursor": cursor_state})
+                    yield Checkpoint(
+                        stream,
+                        {"pk": position, "cursor": cursor_state} | self._id_state(),
+                    )
                     unsaved = 0
         finally:
             if snapshot is not None:
                 await snapshot.close()
         yield Checkpoint(
-            stream, {"pk": position, "cursor": cursor_state}, complete=True
+            stream,
+            {"pk": position, "cursor": cursor_state} | self._id_state(),
+            complete=True,
         )
 
     async def _cursor_high_water(self, table, columns, snapshot=None):
@@ -596,6 +600,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
             The document of every row, and checkpoints from which an interrupted sync continues.
         """
         self._logger.info("Successfully connected to Postgresql.")
+        self._full_sync_writes_ids()
         read_streams = set()
         tables_can_be_hidden = False
         if filtering and filtering.has_advanced_rules():
@@ -634,6 +639,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
         Yields:
             The document of every such row, and checkpoints from which the next incremental sync continues.
         """
+        self._incremental_sync_keeps_ids(sync_cursor)
         if filtering and filtering.has_advanced_rules():
             self._logger.warning(
                 "Incremental syncs do not run advanced sync rules. Changes are picked up by the next full sync."
@@ -696,5 +702,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
     def _cursor_checkpoint(self, stream, cursor, position):
         value, *pk = position
         return Checkpoint(
-            stream, {"cursor": {"column": cursor.name, "value": value, "pk": pk}}
+            stream,
+            {"cursor": {"column": cursor.name, "value": value, "pk": pk}}
+            | self._id_state(),
         )
