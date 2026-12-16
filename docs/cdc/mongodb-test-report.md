@@ -798,7 +798,7 @@ Not a defect of this change, seen on the way: a boolean configuration value that
 
 ### Rerun
 
-The scripts are in `/private/tmp/claude-501/s/770614471971/scratchpad/mongo-id-flag/`: `live.py` with the copied harness, results in `results.jsonl`. The released code and its virtual environment are the ones of the third round.
+The script of this round is not checked in yet. It drives the scenarios above through the harness in [`tests/sources/fixtures/mongodb/hardening`](../../app/connectors_service/tests/sources/fixtures/mongodb/hardening/README.md) and needs a checkout of the released code with its own virtual environment, as the upgrade scenarios of the third round do.
 
 ```sh
 docker run -d --name mid-es -p 127.0.0.1:19960:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e xpack.license.self_generated.type=trial docker.elastic.co/elasticsearch/elasticsearch:8.19.14
