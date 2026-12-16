@@ -17,7 +17,6 @@ from connectors.sources.shared.database.generic_database import (
     Row,
     check_fetch_size,
     configured_tables,
-    document_id_configuration,
     hash_id,
     is_wildcard,
     map_column_names,
@@ -26,6 +25,7 @@ from connectors.sources.shared.database.sql_source import (
     TABLE_STREAM_PREFIX,
     CheckpointedSqlSource,
     cursor_configuration,
+    document_id_configuration,
 )
 
 # Connector will skip the below tables if it gets from the input
@@ -190,14 +190,10 @@ class MSSQLDataSource(CheckpointedSqlSource):
 
     async def get_primary_key(self, tables):
         self._logger.debug(f"Extracting primary keys for tables: {tables}")
-        primary_key_columns = []
-        for table in tables:
-            primary_key_columns.extend(
-                await self.mssql_client.get_table_primary_key(table)
-            )
-        primary_key_columns = sorted(primary_key_columns)
         return map_column_names(
-            column_names=primary_key_columns, schema=self.schema, tables=tables
+            column_names=await self._key_columns(tables),
+            schema=self.schema,
+            tables=tables,
         )
 
     async def _key_columns(self, tables):

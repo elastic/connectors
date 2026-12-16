@@ -50,6 +50,50 @@ def mock_sync_job(
     return job
 
 
+def existing(*connectors):
+    """Reads connectors by id like the index does."""
+    by_id = {connector.id: connector for connector in connectors}
+
+    def fetch(connector_id=None, doc_id=None):
+        connector_id = connector_id or doc_id
+        if connector_id not in by_id:
+            raise DocumentNotFoundError(connector_id)
+        return by_id[connector_id]
+
+    return fetch
+
+
+@pytest.mark.asyncio
+@patch("connectors.protocol.SyncJobIndex.idle_jobs")
+@patch("connectors.protocol.SyncJobIndex.orphaned_idle_jobs")
+@patch("connectors.protocol.ConnectorIndex.fetch_by_id")
+@patch("connectors.protocol.ConnectorIndex.supported_connectors")
+@patch("connectors.protocol.ConnectorIndex.all_connectors")
+async def test_job_of_a_connector_the_listing_missed_is_not_failed_as_orphaned(
+    all_connectors,
+    supported_connectors,
+    connector_fetch_by_id,
+    orphaned_idle_jobs,
+    idle_jobs,
+):
+    listed, missed = mock_connector("1"), mock_connector("2")
+    streaming_job = mock_sync_job("2-streaming", connector_id="2")
+    orphan = mock_sync_job("orphan", connector_id="deleted")
+
+    all_connectors.return_value = AsyncIterator([listed])
+    supported_connectors.return_value = AsyncIterator([])
+    connector_fetch_by_id.side_effect = existing(listed, missed)
+    orphaned_idle_jobs.return_value = AsyncIterator([streaming_job, orphan])
+    idle_jobs.return_value = AsyncIterator([])
+
+    await create_and_run_service(
+        JobCleanUpService, config=CONFIG, stop_after=SERVICE_TEST_STOP_GRACEFULLY
+    )
+
+    streaming_job.fail.assert_not_called()
+    orphan.fail.assert_awaited_once_with(IDLE_JOB_ERROR)
+
+
 @pytest.mark.asyncio
 @patch("connectors.protocol.SyncJobIndex.idle_jobs")
 @patch("connectors.protocol.SyncJobIndex.orphaned_idle_jobs")
@@ -64,12 +108,12 @@ async def test_cleanup_jobs(
     idle_jobs,
 ):
     connector = mock_connector()
-    orphaned_idle_sync_job = mock_sync_job()
+    orphaned_idle_sync_job = mock_sync_job(connector_id="deleted")
     idle_sync_job = mock_sync_job()
 
     all_connectors.return_value = AsyncIterator([connector])
     supported_connectors.return_value = AsyncIterator([connector])
-    connector_fetch_by_id.return_value = connector
+    connector_fetch_by_id.side_effect = existing(connector)
     orphaned_idle_jobs.return_value = AsyncIterator([orphaned_idle_sync_job])
     idle_jobs.return_value = AsyncIterator([idle_sync_job])
 
@@ -96,8 +140,9 @@ async def test_orphaned_idle_job_failures_do_not_stop_cleanup(
     idle_jobs,
 ):
     connector = mock_connector()
-    failing_job = mock_sync_job(sync_job_id="orphan-fail")
+    failing_job = mock_sync_job(sync_job_id="orphan-fail", connector_id="deleted")
     failing_job.fail = AsyncMock(side_effect=RuntimeError("fail failed"))
+    connector_fetch_by_id.side_effect = existing(connector)
 
     all_connectors.return_value = AsyncIterator([connector])
     supported_connectors.return_value = AsyncIterator([])

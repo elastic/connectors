@@ -64,7 +64,7 @@ The catalog is written with `PUT _connector/{id}/_catalog`. If Elasticsearch doe
 | `selected_streams` | Meaning |
 | --- | --- |
 | Absent or `null` | No selection. The configuration of the source decides what to sync, as before stream selection existed |
-| `[]` | A selection of no stream. PostgreSQL and MySQL read nothing, and the next full sync deletes the documents of every stream that was synced before, exactly as for one deselected stream MongoDB keeps reading its collection in full syncs. No streaming sync is created |
+| `[]` | A selection of no stream. The SQL sources read nothing, and the next full sync deletes the documents of every stream that was synced before, exactly as for one deselected stream. MongoDB keeps reading its collection in full syncs. No streaming sync is created |
 | A list of streams | Only these streams are synced |
 
 To go back to the configuration, remove the field or set it to `null`.
@@ -101,11 +101,19 @@ Every table of the configured database that the user may read and that has a pri
 
 A selection is followed as for PostgreSQL, also an empty one, with these differences:
 
-- A user who cannot see every table of the database gets a failed full sync when a selected table disappears, because a dropped table and a hidden one look the same. Deselecting a table always works.
+- A user who cannot see every table of the database gets a failed full sync when a selected table disappears, because a dropped table and a hidden one look the same. Deselecting a table always works, also deselecting all of them.
 - No field mappings are added for the selected streams.
 
 ## MongoDB
 
 The configured collection is one stream named `<database>.<collection>`, with `_id` as primary key. Its fields are the top-level fields of the first 100 documents with their BSON types. `streaming` is offered when the deployment is a replica set.
 
-Full syncs read the collection whatever is selected. The selection only decides about streaming: with a selection, a streaming sync runs and is kept alive only if the stream is selected with the sync mode `streaming`.
+Full syncs read the collection whatever is selected, also with an empty selection, so deselecting the collection deletes no documents. The selection only decides about streaming: with a selection, a streaming sync runs and is kept alive only if the stream is selected with the sync mode `streaming`.
+
+## Planned
+
+Decided on 16 December 2026. The code on this branch does not do this yet.
+
+- **The service wakes up when the connector indices change.** The 30 second sleep between polls becomes a request that Elasticsearch holds until one of the indices is written, so a configuration change leads to a new catalog within about a second. This comes as its own change, with a fallback to sleeping.
+- **Refresh on request.** A `discovery` object on the connector document with `requested_at`, `state` and `error`, set through `POST _connector/{connector_id}/_discover`. The service runs discovery when the request is newer than the catalog and writes the outcome, so a failed discovery is visible and not only logged.
+- **Connection test on request.** A `connection_test` object with the same shape, set through `POST _connector/{connector_id}/_test_connection`. It tests the saved configuration.

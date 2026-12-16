@@ -390,6 +390,10 @@ class Sink:
                 for item in items
                 if self._is_transient_item_failure(item)
             ]
+            if still_failing and self.checkpoints is not None:
+                # Dropping them would move the checkpoint past changes that were never applied.
+                msg = f"{len(still_failing)} operations still failed after {self.max_retries} retries"
+                raise ElasticsearchOverloadedError(RuntimeError(msg))
             if still_failing:
                 self._logger.warning(
                     f"Dropping {len(still_failing)} document(s) after transient bulk item "
@@ -539,10 +543,20 @@ class Sink:
 
     async def _resolve_batch(self, batch_num, operations, stats):
         # A batch that raises stays unresolved, which keeps every later mark unacknowledged.
-        res = await self._batch_bulk(operations, stats)
+        try:
+            res = await self._batch_bulk(operations, stats)
+        except Exception as e:
+            self._fail_waiters(e)
+            raise
         del self._unresolved[batch_num]
         self._acknowledge()
         return res
+
+    def _fail_waiters(self, error):
+        """Whoever waits for the queue to settle would wait forever once a batch failed."""
+        for _, _, mark in self._marks:
+            if isinstance(mark, asyncio.Future) and not mark.done():
+                mark.set_exception(error)
 
     def _acknowledge(self):
         resolved = min(self._unresolved, default=self._batch_num + 1) - 1
@@ -615,6 +629,9 @@ class Sink:
                         (self._batch_num + bool(batch), self._operations, doc)
                     )
                     self._acknowledge()
+                    # Marks can be all that arrives for a long time, a failed batch has to end the sync anyway.
+                    await asyncio.sleep(0)
+                    self.bulk_tasks.raise_any_exception()
                     continue
                 if doc in (END_DOCS, EXTRACTOR_ERROR):
                     break

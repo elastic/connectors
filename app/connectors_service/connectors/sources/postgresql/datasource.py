@@ -5,7 +5,10 @@
 #
 import hashlib
 import json
+import math
 import re
+from datetime import timedelta
+from decimal import Decimal
 from ipaddress import (
     IPv4Address,
     IPv4Interface,
@@ -16,6 +19,7 @@ from ipaddress import (
 )
 from uuid import UUID
 
+from asyncpg import Record
 from asyncpg.exceptions._base import InternalClientError
 from asyncpg.types import (
     BitString,
@@ -26,6 +30,7 @@ from asyncpg.types import (
     Path,
     Point,
     Polygon,
+    Range,
 )
 from connectors_sdk.catalog import (
     SYNC_MODE_FULL,
@@ -43,10 +48,18 @@ from connectors_sdk.utils import iso_utc
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.es.sink import OP_INDEX
-from connectors.sources.postgresql.client import PostgreSQLClient
+from connectors.sources.postgresql.client import (
+    DEFAULT_MAX_COLUMN_SIZE,
+    DEFAULT_QUERY_TIMEOUT,
+    PostgreSQLClient,
+    primary_key,
+)
 from connectors.sources.postgresql.queries import (
     DATETIME_CATEGORY,
     NUMERIC_CATEGORY,
+)
+from connectors.sources.postgresql.replication import (
+    DEFAULT_NETWORK_TIMEOUT,
 )
 from connectors.sources.postgresql.validator import PostgreSQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
@@ -58,17 +71,22 @@ from connectors.sources.shared.database.generic_database import (
     ID_NUMBER,
     ID_TEMPORAL,
     ID_UUID,
-    RETIRED,
+    IdShape,
     QueryIdColumnsError,
     Row,
-    SqlDocumentIds,
+    ambiguous_key,
+    ambiguous_pairs,
+    check_document_ids,
     check_fetch_size,
     configured_tables,
-    document_id_configuration,
     hash_id,
     id_text,
     is_wildcard,
     map_column_names,
+)
+from connectors.sources.shared.database.sql_source import (
+    SqlDocumentIds,
+    document_id_configuration,
 )
 
 TABLE_STREAM_PREFIX = "table:"
@@ -76,6 +94,10 @@ QUERY_STREAM_PREFIX = "query:"
 CHECKPOINT_ROWS = 1000
 DEFAULT_CURSOR_OVERLAP = 300
 OVERLAP_CATEGORIES = (DATETIME_CATEGORY, NUMERIC_CATEGORY)
+# Cursor values, as text, that sort above every number. Saved as a position they would hide every row that changes later.
+NOT_A_CURSOR_POSITION = ("NaN", "Infinity")
+# State of a stream whose documents a full sync deleted, the next one forgets the stream.
+RETIRED = {"retired": True}
 CURSOR_NAMES = (
     "updated_at",
     "modified_at",
@@ -86,16 +108,9 @@ CURSOR_NAMES = (
     "modified",
 )
 CURSOR_NAME_PARTS = ("updat", "modif")
-# Cursor values, as text, that sort above every number. Saved as a position they would hide every row that changes later.
-NOT_A_CURSOR_POSITION = ("NaN", "Infinity")
 INTEGER_TYPES = ("smallint", "integer", "bigint")
 FLOAT_TYPES = ("real", "double precision", "numeric")
 CHARACTER_TYPE = re.compile(r"character(?: varying)?\((\d+)\)")
-
-
-def primary_key(columns):
-    key = [column for column in columns if column.key_position is not None]
-    return sorted(key, key=lambda column: column.key_position)
 
 
 def is_timestamp(column):
@@ -109,42 +124,6 @@ def is_cursor_candidate(column):
         column.category == NUMERIC_CATEGORY
         and column.type.startswith(INTEGER_TYPES + FLOAT_TYPES)
     )
-
-
-def guess_cursor_column(columns):
-    """The timestamp column that looks most like a modification time, if any."""
-    timestamps = {
-        column.name.lower(): column for column in columns if is_timestamp(column)
-    }
-    for name in CURSOR_NAMES:
-        if name in timestamps:
-            return timestamps[name]
-    return next(
-        (
-            column
-            for name, column in timestamps.items()
-            if any(part in name for part in CURSOR_NAME_PARTS)
-        ),
-        None,
-    )
-
-
-def field_mapping(column):
-    """The Elasticsearch mapping of a column, `None` to leave it to the dynamic mapping of the index."""
-    type_ = column.type
-    if type_.endswith("[]"):
-        return None
-    if type_ in INTEGER_TYPES:
-        return {"type": "long"}
-    if type_.startswith(FLOAT_TYPES):
-        return {"type": "double"}
-    if type_ == "boolean":
-        return {"type": "boolean"}
-    if is_timestamp(column):
-        return {"type": "date"}
-    if type_ == "uuid":
-        return {"type": "keyword"}
-    return None
 
 
 def id_values(column):
@@ -166,6 +145,53 @@ def id_values(column):
     if limited:
         return id_text(int(limited.group(1)))
     return ID_ANY
+
+
+def guess_cursor_column(columns):
+    """The timestamp column that looks most like a modification time, if any."""
+    timestamps = {
+        column.name.lower(): column for column in columns if is_timestamp(column)
+    }
+    for name in CURSOR_NAMES:
+        if name in timestamps:
+            return timestamps[name]
+    return next(
+        (
+            column
+            for name, column in timestamps.items()
+            if any(part in name for part in CURSOR_NAME_PARTS)
+        ),
+        None,
+    )
+
+
+def interval_text(value):
+    """An interval as an ISO 8601 duration. The driver has already turned months into 30 days."""
+    sign = "-" if value < timedelta(0) else ""
+    value = abs(value)
+    minutes, seconds = divmod(value.seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if value.microseconds:
+        seconds = f"{seconds}.{value.microseconds:06d}".rstrip("0")
+    return f"{sign}P{value.days}DT{hours}H{minutes}M{seconds}S"
+
+
+def field_mapping(column):
+    """The Elasticsearch mapping of a column, `None` to leave it to the dynamic mapping of the index."""
+    type_ = column.type
+    if type_.endswith("[]"):
+        return None
+    if type_ in INTEGER_TYPES:
+        return {"type": "long"}
+    if type_.startswith(FLOAT_TYPES):
+        return {"type": "double"}
+    if type_ == "boolean":
+        return {"type": "boolean"}
+    if is_timestamp(column):
+        return {"type": "date"}
+    if type_ == "uuid":
+        return {"type": "keyword"}
+    return None
 
 
 class PostgreSQLDataSource(SqlDocumentIds):
@@ -201,6 +227,9 @@ class PostgreSQLDataSource(SqlDocumentIds):
             advanced_rules_statement_timeout=self.configuration[
                 "advanced_rules_statement_timeout"
             ],
+            query_timeout=self.configuration["query_timeout"],
+            network_timeout=self.configuration["network_timeout"],
+            max_column_size=self.configuration["max_column_size"],
             logger_=self._logger,
         )
 
@@ -320,7 +349,37 @@ class PostgreSQLDataSource(SqlDocumentIds):
                 "type": "int",
                 "ui_restrictions": ["advanced"],
             },
-            **document_id_configuration(order=16),
+            "query_timeout": {
+                "default_value": DEFAULT_QUERY_TIMEOUT,
+                "display": "numeric",
+                "label": "Statement timeout (seconds)",
+                "order": 16,
+                "required": False,
+                "tooltip": "The connector gives up on a statement, or on the next batch of rows of an advanced sync rule query, that does not return within this time. It bounds how long a connection that was dropped without notice can hold up a sync. 0 means no limit.",
+                "type": "int",
+                "ui_restrictions": ["advanced"],
+            },
+            "network_timeout": {
+                "default_value": DEFAULT_NETWORK_TIMEOUT,
+                "display": "numeric",
+                "label": "Network timeout (seconds)",
+                "order": 17,
+                "required": False,
+                "tooltip": "A connection counts as lost when the server gives no sign of life for this long: TCP keepalive on every connection, and the replies to status updates on the replication connection of a streaming sync. Also the time to connect. 0 leaves it to the operating system.",
+                "type": "int",
+                "ui_restrictions": ["advanced"],
+            },
+            "max_column_size": {
+                "default_value": DEFAULT_MAX_COLUMN_SIZE,
+                "display": "numeric",
+                "label": "Largest column value (bytes)",
+                "order": 19,
+                "required": False,
+                "tooltip": "A text value above this size is indexed up to this many characters, a value of another type above it is indexed as null, and a warning names the table and the key of the row. 0 means no limit.",
+                "type": "int",
+                "ui_restrictions": ["advanced"],
+            },
+            **document_id_configuration(order=20),
         }
 
     def advanced_rules_validators(self):
@@ -396,6 +455,27 @@ class PostgreSQLDataSource(SqlDocumentIds):
                     return str(value)
                 case BitString():
                     return value.as_string()
+                case timedelta():
+                    return interval_text(value)
+                case Range():
+                    if value.isempty:
+                        return {"empty": True}
+                    bounds = {
+                        ("gte" if value.lower_inc else "gt"): value.lower,
+                        ("lte" if value.upper_inc else "lt"): value.upper,
+                    }
+                    return {
+                        bound: _serialize(limit)
+                        for bound, limit in bounds.items()
+                        if limit is not None
+                    }
+                case Record():
+                    return {k: _serialize(v) for k, v in value.items()}
+                case float() if not math.isfinite(value):
+                    # JSON has no NaN and no infinity.
+                    return None
+                case Decimal() if not value.is_finite():
+                    return None
                 case list() | tuple():
                     return [_serialize(item) for item in value]
                 case dict():
@@ -437,40 +517,6 @@ class PostgreSQLDataSource(SqlDocumentIds):
 
     def _table_stream(self, table):
         return f"{TABLE_STREAM_PREFIX}{self.schema}.{table}"
-
-    def _id_prefix(self, tables):
-        return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
-
-    def _id_names(self):
-        return [self.database, self.schema]
-
-    def _doc_id(self, tables, row, key_names, key_columns=None):
-        if self._deconflicted_ids:
-            return self._deconflicted_id(tables, row, key_names, key_columns)
-        return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
-
-    async def _key_id_values(self, table):
-        columns = await self.postgresql_client.table_columns(table)
-        return [id_values(column) for column in primary_key(columns)]
-
-    async def _synced_tables(self):
-        """The tables to sync, after a check that no two of them can give rows the same document id."""
-        tables = [table async for table in self._tables()]
-        await self._check_table_ids(
-            {table: self._id_prefix([table]) for table in tables},
-            self._key_id_values,
-        )
-        return tables
-
-    async def _check_rule_ids(self, rules):
-        queries = []
-        for rule in rules:
-            tables = rule.get("tables")
-            id_columns = (
-                rule.get("id_columns") or (await self.get_primary_key(tables=tables))[0]
-            )
-            queries.append((tables, self._id_prefix(tables), len(id_columns)))
-        self._check_query_ids(queries)
 
     def _query_stream(self, rule):
         digest = hashlib.sha256(json.dumps(rule, sort_keys=True).encode()).hexdigest()
@@ -519,7 +565,16 @@ class PostgreSQLDataSource(SqlDocumentIds):
     async def _tables(self):
         selected = self._selected_tables()
         if selected is None:
+            unreadable = set()
+            if is_wildcard(configured_tables(self.postgresql_client.tables)):
+                # information_schema lists a table on any privilege, such as SELECT on some of its columns.
+                unreadable = await self.postgresql_client.unreadable_tables()
             async for table in self.postgresql_client.get_tables_to_fetch():
+                if table in unreadable:
+                    self._logger.warning(
+                        f"Skipping table '{table}', user '{self.postgresql_client.user}' has no SELECT privilege on the whole table"
+                    )
+                    continue
                 yield table
             return
 
@@ -591,18 +646,88 @@ class PostgreSQLDataSource(SqlDocumentIds):
         check_fetch_size(self.configuration["fetch_size"])
         self._table_cursor_columns()
 
-    async def _table_docs(
-        self, table, key, order_by, where=None, parameters=None, snapshot=None
-    ):
-        """Yields the document and the position of every row of a table, in the order of the columns `order_by`."""
-        stream = self._table_stream(table)
-        key_names = map_column_names(
+    def _id_names(self):
+        return [self.database, self.schema]
+
+    def _doc_id(self, tables, row, key_names, key_columns=None):
+        if self._deconflicted_ids:
+            return self._deconflicted_id(tables, row, key_names, key_columns)
+        return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
+
+    def _id_prefix(self, tables):
+        return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
+
+    async def _synced_tables(self):
+        """The tables to sync, after a check that no two of them can give rows the same document id."""
+        tables = [table async for table in self._tables()]
+        if self._deconflicted_ids:
+            return tables
+        readable = await self.postgresql_client.schema_columns()
+        keys = {
+            table: key
+            for table in tables
+            if (key := primary_key(readable.get(table, ())))
+        }
+        for table, key in keys.items():
+            self._warn_same_field_key(table, [column.name for column in key])
+        shapes = [
+            IdShape(
+                f"table '{table}'",
+                self._id_prefix([table]),
+                tuple(id_values(column) for column in key),
+            )
+            for table, key in keys.items()
+        ]
+        check_document_ids(shapes)
+        self._warn_ambiguous_ids(
+            [
+                *(shape.name for shape in shapes if ambiguous_key(shape)),
+                *(f"{first} and {second}" for first, second in ambiguous_pairs(shapes)),
+            ]
+        )
+        return tables
+
+    async def _check_query_ids(self, rules):
+        """Raises if the queries of two advanced rules can give rows the same document id. Queries on the same tables share ids."""
+        if self._deconflicted_ids:
+            return
+        shapes = {}
+        for rule in rules:
+            tables = rule["tables"]
+            id_columns = (
+                rule.get("id_columns") or (await self.get_primary_key(tables=tables))[0]
+            )
+            prefix = self._id_prefix(tables)
+            shapes[tuple(sorted(tables)), len(id_columns)] = IdShape(
+                f"the query on {', '.join(sorted(tables))}",
+                prefix,
+                (ID_ANY,) * len(id_columns),
+            )
+        check_document_ids(list(shapes.values()))
+
+    def _key_names(self, table, key):
+        return map_column_names(
             column_names=[column.name for column in key],
             schema=self.schema,
             tables=[table],
         )
+
+    def _row_doc(self, table, row, key_names, key_columns):
+        doc = self.row2doc(
+            row=row,
+            doc_id=self._doc_id([table], row, key_names, key_columns),
+            table=table,
+        )
+        doc[STREAM_FIELD] = self._table_stream(table)
+        return self.serialize(doc=doc)
+
+    async def _table_docs(
+        self, table, key, order_by, where=None, parameters=None, snapshot=None
+    ):
+        """Yields the document and the position of every row of a table, in the order of the columns `order_by`."""
+        key_columns = [column.name for column in key]
+        key_names = self._key_names(table, key)
         try:
-            key_columns = [column.name for column in key]
             async for columns, rows in self.postgresql_client.table_pages(
                 table, order_by, where, parameters, snapshot=snapshot
             ):
@@ -611,10 +736,10 @@ class PostgreSQLDataSource(SqlDocumentIds):
                 )
                 for *values, position in rows:
                     row = Row(column_names, columns, values)
-                    doc_id = self._doc_id([table], row, key_names, key_columns)
-                    doc = self.row2doc(row=row, doc_id=doc_id, table=table)
-                    doc[STREAM_FIELD] = stream
-                    yield self.serialize(doc=doc), position
+                    yield (
+                        self._row_doc(table, row, key_names, key_columns),
+                        position,
+                    )
         except (InternalClientError, ProgrammingError) as exception:
             self._logger.warning(
                 f"Something went wrong while fetching document for table '{table}'. Error: {exception}"
@@ -643,10 +768,6 @@ class PostgreSQLDataSource(SqlDocumentIds):
                 yield Checkpoint(stream, None)
             return
 
-        if len(key) > 1:
-            await self._warn_ambiguous_key(
-                table, self._key_id_values, [column.name for column in key]
-            )
         state = (checkpoint.state if checkpoint is not None else None) or {}
         position = state.get("pk")
         where, parameters = None, None
@@ -726,8 +847,11 @@ class PostgreSQLDataSource(SqlDocumentIds):
 
             async for values in streamer:
                 row = Row(column_names, columns, values)
-                doc_id = self._doc_id(tables, row, id_columns, key_columns)
-                doc = self.row2doc(row=row, doc_id=doc_id, table=tables)
+                doc = self.row2doc(
+                    row=row,
+                    doc_id=self._doc_id(tables, row, id_columns, key_columns),
+                    table=tables,
+                )
                 doc[STREAM_FIELD] = stream
                 yield self.serialize(doc=doc), None
         except (InternalClientError, ProgrammingError) as exception:
@@ -783,7 +907,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
             self._logger.info(
                 f"Fetching records from the database using advanced sync rules: {advanced_rules}"
             )
-            await self._check_rule_ids(advanced_rules)
+            await self._check_query_ids(advanced_rules)
             for rule in advanced_rules:
                 read_streams.add(self._query_stream(rule))
                 async for item in self._snapshot_query(rule):
@@ -844,10 +968,6 @@ class PostgreSQLDataSource(SqlDocumentIds):
             )
             return
 
-        if len(key) > 1:
-            await self._warn_ambiguous_key(
-                table, self._key_id_values, [column.name for column in key]
-            )
         checkpoint = self.checkpoint(stream)
         state = (checkpoint.state if checkpoint is not None else None) or {}
         last = state.get("cursor") or {}

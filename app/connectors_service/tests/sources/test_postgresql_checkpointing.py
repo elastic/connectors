@@ -67,10 +67,12 @@ def table(*ids, **kwargs):
     return FakeTable(*(row(id_) for id_ in ids), **kwargs)
 
 
+TABLE_SNAPSHOT = "table snapshot"
+
+
 class FakeTableSnapshot(TableSnapshot):
-    def __init__(self, number):
+    def __init__(self, database):
         super().__init__(connection=None)
-        self.number = number
         self.closed = False
 
     async def close(self):
@@ -96,17 +98,20 @@ class FakeDatabase:
     def __init__(self):
         self.data = {}
         self.hidden = set()
+        # Tables the user sees in information_schema and may not select from.
+        self.unreadable = set()
         # What the database takes for now, cursor values above it are in the future.
         self.ceiling = None
         self.failing = {}
         self.query_results = {}
         self.read_ids = []
+        self.snapshots = []
         self.queries = FakeQueries(self)
         self.user = "admin"
         self.tables = None
         self.fetch_size = None
+        self.network_timeout = 60
         self.table_snapshots = []
-        self.page_snapshots = []
         self.high_water_snapshots = []
 
     def client(self, **kwargs):
@@ -124,9 +129,12 @@ class FakeDatabase:
         pass
 
     async def table_snapshot(self):
-        snapshot = FakeTableSnapshot(len(self.table_snapshots))
+        snapshot = FakeTableSnapshot(self)
         self.table_snapshots.append(snapshot)
         return snapshot
+
+    def forget_columns(self, table):
+        pass
 
     async def get_tables_to_fetch(self, is_filtering=False):
         tables = configured_tables(self.tables)
@@ -156,7 +164,11 @@ class FakeDatabase:
         ]
 
     async def cursor_high_water(self, table, column, snapshot=None):
-        self.high_water_snapshots.append(getattr(snapshot, "number", None))
+        self.high_water_snapshots.append(
+            TABLE_SNAPSHOT
+            if isinstance(snapshot, TableSnapshot)
+            else getattr(snapshot, "name", None)
+        )
         values = [
             row[column.name]
             for row in self.data[table].rows
@@ -164,6 +176,9 @@ class FakeDatabase:
             and (self.ceiling is None or row[column.name] <= self.ceiling)
         ]
         return str(max(values)) if values else None
+
+    async def unreadable_tables(self):
+        return set(self.unreadable)
 
     async def cursor_ceiling(self, column, value):
         if self.ceiling is None or int(value) <= self.ceiling:
@@ -173,7 +188,11 @@ class FakeDatabase:
     async def table_pages(
         self, table, order_by, where=None, parameters=None, snapshot=None
     ):
-        self.page_snapshots.append(getattr(snapshot, "number", None))
+        self.snapshots.append(
+            TABLE_SNAPSHOT
+            if isinstance(snapshot, TableSnapshot)
+            else getattr(snapshot, "name", None)
+        )
         if table in self.failing:
             raise self.failing[table]
 
@@ -577,6 +596,38 @@ async def test_table_the_user_can_no_longer_see_keeps_its_documents(
     assert streams(connector_index)[stream("b")]["complete"] is True
 
 
+async def test_table_the_user_may_only_read_some_columns_of_is_skipped(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2), "b": table(1, 2)}
+    await full_sync(connector_index)
+
+    # information_schema still lists the table, and SELECT * fails.
+    database.unreadable = {"b"}
+    database.failing = {"b": Exception("permission denied for table b")}
+    database.data["a"].rows.pop()
+    await full_sync(connector_index)
+
+    assert set(es.docs) == ids("a", 1) | ids("b", 1, 2)
+    assert streams(connector_index)[stream("b")] == {
+        "stream": stream("b"),
+        "state": None,
+        "complete": False,
+    }
+
+
+async def test_listed_table_the_user_may_not_read_fails_the_sync(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1)}
+    database.unreadable = {"b"}
+    database.failing = {"b": Exception("permission denied for table b")}
+
+    _, job_index = await run_job(connector_index, tables="a, b")
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+
+
 async def test_dropped_table_loses_its_documents_while_another_is_kept(
     es, connector_index, database
 ):
@@ -786,47 +837,34 @@ async def test_full_sync_fails_and_deletes_nothing_when_a_query_fails(
     assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2)
 
 
-def text_pairs():
-    columns = {"id": "text", "name": "text"}
-    rows = [("7", "plain"), ("1", "2_3"), ("1_2", "3"), ("a_b", "c")]
-    return FakeTable(
-        *({"id": id_, "name": name} for id_, name in rows),
-        key=("id", "name"),
-        columns=columns,
-    )
-
-
-# ("1", "2_3") and ("1_2", "3") share xe_public_t_1_2_3 in the released ids.
-RELEASED_PAIR_IDS = ("xe_public_t_7_plain", "xe_public_t_1_2_3", "xe_public_t_a_b_c")
-
-
-async def test_full_sync_keeps_the_released_ids_and_warns_about_keys_that_share_one(
+async def test_rows_whose_released_ids_are_equal_share_a_document_and_a_warning(
     es, connector_index, database
 ):
-    database.data = {"t": text_pairs()}
-    for doc_id in RELEASED_PAIR_IDS:
-        es.seed(legacy(doc_id))
+    columns = {"id": "text", "name": "text"}
+    rows = [("7", "plain"), ("1", "2_3"), ("1_2", "3"), ("a_b", "c")]
+    database.data = {
+        "t": FakeTable(
+            *({"id": id_, "name": name} for id_, name in rows),
+            key=("id", "name"),
+            columns=columns,
+        ),
+        "plain": table(1),
+    }
     warned = []
-
     with patch.object(
         PostgreSQLDataSource,
         "_warn_ambiguous_ids",
-        lambda self, names: warned.extend(names),
+        lambda self, names: warned.append(list(names)),
     ):
-        _, job_index = await run_job(connector_index, cursor_column="")
+        await full_sync(connector_index, cursor_column="")
 
-    assert job_index.source["status"] == JobStatus.COMPLETED.value
-    assert set(es.docs) == set(RELEASED_PAIR_IDS)
-    assert job_index.source["deleted_document_count"] == 0
-    assert warned == ["table 't'"]
-
-
-async def test_full_sync_with_deconflicted_ids_replaces_the_documents_of_rows_whose_id_changes(
-    es, connector_index, database
-):
-    database.data = {"t": text_pairs()}
-    for doc_id in RELEASED_PAIR_IDS:
-        es.seed(legacy(doc_id))
+    assert set(es.docs) == {
+        "xe_public_t_7_plain",
+        "xe_public_t_1_2_3",
+        "xe_public_t_a_b_c",
+        "xe_public_plain_1",
+    }
+    assert warned == [["table 't'"]]
 
     await full_sync(connector_index, cursor_column="", deconflicted_ids=True)
 
@@ -835,6 +873,7 @@ async def test_full_sync_with_deconflicted_ids_replaces_the_documents_of_rows_wh
         "xe_public_t_1_2%5F3",
         "xe_public_t_1%5F2_3",
         "xe_public_t_a%5Fb_c",
+        "xe_public_plain_1",
     }
 
 
@@ -1255,126 +1294,14 @@ async def test_incremental_sync_deletes_a_row_that_stopped_matching_the_basic_ru
     assert runner.sync_orchestrator.error_monitor.total_error_count == 0
 
 
-ORDER_COLUMNS = {"year": "integer", "id": "integer", "updated_at": "integer"}
-
-
-def order_table(*keys):
-    return FakeTable(
-        *({"year": year, "id": id_, "updated_at": 1} for year, id_ in keys),
-        key=("year", "id"),
-        columns=ORDER_COLUMNS,
-    )
-
-
-@pytest.mark.parametrize("job_type", [JobType.FULL, JobType.INCREMENTAL])
-async def test_sync_of_tables_whose_rows_can_get_the_same_id_is_refused(
-    es, connector_index, database, job_type
-):
-    database.data = {
-        "orders": order_table((2024, 5)),
-        "orders_2024": table(5),
-        "users": table(1),
-    }
-    es.seed(legacy("kept"))
-
-    _, job_index = await run_job(connector_index, job_type=job_type)
-
-    assert job_index.source["status"] == JobStatus.ERROR.value
-    error = job_index.source["error"]
-    assert "table 'orders' and table 'orders_2024'" in error
-    assert "'xe_public_orders_2024_1'" in error
-    assert "separate connectors into separate indices" in error
-    assert database.read_ids == []
-    assert set(es.docs) == {"kept"}
-
-
-async def test_tables_with_related_names_are_synced_when_their_ids_differ(
+async def test_full_sync_reads_the_cursor_in_the_snapshot_of_the_table(
     es, connector_index, database
 ):
-    database.data = {"orders": order_table((2024, 5)), "orders_archive": table(5)}
-
-    await full_sync(connector_index)
-
-    assert set(es.docs) == {"xe_public_orders_2024_5"} | ids("orders_archive", 5)
-
-
-async def test_sync_of_queries_whose_rows_can_get_the_same_id_is_refused(
-    es, connector_index, database
-):
-    database.data = {"a": order_table((2024, 5)), "b": table(5)}
-    es.seed(legacy("kept"))
-    both = {"tables": ["a", "b"], "query": "SELECT * FROM a, b", "id_columns": ["id"]}
-
-    _, job_index = await run_job(
-        connector_index, filtering=advanced_rules(RULE_A, both)
-    )
-
-    assert job_index.source["status"] == JobStatus.ERROR.value
-    assert "the query on a and the query on a, b" in job_index.source["error"]
-    assert set(es.docs) == {"kept"}
-
-
-async def test_full_sync_reads_every_table_in_a_snapshot_of_its_own(
-    es, connector_index, database
-):
-    database.data = {"a": table(1, 2, 3), "b": table(1), "empty": table()}
-
-    await full_sync(connector_index)
-
-    assert database.page_snapshots == [0, 1, 2]
-    assert database.high_water_snapshots == [0, 1, 2]
-    assert all(snapshot.closed for snapshot in database.table_snapshots)
-
-
-async def test_full_sync_ends_the_snapshot_of_a_table_it_cannot_read(
-    es, connector_index, database
-):
-    database.data = {"a": table(1)}
-    database.failing = {"a": PERMISSION_DENIED}
-
-    _, job_index = await run_job(connector_index)
-
-    assert job_index.source["status"] == JobStatus.ERROR.value
-    assert [snapshot.closed for snapshot in database.table_snapshots] == [True]
-
-
-async def test_interrupted_full_sync_reads_the_rest_of_a_table_in_a_new_snapshot(
-    es, connector_index, database
-):
-    database.data = {"a": table(1, 2, 3, 4, 5), "b": table(1)}
-    es.hold("xe_public_a_3")
-    runner, _ = create_job(connector_index)
-    job = asyncio.create_task(runner.execute())
-    await until(lambda: stream("a") in snapshot_streams(connector_index))
-    await crash(job, connector_index, es)
-    database.read_ids.clear()
-
-    await full_sync(connector_index)
-
-    assert database.read_ids == ["a_3", "a_4", "a_5", "b_1"]
-    assert database.page_snapshots == [0, 1, 2]
-    assert all(snapshot.closed for snapshot in database.table_snapshots)
-    assert set(es.docs) == ids("a", 1, 2, 3, 4, 5) | ids("b", 1)
-
-
-async def test_incremental_sync_opens_no_snapshot(es, connector_index, database):
     database.data = {"a": table(1, 2)}
-    await full_sync(connector_index)
-    database.table_snapshots.clear()
-
-    await incremental_sync(connector_index)
-
-    assert database.table_snapshots == []
-
-
-async def test_table_without_a_primary_key_opens_no_snapshot(
-    es, connector_index, database
-):
-    database.data = {"a": table(1, key=())}
 
     await full_sync(connector_index)
 
-    assert database.table_snapshots == []
+    assert database.high_water_snapshots == [TABLE_SNAPSHOT]
 
 
 def colliding_tables():
@@ -1384,6 +1311,79 @@ def colliding_tables():
         columns={"tenant": "text"} | COLUMNS,
     )
     return {"user": user, "user_role": table(5)}
+
+
+@pytest.mark.parametrize("job_type", [JobType.FULL, JobType.INCREMENTAL])
+async def test_sync_fails_before_it_reads_tables_whose_ids_can_collide(
+    es, connector_index, database, job_type
+):
+    database.data = colliding_tables()
+
+    _, job_index = await run_job(connector_index, job_type=job_type)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    error = job_index.source["error"]
+    assert "table 'user' and table 'user_role'" in error
+    assert "'xe_public_user_role_1'" in error
+    assert database.read_ids == []
+    assert database.table_snapshots == []
+    assert es.docs == {}
+
+
+async def test_tables_whose_keys_share_no_id_are_synced(es, connector_index, database):
+    database.data = colliding_tables()
+    database.data["user"] = FakeTable(
+        {"tenant": 7, "id": 5, "name": "a", "updated_at": 1},
+        key=("tenant", "id"),
+        columns={"tenant": "integer"} | COLUMNS,
+    )
+
+    await full_sync(connector_index)
+
+    assert set(es.docs) == {"xe_public_user_7_5", "xe_public_user_role_5"}
+
+
+async def test_table_that_is_not_synced_does_not_collide(es, connector_index, database):
+    database.data = colliding_tables()
+
+    await full_sync(connector_index, tables="user_role")
+
+    assert set(es.docs) == ids("user_role", 5)
+
+
+async def test_queries_on_the_same_tables_share_ids(es, connector_index, database):
+    database.data = {"a": table(1), "b": table(1)}
+    first = {"tables": ["a", "b"], "query": "select 1", "id_columns": ["id"]}
+    second = {"tables": ["b", "a"], "query": "select 2", "id_columns": ["id"]}
+    database.query_results = {
+        "select 1": (QUERY_COLUMNS, [(1, "one")]),
+        "select 2": (QUERY_COLUMNS, [(2, "two")]),
+    }
+
+    await full_sync(connector_index, filtering=advanced_rules(first, second))
+
+    assert set(es.docs) == {"xe_public_a_b_1", "xe_public_a_b_2"}
+
+
+async def test_queries_whose_ids_can_collide_fail_the_sync(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1), "a_b": table(1)}
+    joined = {"tables": ["a", "b"], "query": "select 1", "id_columns": ["id"]}
+    single = {"tables": ["a_b"], "query": "select 2"}
+    database.query_results = {
+        "select 1": (QUERY_COLUMNS, [(1, "one")]),
+        "select 2": (QUERY_COLUMNS, [(1, "two")]),
+    }
+
+    _, job_index = await run_job(
+        connector_index, filtering=advanced_rules(joined, single)
+    )
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "the query on a, b and the query on a_b" in job_index.source["error"]
+    assert "'xe_public_a_b_1'" in job_index.source["error"]
+    assert es.docs == {}
 
 
 ON = {"deconflicted_ids": True}

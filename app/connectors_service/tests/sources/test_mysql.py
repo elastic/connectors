@@ -27,9 +27,7 @@ from connectors.sources.mysql import (
     row2doc,
 )
 from connectors.sources.mysql.queries import MySQLQueries
-from connectors.sources.shared.database.generic_database import (
-    QueryIdColumnsError,
-)
+from connectors.sources.shared.database.generic_database import QueryIdColumnsError
 from connectors.sources.shared.database.sql_source import (
     DATETIME,
     NUMERIC,
@@ -38,11 +36,7 @@ from connectors.sources.shared.database.sql_source import (
 )
 from connectors.utils import iso_utc
 from tests.commons import AsyncIterator
-from tests.sources.support import create_source as create_source_with_defaults
-
-
-def create_source(klass, **extras):
-    return create_source_with_defaults(klass, **({"deconflicted_ids": False} | extras))
+from tests.sources.support import create_source
 
 
 def immutable_doc(**kwargs):
@@ -124,7 +118,6 @@ def mocked_mysql_client(
     client = MagicMock()
 
     client.get_primary_key_column_names = AsyncMock(side_effect=pk_cols)
-    client.get_primary_key_column_types = AsyncMock(return_value={})
     client.get_last_update_time = AsyncMock(side_effect=last_update_times)
 
     if custom_query:
@@ -547,9 +540,7 @@ def mock_query_stream(rows, tied_pages=None):
 
     async def execute(query):
         paged = re.search(r"LIMIT (\d+) OFFSET (\d+)", query)
-        if query.startswith("SELECT COUNT(*) FROM ("):
-            pending[:] = [(len(rows),)]
-        elif paged:
+        if paged:
             pending[:] = tied_pages[int(paged.group(2))]
         else:
             pending[:] = rows
