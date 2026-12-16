@@ -43,6 +43,7 @@ from connectors_sdk.source import (
 from elastic_transport import JsonSerializer
 from pymongo.errors import (
     AutoReconnect,
+    ConfigurationError,
     CursorNotFound,
     ExecutionTimeout,
     OperationFailure,
@@ -2000,7 +2001,11 @@ async def test_view_is_read_without_an_order_and_without_checkpoints():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
-    [AutoReconnect("connection closed"), CursorNotFound("cursor id 5 not found", 43)],
+    [
+        AutoReconnect("connection closed"),
+        CursorNotFound("cursor id 5 not found", 43),
+        ConfigurationError("Sessions are not supported by this MongoDB deployment"),
+    ],
 )
 async def test_read_that_loses_its_server_continues_after_the_last_document(failure):
     docs = [{"_id": i} for i in range(1, 6)]

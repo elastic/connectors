@@ -51,6 +51,7 @@ from connectors_sdk.source import (
 )
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.errors import (
+    ConfigurationError,
     ConnectionFailure,
     CursorNotFound,
     ExecutionTimeout,
@@ -157,6 +158,13 @@ BSON_TYPE_NAMES = (
 )
 
 
+# A server that is starting has no sessions yet, which the driver reports as a configuration error.
+CHUNK_RETRY_ERRORS = (
+    ConnectionFailure,
+    CursorNotFound,
+    ExecutionTimeout,
+    ConfigurationError,
+)
 NO_ID = object()
 ID_ORDER = [("_id", 1)]
 NATURAL_ORDER = [("$natural", 1)]
@@ -911,7 +919,7 @@ class MongoDataSource(BaseDataSource):
                     after,
                     FULL_SYNC_CHECKPOINT_DOCUMENTS,
                 )
-            except (ConnectionFailure, CursorNotFound, ExecutionTimeout) as e:
+            except CHUNK_RETRY_ERRORS as e:
                 now = time.monotonic()
                 failing_since = failing_since or now
                 if now - failing_since >= FULL_SYNC_RETRY_SECONDS:
