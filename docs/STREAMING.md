@@ -2,7 +2,7 @@
 
 A streaming sync is a sync job that does not end. It applies the changes of the source as they happen and saves its position on its job document. This is a proof of concept, implemented for MongoDB change streams, PostgreSQL logical replication, SQL Server change data capture and the MySQL binary log.
 
-[cdc/README.md](cdc/README.md) has the contract for sources in full: what they yield, how they learn which position is saved, and how what they leave on the backend is cleaned up. [cdc/operations.md](cdc/operations.md) describes what keeps a worker that lost its job from writing, what happens to documents Elasticsearch rejects, the lag and health a job reports, and the settings.
+[cdc/README.md](cdc/README.md) has the contract for sources in full: what they yield, how they learn which position is saved, and how what they leave on the backend is cleaned up. [cdc/postgresql.md](cdc/postgresql.md) describes PostgreSQL. [cdc/operations.md](cdc/operations.md) describes what keeps a worker that lost its job from writing, what happens to documents Elasticsearch rejects, the lag and health a job reports, and the settings.
 
 ## The streaming job
 
@@ -104,7 +104,7 @@ The intent is on the connector: clear `scheduling.streaming.enabled`. Canceling 
 - When the deadline has passed, the scheduler clears `position`, sets every stream to `snapshot: pending`, records the event, logs a warning and asks the source to release what it holds (`release_streaming_resources`). A service that was not running at the deadline does this on its first pass. Turning streaming on after that needs a full sync.
 - Removing every stream with the sync mode `streaming` from the selection releases at once.
 
-A paused stream keeps history on the backend.
+A paused stream keeps history on the backend. On PostgreSQL the slot retains WAL for as long as the pause lasts.
 
 ## Decided changes
 

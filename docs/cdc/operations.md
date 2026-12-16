@@ -150,11 +150,23 @@ Stock Elasticsearch 8.19.14, so the job is written directly (see [How the job is
 | --- | --- | --- | --- |
 | SIGKILL of the service at random moments under write load | PostgreSQL | 32 kills | 550,463 rows equal. Write epochs 3 to 67 over 33 claims, generation unchanged, one replication slot |
 | The same | MongoDB | 32 kills | 163,657 writes, 3,744 documents equal, nothing stale or resurrected |
+| Two services, the one that streams is killed | PostgreSQL | 6 | The other one streams 9.0 to 11.6 s after the kill. Never two readers of the slot in 770 samples |
 | The worker is frozen with `SIGSTOP` past the timeout, the other service takes over, the worker continues | PostgreSQL | 3 | Takeover 11 s after the freeze. Nothing stale or resurrected |
+| The same, timeout 60 s (before the last merge of the base branch) | PostgreSQL | 2 | Takeover after 59 and 61 s. Nothing stale or resurrected |
 | The same | MongoDB | 6 | The frozen worker sent no bulk request after it continued |
 | Every request of the worker hangs in a proxy and arrives after the other service converged | MongoDB | 6 | 12 late bulk requests, 13 operations rejected by version |
 | A full sync is frozen until the job cleanup failed it, streaming continues | MongoDB | 2 | The full sync worker stops as stale when it comes back |
+| The job is canceled while its worker is dead | PostgreSQL | 3 | `canceled` 10.6 to 12.1 s after the kill, by the other service and, in one round, by a service that started afterwards. Flag off, position and slot kept |
 | Canceled and turned on again before the deadline | PostgreSQL, MongoDB | 1 each | Same position, same slot, no full sync |
+| Canceled with a deadline of seconds | PostgreSQL | 1 | Slot and publication gone, position cleared, streams wait for a snapshot. A full sync and the flag start it again |
+| Configuration, sync rules and selection changed while canceled, service restarted | PostgreSQL | 1 | The job has the changes and stays `canceled` |
+| `fetch_size` changed; `tables` changed; a table selected, rekeyed, deselected | PostgreSQL | 1 | Position kept; position cleared and every stream waits; only the changed table waits for its snapshot |
+| The job document is deleted while streaming and while suspended | PostgreSQL | 2 | Created again without a position, the slot of the lost position released, streaming again after a full sync |
+| Rows updated right before and while a full sync starts | PostgreSQL | 5 | No update overwritten by an older snapshot row, up to 211,908 rows |
+| 61 rows the mapping rejects in one transaction | PostgreSQL | 1 | The job keeps running, counts and names them, `sync_health` degraded |
+| Document versions across full, streaming and incremental syncs | PostgreSQL | 1 | The content syncs take even write epochs and the streaming job odd ones, both only go up |
+
+A 60 minute soak with a fault every 4 minutes (restarts of Elasticsearch and PostgreSQL, killed services, terminated walsenders, DDL) ran on the layout before the snapshots moved to the claim, and 40 minutes on the layout after it: 1,439,844 and 1,098,848 streamed rows equal at the end, one job document, one slot.
 
 Not run: SQL Server and MySQL against a server, and the `_connector` endpoints for the streaming job against an Elasticsearch that has them.
 
@@ -493,6 +505,7 @@ A source must take the time from the backend and only say "nothing left to read"
 | Source | Commit time | Nothing left to read |
 | --- | --- | --- |
 | MongoDB | The cluster time in the resume token of the last event | The resume token of an empty batch, which is the newest oplog entry the server scanned. A replica set writes one at least every 10 seconds |
+| PostgreSQL | The timestamp of the commit message | The clock in a keepalive message, which the server sends when it has sent everything. The stream asks for one every 10 seconds |
 
 ### What the framework publishes
 
@@ -527,6 +540,8 @@ Measured, each source against its own server in Docker:
 | MongoDB, 100 writes per second | 5.0 to 8.9 seconds. Checkpoints are 500 changes apart |
 | MongoDB, Elasticsearch slowed down to 33 operations per second against 400 written, threshold 10 seconds | The lag grew to 38 seconds. `lagging` and `stalled` in `sync_health`, one warning. A minute after Elasticsearch was fast again: 9 seconds, "caught up" in the log, index equal to the collection |
 | MongoDB frozen for 30 seconds | Last checkpoint up to 26 seconds old, lag up to 29.5 seconds, `lagging` and `stalled`, `healthy` afterwards |
+| PostgreSQL, idle and with 5 inserts per second | 1.2 to 10.1 and 0.4 to 10.1 seconds. A probe row was searchable 0.1 to 0.3 seconds after its insert |
+| PostgreSQL frozen for 40 seconds, threshold 15 seconds | The lag grew to 36 seconds, `lagging`, `healthy` afterwards |
 
 For MongoDB, PostgreSQL and MySQL the lag is an upper bound. It moves when a position is acknowledged, so it includes the distance between two positions, and when the stream is idle it is as old as the last sign of life of the backend: up to 10 seconds for MongoDB and PostgreSQL, 2 for MySQL. Documents are searchable sooner than the lag says. For SQL Server it is the lag behind the change tables, which the capture job fills a few seconds after a commit. Set the warning threshold well above these values.
 

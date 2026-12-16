@@ -91,7 +91,7 @@ A document that Elasticsearch rejects does not hold the position back: it is ski
 async def position_saved(self, position):
 ```
 
-Sources whose backend keeps history for the connector need to know which history is no longer needed.
+Sources whose backend keeps history for the connector need to know which history is no longer needed. A PostgreSQL replication slot retains WAL until the consumer confirms a position, and confirming a position that is not stored yet loses changes when the job dies.
 
 The framework calls `position_saved` during a streaming job, each time after it saved the position to the job document. `position` is the saved state. When it is called:
 

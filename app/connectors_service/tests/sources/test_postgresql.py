@@ -1252,6 +1252,11 @@ def test_queries_quote_names_and_escape_colons():
     assert queries.after(key) == (
         '("k""1") > (CAST(CAST(:key_0 AS text) AS my"ty\\:pe))'
     )
+    assert queries.rows_by_key(schema="s", table="t", key=key) == (
+        'SELECT k.*, t.* FROM (SELECT CAST(text_0 AS my"ty\\:pe) AS "_sync_key_0" '
+        "FROM unnest(CAST(:key_0 AS text[])) AS u(text_0)) AS k "
+        'LEFT JOIN ONLY "s"."t" AS t ON t."k""1" = k."_sync_key_0"'
+    )
     assert "nspname = 'o''b\\:c'" in queries.schema_columns(schema="o'b:c")
     assert "table_schema = 'o''b'" in queries.all_tables(database="d", schema="o'b")
 
