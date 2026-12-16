@@ -17,6 +17,7 @@ from connectors_sdk.source import (
     STREAM_FIELD,
     BaseDataSource,
     Checkpoint,
+    SnapshotRestartRequired,
 )
 from elasticsearch import ApiError, AuthorizationException, ConflictError, NotFoundError
 
@@ -1084,6 +1085,42 @@ async def test_full_sync_starts_over(es, connector_index, source, resumed_job):
     assert interrupted_snapshot not in {doc[SNAPSHOT_FIELD] for doc in es.docs.values()}
 
 
+class SourceThatCanNotContinue(FakeCheckpointingSource):
+    async def get_docs(self, filtering=None):
+        if self.checkpoint("t") is not None:
+            msg = "the position of the first attempt is gone"
+            raise SnapshotRestartRequired(msg)
+        async for item in super().get_docs(filtering):
+            yield item
+
+
+async def test_full_sync_starts_over_after_its_source_could_not_continue(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2, 3, 4)}
+    es.seed(previously_synced("t", 9))
+    es.hold("t-3")
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: "t" in snapshot_streams(connector_index))
+    await crash(job, connector_index, es)
+    interrupted_snapshot = es.docs["t-1"][SNAPSHOT_FIELD]
+
+    _, job_index = await run_job(connector_index, source_klass=SourceThatCanNotContinue)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "the position of the first attempt is gone" in job_index.source["error"]
+    assert checkpoint_state(connector_index)["snapshot"] is None
+    assert "t-9" in es.docs
+
+    # A row the interrupted sync wrote is deleted before the next one starts.
+    del source.tables["t"][1]
+    await run_job(connector_index, source_klass=SourceThatCanNotContinue)
+
+    assert set(es.docs) == ids("t", 2, 3, 4)
+    assert interrupted_snapshot not in {doc[SNAPSHOT_FIELD] for doc in es.docs.values()}
+
+
 async def test_nothing_is_deleted_when_the_pipeline_removes_the_snapshot_field(
     es, connector_index, source
 ):
@@ -1410,6 +1447,62 @@ async def test_full_sync_does_not_delete_filtered_documents_one_by_one(
 
     assert set(es.docs) == ids("t", 1)
     assert es.bulk_requests == [[(OP_INDEX, "t-1")], [(OP_DELETE, "t-2")]]
+
+
+class SourceThatReadsChangesNextToItsSnapshot(FakeCheckpointingSource):
+    """A full sync that yields `changes` after the rows it read, like a source that follows a change stream while it reads."""
+
+    async def get_docs(self, filtering=None):
+        async for item in super().get_docs(filtering):
+            if isinstance(item, Checkpoint) and item.complete:
+                for table, key, operation, row in self.changes:
+                    yield self._doc(table, key, row), None, operation
+            yield item
+
+
+async def test_full_sync_applies_the_changes_its_source_read_next_to_the_snapshot(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2, 3)}
+    source.changes = [
+        ("t", 1, OP_INDEX, {"title": "changed"}),
+        ("t", 2, OP_DELETE, {}),
+        ("t", 7, OP_INDEX, {"title": "new"}),
+        ("t", 7, OP_DELETE, {}),
+        ("t", 8, OP_INDEX, {"title": "new"}),
+    ]
+    es.seed(previously_synced("t", 9))
+
+    runner, job_index = await run_job(
+        connector_index, source_klass=SourceThatReadsChangesNextToItsSnapshot
+    )
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert set(es.docs) == ids("t", 1, 3, 8)
+    assert es.docs["t-1"]["title"] == "changed"
+    # A document that a change wrote is part of the snapshot, the sweep keeps it.
+    assert es.docs["t-8"][SNAPSHOT_FIELD] == es.docs["t-3"][SNAPSHOT_FIELD]
+    assert runner.sync_orchestrator.error_monitor.total_error_count == 0
+
+
+async def test_full_sync_deletes_a_document_that_a_change_made_stop_matching_the_basic_rules(
+    es, connector_index, source
+):
+    connector_index.source["features"]["sync_rules"] = {"basic": {"enabled": True}}
+    source.tables = {"t": rows(1, 2)}
+    # Document 1 was written by this snapshot before the change, the sweep would keep it.
+    source.changes = [
+        ("t", 1, OP_INDEX, {"title": "secret"}),
+        ("t", 2, OP_DELETE, {}),
+    ]
+
+    await run_job(
+        connector_index,
+        source_klass=SourceThatReadsChangesNextToItsSnapshot,
+        filtering=EXCLUDE_SECRETS,
+    )
+
+    assert set(es.docs) == set()
 
 
 async def test_full_sync_fails_when_its_last_bulk_request_fails(

@@ -78,25 +78,25 @@ class MongoAdvancedRulesValidator(AdvancedRulesValidator):
         try:
             MongoAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
             check_find_options(advanced_rules.get("find", {}))
+
+            pipeline = advanced_rules.get("aggregate", {}).get("pipeline", [])
+            write_stage = next(self._write_stages(pipeline), None)
+            if write_stage is not None:
+                return SyncRuleValidationResult(
+                    rule_id=SyncRuleValidationResult.ADVANCED_RULES,
+                    is_valid=False,
+                    validation_message=f"'{write_stage}' is not supported in an 'aggregate' pipeline: it writes to the source database.",
+                )
+
+            return SyncRuleValidationResult.valid_result(
+                rule_id=SyncRuleValidationResult.ADVANCED_RULES
+            )
         except (JsonSchemaValueException, InvalidFilteringError) as e:
             return SyncRuleValidationResult(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES,
                 is_valid=False,
                 validation_message=str(e),
             )
-
-        pipeline = advanced_rules.get("aggregate", {}).get("pipeline", [])
-        write_stage = next(self._write_stages(pipeline), None)
-        if write_stage is not None:
-            return SyncRuleValidationResult(
-                rule_id=SyncRuleValidationResult.ADVANCED_RULES,
-                is_valid=False,
-                validation_message=f"'{write_stage}' is not supported in an 'aggregate' pipeline: it writes to the source database.",
-            )
-
-        return SyncRuleValidationResult.valid_result(
-            rule_id=SyncRuleValidationResult.ADVANCED_RULES
-        )
 
     def _write_stages(self, pipeline):
         """Yields the stages of a pipeline and of its sub-pipelines that write to a collection."""

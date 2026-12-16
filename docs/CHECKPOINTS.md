@@ -35,7 +35,9 @@ class MyDataSource(BaseDataSource):
 - An incremental sync must implement `get_docs_incrementally` and yields checkpoints the same way.
 - `self.synced_streams()` returns the checkpoints of the last sync by stream. A full sync uses it to decide about a stream it no longer reads: a complete checkpoint has its documents deleted, an incomplete one keeps them. This also holds when the sync reads no stream at all, for example with an [empty stream selection](DISCOVERY.md#connector-document): the SQL sources then delete the documents of every stream.
 - `self._sync_cursor` still works and is written when a sync completes.
+- Raise `SnapshotRestartRequired` from `get_docs` when an interrupted full sync can't be continued. The job fails, nothing is deleted, and the next full sync starts a new snapshot.
 - `can_continue_full_sync()` is asked before a full sync continues an interrupted one. A source returns `False` when what it read before the interruption can no longer be completed into a consistent copy. The full sync then starts over with a new snapshot.
+- `get_docs` may also yield `(doc, None, operation)` with `index` or `delete` for a change the source read next to the snapshot, for example from a change stream it follows while it reads. Such a document is written or deleted like in an incremental sync, an indexed one belongs to the snapshot, and one that stopped matching the basic rules is deleted. The source has to yield every row it read before the change happened first.
 
 A checkpoint covers everything yielded before it, in all streams. Yield one per page, not per document.
 
@@ -180,6 +182,10 @@ A cursor value that is saved must be one that later rows pass. A value of a `tim
 A cursor value after year 9999 fails every incremental sync of its table with `date value out of range`. A full sync indexes the value as null.
 
 A table without a saved position for its cursor column is read completely in cursor order. This applies to a new table and after the cursor column was changed.
+
+## MongoDB
+
+The collection is one stream named `<database>.<collection>`. A full sync reads it in `_id` order and checkpoints `{"cluster_time": ..., "after": "<_id as canonical Extended JSON>", "read": <documents>}` every 1000 documents. An interrupted full sync continues after `after`, with the `cluster_time` of its first attempt. Queries of advanced rules with a filter and pipelines are run again from the start. See [cdc/mongodb.md](cdc/mongodb.md#full-sync).
 
 ## MySQL, Microsoft SQL Server and Oracle
 
