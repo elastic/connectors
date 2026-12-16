@@ -85,7 +85,7 @@ Let A be the worker that lost the job and B the one that took it over at positio
 
 ### What remains
 
-- **An index operation that arrives more than `index.gc_deletes` after the new worker deleted the document.** The request must have left the old worker before its lease ended and reach Elasticsearch more than 30 minutes after the delete. TCP gives up on a request after about 15 minutes with the defaults of Linux, so a partition does not do this. A process that was frozen in the middle of sending a request larger than its socket buffer, and continues that much later on a connection that is still open, does. With the 60 seconds Elasticsearch uses by default it was easy to reach: requests held for 90 seconds after the new worker had caught up brought back 4, 13 and 4 documents in 3 runs. With `index.gc_deletes` at 30 minutes, as jobs set it now, the same 3 runs left the index equal to the collection. The price is memory: Elasticsearch keeps the id and version of every delete on the heap for that long, about 100 bytes each. 30 minutes of 100 deletes per second are about 20 MB, of 5,000 per second 1 GB. Lower `elasticsearch.bulk.fence_gc_deletes` for a source that deletes that much.
+- **An index operation that arrives more than `index.gc_deletes` after the new worker deleted the document.** The request must have left the old worker before its lease ended and reach Elasticsearch more than 30 minutes after the delete. TCP gives up on a request after about 15 minutes with the defaults of Linux, so a partition does not do this. A process that was frozen in the middle of sending a request larger than its socket buffer, and continues that much later on a connection that is still open, does. With the 60 seconds Elasticsearch uses by default it was easy to reach: requests held for 90 seconds after the new worker had caught up brought back 4, 13 and 4 documents in 3 runs. With `index.gc_deletes` at 30 minutes, as jobs set it now, 6 such runs left the index equal to the collection. The price is memory: Elasticsearch keeps the id and version of every delete on the heap for that long, about 100 bytes each. 30 minutes of 100 deletes per second are about 20 MB, of 5,000 per second 1 GB. Lower `elasticsearch.bulk.fence_gc_deletes` for a source that deletes that much.
 - **Other writers.** A document that something else rewrites more than 1000 times a second gets a version the job can't reach within its epoch. The job then fails with the 409 and the next one continues.
 - **The size of the counter.** A version has room for 33 million epochs. One claim every 15 seconds uses them up in 16 years.
 - **Clocks that run at different speeds.** The margin is half the takeover timeout. With the minimum of 5 seconds that is 2.5 seconds for a request to arrive and for drift.
@@ -105,11 +105,11 @@ MongoDB 7, 2,000 documents, 600 inserts, updates, replaces and deletes per secon
 | The same | This change | 10 s | 18 | None. 35 bulk requests of A arrived late, Elasticsearch rejected their operations by version |
 | The same, Elasticsearch 9.7 prototype | This change | 10 s | 6 | None, 10 late bulk requests rejected |
 | The same, delivered 90 seconds after B converged | This change with `index.gc_deletes` at its default of 60 s | 10 s | 3 | 3 of 3 wrong: 4 to 13 resurrected, none stale |
-| The same | This change, `index.gc_deletes` 30 minutes | 10 s | 3 | None |
+| The same | This change, `index.gc_deletes` 30 minutes as the job sets it | 10 s | 6 | None |
 | A runs a full sync and is frozen until the job cleanup failed the job, B continues streaming, A comes back with the rows it had read | Before | 300 s (`idle_job_timeout`) | 1 | Wrong: 16 stale, 10 resurrected |
 | The same | This change | 60 s (`idle_job_timeout`) | 3 | None. The job stayed failed |
 
-Apart from the 3 runs at the default `index.gc_deletes`, which led to the longer setting, the 68 iterations with this change left no stale or resurrected document, over about 290,000 writes to MongoDB. The runs at 10 seconds are also the check that a low takeover timeout is safe.
+Apart from the 3 runs at the default `index.gc_deletes`, which led to the longer setting, the 71 iterations with this change left no stale or resurrected document, over about 330,000 writes to MongoDB. The runs at 10 seconds are also the check that a low takeover timeout is safe.
 
 `f1_fence.py` and `f4_idle.py` in the harness directory run these, see [Rerun](#rerun).
 
@@ -148,7 +148,7 @@ When the thresholds fail a job, the positions up to the last recorded document a
 
 What a skipped document means for the index: an index operation that was rejected leaves the previous version of the document in place, which is then stale until the document changes again or a full sync runs. A full sync keeps the previous copy of a document it could not write.
 
-Measured with MongoDB documents whose field has another type than the mapping:
+Measured with MongoDB documents whose field has another type than the mapping. The first two runs gave the same result on the 9.7 prototype:
 
 | Run | Before | After |
 | --- | --- | --- |
