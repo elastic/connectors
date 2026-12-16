@@ -54,6 +54,7 @@ from connectors.sources.postgresql import (
 from connectors.sources.postgresql.client import Column
 from connectors.sources.postgresql.datasource import primary_key
 from connectors.sources.postgresql.queries import OVERSIZED_COLUMN, POSITION_COLUMN
+from connectors.sources.shared.database.generic_database import QueryIdColumnsError
 from tests.sources.support import create_source
 
 ADVANCED_SNIPPET = "advanced_snippet"
@@ -1839,14 +1840,12 @@ async def test_get_docs_closes_the_query_when_the_id_column_is_missing():
         source.postgresql_client.engine = engine
         source.postgresql_client.get_table_primary_key = AsyncMock(return_value=[])
 
-        items = [
-            item
-            async for item in source.get_docs(
+        with pytest.raises(QueryIdColumnsError, match="does not return"):
+            async for _ in source.get_docs(
                 filtering=Filter({ADVANCED_SNIPPET: {"value": [rule]}})
-            )
-        ]
+            ):
+                pass
 
-    assert [(item.state, item.complete) for item in items] == [(None, False)]
     assert engine.open_connections == 0
 
 

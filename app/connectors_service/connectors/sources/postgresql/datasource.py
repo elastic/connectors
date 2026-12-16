@@ -94,6 +94,7 @@ from connectors.sources.shared.database.generic_database import (
     ID_TEMPORAL,
     ID_UUID,
     IdShape,
+    QueryIdColumnsError,
     check_document_ids,
     configured_tables,
     hash_id,
@@ -903,23 +904,16 @@ class PostgreSQLDataSource(BaseDataSource):
                 column_names=rule["id_columns"], schema=self.schema, tables=tables
             )
         if not id_columns:
-            self._logger.warning(
-                f"Skipping tables {', '.join(tables)} from database {self.database} since no primary key is associated with them. Assign primary key to the tables to index it in the next sync interval."
-            )
-            yield Checkpoint(stream, None)
-            return
+            raise QueryIdColumnsError.no_key(tables, query)
 
         streamer = self.postgresql_client.data_streamer(query)
         try:
             column_names = map_column_names(
                 column_names=await anext(streamer), schema=self.schema, tables=tables
             )
-            if set(id_columns) - set(column_names):
-                self._logger.warning(
-                    f"Skipping query {query} for tables {', '.join(tables)} as primary key column or unique ID column name is not present in query."
-                )
-                yield Checkpoint(stream, None)
-                return
+            missing = set(id_columns) - set(column_names)
+            if missing:
+                raise QueryIdColumnsError.not_returned(tables, query, missing)
 
             async for values in streamer:
                 row = dict(zip(column_names, values, strict=True))
