@@ -25,7 +25,10 @@ from connectors_sdk.source import BaseDataSource, ConfigurableFieldValueError
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.errors import OperationFailure
 
-from connectors.sources.mongo.validator import MongoAdvancedRulesValidator
+from connectors.sources.mongo.validator import (
+    MongoAdvancedRulesValidator,
+    check_find_options,
+)
 from connectors.utils import get_pem_format
 
 # Config value name -> pymongo enum. "DATETIME" is the legacy default (raises).
@@ -264,6 +267,7 @@ class MongoDataSource(BaseDataSource):
 
             if "find" in advanced_rules:
                 find_kwargs = advanced_rules.get("find", {})
+                check_find_options(find_kwargs)
 
                 async for doc in collection.find(**find_kwargs):
                     yield self.serialize(doc), None

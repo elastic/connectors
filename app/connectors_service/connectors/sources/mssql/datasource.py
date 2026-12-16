@@ -16,6 +16,7 @@ from connectors.sources.shared.database.generic_database import (
     DEFAULT_RETRY_COUNT,
     ID_ANY,
     ID_NUMBER,
+    QueryIdColumnsError,
     check_query_ids,
     check_table_ids,
     hash_id,
@@ -207,14 +208,13 @@ class MSSQLDataSource(BaseDataSource):
             column_names=column_names, schema=self.schema, tables=tables
         )
 
-        if not set(primary_key_columns) - set(column_names):
-            async for row in streamer:
-                row = dict(zip(column_names, row, strict=True))
-                yield row
-        else:
-            self._logger.warning(
-                f"Skipping query {query} for tables {', '.join(tables)} as primary key column name is not present in query."
-            )
+        missing = set(primary_key_columns) - set(column_names)
+        if missing:
+            raise QueryIdColumnsError.not_returned(tables, query, missing)
+
+        async for row in streamer:
+            row = dict(zip(column_names, row, strict=True))
+            yield row
 
     def _id_prefix(self, tables):
         return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
@@ -288,10 +288,7 @@ class MSSQLDataSource(BaseDataSource):
             primary_key_columns = id_columns
 
         if not primary_key_columns:
-            self._logger.warning(
-                f"Skipping tables {', '.join(tables)} from database {self.database} since no primary key is associated with them. Assign primary key to the tables to index it in the next sync interval."
-            )
-            return
+            raise QueryIdColumnsError.no_key(tables, query)
 
         last_update_times = list(
             filter(
