@@ -9,12 +9,15 @@ A streaming sync is a sync job that does not end. It applies the changes of the 
 - The job stays `in_progress`. It reports every 10 seconds, so it is not idle.
 - Service shutdown or a waiting content sync suspends it. A canceled job ends as `canceled`, a failed one as `error`. It never completes.
 - A job that stopped reporting for 60 seconds lost its worker. The next service that polls takes it over. The idle job cleanup leaves streaming jobs alone.
+- One worker runs a job. A worker claims a job with the sequence number it read it with and stores a `worker_id` on it, so of several services that find the same job one gets it. A worker that finds another `worker_id` on its job stops without writing positions or job state.
+- One streaming job runs per connector. A job that finds an earlier active streaming job of its connector ends as `canceled`.
+- A job uses the configuration, sync rules and pipeline it was created with. When they differ from the connector's, the job ends as `canceled` and the next job uses the new ones.
 - It does not change `last_sync_status` and the other `last_sync_*` fields of the connector.
 - It never deletes documents that the source did not report as deleted.
 
 Start one with `POST _connector/_sync_job {"id": "<connector id>", "job_type": "streaming", "trigger_method": "on_demand"}`. An Elasticsearch without the job type rejects this, see below.
 
-With `scheduling.streaming.enabled: true` on the connector document, the scheduler creates a streaming job whenever the connector has none, its last content sync completed and a position is stored. If the connector has selected streams, one of them has to be selected with the sync mode `streaming`. Disable the flag before canceling a job, otherwise the scheduler starts a new one.
+With `scheduling.streaming.enabled: true` on the connector document, the scheduler creates a streaming job whenever the connector has none, its last content sync completed and a position is stored. If the connector has selected streams, one of them has to be selected with the sync mode `streaming`. Disable the flag before canceling a job, otherwise the scheduler starts a new one. After a failed job the scheduler waits 15 seconds, doubled for every streaming job of the connector that failed in the last hour, up to 15 minutes.
 
 ## Positions
 
@@ -70,7 +73,8 @@ class MyDataSource(BaseDataSource):
 - The stream is `<database>.<collection>`. A full sync stores `{"cluster_time": [seconds, increment]}`, a streaming sync `{"resume_token": {...}}`.
 - Inserts, updates and replaces index the current document (`updateLookup`), deletes delete it.
 - Dropping or renaming the collection, and a resume token that is no longer in the oplog, need a full sync.
-- Advanced sync rules are not supported by streaming syncs.
+- Advanced sync rules are not supported by streaming syncs. A full sync with advanced rules stores no position.
+- Design, server requirements, failure modes and limits: [cdc/mongodb.md](cdc/mongodb.md).
 
 ## Elasticsearch without the job type
 
