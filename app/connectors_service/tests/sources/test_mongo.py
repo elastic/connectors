@@ -5,6 +5,7 @@
 #
 import asyncio
 import copy
+import hashlib
 import itertools
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
@@ -34,6 +35,7 @@ from bson.int64 import Int64
 from connectors_sdk.catalog import Field, SelectedStream, Stream
 from connectors_sdk.filtering.validation import Filter
 from connectors_sdk.source import (
+    DEFAULT_CONFIGURATION,
     STREAM_FIELD,
     Checkpoint,
     ConfigurableFieldValueError,
@@ -43,6 +45,7 @@ from connectors_sdk.source import (
     StreamingResyncRequired,
     StreamPosition,
 )
+from connectors_sdk.utils import hash_id
 from elastic_transport import JsonSerializer
 from pymongo.errors import (
     AutoReconnect,
@@ -52,6 +55,8 @@ from pymongo.errors import (
     OperationFailure,
 )
 
+from connectors.dead_letter import framework_configuration
+from connectors.protocol import Connector
 from connectors.sources.mongo import MongoAdvancedRulesValidator, MongoDataSource
 from connectors.sources.mongo.datasource import (
     CHANGE_STREAM_PIPELINE,
@@ -75,12 +80,14 @@ from connectors.sources.mongo.ids import (
     decode_position,
     document_id,
     encode_position,
+    released_document_id,
 )
 from connectors.sources.mongo.oplog import (
     OplogWindow,
     change_stream_can_start,
     oplog_window,
 )
+from connectors.sync_job_runner import ES_ID_SIZE_LIMIT
 from tests.commons import AsyncIterator
 from tests.sources.support import create_source
 
@@ -121,6 +128,7 @@ async def create_mongo_source(
     tls_insecure=False,
     datetime_conversion="DATETIME",
     read_order="_id",
+    typed_document_ids=True,
 ):
     async with create_source(
         MongoDataSource,
@@ -135,6 +143,7 @@ async def create_mongo_source(
         tls_insecure=tls_insecure,
         datetime_conversion=datetime_conversion,
         read_order=read_order,
+        typed_document_ids=typed_document_ids,
     ) as source:
         yield source
 
@@ -1165,12 +1174,15 @@ async def test_change_stream_that_keeps_failing_fails_the_sync(read_timeouts):
         collection,
         _,
     ):
-        clock = itertools.count(0, CHANGE_STREAM_RETRY_SECONDS / 4)
         with (
             mock.patch(f"{DATASOURCE}.asyncio.sleep", AsyncMock()) as sleep,
-            mock.patch(f"{DATASOURCE}.time.monotonic", lambda: next(clock)),
+            # Patching `time.monotonic` itself would hand ticks of this clock to the event loop.
+            mock.patch(f"{DATASOURCE}.time") as time,
             pytest.raises(OperationFailure),
         ):
+            time.monotonic.side_effect = itertools.count(
+                0, CHANGE_STREAM_RETRY_SECONDS / 4
+            )
             async for _ in source.get_docs_streaming():
                 pass
 
@@ -1304,7 +1316,8 @@ def test_bson_type_name(value, name):
 @pytest.mark.parametrize(
     "selected, streamed",
     [
-        ([], True),
+        (None, True),
+        ([], False),
         ([{"name": STREAM, "sync_mode": "streaming"}], True),
         ([{"name": STREAM, "sync_mode": "full"}], False),
         ([{"name": "other.col", "sync_mode": "streaming"}], False),
@@ -1793,6 +1806,17 @@ async def test_resume_position_is_the_id_as_it_was_read():
     )
     assert after == {"at": datetime(2020, 1, 1), "n": Int64(1)}
     assert isinstance(after["n"], Int64)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected", [None, []])
+async def test_full_sync_reads_the_collection_whatever_is_selected(selected):
+    async with full_sync_source([{"_id": 1}, {"_id": 2}]) as (source, _):
+        source.set_selected_streams(selected)
+        items = [item async for item in source.get_docs()]
+
+    assert len(doc_ids(items)) == 2
+    assert items[-1].complete
 
 
 @pytest.mark.asyncio
@@ -2758,3 +2782,525 @@ async def test_streaming_checkpoints_carry_the_time_of_the_resume_token():
         await docs.aclose()
 
     assert item.source_time == 0x69000000
+
+
+RELEASED_IDS = [
+    (ObjectId("65f0c0ffee0000000000abcd"), "65f0c0ffee0000000000abcd"),
+    ("order-17", "order-17"),
+    ("65f0c0ffee0000000000abcd", "65f0c0ffee0000000000abcd"),
+    ("int:1", "int:1"),
+    (1, "1"),
+    (Int64(2**40), "1099511627776"),
+    (1.5, "1.5"),
+    (1.0, "1.0"),
+    (float("nan"), "nan"),
+    (Decimal128("2.50"), "2.50"),
+    (True, "True"),
+    (
+        Binary.from_uuid(UUID("12345678-1234-5678-1234-567812345678")),
+        "12345678-1234-5678-1234-567812345678",
+    ),
+    (
+        UUID("12345678-1234-5678-1234-567812345678"),
+        "12345678-1234-5678-1234-567812345678",
+    ),
+    (b"abc", "YWJj"),
+    (Binary(b"xyz", 128), "eHl6"),
+    (datetime(2020, 1, 1), "2020-01-01T00:00:00"),
+    (datetime(2020, 1, 1, 0, 0, 0, 5000), "2020-01-01T00:00:00.005000"),
+    (DatetimeMS(2**62), "9999-12-31T23:59:59.999000"),
+    (Timestamp(5, 1), "1970-01-01T00:00:05+00:00"),
+    ({"tenant": 7, "key": "k1"}, "{'tenant': 7, 'key': 'k1'}"),
+    ({"at": datetime(2021, 5, 5)}, "{'at': '2021-05-05T00:00:00'}"),
+    (
+        {"n": Decimal128("2.50"), "o": ObjectId("65f0c0ffee0000000000abcd")},
+        "{'n': Decimal('2.50'), 'o': '65f0c0ffee0000000000abcd'}",
+    ),
+    (MinKey(), "MinKey()"),
+    (MaxKey(), "MaxKey()"),
+    (Regex("^a", 2), "Regex('^a', 2)"),
+    (Code("x"), "x"),
+    # The versions with these ids never indexed a document whose `_id` is falsy.
+    (0, None),
+    (0.0, None),
+    (Decimal128("0.00"), None),
+    (False, None),
+    (None, None),
+    ("", None),
+    ({}, None),
+    (Binary(UUID("12345678-1234-5678-1234-567812345678").bytes, 3), None),
+]
+
+
+@pytest.mark.parametrize("value, index_id", RELEASED_IDS)
+def test_released_document_id(value, index_id):
+    assert released_document_id(value) == index_id
+
+
+def test_released_document_id_of_a_date_the_driver_hands_out_as_milliseconds():
+    assert released_document_id(DatetimeMS(1577836800000), epoch_dates=True) == (
+        "1577836800000"
+    )
+    assert released_document_id(DatetimeMS(1577836800000)) == "2020-01-01T00:00:00"
+
+
+def test_released_document_id_leaves_the_value_as_it_was_read():
+    value = {"at": datetime(2021, 5, 5), "o": [ObjectId("65f0c0ffee0000000000abcd")]}
+    before = copy.deepcopy(value)
+
+    released_document_id(value)
+
+    assert value == before
+
+
+def test_released_ids_are_shared_by_values_with_the_same_text():
+    assert released_document_id(1) == released_document_id("1")
+    assert document_id(1) != document_id("1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value, index_id", RELEASED_IDS)
+async def test_full_sync_without_typed_ids_gives_the_released_ids(value, index_id):
+    async with create_mongo_source(typed_document_ids=False) as source:
+        doc = source._stream_doc({"_id": copy.deepcopy(value), "title": "a"})
+
+    assert doc["_id"] == index_id
+    assert doc["title"] == "a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "conversion, index_id",
+    [
+        ("DATETIME", "2020-01-01T00:00:00"),
+        ("DATETIME_CLAMP", "2020-01-01T00:00:00"),
+        ("DATETIME_AUTO", "1577836800000"),
+        ("DATETIME_MS", "1577836800000"),
+    ],
+)
+async def test_released_id_of_a_date_follows_the_date_conversion(conversion, index_id):
+    async with create_mongo_source(
+        typed_document_ids=False, datetime_conversion=conversion
+    ) as source:
+        doc = source._stream_doc({"_id": DatetimeMS(1577836800000)})
+
+    assert doc["_id"] == index_id
+
+
+def test_typed_ids_are_on_for_new_connectors_and_off_for_existing_ones():
+    field = MongoDataSource.get_default_configuration()["typed_document_ids"]
+
+    assert field["value"] is True
+    assert "Changing this setting" in field["tooltip"]
+    assert MongoDataSource.existing_connector_values() == {"typed_document_ids": False}
+    assert MongoDataSource.get_simple_configuration()["typed_document_ids"]["value"]
+
+
+def test_connector_created_with_the_default_configuration_has_typed_ids():
+    configuration = MongoDataSource.get_simple_configuration()
+
+    source = MongoDataSource(DataSourceConfiguration(configuration))
+
+    assert source.typed_ids is True
+    assert source._stream_doc({"_id": 1})["_id"] == "int:1"
+
+
+def test_job_from_before_the_typed_ids_setting_keeps_the_released_ids():
+    configuration = MongoDataSource.get_simple_configuration()
+    del configuration["typed_document_ids"]
+
+    source = MongoDataSource(DataSourceConfiguration(configuration))
+    source.validate_config_fields()
+
+    assert source.typed_ids is False
+    assert source._stream_doc({"_id": 1})["_id"] == "1"
+
+
+def test_connector_with_a_partial_configuration_keeps_the_released_ids():
+    configuration = {
+        "host": {"value": "mongodb://127.0.0.1:27021", "type": "str"},
+        "database": {"value": DEFAULT_DATABASE, "type": "str"},
+        "collection": {"value": DEFAULT_COLLECTION, "type": "str"},
+    }
+
+    source = MongoDataSource(DataSourceConfiguration(configuration))
+
+    assert source.typed_ids is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [True, False])
+async def test_typed_ids_setting_that_is_stored_decides(stored):
+    async with create_mongo_source(typed_document_ids=stored) as source:
+        assert source.typed_ids is stored
+
+
+@pytest.mark.asyncio
+async def test_full_sync_without_typed_ids_stores_no_position():
+    docs = [{"_id": i} for i in range(1, 4)]
+    async with full_sync_source(docs, typed_document_ids=False) as (source, collection):
+        with mock.patch(f"{DATASOURCE}.OplogGuard") as guard_class:
+            items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["1", "2", "3"]
+    assert checkpoints_of(items) == [
+        Checkpoint(STREAM, {"cluster_time": None, "after": position_of(2), "read": 2}),
+        Checkpoint(STREAM, {"cluster_time": None, "after": position_of(3), "read": 3}),
+        Checkpoint(STREAM, None, complete=True),
+    ]
+    guard_class.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_full_sync_without_typed_ids_continues_after_the_saved_id():
+    docs = [{"_id": i} for i in range(1, 6)]
+    saved = Checkpoint(
+        STREAM, {"cluster_time": None, "after": position_of(2), "read": 2}
+    )
+    async with full_sync_source(docs, saved, typed_document_ids=False) as (source, _):
+        items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["3", "4", "5"]
+    assert items[-1] == Checkpoint(STREAM, None, complete=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected_mode", [None, "streaming"])
+async def test_full_sync_without_typed_ids_does_not_read_the_change_stream(
+    selected_mode,
+):
+    docs = [{"_id": i} for i in range(1, 4)]
+    async with tailing_source(docs, [], typed_document_ids=False) as (
+        source,
+        collection,
+        _,
+    ):
+        if selected_mode is not None:
+            source.set_selected_streams(
+                [SelectedStream(name=STREAM, sync_mode=selected_mode)]
+            )
+        items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["1", "2", "3"]
+    collection.watch.assert_not_called()
+    # The position a streaming sync stored before the setting was turned off goes with this sync.
+    assert items[-1] == Checkpoint(STREAM, None, complete=True)
+
+
+@pytest.mark.asyncio
+async def test_natural_order_without_typed_ids_stores_no_position():
+    docs = [{"_id": i} for i in (3, 1, 2)]
+    async with full_sync_source(
+        docs, synced=STREAMED, read_order="natural", typed_document_ids=False
+    ) as (source, _):
+        items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["3", "1", "2"]
+    assert checkpoints_of(items) == [Checkpoint(STREAM, None, complete=True)]
+
+
+@pytest.mark.asyncio
+async def test_advanced_rules_without_typed_ids_give_the_released_ids():
+    filtering = Filter({"advanced_snippet": {"value": {"find": {"filter": {}}}}})
+    async with full_sync_source([{"_id": 0}, {"_id": 1}], typed_document_ids=False) as (
+        source,
+        _,
+    ):
+        items = [item async for item in source.get_docs(filtering)]
+
+    assert doc_ids(items) == [None, "1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state", [None, {"cluster_time": [1, 1]}, {"resume_token": {"_data": "s"}}]
+)
+async def test_streaming_without_typed_ids_is_refused_and_gives_up_its_position(state):
+    polls = [change("delete", 1), None]
+    async with streaming_source(polls, state) as (source, collection, _):
+        source.typed_ids = False
+        with pytest.raises(
+            StreamingResyncRequired, match="Document ids with the BSON type"
+        ) as e:
+            async for _ in source.get_docs_streaming():
+                pass
+
+    # The framework removes the position of these streams, so only a full sync with the setting on starts streaming again.
+    assert e.value.streams == [STREAM]
+    assert "Turn the setting on. Run a full sync." in str(e.value)
+    collection.watch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_discover_without_typed_ids_offers_no_streaming():
+    client = mongo_client({"operationTime": Timestamp(1700000000, 7)})
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.with_options.return_value = collection
+    collection.find = AsyncIterator(items=[{"_id": 1}])
+
+    async with create_mongo_source(typed_document_ids=False) as source:
+        source.client = client
+        catalog = await source.discover()
+
+    assert catalog.streams[0].supported_sync_modes == ["full"]
+
+
+@pytest.mark.asyncio
+async def test_turning_typed_ids_on_needs_a_full_sync_before_streaming():
+    """The last full sync ran with the setting off and stored no position."""
+    synced = {STREAM: Checkpoint(STREAM, None, complete=True)}
+    async with streaming_source([change("delete", 1), None], None) as (
+        source,
+        collection,
+        _,
+    ):
+        with pytest.raises(StreamingResyncRequired, match="Run a full sync"):
+            async for _ in source.get_docs_streaming():
+                pass
+    collection.watch.assert_not_called()
+
+    docs = [{"_id": 1}, {"_id": 2}]
+    async with full_sync_source(docs, synced=synced) as (source, collection):
+        collection.watch = Mock(return_value=fake_changes([None, None]))
+        source.client.start_session.return_value.operation_time = None
+        source.set_selected_streams(
+            [SelectedStream(name=STREAM, sync_mode="streaming")]
+        )
+        items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["int:1", "int:2"]
+    assert items[-1] == Checkpoint(
+        STREAM, {"resume_token": {"_data": "idle-0"}}, complete=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_turning_typed_ids_off_writes_the_released_ids_and_ends_streaming():
+    docs = [{"_id": "int:1"}, {"_id": "order-17"}, {"_id": "string:x"}]
+    async with full_sync_source(docs, synced=STREAMED, typed_document_ids=False) as (
+        source,
+        collection,
+    ):
+        collection.watch = Mock()
+        items = [item async for item in source.get_docs()]
+
+        with pytest.raises(StreamingResyncRequired):
+            async for _ in source.get_docs_streaming():
+                pass
+
+    assert doc_ids(items) == ["int:1", "order-17", "string:x"]
+    assert items[-1] == Checkpoint(STREAM, None, complete=True)
+    collection.watch.assert_not_called()
+
+
+def released_configuration():
+    """The configuration of a connector of the versions before the read order and the typed ids."""
+    configuration = MongoDataSource.get_simple_configuration()
+    del configuration["read_order"]
+    del configuration["typed_document_ids"]
+    configuration["host"]["value"] = "mongodb://127.0.0.1:27021"
+    configuration["database"]["value"] = DEFAULT_DATABASE
+    configuration["collection"]["value"] = DEFAULT_COLLECTION
+    return configuration
+
+
+def configuration_of_a_new_connector():
+    configuration = MongoDataSource.get_simple_configuration()
+    for name, field in framework_configuration(MongoDataSource).items():
+        configuration[name] = DEFAULT_CONFIGURATION | field
+    return configuration
+
+
+async def prepared_configuration(configuration, **connector_fields):
+    """What the service writes to the connector with this configuration when it first sees it, `None` if nothing."""
+    connector_doc = {
+        "_id": "1",
+        "_seq_no": 1,
+        "_primary_term": 2,
+        "_source": {
+            "service_type": "mongodb",
+            "configuration": configuration,
+            "features": MongoDataSource.features(),
+        }
+        | connector_fields,
+    }
+    index = Mock()
+    index.fetch_response_by_id = AsyncMock(return_value=connector_doc)
+    index.update = AsyncMock()
+    connector = Connector(elastic_index=index, doc_source=connector_doc)
+
+    await connector.prepare(
+        {"connector_id": "1", "service_type": "mongodb"},
+        {"mongodb": "connectors.sources.mongo:MongoDataSource"},
+    )
+
+    if not index.update.await_count:
+        return None
+    return index.update.await_args.kwargs["doc"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "connector_fields",
+    [
+        {
+            "status": "connected",
+            "last_synced": "2026-01-01T00:00:00+00:00",
+            "last_sync_status": "completed",
+            "last_indexed_document_count": 3020,
+            "sync_cursor": None,
+        },
+        {"status": "configured", "last_synced": None, "last_sync_status": None},
+        {"status": "needs_configuration"},
+    ],
+    ids=["with data", "never synced", "not configured yet"],
+)
+async def test_connector_from_before_the_typed_ids_setting_gets_it_turned_off(
+    connector_fields,
+):
+    doc = await prepared_configuration(released_configuration(), **connector_fields)
+
+    assert doc["configuration"]["typed_document_ids"]["value"] is False
+    assert doc["configuration"]["read_order"]["value"] == "_id"
+    assert doc["configuration"]["typed_document_ids"] == (
+        MongoDataSource.get_simple_configuration()["typed_document_ids"]
+        | {"value": False}
+    )
+    assert "status" not in doc
+
+
+@pytest.mark.asyncio
+async def test_connector_without_a_configuration_gets_typed_ids_turned_on():
+    doc = await prepared_configuration({})
+
+    assert doc["status"] == "needs_configuration"
+    assert doc["configuration"] == configuration_of_a_new_connector()
+    assert doc["configuration"]["typed_document_ids"]["value"] is True
+
+
+@pytest.mark.asyncio
+async def test_connector_created_with_a_partial_configuration_gets_typed_ids_turned_off():
+    partial = {
+        name: field
+        for name, field in released_configuration().items()
+        if name in ("host", "database", "collection")
+    }
+
+    doc = await prepared_configuration(partial)
+
+    assert doc["configuration"]["typed_document_ids"]["value"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [True, False])
+async def test_typed_ids_setting_of_a_connector_is_left_as_it_is(value):
+    configuration = configuration_of_a_new_connector()
+    configuration["typed_document_ids"]["value"] = value
+
+    assert await prepared_configuration(configuration) is None
+
+
+def framework_id(doc_id):
+    """What document preparation makes of the id a source yields."""
+    if len(str(doc_id).encode("utf-8")) <= ES_ID_SIZE_LIMIT:
+        return str(doc_id)
+    return MongoDataSource.hash_id(str(doc_id))
+
+
+LONG_STRING = "x" * 513
+DIGEST_OF_LONG_STRING = "d70999aa02d6479b04bc87c1c60a5073"
+
+
+def test_released_id_of_an_overlong_string_is_shared_with_the_string_of_its_digest():
+    assert hash_id(LONG_STRING) == DIGEST_OF_LONG_STRING
+
+    ids = [
+        framework_id(released_document_id(value))
+        for value in (LONG_STRING, DIGEST_OF_LONG_STRING)
+    ]
+
+    assert ids == [DIGEST_OF_LONG_STRING, DIGEST_OF_LONG_STRING]
+
+
+def test_typed_id_of_an_overlong_string_differs_from_the_string_of_its_digest():
+    long_id = document_id(LONG_STRING)
+    sha = hashlib.sha256(LONG_STRING.encode()).hexdigest()
+
+    assert long_id == f"hash:{sha}"
+    assert document_id(DIGEST_OF_LONG_STRING) == DIGEST_OF_LONG_STRING
+    assert document_id(long_id) == f"string:{long_id}"
+    assert document_id(sha) == sha
+    # The framework leaves every typed id as it is.
+    for value in (LONG_STRING, DIGEST_OF_LONG_STRING, long_id, sha):
+        assert framework_id(document_id(value)) == document_id(value)
+
+
+def ids_around_the_size_limit():
+    values = []
+    for size in (505, 506, 507, 510, 511, 512, 513, 514, 600):
+        for character in ("x", "é", "€", "𝄞"):
+            width = len(character.encode("utf-8"))
+            text = character * (size // width) + "y" * (size % width)
+            assert len(text.encode("utf-8")) == size
+            values += [
+                text,
+                text[:-1] + "z",
+                f"string:{text}"[:size],
+                f"hash:{text}"[:size],
+                {"a": text},
+                {"a": text[:-1] + "z"},
+                [text],
+                text.encode("utf-8"),
+                Binary(text.encode("utf-8"), 128),
+                Code(text),
+                Regex(text),
+            ]
+    values += [int("9" * 18), float("1e300"), Decimal128("1" * 34), {"a": "x" * 500}]
+    for value in list(values):
+        if isinstance(value, str) and not isinstance(value, Code):
+            typed = document_id(value)
+            values += [typed, document_id(typed), hash_id(value), hash_id(typed)]
+            values.append(hashlib.sha256(typed.encode()).hexdigest())
+    return values
+
+
+def test_typed_ids_of_different_values_differ_at_every_length():
+    distinct = {}
+    for value in ids_around_the_size_limit():
+        distinct.setdefault((type(value).__name__, repr(value)), value)
+    values = list(distinct.values())
+    ids = [framework_id(document_id(value)) for value in values]
+
+    assert len(values) > 400
+    assert len(set(ids)) == len(ids), sorted(i for i in ids if ids.count(i) > 1)[:4]
+    assert all(len(i.encode("utf-8")) <= ES_ID_SIZE_LIMIT for i in ids)
+    assert any(i.startswith("hash:") for i in ids)
+    assert ids == [document_id(value) for value in values]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [LONG_STRING, {"a": "é" * 300}, "hash:abc"])
+async def test_every_path_gives_an_overlong_id_the_same_typed_id(value):
+    polls = [change("insert", value, {}), change("delete", value), None]
+    async with streaming_source(polls, {"resume_token": {"_data": "s"}}) as (
+        source,
+        _,
+        _,
+    ):
+        items = []
+        with pytest.raises(StreamingResyncRequired):
+            async for item in source.get_docs_streaming():
+                items.append(item)
+    async with tailing_source(
+        [{"_id": value}], [fake_changes([change("delete", value), None, None])]
+    ) as (source, _, _):
+        full = [item async for item in source.get_docs()]
+
+    expected = document_id(value)
+    assert len(expected.encode("utf-8")) <= ES_ID_SIZE_LIMIT
+    assert [(doc["_id"], operation) for doc, _, operation in items[:2]] == [
+        (expected, "index"),
+        (expected, "delete"),
+    ]
+    assert doc_ids(full) == [expected, expected]
+    assert full[1][2] == "delete"

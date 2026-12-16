@@ -34,6 +34,21 @@ from datetime import datetime, timedelta, timezone
 from connectors_sdk.catalog import SYNC_MODE_STREAMING
 from connectors_sdk.utils import iso_utc
 
+from connectors.dead_letter import (
+    DEAD_LETTER_DATA_STREAM,
+    DEAD_LETTER_ENABLED,
+    DEAD_LETTER_MAX_DOCUMENT_SIZE,
+    DEAD_LETTER_RETENTION,
+)
+
+# Where rejected documents go does not change what the source reads.
+DEAD_LETTER_SETTINGS = (
+    DEAD_LETTER_ENABLED,
+    DEAD_LETTER_DATA_STREAM,
+    DEAD_LETTER_RETENTION,
+    DEAD_LETTER_MAX_DOCUMENT_SIZE,
+)
+
 STREAMING_JOB_SUFFIX = "-streaming"
 # The name the position of the reader has among the checkpoints the sink acknowledges.
 POSITION_STREAM = "_position"
@@ -125,7 +140,7 @@ def stream_definition(name, key=None, cursor_field=None, sync_mode=SYNC_MODE_STR
 def wanted_definitions(connector):
     """The definition of every stream the connector selects for streaming, `None` for a connector without a selection, which streams the streams a full sync prepared."""
     selected = connector.selected_streams
-    if not selected:
+    if selected is None:
         return None
     keys = _catalog_keys(connector)
     return {
@@ -293,7 +308,7 @@ def plan_refresh(job, connector, source_klass, forget=False):
         if _differs(old, new) and f"the {name} changed" not in refresh.reasons:
             refresh.reasons.append(f"the {name} changed")
 
-    safe = set(getattr(source_klass, "position_safe_fields", ()))
+    safe = {*getattr(source_klass, "position_safe_fields", ()), *DEAD_LETTER_SETTINGS}
     unsafe = sorted(
         key
         for key in set(stored[0]) | set(current[0])
@@ -367,7 +382,7 @@ def plan_refresh(job, connector, source_klass, forget=False):
             refresh.reasons.append(f"{', '.join(sorted(names))} {label}")
 
     if refresh.changed or _differs(
-        job.get("connector", "selected_streams", default=[]),
+        job.get("connector", "selected_streams"),
         connector.selected_streams,
     ):
         refresh.doc["connector"] = connector_snapshot(connector)

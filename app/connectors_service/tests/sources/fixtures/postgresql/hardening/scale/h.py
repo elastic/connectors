@@ -77,9 +77,8 @@ def object_name(connector_id):
 
 
 def encode(value):
-    if value is None:
-        return "%null"
-    return str(value).replace("%", "%25").replace("_", "%5F")
+    """A key value as the released ids have it."""
+    return str(value)
 
 
 es = AsyncElasticsearch(ES_URL, request_timeout=900)
@@ -316,6 +315,8 @@ class Connector:
             "retry_count": 3,
             "ssl_enabled": False,
             "ssl_ca": "",
+            # The scenarios check the ids of connectors that exist, a connector created today gets the others.
+            "deconflicted_ids": False,
         } | config
 
     async def api(self, method, path, body=None):

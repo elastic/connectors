@@ -235,6 +235,28 @@
 ##  When false, a full sync always starts from scratch.
 #elasticsearch.bulk.checkpoint.resume: true
 #
+#
+##  The queue that appends rejected documents to the dead letter data stream of
+##    a connector that has `dead_letter_enabled` in its configuration.
+##    Megabytes of entries that may wait to be written, entries beyond that are counted as failed.
+#elasticsearch.dead_letter.queue_max_mem_size: 10
+#
+##    Entries and megabytes per bulk request.
+#elasticsearch.dead_letter.batch_size: 500
+#elasticsearch.dead_letter.batch_max_mem_size: 5
+#
+##    Retries of a request that failed with 429, 5xx, a timeout or a connection error,
+##    and the seconds before the first one, doubled for each next one. A position that
+##    covers a rejected document is saved after these retries at the latest.
+#elasticsearch.dead_letter.max_retries: 3
+#elasticsearch.dead_letter.retry_interval: 2
+#
+##    Seconds a request to the data stream may take.
+#elasticsearch.dead_letter.request_timeout: 10
+#
+##    Seconds a job that ends waits for the queue, what is left is counted as failed.
+#elasticsearch.dead_letter.close_timeout: 30
+#
 ## ------------------------------- Elasticsearch: Experimental ------------------------
 #
 ##  Experimental configuration options for Elasticsearch interactions.

@@ -94,6 +94,7 @@ A full sync stores no position, which means streaming can't start, when:
 - the server is not a replica set member or `mongos`,
 - the collection is a view or a time series collection,
 - advanced sync rules are active. The change stream has every change of the collection and can't continue a snapshot of what a rule selects,
+- the setting **Document ids with the BSON type** is off, see [Document ids](#document-ids),
 - streaming is not in use and the start position left the oplog before the sync ended, see [Oplog window](#oplog-window).
 
 ### Oplog window
@@ -172,13 +173,22 @@ db.getSiblingDB("admin").createRole({
 
 ### Document ids
 
+The setting **Document ids with the BSON type** (`typed_document_ids`) selects how the Elasticsearch `_id` is made from the MongoDB `_id`.
+
+| `typed_document_ids` | Ids | Streaming |
+| --- | --- | --- |
+| On, the default for new connectors | Typed ids, see below. Two documents of a collection never get the same Elasticsearch `_id` | Yes |
+| Off, set on every connector that existed before this setting | [Released ids](#released-ids): the text of the `_id`, as in earlier versions | No |
+
+#### Typed ids
+
 Two documents of a collection never get the same Elasticsearch `_id`. The two exceptions are in [Limits](#limits), both are logged.
 
 | `_id` in MongoDB | Elasticsearch `_id` | Example |
 | --- | --- | --- |
 | ObjectId | Its 24 hex characters | `65f0c0ffee0000000000abcd` |
 | String | The string | `order-17`, `123`, `user:5` |
-| String that reads like another id: 24 lowercase hex characters, the empty string, or starting with one of the prefixes below | `string:` and the string | `string:65f0c0ffee0000000000abcd`, `string:`, `string:int:1` |
+| String that reads like another id: 24 lowercase hex characters, the empty string, or starting with one of the prefixes below | `string:` and the string | `string:65f0c0ffee0000000000abcd`, `string:`, `string:int:1`, `string:hash:x` |
 | 32 and 64 bit integer | `int:` and the digits | `int:1` |
 | Double | `double:` and its shortest text | `double:1.5` |
 | Decimal128 | `decimal:` and its text | `decimal:1.50` |
@@ -188,39 +198,93 @@ Two documents of a collection never get the same Elasticsearch `_id`. The two ex
 | UUID (binary subtype 4) | `uuid:` and its text | `uuid:12345678-1234-5678-1234-567812345678` |
 | Embedded document | `object:` and its canonical Extended JSON, fields in their order | `object:{"tenant":{"$numberInt":"7"},"key":"k1"}` |
 | Other binary, timestamp, MinKey, MaxKey, JavaScript | `binData:`, `timestamp:`, `minKey:`, `maxKey:`, `javascript:` and the canonical Extended JSON | `timestamp:{"$timestamp":{"t":5,"i":1}}` |
+| Any of the above that is longer than 512 bytes, the most Elasticsearch takes | `hash:` and the SHA-256 of that id as 64 hex characters | `hash:9f86d0…` |
 
-The reserved prefixes are `string`, `int`, `long`, `double`, `decimal`, `bool`, `null`, `date`, `uuid`, `objectId`, `symbol`, `undefined`, `object`, `array`, `binData`, `timestamp`, `regex`, `javascript`, `minKey`, `maxKey`, `dbPointer` and `bson`, each followed by a colon. Ids over 512 bytes are hashed.
+The reserved prefixes are `string`, `int`, `long`, `double`, `decimal`, `bool`, `null`, `date`, `uuid`, `objectId`, `symbol`, `undefined`, `object`, `array`, `binData`, `timestamp`, `regex`, `javascript`, `minKey`, `maxKey`, `dbPointer`, `bson` and `hash`, each followed by a colon.
+
+The connector hashes an id that is too long itself, on every path: a full sync, the change stream of a full sync and a streaming sync build the id from the `_id` alone, a delete event included. A string `_id` can't equal a hashed id, because a string that starts with `hash:` gets `string:` in front. Two different ids over 512 bytes only share a document if their SHA-256 is equal.
 
 Numbers that are equal are one `_id` for MongoDB (`1`, `1.0` and `NumberLong(1)` can't exist together), so the type in the id never separates two documents of a collection. A document that is replaced by one with the other number type gets the other id, through a delete and an insert.
+
+#### Released ids
+
+With the setting off the ids are the ones of the versions before it, byte for byte: the text of the value.
+
+| `_id` | Elasticsearch `_id` |
+| --- | --- |
+| ObjectId | Its 24 hex characters |
+| String | The string |
+| Number | Its text: `1`, `1.5`, `1.0` |
+| Decimal128 | Its text: `2.50` |
+| Date | ISO 8601 text, `2020-01-01T00:00:00`. With `datetime_conversion` `DATETIME_MS`, and for dates outside the years 1 to 9999 with `DATETIME_AUTO`, the milliseconds |
+| UUID | Its text |
+| Other binary | Base64 text |
+| Timestamp | ISO 8601 text |
+| Boolean `true` | `True` |
+| Embedded document | Its Python text: `{'tenant': 7, 'key': 'k1'}` |
+| MinKey, MaxKey | `MinKey()`, `MaxKey()` |
+| Longer than 512 bytes | The MD5 of the text as 32 hex characters |
+| `0`, `0.0`, `false`, `null`, `""`, an empty embedded document, a legacy UUID | Never indexed |
+
+Documents whose ids have the same text share one Elasticsearch document, and the one that is read last wins: `1` and `"1"`, an ObjectId and its hex string, a date and its ISO text, a UUID and its text, a string over 512 bytes and the string of its MD5.
+
+Full syncs work as in earlier versions. Streaming is refused, for every collection: a stream that deletes `1` would delete the document of `"1"`, and ruling that out for a collection means knowing the type and the length of every `_id` it has and will get. With the setting off:
+
+- a full sync stores no position and never reads the change stream,
+- a streaming job fails at once with "streaming needs the setting 'Document ids with the BSON type', which is off", writes nothing and removes the stored position,
+- the catalog offers the stream with the sync mode `full` only.
+
+#### New and existing connectors
+
+| Connector | `typed_document_ids` |
+| --- | --- |
+| Created after the upgrade, in Kibana or with `PUT _connector`: its configuration is empty until the service fills it in | On |
+| Created with the connector CLI of this version | On, the CLI asks for it |
+| Has a configuration without this field when the service first sees it: every connector that was configured by an earlier version, whether it ever synced or not | Off |
+| Created through the API with a configuration that leaves the field out | Off. The service can't tell it from the previous case. Send the field, or turn it on before the first sync |
+| A sync job that was created before the service added the field to its connector | Runs with it off |
+
+The service only writes the field where it is missing and never changes a stored value. A connector that was created by an earlier version and whose configuration is still empty, because no service ever saw it, counts as new: it never synced.
+
+The rule is the one of the SQL connectors for `deconflicted_ids`: a source lists the value of such a field for connectors that exist in `existing_connector_values()`, and the service uses it when it adds a missing field. See [document-ids.md](document-ids.md).
+
+#### Changing the setting
+
+Changing the setting changes the Elasticsearch `_id` of every document whose `_id` is not an ObjectId or a plain string. The change is a changed configuration: a running job ends, an interrupted full sync starts again from the first document.
+
+Off to on:
+
+- Streaming stays off until a full sync with the setting on completed, because no position is stored. A streaming job before that fails with "Run a full sync" and writes nothing.
+- The full sync writes every document with a changed id under its new id. The documents with the old ids are deleted when the whole collection was read. Until then both copies are in the index, searches return those documents twice, and no document is missing.
+- A full sync that fails or whose worker is killed deletes nothing. The next full sync continues it and deletes the old ids when it ends.
+- Every document of the index that the sync did not write is deleted, as before. That includes documents another writer put into the index.
+- Documents with the `_id` `0`, `false`, `null` or `""` are indexed for the first time.
+- One exception to "no document is missing": a string `_id` that reads like the new id of another document of the collection, for example the string `int:1` next to the number 1. The number takes over the Elasticsearch document `int:1` when it is read, and the string is written as `string:int:1` when the read reaches the strings. In between the string document is not in the index.
+
+| `_id` | Id after turning the setting on |
+| --- | --- |
+| ObjectId | Unchanged |
+| String | Unchanged, except strings of 24 lowercase hex characters, the empty string and strings that start with a reserved prefix and a colon (`int:`, `date:`, `string:` ...), which get `string:` in front, and strings over 512 bytes, whose MD5 becomes `hash:` and a SHA-256 |
+| Number, boolean, date, UUID, binary, Decimal128, timestamp, embedded document | Changed to the prefixed form: `1` becomes `int:1`, `2020-01-01T00:00:00` becomes `date:1577836800000` |
+| `0`, `false`, `null`, `""` | New. They were never indexed |
+
+On to off:
+
+- The streaming job restarts its reader, fails with the message above and its position is cleared.
+- The next full sync writes every document under its released id, deletes the documents with the typed ids when it ends and stores no position. Documents whose released ids are equal end up as one document, and the documents that are never indexed with released ids are deleted.
+- Turning it on again is "off to on".
 
 #### Upgrading
 
 Release note:
 
-> **MongoDB connector: Elasticsearch ids change for documents whose `_id` is not an ObjectId or a plain string (breaking).** The Elasticsearch `_id` of a MongoDB document was the text of its `_id`, so `1` and `"1"`, an ObjectId and its hex string, or a date and its ISO text shared one Elasticsearch document, deleting one deleted the other, and documents with the `_id` `0`, `false`, `null` or `""` were never indexed. The id now carries the BSON type: the number 1 is `int:1`, a date is `date:<milliseconds>`, a UUID is `uuid:<text>`, an embedded document is `object:<Extended JSON>`. ObjectIds and plain strings keep their ids. Run a full sync after the upgrade: it writes the documents with a changed id under the new id and deletes the copies with the old ids when it ends. Until it ends searches return those documents twice. Anything that addresses documents by their Elasticsearch `_id` has to use the new ids.
+> **MongoDB connector: new setting "Document ids with the BSON type".** The Elasticsearch `_id` of a MongoDB document was the text of its `_id`, so `1` and `"1"`, an ObjectId and its hex string, or a date and its ISO text shared one Elasticsearch document, deleting one deleted the other, and documents with the `_id` `0`, `false`, `null` or `""` were never indexed. With the new setting the id carries the BSON type: the number 1 is `int:1`, a date is `date:<milliseconds>`, a UUID is `uuid:<text>`, an embedded document is `object:<Extended JSON>`. ObjectIds and plain strings keep their ids. The setting is on for new connectors and off for connectors that exist: their ids do not change. Streaming syncs need the setting on. Turning it on for a connector with data changes the ids of the documents whose `_id` is not an ObjectId or a plain string: run a full sync, it writes them under the new ids and deletes the copies with the old ids when it ends. Until it ends searches return those documents twice. Anything that addresses documents by their Elasticsearch `_id` has to use the new ids.
 
-Ids from before this scheme were the text of the value: `1` for the number 1, `2020-01-01T00:00:00` for a date, `{'a': 1}` for an embedded document.
+What the upgrade does to a connector that exists:
 
-| `_id` | Id after the upgrade |
-| --- | --- |
-| ObjectId | Unchanged |
-| String | Unchanged, except strings of 24 lowercase hex characters, the empty string and strings that start with a reserved prefix and a colon (`int:`, `date:`, `string:` ...), which get `string:` in front |
-| Number, boolean, date, UUID, binary, Decimal128, timestamp, embedded document | Changed to the prefixed form: `1` becomes `int:1`, `2020-01-01T00:00:00` becomes `date:1577836800000` |
-| `0`, `false`, `null`, `""` | New. They were never indexed |
-
-What the first full sync after the upgrade does:
-
-- Collections with only ObjectIds and plain strings as `_id` see no change. Every document is rewritten under the id it had.
-- Every document with a changed id is written under its new id. The documents with the old ids are deleted when the whole collection was read. Until then both copies are in the index and no document is missing.
-- A full sync that fails or whose worker is killed deletes nothing. The next full sync continues it and deletes the old ids when it ends.
-- Every document of the index that the sync did not write is deleted, as before. That includes documents another writer put into the index.
-- One exception to "no document is missing": a string `_id` that reads like the new id of another document of the collection, for example the string `int:1` next to the number 1. The number takes over the Elasticsearch document `int:1` when it is read, and the string is written as `string:int:1` when the read reaches the strings. In between the string document is not in the index.
-
-The connector gets the new setting `read_order` when the service of this version first sees it. A sync job that was created before that runs with the default. A full sync that was interrupted before that starts again from the first document, because the new setting counts as a changed configuration.
-
-Streaming needs a snapshot that only a completed full sync of this version leaves on the streaming job. Before it the streaming job waits with `snapshot: pending` and writes nothing, so a stream never touches the documents with the old ids. The sync cursor of a connector from before this version has no `checkpoint` key and needs no migration.
-
-The id scheme has no switch. A setting that keeps the old ids would have to turn streaming off, because a stream that deletes `1` would delete the document of `"1"`, and a source can't tell an upgraded connector from a new one: both have no sync cursor, and it does not see the index.
+- The service adds `typed_document_ids` with the value off and `read_order` with its default when it first sees the connector. Nothing else changes: the ids stay, a full sync rewrites every document under the id it had and deletes what it did not read, as before.
+- A sync job that was created before that runs with the setting off and the default read order. A full sync that was interrupted before that starts again from the first document, because the new settings count as a changed configuration.
+- The sync cursor of a connector from before this version has no `checkpoint` key and needs no migration.
 
 ### Values
 
@@ -290,6 +354,7 @@ A failed streaming job ends as `error`, and the scheduler starts the same job ag
 
 Data:
 
+- With the setting **Document ids with the BSON type** off, documents whose `_id` values have the same text share one Elasticsearch document, a string `_id` over 512 bytes shares one with the string of its MD5, and documents with the `_id` `0`, `false`, `null` or `""` are not indexed, see [Released ids](#released-ids). This is the behavior of earlier versions.
 - Embedded documents used as `_id` with the same fields in another order are different ids in MongoDB and in the index.
 - With a legacy `uuidRepresentation` in the connection string the driver hands out legacy UUIDs (binary subtype 3) as UUIDs. A legacy UUID and a UUID with the same value then share an id, and a full sync logs a warning about the option. Without the option they differ.
 - A string `_id` that is no UTF-8 is read with U+FFFD in place of the invalid bytes, for its Elasticsearch id and for the position a full sync continues from. Two such ids can collide, and a full sync that is interrupted exactly at such a document can continue at the wrong place. The first 10 such ids of a job are logged as warnings.
@@ -304,6 +369,8 @@ Data:
 Streaming:
 
 - One collection per connector.
+- Streaming needs the setting **Document ids with the BSON type**. Connectors from before that setting have it off and have to change their ids first, see [Changing the setting](#changing-the-setting).
+- When the setting is turned off and on again and no full sync completed in between, and no streaming job ran while it was off, the stored position stays and streaming continues from it. Copies under released ids that an interrupted full sync wrote in between stay in the index until the next full sync.
 - Views and time series collections can't be streamed. Capped collections can, MongoDB 6.0 and later report the documents the cap removes.
 - Advanced sync rules can't be combined with streaming.
 - A basic rule change applies to changes from then on. Documents that are already indexed keep their state until the next full sync.

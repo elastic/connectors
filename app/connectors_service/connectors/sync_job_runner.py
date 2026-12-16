@@ -44,6 +44,7 @@ from connectors.config import (
     streaming_pause_retention,
     streaming_takeover_timeout,
 )
+from connectors.dead_letter import dead_letter_queue
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
 from connectors.es.license import requires_platinum_license
@@ -370,13 +371,15 @@ class SyncJobRunner:
             self.sync_job.log_info("Job terminated. Cleaning up.")
             if self.sync_orchestrator is not None:
                 await self.sync_orchestrator.close()
+            if self._rejected is not None:
+                await self._rejected.close()
             if self.data_provider is not None:
                 await self.data_provider.close()
 
     def _streams_to_read(self):
         """The selection of the connector. A streaming job leaves out the streams that wait for their snapshot."""
         selected = self.connector.selected_streams
-        if self.sync_job.job_type != JobType.STREAMING:
+        if self.sync_job.job_type != JobType.STREAMING or selected is None:
             return selected
         started = self.sync_job.started_streams()
         waiting = [
@@ -438,6 +441,13 @@ class SyncJobRunner:
                 else None,
                 window=self.bulk_options.get("error_monitor", {}).get(
                     "error_window_seconds", DEFAULT_ERROR_WINDOW_SECONDS
+                ),
+                dead_letter=dead_letter_queue(
+                    self.sync_job,
+                    self.connector,
+                    self.es_config,
+                    write_epoch=self._write_epoch(),
+                    continues=continues,
                 ),
             )
 
@@ -659,12 +669,14 @@ class SyncJobRunner:
         return mark
 
     async def _record_rejections(self):
-        """A position only moves past a rejected document once the job document has its record."""
-        if (
-            self._fence is not None
-            and self._rejected is not None
-            and self._rejected.version != self._rejected_reported
-        ):
+        """A position only moves past a rejected document once the job document has its record,
+        and its dead letter entry is written or the job document has counted it as failed."""
+        if self._fence is None or self._rejected is None:
+            return
+        if self._rejected.version != self._rejected_reported:
+            await self._fence.renew()
+        await self._rejected.settle()
+        if self._rejected.version != self._rejected_reported:
             await self._fence.renew()
 
     def _sync_health(self, job_status=JobStatus.IN_PROGRESS):
@@ -768,7 +780,7 @@ class SyncJobRunner:
             dict(self.sync_job.pipeline),
         ]
         selected_streams = self.data_provider.selected_streams()
-        if selected_streams:
+        if selected_streams is not None:
             settings.append(selection_fingerprint(selected_streams))
         return hashlib.sha256(
             json.dumps(settings, sort_keys=True, default=str).encode(UTF_8)
@@ -1341,6 +1353,7 @@ class SyncJobRunner:
 
         final = {}
         if self._rejected is not None:
+            await self._rejected.close()
             final["fields"] = self._rejected.to_doc() | {
                 SYNC_HEALTH: self._sync_health(sync_status)
             }

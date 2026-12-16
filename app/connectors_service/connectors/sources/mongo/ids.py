@@ -9,9 +9,14 @@
 
 - an ObjectId is its 24 hex characters,
 - a string is itself, unless it reads like the id of another value: then it is `string:<text>`,
-- every other value is `<BSON type>:<text>`, such as `int:1` or `date:1700000000000`.
+- every other value is `<BSON type>:<text>`, such as `int:1` or `date:1700000000000`,
+- an id over 512 bytes, the most Elasticsearch takes, is `hash:<SHA-256 of that id>`.
+
+`released_document_id` gives the ids of the versions before that: the text of the value, which `1` and `"1"` share.
 """
 
+import base64
+import hashlib
 import re
 from datetime import datetime
 from uuid import UUID
@@ -28,9 +33,9 @@ from bson import (
     Timestamp,
     json_util,
 )
-from bson.binary import UUID_SUBTYPE, UuidRepresentation
+from bson.binary import OLD_UUID_SUBTYPE, UUID_SUBTYPE, UuidRepresentation
 from bson.code import Code
-from bson.codec_options import DatetimeConversion
+from bson.codec_options import CodecOptions, DatetimeConversion
 from bson.json_util import JSONMode, JSONOptions
 
 STRING_TAG = "string"
@@ -46,6 +51,8 @@ TYPE_TAGS = (
     (DBRef, "dbPointer"),
 )
 OTHER_TAG = "bson"
+HASH_TAG = "hash"
+ID_SIZE_LIMIT = 512
 RESERVED_TAGS = (
     STRING_TAG,
     "int",
@@ -60,8 +67,10 @@ RESERVED_TAGS = (
     "symbol",
     "undefined",
     OTHER_TAG,
+    HASH_TAG,
     *(tag for _, tag in TYPE_TAGS),
 )
+CLAMP_DATES = CodecOptions(datetime_conversion=DatetimeConversion.DATETIME_CLAMP)
 RESERVED_STRING = re.compile(
     rf"\A(?:[0-9a-f]{{24}}\Z|(?:{'|'.join(RESERVED_TAGS)}):)", re.DOTALL
 )
@@ -86,6 +95,15 @@ def _canonical(value, uuid_representation=UuidRepresentation.STANDARD):
 
 def document_id(value):
     """The Elasticsearch id of the document with the `_id` `value`, as the driver decoded it."""
+    typed = _typed_id(value)
+    encoded = typed.encode("utf-8")
+    if len(encoded) <= ID_SIZE_LIMIT:
+        return typed
+    # The framework would replace it with an MD5 that a string `_id` can equal.
+    return f"{HASH_TAG}:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def _typed_id(value):
     if isinstance(value, ObjectId):
         return str(value)
     if isinstance(value, str) and not isinstance(value, Code):
@@ -115,6 +133,45 @@ def document_id(value):
         return f"{tag}:{_canonical(value)}"
     except TypeError:
         return f"{OTHER_TAG}:{value!r}"
+
+
+def _released_value(value, epoch_dates):
+    if isinstance(value, ObjectId):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return [_released_value(item, epoch_dates) for item in value]
+    if isinstance(value, dict):
+        return {key: _released_value(item, epoch_dates) for key, item in value.items()}
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, Decimal128):
+        return value.to_decimal()
+    if isinstance(value, DBRef):
+        return _released_value(value.as_doc().to_dict(), epoch_dates)
+    if isinstance(value, DatetimeMS):
+        if epoch_dates:
+            return int(value)
+        return value.as_datetime(CLAMP_DATES).isoformat()
+    if isinstance(value, Binary):
+        if value.subtype == UUID_SUBTYPE:
+            return value.as_uuid()
+        if value.subtype == OLD_UUID_SUBTYPE:
+            return None
+        return base64.b64encode(value).decode("ascii")
+    if isinstance(value, bytes):
+        return base64.b64encode(value).decode("ascii")
+    if isinstance(value, Timestamp):
+        return value.as_datetime().isoformat()
+    return value
+
+
+def released_document_id(value, epoch_dates=False):
+    """The Elasticsearch id that the versions before `document_id` gave the document with the `_id` `value`.
+
+    `None` for the values those versions never indexed. `epoch_dates` says whether the driver hands out dates as milliseconds.
+    """
+    value = _released_value(value, epoch_dates)
+    return str(value) if value else None
 
 
 def encode_position(value, uuid_representation):

@@ -1149,6 +1149,25 @@ async def test_canceled_streaming_sync_whose_worker_is_gone_is_ended_by_the_next
     assert source.started_from == []
 
 
+async def test_canceled_streaming_sync_is_left_to_a_worker_whose_lease_runs(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0, position={"offset": 4})
+    job = streaming_job(connector_index)
+    job.update(
+        status="canceling",
+        worker_id="alive",
+        lease_expires_at="2999-01-01T00:00:00+00:00",
+    )
+
+    _, _, task = start(connector_index)
+    await task
+
+    assert job["status"] == JobStatus.CANCELING.value
+    assert job["worker_id"] == "alive"
+    assert source.started_from == []
+
+
 @pytest.mark.parametrize(
     "change, reason",
     [

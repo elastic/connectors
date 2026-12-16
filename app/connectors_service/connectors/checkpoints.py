@@ -187,6 +187,15 @@ class SyncCheckpoints:
         else:
             snapshot.sweepable = False
 
+    def wrote_nothing(self):
+        """A full sync that tried to write documents and has none in the index says nothing about what is stale."""
+        snapshot = self._snapshot
+        return (
+            snapshot is not None
+            and not snapshot.written
+            and (bool(snapshot.unwritten_ids) or not snapshot.sweepable)
+        )
+
     def expects_snapshot_documents(self):
         return self._snapshot is not None and self._snapshot.written
 

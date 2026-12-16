@@ -5,6 +5,7 @@
 #
 """Tests the Generic Database source class methods"""
 
+import hashlib
 import random
 import threading
 from contextlib import contextmanager
@@ -25,8 +26,12 @@ from connectors.sources.shared.database.generic_database import (
     ID_UUID,
     DocumentIdCollisionError,
     IdShape,
+    ambiguous_ids_warning,
+    ambiguous_key,
+    ambiguous_pairs,
     check_document_ids,
     configured_tables,
+    deconflicted_id,
     fetch,
     hash_id,
     id_text,
@@ -214,17 +219,6 @@ async def test_fetch():
     assert rows[2][1] == "xyz"
 
 
-def id_before_escaping(tables, row, primary_key_columns):
-    """The document id as it was built before key values were escaped."""
-    if not isinstance(tables, list):
-        tables = [tables]
-
-    return (
-        f"{'_'.join(sorted(tables))}_"
-        f"{'_'.join([str(pk_value) for pk in primary_key_columns if (pk_value := row.get(pk)) is not None])}"
-    )
-
-
 def id_for(tables, key):
     columns = [f"key_{position}" for position in range(len(key))]
     return hash_id(tables, dict(zip(columns, key, strict=True)), columns)
@@ -267,106 +261,27 @@ def id_for(tables, key):
         (["orders", "customers"], (1, 42), "customers_orders_1_42"),
     ],
 )
-def test_hash_id_keeps_the_id_of_keys_without_underscore_percent_or_null(
-    tables, key, expected_id
+def test_hash_id_joins_table_names_and_key_values(tables, key, expected_id):
+    assert id_for(tables, key) == expected_id
+
+
+@pytest.mark.parametrize(
+    "key, other_key, expected_id",
+    [
+        ((1, "2_3"), ("1_2", 3), "t_1_2_3"),
+        ((None, 1), (1, None), "t_1"),
+        ((None, None), (None, ""), "t_"),
+        (("a", None, "b"), ("a", "b", None), "t_a_b"),
+        (("a_", "b"), ("a", "_b"), "t_a__b"),
+        (("100%",), ("100%",), "t_100%"),
+        (("%5F",), ("%5F",), "t_%5F"),
+    ],
+)
+def test_hash_id_writes_values_as_they_are_and_leaves_null_out(
+    key, other_key, expected_id
 ):
-    columns = [f"key_{position}" for position in range(len(key))]
-    row = dict(zip(columns, key, strict=True))
-
-    assert hash_id(tables, row, columns) == expected_id
-    assert id_before_escaping(tables, row, columns) == expected_id
-
-
-@pytest.mark.parametrize(
-    "key, expected_id",
-    [
-        ((1, "2_3"), "emp_table_1_2%5F3"),
-        (("1_2", 3), "emp_table_1%5F2_3"),
-        (("a_b",), "emp_table_a%5Fb"),
-        (("_",), "emp_table_%5F"),
-        (("100%",), "emp_table_100%25"),
-        (("%5F",), "emp_table_%255F"),
-        (("%null",), "emp_table_%25null"),
-        ((None,), "emp_table_%null"),
-        ((None, 1), "emp_table_%null_1"),
-        ((1, None), "emp_table_1_%null"),
-        (("None", 1), "emp_table_None_1"),
-        (("", None), "emp_table__%null"),
-    ],
-)
-def test_hash_id_escapes_what_makes_a_key_ambiguous(key, expected_id):
-    assert id_for("emp_table", key) == expected_id
-
-
-@pytest.mark.parametrize(
-    "key, other_key",
-    [
-        ((1, "2_3"), ("1_2", 3)),
-        ((None, 1), (1, None)),
-        ((None, None), (None, "")),
-        (("a", None, "b"), ("a", "b", None)),
-        (("a_", "b"), ("a", "_b")),
-    ],
-)
-def test_hash_id_gives_keys_that_used_to_share_an_id_their_own(key, other_key):
-    columns = [f"key_{position}" for position in range(len(key))]
-    row = dict(zip(columns, key, strict=True))
-    other_row = dict(zip(columns, other_key, strict=True))
-
-    assert id_before_escaping("t", row, columns) == id_before_escaping(
-        "t", other_row, columns
-    )
-    assert hash_id("t", row, columns) != hash_id("t", other_row, columns)
-
-
-STRING_VALUES = ["", "_", "__", "%", "%5F", "%25", "%null", "null", "None", "5F"]
-STRING_CHARACTERS = "_%125Fanul-"
-
-
-def random_value(rng, column_type, nullable=True):
-    if nullable and rng.random() < 0.15:
-        return None
-    if column_type is int:
-        return rng.randint(-2, 25)
-    if rng.random() < 0.3:
-        return rng.choice(STRING_VALUES)
-    return "".join(rng.choices(STRING_CHARACTERS, k=rng.randint(0, 4)))
-
-
-@pytest.mark.parametrize("seed", range(20))
-def test_hash_id_is_unique_per_table_and_key(seed):
-    """Tables with the same number of key columns never share an id. A column holds one
-    type, so 1 and "1" never meet in the same column of the same table."""
-    rng = random.Random(seed)
-    column_types = [rng.choice([int, str]) for _ in range(rng.randint(1, 3))]
-    tables = ["t", "t_1", "t_1_2", "t%", "1", "_", "t__", "a_b"]
-
-    keys_by_id = {}
-    for _ in range(4000):
-        table = rng.choice(tables)
-        key = tuple(random_value(rng, column_type) for column_type in column_types)
-        previous = keys_by_id.setdefault(id_for(table, key), (table, key))
-        assert previous == (table, key)
-
-
-@pytest.mark.parametrize("seed", range(20))
-def test_hash_id_is_unchanged_for_random_keys_without_underscore_percent_or_null(seed):
-    rng = random.Random(seed)
-    characters = "abcXYZ0189-.:/ @+=#~\\'\"éß漢"
-
-    for _ in range(500):
-        key = tuple(
-            rng.randint(-(10**12), 10**12)
-            if rng.random() < 0.5
-            else "".join(rng.choices(characters, k=rng.randint(0, 12)))
-            for _ in range(rng.randint(1, 4))
-        )
-        columns = [f"key_{position}" for position in range(len(key))]
-        row = dict(zip(columns, key, strict=True))
-
-        assert hash_id("emp_table", row, columns) == id_before_escaping(
-            "emp_table", row, columns
-        )
+    """The released ids, in which these keys share an id."""
+    assert id_for("t", key) == id_for("t", other_key) == expected_id
 
 
 class ThreadRecordingCursor:
@@ -483,8 +398,8 @@ def test_table_named_after_a_key_value_of_another_collides():
         pytest.param(
             shape("db_s_user", ID_ANY, ID_INTEGER),
             shape("db_s_user_50%", ID_INTEGER),
-            False,
-            id="raw-percent-is-no-encoded-value",
+            True,
+            id="percent-is-a-value",
         ),
         pytest.param(
             shape("db_s_user", ID_ANY, ID_INTEGER),
@@ -517,12 +432,11 @@ def test_ids_collide_when_every_part_can_be_equal(first, second, expected):
     assert collides(second, first) is expected
 
 
-def test_length_of_a_character_column_counts_decoded_characters():
-    assert id_text(3).can_be("a%5Fb")
-    assert not id_text(2).can_be("a%5Fb")
-    assert ID_ANY.can_be("%null")
+def test_a_part_of_a_name_is_a_value_of_a_character_column_that_is_long_enough():
+    assert id_text(3).can_be("a%b")
+    assert not id_text(2).can_be("a%b")
     assert not ID_ANY.can_be("a_b")
-    assert not ID_INTEGER.can_be("%null")
+    assert not ID_INTEGER.can_be("a")
 
 
 def test_collision_message_names_five_pairs_and_counts_the_rest():
@@ -559,3 +473,200 @@ def test_related_prefixes_are_those_one_continues():
 
     assert related_id_prefixes(prefixes) == {"user", "user_role"}
     assert related_id_prefixes({"a": "db_a", "b": "db_b"}) == set()
+
+
+@pytest.mark.parametrize(
+    "names, tables, key, expected_id",
+    [
+        (["db", "public"], ["user"], ["role", 5], "db_public_user_role_5"),
+        (["db", "public"], ["user_role"], [5], "db_public_user%5Frole_5"),
+        (["db"], ["orders"], [2024, 5], "db_orders_2024_5"),
+        (["db"], ["orders_2024"], [5], "db_orders%5F2024_5"),
+        (["a", "b_c"], ["t"], [1], "a_b%5Fc_t_1"),
+        (["a_b", "c"], ["t"], [1], "a%5Fb_c_t_1"),
+        (["db", "s"], ["b", "a"], [1], "db_s_a,b_1"),
+        (["db", "s"], ["a,b"], [1], "db_s_a%2Cb_1"),
+        (["db", "s"], ["a_b"], [1], "db_s_a%5Fb_1"),
+        (["db", "s"], ["t"], ["1_2", 3], "db_s_t_1%5F2_3"),
+        (["db", "s"], ["t"], [1, "2_3"], "db_s_t_1_2%5F3"),
+        (["db", "s"], ["t"], [None, 1], "db_s_t_%null_1"),
+        (["db", "s"], ["t"], ["%null", 1], "db_s_t_%25null_1"),
+        (["db", "s"], ["t"], ["", 1], "db_s_t__1"),
+        (["db", "s"], ["50%"], ["a,b"], "db_s_50%25_a%2Cb"),
+        (
+            ["db", "s"],
+            ["t"],
+            [UUID("123e4567-e89b-12d3-a456-426614174000"), date(2024, 1, 31)],
+            "db_s_t_123e4567-e89b-12d3-a456-426614174000_2024-01-31",
+        ),
+    ],
+)
+def test_deconflicted_id(names, tables, key, expected_id):
+    assert deconflicted_id(names, tables, key) == expected_id
+
+
+def decoded(doc_id, names):
+    """The names, tables and key values a deconflicted id was built from."""
+
+    def decode(part):
+        if part == "%null":
+            return None
+        return part.replace("%2C", ",").replace("%5F", "_").replace("%25", "%")
+
+    parts = doc_id.split("_")
+    return (
+        [decode(part) for part in parts[:names]],
+        [decode(table) for table in parts[names].split(",")],
+        [decode(part) for part in parts[names + 1 :]],
+    )
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_deconflicted_id_is_built_from_one_set_of_names_and_values(seed):
+    rng = random.Random(seed)
+    alphabet = ["a", "b", "1", "_", "%", ",", "5F", "2C", "25", "null", ""]
+
+    def text():
+        return "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 4)))
+
+    for _ in range(200):
+        names = [text() or "db", text() or "s"]
+        tables = sorted({text() or "t" for _ in range(rng.randint(1, 3))})
+        key = [rng.choice([None, text()]) for _ in range(rng.randint(1, 3))]
+
+        assert decoded(deconflicted_id(names, tables, key), len(names)) == (
+            names,
+            tables,
+            key,
+        )
+
+
+@pytest.mark.parametrize(
+    "key, size, hashed",
+    [
+        ("k" * 504, 511, False),
+        ("k" * 505, 512, False),
+        ("k" * 506, 513, True),
+        ("é" * 252, 511, False),
+        ("é" * 252 + "k", 512, False),
+        ("é" * 253, 513, True),
+        ("€" * 168, 511, False),
+        ("€" * 168 + "k", 512, False),
+        ("€" * 168 + "é", 513, True),
+        ("_" * 168, 511, False),
+        ("_" * 168 + "kk", 513, True),
+    ],
+)
+def test_deconflicted_id_over_the_size_limit_is_its_hash(key, size, hashed):
+    literal = "db_s_t_" + key.replace("_", "%5F")
+    assert len(literal.encode()) == size
+
+    doc_id = deconflicted_id(["db", "s"], ["t"], [key])
+
+    if hashed:
+        assert doc_id == f"hash:{hashlib.sha256(literal.encode()).hexdigest()}"
+        assert len(doc_id) == 69
+    else:
+        assert doc_id == literal
+
+
+def test_hashed_deconflicted_id_includes_the_suffix_and_equals_no_literal_id():
+    long_key = "k" * 600
+    with_suffix = deconflicted_id(["db"], ["t"], [long_key], "_")
+    without = deconflicted_id(["db"], ["t"], [long_key])
+    digest = with_suffix.removeprefix("hash:")
+
+    assert with_suffix != without
+    assert "_" not in with_suffix
+    # A row whose names and key spell a hashed id still gets an id with separators.
+    assert deconflicted_id([], [f"hash:{digest}"], [""]) == f"hash:{digest}_"
+    assert deconflicted_id([], ["hash"], [digest]) == f"hash_{digest}"
+
+
+@pytest.mark.parametrize(
+    "key, expected",
+    [
+        ((ID_INTEGER,), False),
+        ((ID_ANY,), False),
+        ((ID_INTEGER, ID_INTEGER), False),
+        ((ID_ANY, ID_INTEGER), False),
+        ((ID_INTEGER, ID_ANY), False),
+        ((ID_INTEGER, ID_ANY, ID_UUID, ID_TEMPORAL, ID_NUMBER), False),
+        ((ID_ANY, ID_ANY), True),
+        ((id_text(10), ID_INTEGER, ID_ANY), True),
+    ],
+)
+def test_key_is_ambiguous_with_two_columns_that_can_hold_an_underscore(key, expected):
+    """With one such column the values before and after it are counted off, with two `a_b`, `c` reads as `a`, `b_c`."""
+    assert ambiguous_key(shape("db_s_t", *key)) is expected
+
+
+@pytest.mark.parametrize(
+    "first, second, expected",
+    [
+        pytest.param(
+            shape("db_s_user", ID_ANY),
+            shape("db_s_user_role", ID_INTEGER),
+            True,
+            id="value-role_5-of-user",
+        ),
+        pytest.param(
+            shape("db_s_a", ID_ANY),
+            shape("db_s_a_b_c", ID_INTEGER, ID_INTEGER),
+            True,
+            id="value-over-three-parts",
+        ),
+        pytest.param(
+            shape("db_s_a", ID_INTEGER, ID_ANY),
+            shape("db_s_a_1_b", ID_ANY),
+            True,
+            id="value-after-a-number",
+        ),
+        pytest.param(
+            shape("db_s_user", ID_INTEGER),
+            shape("db_s_user_role", ID_INTEGER),
+            False,
+            id="numbers-have-no-underscore",
+        ),
+        pytest.param(
+            shape("db_s_user", ID_ANY, ID_INTEGER),
+            shape("db_s_user_role", ID_UUID),
+            False,
+            id="last-values-never-equal",
+        ),
+        pytest.param(
+            shape("db_s_a", ID_ANY),
+            shape("db_s_b", ID_ANY),
+            False,
+            id="other-names",
+        ),
+        pytest.param(
+            shape("db_s_user", ID_ANY, ID_INTEGER),
+            shape("db_s_user_role", ID_INTEGER),
+            False,
+            id="refused-for-values-without-underscore",
+        ),
+    ],
+)
+def test_pair_is_ambiguous_when_a_value_with_an_underscore_makes_the_ids_equal(
+    first, second, expected
+):
+    assert bool(ambiguous_pairs([first, second])) is expected
+    assert bool(ambiguous_pairs([second, first])) is expected
+
+
+def test_ambiguous_pair_is_synced_and_named():
+    shapes = [shape("db_s_user", ID_ANY), shape("db_s_user_role", ID_INTEGER)]
+
+    check_document_ids(shapes)
+
+    assert ambiguous_pairs(shapes) == [("table 'db_s_user'", "table 'db_s_user_role'")]
+    warning = ambiguous_ids_warning(["table 'user' and table 'user_role'"])
+    assert "Rows of table 'user' and table 'user_role' get the same document id" in (
+        warning
+    )
+    assert "Turn on 'Deconflicted document ids'" in warning
+
+
+def test_tables_of_two_schemas_whose_names_join_to_the_same_text_collide():
+    assert collides(shape("db_a_b_c", ID_INTEGER), shape("db_a_b_c", ID_INTEGER))

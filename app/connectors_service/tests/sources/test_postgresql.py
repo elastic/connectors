@@ -54,7 +54,13 @@ from connectors.sources.postgresql import (
 from connectors.sources.postgresql.client import Column
 from connectors.sources.postgresql.datasource import primary_key
 from connectors.sources.postgresql.queries import OVERSIZED_COLUMN, POSITION_COLUMN
-from tests.sources.support import create_source
+from connectors.sources.shared.database.generic_database import QueryIdColumnsError
+from tests.sources.support import create_source as create_source_with_defaults
+
+
+def create_source(klass, **extras):
+    return create_source_with_defaults(klass, **({"deconflicted_ids": False} | extras))
+
 
 ADVANCED_SNIPPET = "advanced_snippet"
 POSTGRESQL_CONNECTION_STRING = (
@@ -1839,14 +1845,12 @@ async def test_get_docs_closes_the_query_when_the_id_column_is_missing():
         source.postgresql_client.engine = engine
         source.postgresql_client.get_table_primary_key = AsyncMock(return_value=[])
 
-        items = [
-            item
-            async for item in source.get_docs(
+        with pytest.raises(QueryIdColumnsError, match="does not return"):
+            async for _ in source.get_docs(
                 filtering=Filter({ADVANCED_SNIPPET: {"value": [rule]}})
-            )
-        ]
+            ):
+                pass
 
-    assert [(item.state, item.complete) for item in items] == [(None, False)]
     assert engine.open_connections == 0
 
 
@@ -1958,3 +1962,21 @@ async def test_validate_config_rejects_malformed_table_cursor_columns(
     ) as source:
         with pytest.raises(ConfigurableFieldValueError, match="table:column"):
             await source.validate_config()
+
+
+@pytest.mark.asyncio
+async def test_client_ends_the_table_snapshots_that_are_open_when_it_closes():
+    client = create_client()
+    connections = [AsyncMock(), AsyncMock()]
+    client.engine = Mock(
+        connect=AsyncMock(side_effect=connections), dispose=AsyncMock()
+    )
+
+    read = await client.table_snapshot()
+    await read.close()
+    await client.table_snapshot()
+    await client.close()
+
+    assert [connection.close.await_count for connection in connections] == [1, 1]
+    assert client._table_snapshots == []
+    client.engine.dispose.assert_awaited_once()

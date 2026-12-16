@@ -92,8 +92,22 @@ async def test_does_not_start_while_a_content_sync_waits(service, content_sync_w
     assert start.await_count == (0 if content_sync_waiting else 1)
 
 
+@pytest.mark.asyncio
+async def test_ends_a_canceled_job_without_a_worker_while_a_content_sync_waits(
+    service,
+):
+    service.sync_job_index.content_sync_waiting_or_running = AsyncMock(
+        return_value=True
+    )
+
+    with patch.object(JobExecutionService, "_sync", AsyncMock()) as start:
+        await service._sync(job("canceling"))
+
+    start.assert_awaited_once()
+
+
 def connector(enabled=True, selected=None):
-    connector = Mock(selected_streams=selected or [], catalog=None)
+    connector = Mock(selected_streams=selected, catalog=None)
     connector.streaming_sync_scheduling = {"enabled": enabled}
     return connector
 
@@ -108,7 +122,8 @@ def connector(enabled=True, selected=None):
         # The scheduler ends a job whose streaming is off.
         ("suspended", False, None, True, False),
         ("pending", True, [{"name": "t", "sync_mode": "full"}], True, False),
-        # A canceled job without a worker is ended whatever the connector says.
+        ("pending", True, [], True, False),
+        # A job that is being canceled has no worker, so one is started to end it.
         ("canceling", False, None, False, True),
     ],
 )

@@ -33,7 +33,7 @@ class MyDataSource(BaseDataSource):
 - `self.checkpoint(stream)` returns the last acknowledged checkpoint of a stream or `None`. A full sync gets the checkpoints of the interrupted full sync it resumes, so it gets none when it starts from scratch. An incremental sync gets the checkpoints of the last sync, full or incremental.
 - Set `STREAM_FIELD` on every document to the stream it belongs to, in full and incremental syncs. Documents without it are only deleted when every stream is complete.
 - An incremental sync must implement `get_docs_incrementally` and yields checkpoints the same way.
-- `self.synced_streams()` returns the checkpoints of the last sync by stream. A full sync uses it to decide about a stream it no longer reads: a complete checkpoint has its documents deleted, an incomplete one keeps them.
+- `self.synced_streams()` returns the checkpoints of the last sync by stream. A full sync uses it to decide about a stream it no longer reads: a complete checkpoint has its documents deleted, an incomplete one keeps them. This also holds when the sync reads no stream at all, for example with an [empty stream selection](DISCOVERY.md#connector-document): the SQL sources then delete the documents of every stream.
 - `self._sync_cursor` still works and is written when a sync completes.
 - Raise `SnapshotRestartRequired` from `get_docs` when an interrupted full sync can't be continued. The job fails, nothing is deleted, and the next full sync starts a new snapshot.
 - `can_continue_full_sync()` is asked before a full sync continues an interrupted one. A source returns `False` when what it read before the interruption can no longer be completed into a consistent copy. The full sync then starts over with a new snapshot.
@@ -106,8 +106,9 @@ What a full sync does with the documents of a table:
 | `tables` is `*` and the user lost all privileges on the table, so `information_schema.tables` no longer lists it while `pg_class` does | Kept if the table was synced before, with a warning on every sync |
 | `tables` is `*` and the user has no `SELECT` privilege on the whole table, only on some columns or only other privileges | Skipped with a warning. Kept if the table was synced before |
 | Dropped, or removed from `tables` | Deleted |
-| Query of an advanced sync rule that is skipped because its id columns are missing | Kept |
-| Two tables of the sync can give rows the same document id | The sync fails before it reads and deletes nothing ([cdc/document-ids.md](cdc/document-ids.md)) |
+| Query of an advanced sync rule that does not return its id columns, or whose tables have no primary key while the rule has no `id_columns` | The sync fails and deletes nothing. The error names the query and the columns |
+| Query of an advanced sync rule that runs and returns no rows | Its documents are deleted |
+| Two tables of the sync can give rows the same document id, and `deconflicted_ids` is off | The sync fails before it reads and deletes nothing ([cdc/document-ids.md](cdc/document-ids.md)) |
 
 A table is read without the rows of tables that inherit from it (`FROM ONLY`), which are streams of their own.
 
@@ -172,10 +173,16 @@ A row comparison `(cursor, key) > (last cursor, last key)` is written out with `
 
 When a synced table is no longer listed and the user cannot see tables it has no privilege on, the connector cannot tell a dropped table from a hidden one. The sync fails and deletes nothing. Grant the privilege from the table above, or list the tables to sync in `tables`: a table that is listed and cannot be read fails the sync, and one that is no longer listed has its documents deleted.
 
-A query of an advanced sync rule that is skipped because its id columns are missing is complete, so its documents are deleted.
-
 Microsoft SQL Server makes readers wait for uncommitted rows unless `READ_COMMITTED_SNAPSHOT` is on. With the default a sync waits for a late commit, with snapshot reads `cursor_overlap` covers it as in PostgreSQL. A `rowversion` column works as a cursor column.
 
-A sync of tables that can give rows the same document id fails before it reads, as for PostgreSQL ([cdc/document-ids.md](cdc/document-ids.md)).
+With `deconflicted_ids` off, a sync of tables that can give rows the same document id fails before it reads, as for PostgreSQL. The ids are then the ones of the released connectors, see [cdc/document-ids.md](cdc/document-ids.md#released-ids).
+
+### Document ids
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `deconflicted_ids` | `true` for a new connector, `false` for one that existed before the field | Builds ids that rows of different tables can't share. Applies to PostgreSQL, MySQL, Microsoft SQL Server and Oracle |
+
+Changing it changes document ids: incremental and streaming syncs fail until a full sync has indexed every row again, which also deletes the documents with the old ids. An incremental sync of a connector with `deconflicted_ids` that never completed a full sync fails too. [cdc/document-ids.md](cdc/document-ids.md) has the ids, the rule for new and existing connectors and what a change costs.
 
 Not covered yet: `float` (MySQL) keys or cursors, numeric positions in Oracle sessions whose decimal separator changes between syncs, and names with `%` (MySQL) or `:` (SQL Server, Oracle).

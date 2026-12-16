@@ -105,6 +105,13 @@ The intent is on the connector: clear `scheduling.streaming.enabled`. Canceling 
 
 A paused stream keeps history on the backend. On PostgreSQL the slot retains WAL for as long as the pause lasts.
 
+## Decided changes
+
+Decided on 16 December 2026 and not done on this branch:
+
+- **Deletion.** Elasticsearch refuses to delete the streaming job through the job API unless forced. That is a change to Elasticsearch. The service creates a missing document again with no position, see [Deleted job document](#deleted-job-document).
+- **Through the connector API.** The streaming job is read and written through `_connector` endpoints when Elasticsearch has them, see [How the job is stored](#how-the-job-is-stored). The stream selection and the positions of full and incremental syncs are still written to `.elastic-connectors` directly.
+
 ## Changed settings
 
 A running job checks the connector every 5 seconds.
@@ -121,6 +128,8 @@ A running job checks the connector every 5 seconds.
 Sync rules and pipelines are applied to documents as they are written. Documents that were written before a change keep their old form until the row changes or a full sync runs.
 
 Every source takes the snapshot of a stream in a full sync, which reads all selected streams. So a full sync is what brings a pending stream in, and it resets the start positions of all streams and clears `position`.
+
+A changed setting that changes document ids needs a full sync before the stream can continue. The SQL sources then fail the new job with `StreamingResyncRequired`, see [cdc/document-ids.md](cdc/document-ids.md#changing-it).
 
 ## Positions
 

@@ -39,6 +39,7 @@ from connectors.sources.mssql.validator import MSSQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    QueryIdColumnsError,
     configured_tables,
     hash_id,
     is_wildcard,
@@ -48,6 +49,7 @@ from connectors.sources.shared.database.sql_source import (
     TABLE_STREAM_PREFIX,
     CheckpointedSqlSource,
     cursor_configuration,
+    document_id_configuration,
     primary_key,
 )
 
@@ -229,6 +231,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 "ui_restrictions": ["advanced"],
                 "validations": [{"type": "greater_than", "constraint": 0}],
             },
+            **document_id_configuration(order=17),
         }
 
     async def validate_config(self):
@@ -281,14 +284,13 @@ class MSSQLDataSource(CheckpointedSqlSource):
             column_names=column_names, schema=self.schema, tables=tables
         )
 
-        if not set(primary_key_columns) - set(column_names):
-            async for row in streamer:
-                row = dict(zip(column_names, row, strict=True))
-                yield row
-        else:
-            self._logger.warning(
-                f"Skipping query {query} for tables {', '.join(tables)} as primary key column name is not present in query."
-            )
+        missing = set(primary_key_columns) - set(column_names)
+        if missing:
+            raise QueryIdColumnsError.not_returned(tables, query, missing)
+
+        async for row in streamer:
+            row = dict(zip(column_names, row, strict=True))
+            yield row
 
     def _table_stream(self, table):
         return f"{TABLE_STREAM_PREFIX}{self.schema}.{table}"
@@ -299,6 +301,14 @@ class MSSQLDataSource(CheckpointedSqlSource):
     def _id_columns(self, columns):
         key = [column for column in columns if column.key_position is not None]
         return sorted(key, key=lambda column: column.name)
+
+    def _id_names(self):
+        return [self.database, self.schema]
+
+    def _doc_id(self, tables, row, key_names):
+        if self._deconflicted_ids:
+            return self._deconflicted_id(tables, row, key_names)
+        return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
 
     async def _doc_factory(self, client, table, columns):
         try:
@@ -326,10 +336,9 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 column_names=column_names, schema=self.schema, tables=[table]
             )
             row = dict(zip(names, values, strict=True))
-            doc_id = f"{self.database}_{self.schema}_{hash_id([table], row, keys)}"
             return self.row2doc(
                 row=row,
-                doc_id=doc_id,
+                doc_id=self._doc_id([table], row, keys),
                 table=table,
                 timestamp=last_update_time or iso_utc(),
             )
@@ -368,10 +377,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
             primary_key_columns = id_columns
 
         if not primary_key_columns:
-            self._logger.warning(
-                f"Skipping tables {', '.join(tables)} from database {self.database} since no primary key is associated with them. Assign primary key to the tables to index it in the next sync interval."
-            )
-            return
+            raise QueryIdColumnsError.no_key(tables, query)
 
         last_update_times = list(
             filter(
@@ -396,11 +402,12 @@ class MSSQLDataSource(CheckpointedSqlSource):
             tables=tables,
             query=query,
         ):
-            doc_id = f"{self.database}_{self.schema}_{hash_id(list(tables), row, primary_key_columns)}"
-
             yield self.serialize(
                 doc=self.row2doc(
-                    row=row, doc_id=doc_id, table=tables, timestamp=last_update_time
+                    row=row,
+                    doc_id=self._doc_id(tables, row, primary_key_columns),
+                    table=tables,
+                    timestamp=last_update_time,
                 )
             )
 
@@ -421,6 +428,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
             The document of every row, and checkpoints from which an interrupted sync continues.
         """
         self._logger.info("Successfully connected to Microsoft SQL")
+        self._full_sync_writes_ids()
         read_streams = set()
         tables_can_be_hidden = False
         if filtering and filtering.has_advanced_rules():
@@ -485,6 +493,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
         Yields:
             The document of every such row, and checkpoints from which the next incremental sync continues.
         """
+        self._incremental_sync_keeps_ids(sync_cursor)
         if filtering and filtering.has_advanced_rules():
             self._logger.warning(
                 "Incremental syncs do not run advanced sync rules. Changes are picked up by the next full sync."
@@ -501,7 +510,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
 
     def _selected_tables(self):
         selected = self.selected_streams()
-        if not selected:
+        if selected is None:
             return None
         prefix = f"{TABLE_STREAM_PREFIX}{self.schema}."
         return {
@@ -613,6 +622,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
         client = self.mssql_client
         await self._check_table_ids(self.mssql_client, (await self._tables())[0])
         tables = self._streamed = await self._streamed_tables()
+        self._streaming_sync_keeps_ids({table.stream: table.state for table in tables})
         self._logger.info(
             f"Streaming the changes of {len(tables)} tables of schema '{self.schema}' from their change tables"
         )

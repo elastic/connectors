@@ -487,7 +487,7 @@ class BaseDataSource:
         self._checkpoints = {}
         self._synced_streams = {}
         self._streaming_position = None
-        self._selected_streams = {}
+        self._selected_streams = None
         self.connector_id = None
 
         if self.configuration.get("use_text_extraction_service"):
@@ -538,6 +538,16 @@ class BaseDataSource:
     def get_default_configuration(cls):
         """Returns a dict with a default configuration"""
         raise NotImplementedError
+
+    @classmethod
+    def existing_connector_values(cls):
+        """Values by field for a connector whose stored configuration lacks the field.
+
+        A field that is added to the default configuration reaches the connectors that exist
+        with its default value. A source lists the fields here whose default would change what
+        such a connector already synced.
+        """
+        return {}
 
     @classmethod
     def basic_rules_validators(cls):
@@ -865,11 +875,16 @@ class BaseDataSource:
     def set_selected_streams(self, selected_streams):
         """Receives the streams the user selected before a content sync starts.
 
-        `selected_streams` are `SelectedStream`s or their dictionaries. Without a
-        selection the source decides from its configuration what to sync.
+        `selected_streams` are `SelectedStream`s or their dictionaries. `None` is no
+        selection, the source then decides from its configuration what to sync. An
+        empty list selects no stream.
         """
+        if selected_streams is None:
+            self._selected_streams = None
+            return
+
         selected = {}
-        for stream in selected_streams or []:
+        for stream in selected_streams:
             if not isinstance(stream, SelectedStream):
                 if not stream.get("name"):
                     self._logger.warning(
@@ -881,11 +896,11 @@ class BaseDataSource:
         self._selected_streams = selected
 
     def selected_streams(self):
-        """The selected streams by name, empty when the user selected none."""
+        """The selected streams by name, `None` when the user made no selection."""
         return self._selected_streams
 
     def selected_stream(self, name):
-        return self._selected_streams.get(name)
+        return (self._selected_streams or {}).get(name)
 
     async def stream_mappings(self):
         """Returns Elasticsearch field mappings for the documents of the selected streams, by document field.

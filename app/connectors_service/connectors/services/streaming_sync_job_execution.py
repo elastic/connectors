@@ -79,8 +79,12 @@ class StreamingSyncJobExecutionService(JobExecutionService):
             yield sync_job
 
     async def _sync(self, sync_job):
-        if await self.sync_job_index.content_sync_waiting_or_running(
-            sync_job.connector_id
+        # Ending a canceled job writes no document, so it does not wait for a content sync.
+        if (
+            sync_job.status != JobStatus.CANCELING
+            and await self.sync_job_index.content_sync_waiting_or_running(
+                sync_job.connector_id
+            )
         ):
             sync_job.log_debug("A content sync is waiting or running, skip the job...")
             return

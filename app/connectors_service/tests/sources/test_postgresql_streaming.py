@@ -50,6 +50,7 @@ from connectors.sources.postgresql.replication import (
     XLogData,
     format_lsn,
 )
+from connectors.sources.shared.database.generic_database import deconflicted_id
 from tests.sources.test_postgresql_checkpointing import (
     COLUMNS,
     TABLE_SNAPSHOT,
@@ -1303,9 +1304,9 @@ async def test_streaming_uses_composite_keys_in_key_order(
     await streamed(connector_index, database, 0x1100)
     await stop(task)
 
-    assert full_sync_ids == {"xe_public_a_x%5Fy_1", "xe_public_a_x%5Fy_2"}
-    assert set(es.docs) == {"xe_public_a_x%5Fy_2"}
-    assert es.docs["xe_public_a_x%5Fy_2"]["public_a_name"] == "changed"
+    assert full_sync_ids == {"xe_public_a_x_y_1", "xe_public_a_x_y_2"}
+    assert set(es.docs) == {"xe_public_a_x_y_2"}
+    assert es.docs["xe_public_a_x_y_2"]["public_a_name"] == "changed"
 
 
 async def test_streaming_truncate_deletes_the_documents_of_that_table(
@@ -1875,6 +1876,22 @@ async def test_source_refuses_to_stream_without_a_selected_table(database):
     with pytest.raises(StreamNotSelectedError):
         await anext(data_source.get_docs_streaming())
     await data_source.close()
+
+
+async def test_streaming_with_an_empty_selection_opens_no_replication_stream(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    select(connector_index)
+
+    started = list(database.started_from)
+    _, job_index, task = start_streaming(connector_index)
+    await task
+
+    assert job_index.source["status"] == JobStatus.SUSPENDED.value
+    assert database.started_from == started
+    assert position(connector_index, "a") == "0/1000"
 
 
 async def test_streaming_needs_a_full_sync_first(es, connector_index, database):
@@ -3108,3 +3125,160 @@ async def test_client_gives_up_on_a_table_that_keeps_changing():
         await client._rows_of("orders", [PAGE_KEY], read)
 
     assert read.await_count == 4
+
+
+async def test_streaming_writes_the_deconflicted_ids_of_a_full_sync(
+    es, connector_index, database
+):
+    database.data = {"user": user_table(), "user_role": table(5, 6)}
+    select(connector_index, streaming=["user", "user_role"])
+    await full_sync(connector_index, deconflicted_ids=True)
+    assert set(es.docs) == {
+        "xe_public_user_role_5",
+        "xe_public_user%5Frole_5",
+        "xe_public_user%5Frole_6",
+    }
+    full_sync_doc = dict(es.docs["xe_public_user%5Frole_6"])
+
+    database.data["user"].rows[0]["name"] = "changed"
+    database.data["user"].rows.append(
+        {"tenant": "role", "id": 6, "name": "b", "updated_at": 1}
+    )
+    database.data["user_role"].rows.pop(0)
+    database.data["user_role"].rows[0]["name"] = "changed"
+    user, user_role = database.oid("user"), database.oid("user_role")
+    database.changes(
+        database.relation("user"),
+        database.relation("user_role"),
+        *database.transaction(
+            0x1100,
+            update(user, ("role", "5", "changed", "1")),
+            insert(user, "role", "6", "b", "1"),
+            delete(user_role, "5", None, None),
+            update(user_role, ("6", "changed", "1")),
+        ),
+    )
+    _, _, task = start_streaming(connector_index, deconflicted_ids=True)
+
+    await streamed(connector_index, database, 0x1100)
+    await stop(task)
+
+    assert {doc_id: doc["table"] for doc_id, doc in es.docs.items()} == {
+        "xe_public_user_role_5": "user",
+        "xe_public_user_role_6": "user",
+        "xe_public_user%5Frole_6": "user_role",
+    }
+    assert es.docs["xe_public_user_role_5"]["public_user_name"] == "changed"
+    changed = es.docs["xe_public_user%5Frole_6"]
+    assert changed["public_user_role_name"] == "changed"
+    ignored = ("public_user_role_name", "_timestamp", "_sync_snapshot")
+    assert {key: value for key, value in changed.items() if key not in ignored} == {
+        key: value for key, value in full_sync_doc.items() if key not in ignored
+    }
+    assert all(
+        stream_["state"]["deconflicted_ids"] is True
+        for stream_ in streams(connector_index).values()
+    )
+
+
+@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
+async def test_streaming_needs_a_full_sync_after_the_id_setting_changed(
+    es, connector_index, database, before, after
+):
+    database.data = {"emp_table": table(1, 2), "plain": table(1)}
+    select(connector_index, streaming=["emp_table"], full=["plain"])
+    await full_sync(connector_index, deconflicted_ids=before)
+    docs = dict(es.docs)
+    oid = database.oid("emp_table")
+    database.data["emp_table"].rows.append(row(3))
+    database.changes(
+        database.relation("emp_table"),
+        *database.transaction(0x1100, insert(oid, "3", "x", "1")),
+    )
+
+    _, job_index, task = start_streaming(connector_index, deconflicted_ids=after)
+    await task
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert (
+        "Stream 'table:public.emp_table' can't continue from the stored position: "
+        f"'Deconflicted document ids' was turned {'on' if after else 'off'} and the documents have the ids from before. Run a full sync."
+    ) in job_index.source["error"]
+    assert position(connector_index, "emp_table") is None
+    assert streams(connector_index)[stream("plain")]["state"] is not None
+    assert database.started_from == []
+    assert es.docs == docs
+
+    await full_sync(connector_index, deconflicted_ids=after)
+
+    table_name = "emp%5Ftable" if after else "emp_table"
+    assert set(es.docs) == {
+        f"xe_public_{table_name}_1",
+        f"xe_public_{table_name}_2",
+        f"xe_public_{table_name}_3",
+        "xe_public_plain_1",
+    }
+    state = streams(connector_index)[stream("emp_table")]["state"]
+    assert len(database.connections) == 2
+    assert state.get("deconflicted_ids", False) is after
+
+    database.data["emp_table"].rows.pop(0)
+    lsn = int(state["lsn"].split("/")[1], 16) + 0x100
+    database.stream.clear()
+    database.changes(
+        database.relation("emp_table"),
+        *database.transaction(lsn, delete(oid, "1", None, None)),
+    )
+    _, _, task = start_streaming(connector_index, deconflicted_ids=after)
+    await streamed(connector_index, database, lsn)
+    await stop(task)
+
+    assert set(es.docs) == {
+        f"xe_public_{table_name}_2",
+        f"xe_public_{table_name}_3",
+        "xe_public_plain_1",
+    }
+
+
+async def test_streaming_hashes_an_over_long_deconflicted_id_as_the_full_sync_does(
+    es, connector_index, database
+):
+    def item(tenant, name="a"):
+        return {"tenant": tenant, "id": 5, "name": name, "updated_at": 1}
+
+    long_tenant, other_tenant = "é" * 300, "€" * 200
+    database.data = {
+        "user": FakeTable(
+            item(long_tenant),
+            item(other_tenant),
+            key=("tenant", "id"),
+            columns={"tenant": "text"} | COLUMNS,
+        )
+    }
+    select(connector_index, streaming=["user"])
+    await full_sync(connector_index, deconflicted_ids=True)
+    updated, deleted = (
+        deconflicted_id(["xe", "public"], ["user"], [tenant, 5])
+        for tenant in (long_tenant, other_tenant)
+    )
+    assert set(es.docs) == {updated, deleted}
+    assert updated.startswith("hash:") and deleted.startswith("hash:")
+
+    rows = database.data["user"].rows
+    rows[0]["name"] = "changed"
+    rows.pop(1)
+    oid = database.oid("user")
+    database.changes(
+        database.relation("user"),
+        *database.transaction(
+            0x1100,
+            update(oid, (long_tenant, "5", "changed", "1")),
+            delete(oid, other_tenant, "5", None, None),
+        ),
+    )
+    _, _, task = start_streaming(connector_index, deconflicted_ids=True)
+    await streamed(connector_index, database, 0x1100)
+    await stop(task)
+
+    assert set(es.docs) == {updated}
+    assert es.docs[updated]["public_user_name"] == "changed"
