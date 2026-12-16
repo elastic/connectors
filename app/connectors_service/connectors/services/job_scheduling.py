@@ -38,12 +38,19 @@ from connectors.protocol import (
 from connectors.services.base import BaseService
 from connectors.utils import ConcurrentTasks, get_source_klass
 
-STREAMING_SETTINGS_FIELDS = ("scheduling.streaming",)
+STREAMING_SETTINGS_FIELDS = ("scheduling.streaming", "selected_streams")
 
 
-def streaming_settings(streaming_scheduling):
+def streaming_settings(streaming_scheduling, selected_streams):
     """What a user changes about streaming and expects the scheduler to act on at once."""
-    return (streaming_scheduling.get("enabled", False) is True,)
+    selected = None
+    if isinstance(selected_streams, list):
+        selected = sorted(
+            (str(stream.get("name")), str(stream.get("cursor_field") or ""))
+            for stream in selected_streams
+            if stream.get("sync_mode") == SYNC_MODE_STREAMING
+        )
+    return (streaming_scheduling.get("enabled", False) is True, selected)
 
 
 class JobSchedulingService(BaseService):
@@ -75,16 +82,16 @@ class JobSchedulingService(BaseService):
     def _streaming_settings_changed(self, hit):
         source = hit.get("_source") or {}
         streaming = (source.get("scheduling") or {}).get("streaming") or {}
-        return streaming_settings(streaming) != self._streaming_settings.get(
-            hit["_id"], streaming_settings({})
-        )
+        return streaming_settings(
+            streaming, source.get("selected_streams")
+        ) != self._streaming_settings.get(hit["_id"], streaming_settings({}, None))
 
     async def _schedule(self, connector):
         # To do some first-time stuff
         just_started = self.first_run
         self.first_run = False
         self._streaming_settings[connector.id] = streaming_settings(
-            connector.streaming_sync_scheduling
+            connector.streaming_sync_scheduling, connector.selected_streams
         )
 
         if self.running is False:

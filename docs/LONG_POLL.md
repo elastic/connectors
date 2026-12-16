@@ -14,7 +14,7 @@ Elasticsearch answers when the index is written to, or when the timeout passes. 
 
 | Service | Index | Wake-up query |
 |---|---|---|
-| Job scheduling | `.elastic-connectors` | connectors of this service with status `created` or `configured`, with edited sync rules, or whose `scheduling.streaming.enabled` changed |
+| Job scheduling | `.elastic-connectors` | connectors of this service with status `created` or `configured`, with edited sync rules, or whose `scheduling.streaming.enabled` or streams selected for streaming changed |
 | Content sync job execution | `.elastic-connectors-sync-jobs` | `full` and `incremental` jobs of this service's connectors that are not `in_progress` or `canceling`, and their `streaming` jobs that stopped |
 | Access control sync job execution | `.elastic-connectors-sync-jobs` | `access_control` jobs of this service's connectors that are not `in_progress` or `canceling` |
 | Streaming sync job execution | `.elastic-connectors-sync-jobs` | `streaming` jobs of this service's connectors that are `pending` or `suspended`, and their `full` and `incremental` jobs that ended |
@@ -33,7 +33,7 @@ A streaming job and the content syncs of its connector take turns, see [STREAMIN
 - The content service wakes up for a streaming job that is `suspended`, `canceled` or `error`, because a content sync does not start while the streaming job runs.
 - A running streaming job reports every few seconds. These writes keep the status `in_progress` and wake no service up.
 
-The scheduler wakes up when `scheduling.streaming.enabled` of a connector is turned on or off. The field is not mapped, so a query can't select it. The scheduler remembers the value it last acted on per connector, and the search after a write returns the value of the connectors that were written to. It wakes up when one differs. Its own writes, heartbeats and sync bookkeeping leave the value as it is.
+The scheduler wakes up when `scheduling.streaming.enabled` of a connector is turned on or off, and when the streams in `selected_streams` with the sync mode `streaming` change. The fields are not mapped, so a query can't select them. The scheduler remembers the values it last acted on per connector, and the search after a write returns the values of the connectors that were written to. It wakes up when one differs. Its own writes, heartbeats and sync bookkeeping leave the values as they are.
 
 The regular poll finds what depends on time passing: a streaming job whose worker stopped reporting is taken over at the first poll after 60 seconds without a report. The scheduler creates the streaming job of a connector at the first poll after its full sync completed.
 

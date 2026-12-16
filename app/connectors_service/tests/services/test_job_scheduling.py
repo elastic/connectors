@@ -703,10 +703,14 @@ async def test_streaming_sync_is_not_created(
 @pytest.mark.asyncio
 async def test_scheduling_a_connector_remembers_its_streaming_settings(set_env):
     connector = streaming_connector()
+    connector.selected_streams = [
+        {"name": "orders", "sync_mode": "streaming", "cursor_field": "updated_at"},
+        {"name": "users", "sync_mode": "full"},
+    ]
     connector.prepare = AsyncMock(side_effect=DocumentNotFoundError())
     service = JobSchedulingService(load_config(CONFIG_FILE))
     service.running = True
 
     await service._schedule(connector)
 
-    assert service._streaming_settings == {"1": (True,)}
+    assert service._streaming_settings == {"1": (True, [("orders", "updated_at")])}

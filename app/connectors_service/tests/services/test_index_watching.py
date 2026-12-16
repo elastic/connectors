@@ -44,7 +44,7 @@ SERVICES = [
             CONNECTORS_INDEX,
             scheduling_wake_up_query([], ["1"]),
             candidates=supported_connectors_query([], ["1"]),
-            source=("scheduling.streaming",),
+            source=("scheduling.streaming", "selected_streams"),
         ),
         id="schedule",
     ),
@@ -348,8 +348,8 @@ async def test_scheduler_wakes_up_when_streaming_is_turned_on_or_off(indices, se
     service.idling = 30
     service.service_config["long_poll_min_interval"] = 0.01
 
-    def seen(enabled):
-        service._streaming_settings["1"] = (enabled,)
+    def seen(enabled, selected=None):
+        service._streaming_settings["1"] = (enabled, selected)
 
     assert await polls_while(service, indices, es, [connector_document()]) == 0
 
@@ -381,6 +381,19 @@ async def test_scheduler_wakes_up_when_streaming_is_turned_on_or_off(indices, se
         await write(connector_document(**streaming(False), last_seen="later"), 0)
         await write(connector_document(last_seen="even later"), 0)
 
+        orders = {"name": "orders", "sync_mode": "streaming"}
+        users = {"name": "users", "sync_mode": "full"}
+        await write(connector_document(selected_streams=[orders]), 1)
+        seen(False, [("orders", "")])
+        await write(connector_document(selected_streams=[orders], last_seen="x"), 0)
+        # Only the streams that are streamed matter to the streaming job.
+        await write(connector_document(selected_streams=[users, orders]), 0)
+        await write(connector_document(selected_streams=[users]), 1)
+        seen(False, [])
+        await write(
+            connector_document(selected_streams=[users | {"cursor_field": "at"}]), 0
+        )
+
         service.stop()
         with pytest.raises(asyncio.CancelledError):
             await running
@@ -394,7 +407,7 @@ def test_scheduler_remembers_the_streaming_settings_it_acted_on(set_env):
     assert service._streaming_settings_changed(on)
     assert not service._streaming_settings_changed(off)
 
-    service._streaming_settings["1"] = (True,)
+    service._streaming_settings["1"] = (True, None)
 
     assert not service._streaming_settings_changed(on)
     assert service._streaming_settings_changed(off)
