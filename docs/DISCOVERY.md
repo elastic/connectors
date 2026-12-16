@@ -117,3 +117,11 @@ Full syncs read the collection whatever is selected, also with an empty selectio
 Every table of the configured schema that the user may read and that has a primary key is a stream named `table:<schema>.<table>`. `incremental` and `default_cursor_field` are chosen as for PostgreSQL. `streaming` is offered when the table has a capture instance of change data capture and the user may read the `cdc` schema.
 
 A selection is followed as for MySQL. A stream selected as `streaming` is read by full syncs, skipped by incremental syncs and followed by a [streaming sync](cdc/mssql.md).
+
+## Planned
+
+Decided on 16 December 2026. The code on this branch does not do this yet.
+
+- **The service wakes up when the connector indices change.** The 30 second sleep between polls becomes a request that Elasticsearch holds until one of the indices is written, so a configuration change leads to a new catalog within about a second. This comes as its own change, with a fallback to sleeping.
+- **Refresh on request.** A `discovery` object on the connector document with `requested_at`, `state` and `error`, set through `POST _connector/{connector_id}/_discover`. The service runs discovery when the request is newer than the catalog and writes the outcome, so a failed discovery is visible and not only logged.
+- **Connection test on request.** A `connection_test` object with the same shape, set through `POST _connector/{connector_id}/_test_connection`. It tests the saved configuration.
