@@ -15,11 +15,11 @@ The position of a streaming sync is one place in the binary log of the server:
 | `ON` | The set of executed transactions | `{"gtid": "<uuid>:1-63454"}` |
 | anything else, or `ON` with tagged GTIDs or an empty executed set | Binary log file and offset | `{"file": "binlog.000002", "pos": 11649508, "server_uuid": "<uuid>"}`, with `"snapshot": true` when a full sync stored it |
 
-A full sync reads the position before it reads the first row and stores it in the checkpoint of every table, under the key `binlog` next to the keys of the full and incremental sync (`pk`, `cursor`). A full sync that resumes an interrupted one keeps the position the interrupted sync took, because the rows that sync already read are only covered by that position. The full sync does not fail when the server has no binary log or the user may not read the position. It logs the reason and stores no position.
+A full sync reads the position before it reads the first row and stores it in the checkpoint of every table, under the key `binlog` next to the keys of the full and incremental sync (`pk`, `cursor`). When the full sync completes, the framework stores these checkpoints as `streams.<table>.start_position` on the streaming job of the connector, `<connector id>-streaming`. A full sync that resumes an interrupted one keeps the position the interrupted sync took, because the rows that sync already read are only covered by that position. The full sync does not fail when the server has no binary log or the user may not read the position. It logs the reason and stores no position.
 
-A streaming sync starts at the earliest position of the tables it follows and repeats every change after it. Repeating is harmless: a row change becomes an index or delete operation on one document id, and operations on one id are applied in order. The positions of the tables only differ after a job was stopped between the checkpoints of two tables.
+A streaming sync has one position for all tables, the place of its reader in the binary log. It is saved as `position` on the streaming job. After a full sync the job has no position yet, and the reader starts at the earliest start position of the tables it follows. Afterwards it continues from `position` and repeats every change after it. Repeating is harmless: a row change becomes an index or delete operation on one document id, and operations on one id are applied in order.
 
-The position is the same for all tables and stored on each of them, so that it tells for every table whether its documents are consistent with it. A table without a position, for example one that was added to the selection after the last full sync, is not streamed until a full sync read it.
+One position is safe because the binary log is one ordered log and one reader follows it: every change of every followed table before the position was yielded. Which tables are consistent with it is on the job, per stream: `snapshot: done` for a table a full sync read. A table that waits for its snapshot, for example one that was added to the selection after the last full sync, is not streamed until a full sync read it.
 
 An incremental sync keeps the `binlog` key of a table, and a streaming sync keeps `pk` and `cursor`.
 
@@ -70,7 +70,7 @@ The connector does not read rows back from the table when it sees a change. The 
 
 ### Checkpoints
 
-A checkpoint is the position after a committed transaction (an XID event, a `COMMIT` or a DDL statement), for every followed table. It is yielded
+The source yields its position after a committed transaction (an XID event, a `COMMIT` or a DDL statement), once for all followed tables. It is yielded
 
 - after a commit, as soon as the reader has nothing more to hand over, which is the normal case and keeps the delay low,
 - under load after 1,000 changes or 1 second,
@@ -78,14 +78,14 @@ A checkpoint is the position after a committed transaction (an XID event, a `COM
 
 The position also moves for transactions that change other tables or databases, so a quiet table does not hold the position back.
 
-The rows of a transaction are sent to Elasticsearch while the transaction is read, so a transaction of any size is never held in memory. Inside a large transaction the checkpoints carry the position before the transaction, so the job can be stopped and its position saved at any of them. A job that stops or crashes inside a transaction applies that transaction again from its start.
+The rows of a transaction are sent to Elasticsearch while the transaction is read, so a transaction of any size is never held in memory. Inside a large transaction the yielded position is the one before the transaction, so the job can be stopped and its position saved at any of them. A job that stops or crashes inside a transaction applies that transaction again from its start.
 
 ### Tables and stream selection
 
 Every table is a stream `table:<table>`, as for full syncs.
 
 - With selected streams, a streaming sync follows the tables that are selected with the sync mode `streaming`. A job fails when no table is selected for it. Tables selected as `full` or `incremental` are not streamed.
-- Without a selection it follows the configured tables, or with `*` every table a full sync stored a position for.
+- Without a selection it follows the configured tables, or with `*` every table a full sync left a start position for.
 - The catalog lists `streaming` as a sync mode of every table when the server meets the [requirements](#server-requirements).
 - Advanced sync rules are queries, which a row change can't be matched against. A streaming sync with advanced rules fails.
 
@@ -164,7 +164,7 @@ The connector registers with the host name `elastic-connectors`, so `SHOW REPLIC
 
 ## Failure modes
 
-"Full sync" means: the job fails with `StreamingResyncRequired`, the position of the named tables is removed, and the next completed full sync stores a new one. A job that is started again follows the tables that still have a position. Removing the position also removes the cursor of incremental syncs for those tables.
+"Full sync" means: the job fails with `StreamingResyncRequired`, the streams of the named tables go back to `snapshot: pending`, and the next completed full sync takes new snapshots. When the scheduler starts the job again it follows the tables that still have a snapshot, from `position`. When every followed table is named, `position` is cleared. The cursors of incremental syncs are in `sync_cursor` on the connector and are not touched.
 
 | What happens | Result | What to do |
 | --- | --- | --- |
@@ -184,7 +184,9 @@ The connector registers with the host name `elastic-connectors`, so `SHOW REPLIC
 | Elasticsearch slow or down | The buffer fills, the thread waits, the server stops sending. If that lasts longer than `net_write_timeout` (60 seconds by default) the server closes the connection and the reader connects again later | |
 | A value can't be decoded | Job fails, position kept. The job fails again at the same change when it is restarted | Report it. A full sync moves the position past the change |
 
-With `scheduling.streaming.enabled` the scheduler creates a streaming job while any table of the connector has stored state, after a failure with a delay that grows from 15 seconds to 15 minutes. A job that failed with its position kept therefore fails again at that pace until its cause is fixed. The same happens after every followed table lost its position while tables that are not streamed, for example ones selected as `incremental`, still have state: every attempt creates a job that fails with "Run a full sync" until a full sync ran.
+Streaming is turned on with `scheduling.streaming.enabled` on the connector. A job that failed is started again by the scheduler at `restart.next_attempt_at`, with a delay that grows from 15 seconds to 15 minutes per failure in a row. A job that failed with its position kept therefore fails again at that pace until its cause is fixed. A job whose followed tables all wait for a snapshot is not started again before a full sync ran.
+
+A change of `password`, `fetch_size`, `retry_count` or `binlog_server_id` restarts the reader at its position. A change of any other configuration field, such as host, database or tables, clears the position and asks for a full sync. Turning streaming off keeps the position until `release_at` on the job, see [Turning streaming off](../STREAMING.md#turning-streaming-off). The binary log has to cover that time.
 
 ## Operations
 
@@ -192,9 +194,9 @@ With `scheduling.streaming.enabled` the scheduler creates a streaming job while 
 - **Keep a full sync schedule.** A full sync is the only thing that brings all documents to a new table definition, removes what a lost position left behind and picks up new tables.
 - **Use `gtid_mode=ON` and `binlog_row_metadata=FULL`.** The first keeps the position valid after a failover, needs one privilege less and makes the start after a full sync exact without reading part of the binary log twice. The second makes column changes exact.
 - **See the connector on the server.** `SHOW REPLICAS` lists it as `elastic-connectors`. `SHOW PROCESSLIST` shows its `Binlog Dump` or `Binlog Dump GTID` connection.
-- **Lag.** The position of the connector is in `sync_cursor.checkpoint.streams[].state.binlog` on the connector document. With GTIDs, `SELECT GTID_SUBTRACT(@@global.gtid_executed, '<position>')` is what the connector has not applied yet.
+- **Lag.** The position of the connector is `position` on the streaming job (`GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming`), and `sync_health.lag_seconds` next to it. With GTIDs, `SELECT GTID_SUBTRACT(@@global.gtid_executed, '<position>')` is what the connector has not applied yet.
 - **Load on the server.** One binlog dump connection and one idle connection per streaming job. The server sends the events of every database and filters nothing, so a busy server costs network and CPU on the connector even when the followed tables are quiet.
-- **Many tables.** Every checkpoint is written for every followed table, and every saved position is reported per table to the sync job. With hundreds of followed tables that is hundreds of small requests per `elasticsearch.bulk.checkpoint.interval`.
+- **Many tables.** A save writes the one position, whatever the number of followed tables. The entry of a table on the job is only written when its counters changed.
 
 ## Values
 
@@ -264,12 +266,12 @@ What depends on the inside of the library: the connector changes the column obje
 - **Reading rows back by primary key** (the binary log only says which rows changed, the values come from a `SELECT`, as the MongoDB source does with `updateLookup`). It would give the values of a full sync without any conversion. It was rejected because the binary log is ahead of what a `SELECT` sees, see [Documents](#documents), and because it adds a query per batch of changes to the server.
 - **Debezium or Maxwell beside the connector.** Another service to run, with a Kafka or a queue in between, for a connector whose point is to need neither.
 - **Polling by cursor column**, which is what incremental syncs do. It misses deletes and needs a column that every write updates.
-- **One stream that holds the position.** It would take one checkpoint where there is now one per table. It would not tell which tables are consistent with the position, and the stream would not be in the catalog.
+- **A position per table.** The first version stored the position in the checkpoint of every table. The position is now one value on the streaming job, and the job says per table whether its snapshot is done.
 - **A global read lock around reading the file position** (`FLUSH TABLES WITH READ LOCK`, as backup tools do). It makes the position exact, needs the `RELOAD` privilege, blocks every write on the server for a moment and is not allowed on managed services.
 - **Starting the stream at the beginning of the binary log file** of the full sync. Always safe and without the first pass, but it repeats up to 1 GB of changes after every full sync.
 - **A stable server id derived from the configuration.** Two connectors with the same configuration, for example two indices from one database, would end each other's connection in a loop.
 
 ## Changes outside the MySQL source
 
-- `connectors_sdk.source.StreamingResyncRequired` takes an optional `streams`, for sources whose streams share one position. The job runner removes the position of all of them. Without `streams` it behaves as before.
+- `connectors_sdk.source.StreamingResyncRequired` takes one stream or a list of them, for sources whose streams share one position. The job runner sets all of them back to `snapshot: pending`.
 - `mysql-replication` in `pyproject.toml` and `NOTICE.txt`.

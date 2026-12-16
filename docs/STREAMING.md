@@ -1,61 +1,154 @@
 # Streaming syncs
 
-A streaming sync is a sync job that does not end. It applies the changes of the source as they happen and saves its position through the [checkpoint contract](CHECKPOINTS.md). This is a proof of concept, implemented for MongoDB change streams, PostgreSQL logical replication, SQL Server change data capture and the MySQL binary log.
+A streaming sync is a sync job that does not end. It applies the changes of the source as they happen and saves its position on its job document. This is a proof of concept, implemented for MongoDB change streams, PostgreSQL logical replication, SQL Server change data capture and the MySQL binary log.
 
-[cdc/README.md](cdc/README.md) has the contract for sources in full: what they yield, how they learn which positions are saved, and how what they leave on the backend is cleaned up. [cdc/postgresql.md](cdc/postgresql.md) describes PostgreSQL. [cdc/operations.md](cdc/operations.md) describes what keeps a worker that lost its job from writing, what happens to documents Elasticsearch rejects, the lag and health a job reports, and the settings.
+[cdc/README.md](cdc/README.md) has the contract for sources in full: what they yield, how they learn which position is saved, and how what they leave on the backend is cleaned up. [cdc/postgresql.md](cdc/postgresql.md) describes PostgreSQL. [cdc/operations.md](cdc/operations.md) describes what keeps a worker that lost its job from writing, what happens to documents Elasticsearch rejects, the lag and health a job reports, and the settings.
 
-## Job type
+## The streaming job
 
-`streaming` is a fourth job type, run by the `sync_streaming` service.
+A connector has one streaming job. It is the document `<connector id>-streaming` in the sync jobs index, created once and kept for the life of the connector. The `sync_streaming` service runs it.
 
-- The job stays `in_progress`. It reports every 10 seconds, so it is not idle.
-- Service shutdown or a waiting content sync suspends it. A canceled job ends as `canceled`, a failed one as `error`. It never completes.
-- A job that stopped reporting for `service.streaming_takeover_timeout` (60 seconds) lost its worker. The next service that polls takes it over, unless it is the service that still runs the job: a job also stops reporting while Elasticsearch does not answer. The idle job cleanup leaves streaming jobs alone.
-- One worker runs a job. A worker claims a job with the sequence number it read it with and stores a `worker_id` on it, so of several services that find the same job one gets it. A worker that finds another `worker_id` on its job stops without writing positions or job state.
-- A worker that lost its job does not write to the index either: it only starts a bulk request while its last report is less than half the takeover timeout old, its documents carry the write epoch of its claim as their version, and positions are only saved for the epoch that is registered on the connector. See [Write-path fencing](cdc/operations.md#write-path-fencing).
-- A document Elasticsearch rejects is skipped and recorded on the job, see [Rejected documents](cdc/operations.md#rejected-documents).
-- The job writes its lag and health to `sync_health` on the job and the connector, see [Lag and health](cdc/operations.md#lag-and-health).
-- One streaming job runs per connector. A job that finds an earlier active streaming job of its connector ends as `canceled`.
-- A job follows the connector's settings, see [Changed settings](#changed-settings).
-- It does not change `last_sync_status` and the other `last_sync_*` fields of the connector.
-- It never deletes documents that the source did not report as deleted.
+```
+GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming
+```
 
-Start one with `POST _connector/_sync_job {"id": "<connector id>", "job_type": "streaming", "trigger_method": "on_demand"}`. An Elasticsearch without the job type rejects this, see below.
+```json
+{
+  "job_type": "streaming",
+  "status": "in_progress",
+  "connector": { "id": "...", "configuration": {}, "filtering": {}, "pipeline": {}, "selected_streams": [] },
+  "generation": 7,
+  "worker_id": "f3a1...",
+  "write_epoch": 41,
+  "write_epoch_counter": 41,
+  "lease_timeout": 60,
+  "lease_expires_at": "2026-12-16T10:00:45Z",
+  "last_seen": "2026-12-16T10:00:15Z",
+  "position": { "lsn": "0/5A3F2B8", "timeline": 1, "slot": "elastic_..." },
+  "checkpointed_at": "2026-12-16T10:00:14Z",
+  "streams": {
+    "table:public.orders": {
+      "definition": "<hash>",
+      "snapshot": "done",
+      "start_position": { "lsn": "0/4F00A10", "slot": "elastic_..." },
+      "status": "in_progress",
+      "indexed_document_count": 120000,
+      "deleted_document_count": 310,
+      "rejected_document_count": 2
+    },
+    "table:public.invoices": { "definition": "<hash>", "snapshot": "pending", "status": "pending" }
+  },
+  "sync_health": { "status": "healthy", "lag_seconds": 3 },
+  "restart": { "count": 2, "next_attempt_at": null, "last_error": "...", "last_error_at": "..." },
+  "release_at": null,
+  "events": [ { "at": "...", "generation": 7, "from": "error", "to": "pending", "reason": "..." } ]
+}
+```
 
-With `scheduling.streaming.enabled: true` on the connector document, the scheduler creates a streaming job whenever the connector has none, no content sync is waiting or running and a position is stored. The last content sync does not have to be completed: a full sync that fails leaves the positions of the last completed one in place. If the connector has selected streams, the position has to be that of a stream selected with the sync mode `streaming`. Disable the flag before canceling a job, otherwise the scheduler starts a new one. After a failed job the scheduler waits 15 seconds, doubled for every streaming job of the connector that failed in the last hour, up to 15 minutes.
+| Field | Meaning |
+| --- | --- |
+| `position` | Where the reader is in the change log of the source. One value for all streams. `null` after a full sync until the first save: the reader then starts from the `start_position` of its streams |
+| `checkpointed_at` | When `position` was last saved |
+| `streams.<name>.definition` | A hash of the stream's name, primary key (from the catalog), cursor field and sync mode |
+| `streams.<name>.snapshot` | `done` once a full sync read the stream, `pending` while it waits for one |
+| `streams.<name>.start_position` | The state the full sync completed the stream with, which is where its snapshot was taken |
+| `generation` | Goes up when the job leaves `error` or `canceled`, when its settings or streams change and when a full sync took new snapshots. Counters count per generation |
+| `worker_id`, `write_epoch`, `lease_expires_at`, `last_seen` | The worker that holds the job, see [Write-path fencing](cdc/operations.md#write-path-fencing) |
+| `restart` | How often the job failed in a row, when the scheduler starts it again and the last error |
+| `release_at` | Until when a job that was turned off keeps its position, see [Turning streaming off](#turning-streaming-off) |
+| `events` | The last 20 status changes with their reason |
+| `sync_health`, `rejected_document_count`, `rejected_documents` | See [operations.md](cdc/operations.md) |
+
+The job does not change `last_sync_status`, `sync_cursor` or any other field of the connector document. Full and incremental syncs keep their position in `sync_cursor` on the connector.
+
+### Status
+
+No status is final for a streaming job, and it is never `completed`.
+
+| From | To | When |
+| --- | --- | --- |
+| `pending`, `suspended` | `in_progress` | A service claims the job. It only does while streaming is on, no full or incremental sync is waiting or running and a stream has a snapshot |
+| `in_progress` | `in_progress` | Another service claims a job whose lease ran out: `service.streaming_takeover_timeout` (60 seconds) after its last report |
+| `in_progress` | `suspended` | The service shuts down, a full or incremental sync waits, or the settings or the selection of the connector changed. The next claim continues from `position` |
+| `in_progress` | `error` | The sync failed. `restart.count` goes up and `restart.next_attempt_at` is 15 seconds later, doubled for every failure in a row up to 15 minutes. A job that ran for 15 minutes counts from zero again |
+| `error` | `pending` | By the scheduler when `restart.next_attempt_at` has passed and a stream has a snapshot. The delay is on the document, so it survives a restart of the services |
+| `in_progress`, `canceling` | `canceled` | Streaming was turned off or the job was canceled |
+| `canceled` | `pending` | By the scheduler when streaming is turned on again |
+
+The idle job cleanup leaves the streaming job alone. A job that is deleted is created again without a position, see [Deleted job document](#deleted-job-document).
+
+### Turning streaming on
+
+Streaming is on while `scheduling.streaming.enabled` is `true` on the connector document and, if the connector has selected streams, one of them has the sync mode `streaming`. The scheduler then creates the job. A stream starts once a full sync read it:
+
+1. Select the streams and set the flag.
+2. Run a full sync. It reads every stream at a position the source chooses, and when it completes it writes `snapshot: done` and `start_position` for each of them to the streaming job.
+3. The streaming service claims the job and continues from there.
+
+A full sync that runs before the flag is set prepares the selected streams the same way. Without selected streams the flag has to be set before the full sync.
+
+```
+POST .elastic-connectors/_update/<connector id>
+{ "doc": { "scheduling": { "streaming": { "enabled": true } } } }
+```
+
+### Turning streaming off
+
+The intent is on the connector: clear `scheduling.streaming.enabled`. Canceling the job (`PUT _connector/_sync_job/<connector id>-streaming/_cancel`, or the cancel button of Kibana) does the same: the worker clears the flag and ends the job as `canceled`.
+
+- The job stays `canceled` through restarts of the services and through changes of configuration, sync rules, pipeline and selection. Such a change only updates the copy under `connector` and the stream entries.
+- It is a pause with a deadline. The position and what the source holds for it, such as a PostgreSQL replication slot, are kept until `release_at`: `service.streaming_pause_retention` seconds after the job stopped, 24 hours by default, or `scheduling.streaming.pause_retention` seconds if the connector document has it.
+- Setting the flag again before the deadline moves the job to `pending` with a new generation, and it continues from `position`. If the source lost the position meanwhile, the job fails as described under [Lost position](#lost-position).
+- When the deadline has passed, the scheduler clears `position`, sets every stream to `snapshot: pending`, records the event, logs a warning and asks the source to release what it holds (`release_streaming_resources`). A service that was not running at the deadline does this on its first pass. Turning streaming on after that needs a full sync.
+- Removing every stream with the sync mode `streaming` from the selection releases at once.
+
+A paused stream keeps history on the backend. On PostgreSQL the slot retains WAL for as long as the pause lasts.
 
 ## Changed settings
 
-A running job checks the connector every 5 seconds and ends when a setting it works with changed. Its last acknowledged positions are saved first.
+A running job checks the connector every 5 seconds.
 
-| Changed | The job | Continues as |
-| --- | --- | --- |
-| Configuration, sync rules or pipeline | ends as `canceled`, because a job works with the copy of them it was created with | a new job: the scheduler creates it when `scheduling.streaming.enabled` is set, otherwise the worker creates one for a job that was started on demand |
-| Selected streams | is suspended, because the selection is read from the connector when a job starts | the same job, resumed by the next service that polls |
-| Connector deleted | ends as `error` and releases what streaming left on the backend | nothing |
+| Changed | What happens |
+| --- | --- |
+| Sync rules, pipeline, or a configuration field the source lists as safe for the position (such as a batch size or a password) | The reader is suspended at its position. The next claim copies the settings to `connector` on the job, starts a new generation and continues from `position` |
+| Any other configuration field (such as host, database, schema or tables) | The same, and the position is no longer valid: `position` is cleared, every stream is `snapshot: pending`, and the source releases what it held with the configuration the position was read with. The next full sync takes new snapshots |
+| A stream is selected for streaming | It gets an entry with `snapshot: pending` and is streamed after the next full sync. The other streams continue, `position` does not move |
+| The definition of a stream changed (primary key, cursor field) | Its entry goes back to `snapshot: pending` and it is not streamed until the next full sync. The other streams continue |
+| A stream is no longer selected for streaming | Its entry is removed |
+| Connector deleted | The job ends as `error` and releases what streaming left on the backend |
 
-A pending or suspended job whose configuration, sync rules or pipeline are outdated is canceled when a service picks it up.
+Sync rules and pipelines are applied to documents as they are written. Documents that were written before a change keep their old form until the row changes or a full sync runs.
+
+Every source takes the snapshot of a stream in a full sync, which reads all selected streams. So a full sync is what brings a pending stream in, and it resets the start positions of all streams and clears `position`.
 
 ## Positions
 
-The position of each stream is a checkpoint in `sync_cursor.checkpoint.streams` on the connector, saved at most every `elasticsearch.bulk.checkpoint.interval` seconds and when the job stops. Only positions whose operations all have a final outcome in Elasticsearch are saved, so a restarted job repeats operations and never skips one. Repeating is harmless: operations on one id are applied in order and deleting a missing document is not an error. A position past a rejected document is saved after the job document has the record of that document.
+The reader has one position, because one reader follows one change log. It is saved to `position` on the job at most every `elasticsearch.bulk.checkpoint.interval` seconds and when the job stops. Only a position whose operations all have a final outcome in Elasticsearch is saved, so a restarted job repeats operations and never skips one. Repeating is harmless: operations on one id are applied in order and deleting a missing document is not an error. A position past a rejected document is saved in the same write as the record of that document.
 
-If Elasticsearch has `PUT _connector/_sync_job/{id}/_checkpoint`, each saved position is also written to the job as `streams.<stream>` with `status`, `error`, `indexed_document_count`, `deleted_document_count` and `rejected_document_count`. The counts are operations the source emitted for the stream, including repeated ones.
+Every write of the job, a save of the position included, is sent with the sequence number the document was read with. A worker that gets a conflict reads the document again. If it no longer names the worker, or the job is no longer running, the worker stops and saves nothing.
+
+The counters of the job and of its streams count the operations the source emitted, including repeated ones, since the start of the current generation. They stop at 2,147,483,647, which is what their fields hold, and a warning is logged once.
+
+### Lost position
+
+When the stream can't continue from its position, the source raises `StreamingResyncRequired` for one or several streams. The job ends as `error`, the named streams go back to `snapshot: pending`, and `position` is cleared when no stream is left that it is good for. The next completed full sync takes new snapshots.
+
+### Deleted job document
+
+If the document is missing, the scheduler creates it again. It has no position and no snapshot, so the next full sync starts over. Because nothing can continue from what the source held for the lost position, the source is asked to release it.
+
+The write epoch counter is lost with the document. The first job that meets a document with a higher version fails once with "a later claim of the connector wrote it" and raises the counter, see [operations.md](cdc/operations.md#write-path-fencing).
 
 ## Streaming and full syncs
 
-They never write at the same time:
+They never write at the same time. The write versions of two jobs order by when each job claimed its epoch, so a full sync that ran next to the stream could put an older row over a newer change.
 
-1. A full sync stores a position when it completes. A source that only notes where it started (the SQL sources, MongoDB when streaming is not in use) stores that, and streaming repeats every change made during the full sync. A source can also read its changes while it reads the snapshot and yield them from `get_docs` with their operation, see below. MongoDB does when streaming is in use, and streaming continues where the full sync stopped reading.
-2. A streaming job stops at its next checkpoint when a full or incremental job is waiting, and is not started while one is waiting or running. All its writes have an outcome before it is suspended. A source that yields no checkpoint within 30 seconds, for example because it waits in a read or is inside a long transaction, is interrupted: the job is suspended at its last acknowledged position and repeats what came after it.
-3. A full or incremental sync does not start while a streaming job of the connector is running.
-4. A streaming job that finds other positions on the connector than the ones it saved stops without saving.
+1. A streaming job stops at its next position when a full or incremental job is waiting, and is not claimed while one is waiting or running. All its writes have an outcome before it is suspended. A source that yields no position within 30 seconds, for example because it waits in a read or is inside a long transaction, is interrupted: the job is suspended at its last acknowledged position and repeats what came after it.
+2. A full or incremental sync does not start while a worker holds the lease of the streaming job.
+3. A full sync that completes writes its snapshots to the streaming job and clears `position`. A source that only notes where it started (the SQL sources, MongoDB when streaming is not in use) stores that as `start_position`, and streaming repeats every change made during the full sync. A source can also read its changes while it reads the snapshot and yield them from `get_docs` with their operation. MongoDB does when streaming is in use, and streaming continues where the full sync stopped reading.
+4. A streaming worker that finds another generation on its job than the one it started with stops without saving its position.
 
 A document can be stale, missing or back in the index while the changes made during a full sync are repeated. It is correct once the stream caught up.
-
-A streaming sync needs a full sync first. When its position can't be continued, the source raises `StreamingResyncRequired` for one or several streams: the job fails, their positions are removed and the next completed full sync stores new ones.
-
-After every save the source is told which positions are stored (`checkpoints_saved`), so it can let the backend discard older history. When streaming is turned off or the connector is deleted while a job runs, the source is asked to remove what it left on the backend (`release_streaming_resources`).
 
 ## Implementing a source
 
@@ -63,37 +156,42 @@ After every save the source is told which positions are stored (`checkpoints_sav
 class MyDataSource(BaseDataSource):
     checkpointing_enabled = True
     streaming_sync_enabled = True
+    position_safe_fields = ("fetch_size", "password")
 
     async def get_docs(self, filtering=None):
         position = await self.current_position()
         async for row in self.rows():
             yield {"_id": row.id, STREAM_FIELD: "table", **row.fields}, None
-        yield Checkpoint("table", position, complete=True)
+        yield Checkpoint("table", {"position": position}, complete=True)
 
     async def get_docs_streaming(self, filtering=None):
-        checkpoint = self.checkpoint("table")
-        if checkpoint is None or checkpoint.state is None:
-            raise StreamingResyncRequired("table", "no position")
-        async for batch, position in self.changes(after=checkpoint.state):
+        start = self.checkpoint("table")
+        if start is None or start.state is None:
+            raise StreamingResyncRequired("table", "no snapshot")
+        position = self.streaming_position() or start.state["position"]
+        async for batch, position in self.changes(after=position):
             for change in batch:
                 operation = OP_DELETE if change.deleted else OP_INDEX
                 yield {"_id": change.id, STREAM_FIELD: "table", **change.fields}, None, operation
-            yield Checkpoint("table", position, complete=True)
+            yield StreamPosition(position)
 ```
 
 - Read the position before the first row of a full sync.
+- `self.checkpoint(stream)` is the checkpoint the full sync completed the stream with, for every stream whose snapshot is done. `self.streaming_position()` is the last saved position, `None` when the reader starts from the snapshots.
 - A full sync may yield changes it read next to the snapshot as `(doc, None, operation)`, like a streaming sync. Yield a change only when every row that was read before the change happened is already yielded, and store the position after the last change you yielded. A document that such a change makes stop matching the basic rules is deleted.
 - Use the same `_id` as the full sync.
-- Yield a checkpoint every few seconds, also when nothing changed. Operations are sent to Elasticsearch when a checkpoint follows them, and a job that makes way for a content sync stops at a checkpoint.
-- Set `source_time` on the checkpoints: the commit time of the last change before it, or the time of the backend when nothing is left to read. The lag of the job is computed from it, see [the contract](cdc/operations.md#the-contract-for-a-source).
-- Expect to be cancelled anywhere: the generator is closed when the job is suspended, canceled or its settings changed, and after 30 seconds without a checkpoint when a content sync waits. Do not block the event loop in a read.
+- Yield a position every few seconds, also when nothing changed. Operations are sent to Elasticsearch when a position follows them, and a job that makes way for a content sync stops at a position.
+- A position must be a point every stream was read through. A source that reads one change table per stream keeps the place in each of them in its position, as SQL Server does.
+- Set `source_time` on the positions: the commit time of the last change before it, or the time of the backend when nothing is left to read. The lag of the job is computed from it, see [the contract](cdc/operations.md#the-contract-for-a-source).
+- List in `position_safe_fields` the configuration fields that can change without making the position invalid. A change of any other field asks for new snapshots.
+- Expect to be cancelled anywhere: the generator is closed when the job is suspended, canceled or its settings changed, and after 30 seconds without a position when a content sync waits. Do not block the event loop in a read.
 - Yield `StreamTruncated(stream)` when the source emptied a stream. Every document of the stream is deleted, in order with the operations around it.
 - `features.streaming_sync.enabled` is `true` on the connector document of such a source.
 
 ## MongoDB
 
 - Needs a replica set or sharded cluster. On a standalone server full syncs work as before and store no position.
-- The stream is `<database>.<collection>`. A streaming sync stores `{"resume_token": {...}}`. So does a full sync when streaming is in use: it reads the change stream between the chunks of its read. Otherwise a full sync stores `{"cluster_time": [seconds, increment]}`, the time it started at.
+- The stream is `<database>.<collection>`. The position of the job is `{"resume_token": {...}}`. A full sync leaves the same as start position when streaming is in use: it reads the change stream between the chunks of its read. Otherwise it leaves `{"cluster_time": [seconds, increment]}`, the time it started at.
 - A full sync is read in `_id` order and resumable. One that reads the change stream needs an oplog that covers the time between two saved positions. One that does not keeps the position of its first attempt and stores none when that position leaves the oplog before it ends.
 - Inserts, updates and replaces index the current document (`updateLookup`), deletes delete it.
 - Dropping or renaming the collection, and a resume token that is no longer in the oplog, need a full sync.
@@ -103,11 +201,22 @@ class MyDataSource(BaseDataSource):
 ## Microsoft SQL Server
 
 - Needs change data capture for the database and a capture instance for every streamed table, and SQL Server Agent running. See [the design](cdc/mssql.md).
-- A table is the stream `table:<schema>.<table>`. A full sync adds `{"cdc": {"lsn": "0x..."}}` to the state of a table that has a capture instance, a streaming sync moves it.
+- A table is the stream `table:<schema>.<table>`. A full sync adds `{"cdc": {"lsn": "0x..."}}` to the state of a table that has a capture instance.
+- Every table has its own change table, which is read on its own. The position of the job is therefore the place in each of them, by stream: `{"table:dbo.orders": {"lsn": "0x..."}, ...}`. A table that was read further than another one does not move the place of the other.
 - With selected streams, the tables selected with the sync mode `streaming` are streamed. Without, every table the connector syncs is, and each needs a capture instance.
 - A position that is older than the change table, and a table whose capture instance was removed, need a full sync.
 - Advanced sync rules are not supported by streaming syncs.
 
-## Elasticsearch without the job type
+## How the job is stored
 
-`POST _connector/_sync_job` rejects `streaming` with a 400. The scheduler then writes the job document directly, and stream state is only stored on the connector. Fencing, the record of rejected documents and `sync_health` work the same: they are scripted and partial updates of the job and connector documents.
+The framework reads and writes the streaming job through one interface with two implementations, `connectors/protocol/streaming_store.py`.
+
+| | Connector API | Bridge |
+| --- | --- | --- |
+| Used when | Elasticsearch has `PUT _connector/{connector_id}/_streaming_job` | It has not, as 8.19 and 9.x releases |
+| Create | `PUT _connector/{connector_id}/_streaming_job` | Index with `op_type=create` and the fixed id. A 409 means the job exists |
+| Read | `GET _connector/_sync_job/{id}` with `_seq_no` and `_primary_term` | Get by id |
+| Claim, heartbeat, position, end of a run | `PUT _connector/_sync_job/{id}/_checkpoint` with `if_seq_no` and `if_primary_term` | A scripted update with `if_seq_no` and `if_primary_term`. The script sets fields, merges stream entries, appends an event and sets `last_seen` and `lease_expires_at` from the clock of Elasticsearch |
+| Back to `pending` | `PUT _connector/_sync_job/{id}/_restart` | The same scripted update |
+
+The service asks once per connection which one applies (`GET _capabilities?method=PUT&path=/_connector/id/_streaming_job`) and uses it for every job. Both have the same semantics, and the unit tests of the job run against both.

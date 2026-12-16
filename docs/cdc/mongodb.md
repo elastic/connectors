@@ -12,15 +12,15 @@ One connector syncs one collection. The stream is named `<database>.<collection>
 
 1. The connector opens a causally consistent session and sends `ping`. The `operationTime` of the answer is the start position.
 2. It reads the collection in `_id` order through the `_id` index, in chunks of 1000 documents, and writes every document. Each chunk is one `find` that starts after the last `_id` and is read in one answer of the server, at most 16 MB. After each chunk it yields a [checkpoint](../CHECKPOINTS.md) with the last `_id`, the start position and the number of documents read.
-3. When the read ends it deletes the documents of the index it did not read, and stores the position of the stream.
+3. When the read ends it deletes the documents of the index it did not read, and yields the position of the stream with its final checkpoint. The framework stores it as `streams.<stream>.start_position` on the streaming job of the connector, `<connector id>-streaming`, and clears `position` there.
 
 The position is taken before the read, so every change the read can have missed is at or after it. With a read preference that allows secondaries, the session makes a secondary that is behind wait until it has the start position.
 
 What happens to the changes made while the read runs depends on whether streaming is in use:
 
-| Streaming | Changes during the full sync | Stored position |
+| Streaming | Changes during the full sync | Start position |
 | --- | --- | --- |
-| In use: the stream is selected with the sync mode `streaming`, or the stored position is a resume token (a streaming sync or a full sync of this kind wrote it) | The full sync reads the change stream itself, see [Change stream during a full sync](#change-stream-during-a-full-sync) | `{"resume_token": {...}}`, where the full sync stopped reading the stream |
+| In use: the stream is selected with the sync mode `streaming`, the streaming job has a position, or the last full sync was of this kind and left a resume token | The full sync reads the change stream itself, see [Change stream during a full sync](#change-stream-during-a-full-sync) | `{"resume_token": {...}}`, where the full sync stopped reading the stream |
 | Not known to be in use | Not read. A streaming sync that is started later repeats them from the start position | `{"cluster_time": [seconds, increment]}`, the start position |
 
 #### Change stream during a full sync
@@ -34,7 +34,7 @@ The full sync opens the change stream at the start position, in the session of t
 - When the read ends, the stream is read until it passed the time of the last chunk, for at most 60 seconds. The index then holds every write the read saw and every change before it. After 60 seconds the sync logs a warning and completes, and the streaming sync applies the rest.
 - The sweep at the end only deletes documents that neither the read nor a change wrote.
 
-The oplog only has to keep the changes since the last saved position: `elasticsearch.bulk.checkpoint.interval` seconds (30) while the sync runs, and the time between two attempts of an interrupted sync. The duration of the full sync does not matter. Streaming continues from the stored token and repeats nothing.
+The oplog only has to keep the changes since the last saved position: `elasticsearch.bulk.checkpoint.interval` seconds (30) while the sync runs, and the time between two attempts of an interrupted sync. The duration of the full sync does not matter. Streaming continues from the token the full sync left and repeats nothing.
 
 This ends the sync, without deleting anything, and makes the next full sync start from the beginning:
 
@@ -113,29 +113,29 @@ When the position is gone the sync logs a warning, reads on, deletes what it did
 
 ### Streaming sync
 
-The connector opens `watch` on the collection with `fullDocument: "updateLookup"`, starting at the stored cluster time or after the stored resume token.
+The connector opens `watch` on the collection with `fullDocument: "updateLookup"`. It starts after the resume token in `position` of the streaming job. Without a position, which is the case after a full sync, it starts where the full sync left the stream: after its resume token or at its cluster time.
 
 | Change event | Operation |
 | --- | --- |
 | `insert`, `update`, `replace` | Index the document as it is now |
 | `update` of a document that was deleted since | Nothing, its `delete` event follows |
 | `delete` | Delete by `_id` |
-| `drop`, `rename`, `dropDatabase`, `invalidate` | The job fails and the position is removed, see [Failure modes](#failure-modes) |
+| `drop`, `rename`, `dropDatabase`, `invalidate` | The job fails and the position is cleared, see [Failure modes](#failure-modes) |
 | Anything else | Ignored |
 
 The stream only asks for `operationType`, `documentKey` and `fullDocument`. With the changed fields left out, an update of a document near the 16 MB limit still fits into one event.
 
-A checkpoint with the resume token follows every 500 changes, every poll that emptied the stream and every 2 seconds on an idle collection. The token of an idle stream still advances, so an idle connector does not fall out of the oplog. Positions are saved to the connector at most every `elasticsearch.bulk.checkpoint.interval` seconds (30) and when the job stops.
+A position with the resume token, `{"resume_token": {...}}`, follows every 500 changes, every poll that emptied the stream and every 2 seconds on an idle collection. The token of an idle stream still advances, so an idle connector does not fall out of the oplog. The position is saved to `position` on the streaming job at most every `elasticsearch.bulk.checkpoint.interval` seconds (30) and when the job stops. The connector document is not written.
 
 The stream applied about 5,500 changes per second on the test machine. When changes arrive faster it falls behind and catches up later, the memory of the service does not grow.
 
-Operations are sent to Elasticsearch when a checkpoint follows them. On a replica set a change is searchable about 0.5 seconds after the write plus the refresh interval of the index. On a sharded cluster `mongos` only releases an event once every shard has moved past its time, which takes up to 10 seconds on a quiet shard.
+Operations are sent to Elasticsearch when a position follows them. On a replica set a change is searchable about 0.5 seconds after the write plus the refresh interval of the index. On a sharded cluster `mongos` only releases an event once every shard has moved past its time, which takes up to 10 seconds on a quiet shard.
 
 Delivery is at least once. After a crash the changes since the last saved position are applied again. This is harmless: writes replace the document, operations on one id are applied in order and deleting a missing document is not an error.
 
 ### Streaming and full syncs
 
-They take turns on one connector, see [Streaming and full syncs](../STREAMING.md#streaming-and-full-syncs). A streaming job is suspended while a full sync waits or runs and continues from the position the full sync stored. That full sync read the change stream itself, so the streaming job continues where the full sync stopped reading it.
+They take turns on one connector, see [Streaming and full syncs](../STREAMING.md#streaming-and-full-syncs). The streaming job is suspended while a full sync waits or runs and continues from the start position the full sync left. That full sync read the change stream itself, so the streaming job continues where the full sync stopped reading it.
 
 Schedule full syncs next to streaming. A full sync repairs what the stream can't see (see [Limits](#limits)) and is the only way back after a lost position.
 
@@ -218,7 +218,7 @@ What the first full sync after the upgrade does:
 
 The connector gets the new setting `read_order` when the service of this version first sees it. A sync job that was created before that runs with the default. A full sync that was interrupted before that starts again from the first document, because the new setting counts as a changed configuration.
 
-Streaming needs a position that only a completed full sync of this version stores. Before it a streaming job fails with "Run a full sync" and writes nothing, so a stream never touches the documents with the old ids. The sync cursor of a connector from before this version has no `checkpoint` key and needs no migration.
+Streaming needs a snapshot that only a completed full sync of this version leaves on the streaming job. Before it the streaming job waits with `snapshot: pending` and writes nothing, so a stream never touches the documents with the old ids. The sync cursor of a connector from before this version has no `checkpoint` key and needs no migration.
 
 The id scheme has no switch. A setting that keeps the old ids would have to turn streaming off, because a stream that deletes `1` would delete the document of `"1"`, and a source can't tell an upgraded connector from a new one: both have no sync cursor, and it does not see the index.
 
@@ -267,7 +267,7 @@ With `DATETIME_AUTO` a field holds text in most documents and a number in a few.
 | A full sync fails or its worker dies | Nothing is deleted and the stored position stays valid. The suspended streaming job continues. The next full sync continues after the last saved `_id`. |
 | MongoDB restarts or elects a primary during a full sync | The read continues after the last document for up to 5 minutes, then the sync fails. A connection that the driver opened while the server was starting supports no sessions, the read then continues with a new client. |
 | MongoDB is restarting when a full sync starts | The sync fails at its first command, which is not retried. Nothing is deleted, the next full sync runs or continues. |
-| The connection to MongoDB stops carrying data in both directions (a firewall that drops packets) | The driver notices after about a minute. The stream is opened again and the chunk read again for up to 5 minutes, then the job fails. Nothing is deleted, the next job continues. |
+| The connection to MongoDB stops carrying data in both directions (a firewall that drops packets) | The driver notices after about a minute. The stream is opened again and the chunk read again for up to 5 minutes, then the job fails. Nothing is deleted, the next attempt continues. |
 | Only the requests of the connector no longer arrive | A read gives up after 2 minutes, then the same retries. |
 | The server certificate expires, or is replaced by one of another CA | Jobs go on with the connections they have. A job that opens a connection fails with the TLS error: a full sync at its start, a streaming job after its 5 minutes of retries. Nothing is deleted. A new `ssl_ca` is a changed configuration: the streaming job ends and the next one uses it. A certificate of the same CA that is rotated in is picked up without a failed job. |
 | A cursor or a session of the connector is removed by the server (idle timeout, `killCursors`, `killAllSessions`) | A full sync has no cursor open between two chunks and continues. A change stream is opened again after its last change. |
@@ -276,13 +276,15 @@ With `DATETIME_AUTO` a field holds text in most documents and a number in a few.
 | The collection is dropped or renamed while a full sync reads its change stream | The same. |
 | The user lacks `find` or `changeStream`, or the role is revoked | The sync fails at once and names the action. Nothing is deleted. A streaming job is started again with the delay below and continues when the privilege is back. |
 | Elasticsearch rejects a document (mapping conflict, depth, field limit) | The document is skipped and counted, the previous copy stays. After 10 rejections in a row or 15% of the last 100 the job fails. |
-| Collection dropped or renamed, database dropped | The job fails with "Run a full sync", the position is removed. The next completed full sync stores a new one. |
+| Collection dropped or renamed, database dropped | The job fails with "Run a full sync", `position` is cleared and the stream goes back to `snapshot: pending`. The next completed full sync takes a new snapshot. |
 | Resume token no longer in the oplog | Same. |
-| Configuration, sync rules or pipeline of the connector change | The job ends as `canceled`. The next job uses the new settings. |
-| Advanced sync rules are added | The job ends, the next one removes the position. Streaming stays off until a full sync without advanced rules. |
+| Sync rules, pipeline or the password change | The reader is suspended and continues from its position with the new settings, in a new generation of the job. |
+| Another configuration field changes (host, database, collection and the others) | The same, and `position` is cleared: the stream waits for a full sync. |
+| Streaming is turned off (`scheduling.streaming.enabled` cleared, or the job canceled) | The job ends as `canceled` and keeps its position until `release_at`, 24 hours by default. Turned on again before that, it continues from the resume token if the oplog still has it. See [Turning streaming off](../STREAMING.md#turning-streaming-off). |
+| Advanced sync rules are added | The reader restarts, fails with "Run a full sync" and the position is cleared. Streaming stays off until a full sync without advanced rules. |
 | A date outside the years 1 to 9999, a string that is no UTF-8 | The document is indexed, see [Values](#values). |
 
-A failed streaming job is only started again when `scheduling.streaming.enabled` is set on the connector. The scheduler waits 15 seconds after a failure, doubled for every failure in the last hour, up to 15 minutes. A job started on demand stays failed.
+A failed streaming job ends as `error`, and the scheduler starts the same job again at `restart.next_attempt_at`: 15 seconds after the failure, doubled for every failure in a row, up to 15 minutes. The delay is on the job document. A job that ran for 15 minutes counts from zero again. A job whose stream waits for a snapshot is not started before a full sync ran.
 
 ## Limits
 
@@ -318,4 +320,4 @@ Streaming:
 Operation:
 
 - Takeover after a crash takes `service.streaming_takeover_timeout` (60 seconds). A full sync whose worker was killed is failed after `service.idle_job_timeout` (5 minutes) plus the interval of the job cleanup, then the next full sync continues it. Streaming is paused that long.
-- `scheduling.streaming.enabled` can only be set by writing to `.elastic-connectors`.
+- `scheduling.streaming.enabled` can only be set by writing to `.elastic-connectors`. Without selected streams it has to be set before the full sync that streaming starts from.

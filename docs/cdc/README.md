@@ -3,7 +3,7 @@
 A streaming sync applies the changes of a source to the index as they happen. This page is the contract between the framework and a data source that streams: what the source yields, what the framework tells the source, and who removes what streaming leaves on the source.
 
 - [STREAMING.md](../STREAMING.md) describes the `streaming` job type: how a job starts, stops and is taken over, and how it shares a connector with full syncs.
-- [CHECKPOINTS.md](../CHECKPOINTS.md) describes checkpoints, which carry the positions.
+- [CHECKPOINTS.md](../CHECKPOINTS.md) describes checkpoints, which full and incremental syncs save and which carry the start position of a stream.
 - [postgresql.md](postgresql.md), [mssql.md](mssql.md), [mysql.md](mysql.md) and [mongodb.md](mongodb.md) describe the implementations.
 - [operations.md](operations.md) describes fencing, rejected documents, lag and health, and the settings.
 
@@ -13,6 +13,7 @@ A streaming sync applies the changes of a source to the index as they happen. Th
 class MyDataSource(BaseDataSource):
     checkpointing_enabled = True
     streaming_sync_enabled = True
+    position_safe_fields = ("fetch_size", "password")
 
     async def get_docs(self, filtering=None):
         position = await self.start_position()
@@ -21,10 +22,11 @@ class MyDataSource(BaseDataSource):
         yield Checkpoint("orders", {"position": position}, complete=True)
 
     async def get_docs_streaming(self, filtering=None):
-        checkpoint = self.checkpoint("orders")
-        if checkpoint is None or checkpoint.state is None:
-            raise StreamingResyncRequired("orders", "no full sync stored a position")
-        async for change in self.changes(after=checkpoint.state["position"]):
+        start = self.checkpoint("orders")
+        if start is None or start.state is None:
+            raise StreamingResyncRequired("orders", "no full sync read the stream")
+        position = self.streaming_position() or start.state["position"]
+        async for change in self.changes(after=position):
             if change.truncate:
                 yield StreamTruncated("orders")
             elif change.deleted:
@@ -32,15 +34,10 @@ class MyDataSource(BaseDataSource):
             else:
                 yield {"_id": change.id, STREAM_FIELD: "orders", **change.fields}, None, OP_INDEX
             if change.ends_transaction:
-                yield Checkpoint(
-                    "orders",
-                    {"position": change.position},
-                    complete=True,
-                    source_time=change.committed_at,
-                )
+                yield StreamPosition(change.position, source_time=change.committed_at)
 
-    async def checkpoints_saved(self, checkpoints):
-        await self.discard_history_before(checkpoints[0].state["position"])
+    async def position_saved(self, position):
+        await self.discard_history_before(position)
 
     async def release_streaming_resources(self):
         await self.drop_what_streaming_created(self.connector_id)
@@ -52,61 +49,69 @@ class MyDataSource(BaseDataSource):
 | --- | --- |
 | `(document, lazy download, OP_INDEX)` | The document is written. `_id` is the id the full sync gives the same row, `STREAM_FIELD` names its stream. |
 | `(document, None, OP_DELETE)` | The document with this `_id` is deleted. Deleting a document that is not there is not an error. |
-| `Checkpoint(stream, state, complete=True, source_time=...)` | The position of `stream`. Everything yielded before it, in all streams, is covered by it. `source_time` is how far the source was read, see [Lag](#lag-source_time). |
+| `StreamPosition(state, source_time=...)` | The position of the reader. Everything yielded before it, in all streams, is covered by it. `source_time` is how far the source was read, see [Lag](#lag-source_time). |
 | `StreamTruncated(stream)` | Every document of `stream` is deleted, after the operations yielded before it were applied. Operations yielded after it are applied after the delete. |
+
+What a streaming source is given before `get_docs_streaming` runs:
+
+| Call | Value |
+| --- | --- |
+| `self.streaming_position()` | The state of the last saved `StreamPosition`. `None` when the reader starts from the snapshots: after a full sync, and the first time. |
+| `self.checkpoint(stream)` | The checkpoint a full sync completed the stream with, for every stream whose snapshot is done. `None` for a stream that waits for a full sync. |
 
 Rules for the source:
 
-- Yield a checkpoint only where the stream can continue without losing or splitting a unit of work. For a database log that is the end of a transaction.
-- Yield a checkpoint every few seconds, also when nothing changed. Operations are sent to Elasticsearch when a checkpoint follows them or a bulk request is full, and a job that makes way for a content sync stops at a checkpoint.
-- The generator can be closed anywhere, not only at a checkpoint: when the job is suspended or canceled, when the settings of the connector changed, and when a content sync waits and no checkpoint came for 30 seconds. The job then continues from the last saved position, so a source must not block the event loop in a read and must close its connections when the generator is closed.
+- One reader follows one change log, so the job has one position. A position must be a point every stream was read through. A source that reads one change table per stream keeps the place in each of them in its position, as SQL Server does.
+- Yield a position only where the reader can continue without losing or splitting a unit of work. For a database log that is the end of a transaction.
+- Yield a position every few seconds, also when nothing changed. Operations are sent to Elasticsearch when a position follows them or a bulk request is full, and a job that makes way for a content sync stops at a position.
+- The generator can be closed anywhere: when the job is suspended or canceled, when the settings of the connector changed, and when a content sync waits and no position came for 30 seconds. The job then continues from the last saved position, so a source must not block the event loop in a read and must close its connections when the generator is closed.
 - Repeating operations is allowed. After a crash the job continues from the last saved position and yields everything after it again.
 - Operations on one document id are applied in the order they were yielded.
-- A source with one position for several streams, such as one log position for all tables of a database, stores it in the state of every stream and yields a checkpoint for every stream each time. The state of a stream is replaced as a whole, so the source merges its position into whatever else the state holds.
+- List in `position_safe_fields` the configuration fields that can change without making the position invalid, such as a password or a batch size. A change of any other field clears the position and asks for new snapshots.
 
 ## Positions
 
-The framework saves the last acknowledged checkpoint of every stream to `sync_cursor.checkpoint.streams` on the connector document. A checkpoint is acknowledged when every operation yielded before it has a final outcome in Elasticsearch: it was applied, or it was rejected and counted. A save happens at most every `elasticsearch.bulk.checkpoint.interval` seconds (30), earlier after `elasticsearch.bulk.checkpoint.max_docs` acknowledged operations (50000), and when the job stops.
+The framework saves the state of the last acknowledged `StreamPosition` to `position` on the streaming job of the connector, the document `<connector id>-streaming` in the sync jobs index. A position is acknowledged when every operation yielded before it has a final outcome in Elasticsearch: it was applied, or it was rejected and counted. A save happens at most every `elasticsearch.bulk.checkpoint.interval` seconds (30), earlier after `elasticsearch.bulk.checkpoint.max_docs` acknowledged operations (50000), and when the job stops. The connector document is not written.
 
-A full sync stores the first position: the state of its final checkpoint is where the first streaming job starts. The source has to take that position so that the stream contains every change the full sync did not read.
+A full sync takes the snapshots. When it completes, the state of the final checkpoint of every streamed stream is stored as `streams.<name>.start_position` on the streaming job with `snapshot: done`, and `position` is cleared. The reader then starts from the start positions. The source has to take them so that the stream contains every change the full sync did not read. The full sync keeps its own position in `sync_cursor` on the connector, see [CHECKPOINTS.md](../CHECKPOINTS.md).
 
-A document that Elasticsearch rejects does not hold the position back: it is skipped and recorded on the job, and the position is saved after the record. An index that can't be written and operations that keep failing with 429 or a 5xx status fail the job instead, with the position before them. See [operations.md](operations.md#rejected-documents).
+A document that Elasticsearch rejects does not hold the position back: it is skipped and recorded on the job, and the position is saved in the same write as the record. An index that can't be written and operations that keep failing with 429 or a 5xx status fail the job instead, with the position before them. See [operations.md](operations.md#rejected-documents).
 
 ## Lag: `source_time`
 
-`source_time` on a checkpoint is the commit time of the last change yielded before it, or the current time of the backend when the backend has nothing more to send. It is a timezone-aware `datetime` or seconds since the epoch. The framework subtracts it from the current time once the checkpoint is acknowledged and publishes the result as the lag of the job, see [operations.md](operations.md#lag-and-health).
+`source_time` on a position is the commit time of the last change yielded before it, or the current time of the backend when the backend has nothing more to send. It is a timezone-aware `datetime` or seconds since the epoch. The framework subtracts it from the current time once the position is acknowledged and publishes the result as the lag of the job, see [operations.md](operations.md#lag-and-health).
 
 - Take the time from the backend: a commit timestamp, or a message in which the backend says it is idle, such as a keepalive or a heartbeat. A source that uses its own clock while it waits reports no lag during an outage of the backend.
-- Leave it out when the source can't tell. The last value of the stream stays, so the lag grows until the source knows more.
-- It is not stored and not part of what makes two checkpoints equal.
+- Leave it out when the source can't tell. The last value stays, so the lag grows until the source knows more.
+- It is not stored and not part of what makes two positions equal.
 
-## Acknowledged positions: `checkpoints_saved`
+## Acknowledged positions: `position_saved`
 
 ```python
-async def checkpoints_saved(self, checkpoints):
+async def position_saved(self, position):
 ```
 
 Sources whose backend keeps history for the connector need to know which history is no longer needed. A PostgreSQL replication slot retains WAL until the consumer confirms a position, and confirming a position that is not stored yet loses changes when the job dies.
 
-The framework calls `checkpoints_saved` during a streaming job, each time after it saved positions to the connector document. `checkpoints` are the saved `Checkpoint`s of all streams of the connector. When it is called:
+The framework calls `position_saved` during a streaming job, each time after it saved the position to the job document. `position` is the saved state. When it is called:
 
-- every operation yielded before these checkpoints has a final outcome in Elasticsearch,
-- the positions are stored, so a job that starts after a crash continues from them or from later ones,
-- the framework never asks the source for anything before them, short of a full sync.
+- every operation yielded before the position has a final outcome in Elasticsearch,
+- the position is stored, so a job that starts after a crash continues from it or from a later one,
+- the framework never asks the source for anything before it, short of a full sync.
 
-The source can let the backend discard everything before the saved positions. Details:
+The source can let the backend discard everything before the saved position. Details:
 
 - It is called from the job's control loop, concurrently with `get_docs_streaming`. It must not block for long.
-- The last call can arrive after the generator of `get_docs_streaming` was closed, when a stopping job saves its final positions. A source ignores the call then.
-- An exception is logged and the job continues. The next save calls it again with newer positions.
-- Positions that are read but not saved are never reported. With the default interval the backend keeps up to 30 seconds of history more than strictly needed.
+- The last call can arrive after the generator of `get_docs_streaming` was closed, when a stopping job saves its final position. A source ignores the call then.
+- An exception is logged and the job continues. The next save calls it again with a newer position.
+- A position that is read but not saved is never reported. With the default interval the backend keeps up to 30 seconds of history more than strictly needed.
 - It is not called for full and incremental syncs.
 
 ## Resync: `StreamingResyncRequired`
 
-`get_docs_streaming` raises `StreamingResyncRequired(stream, reason)` when the stored position can't be continued: the backend no longer has the history, or the stream is no longer the one the position belongs to. `stream` is one stream name or a list of them.
+`get_docs_streaming` raises `StreamingResyncRequired(stream, reason)` when a stream can't continue from the stored position: the backend no longer has the history, or the stream is no longer the one the snapshot was taken of. `stream` is one stream name or a list of them.
 
-The job ends in `error` with a message that ends in "Run a full sync.", and the framework sets the position of the named streams to `null`. The scheduler only starts a streaming job while a stream has a position, and with selected streams only while one that is selected for streaming has one. A connector with `scheduling.streaming.enabled` whose streams all lost their position waits for the next completed full sync, which stores new positions. Streams that still have a position keep streaming in the next job if the source can stream a subset.
+The job ends in `error` with a message that ends in "Run a full sync.". The named streams go back to `snapshot: pending` and lose their `start_position`. `position` is cleared when no stream is left that it is good for. The scheduler moves a failed job back to `pending` only while a stream has a snapshot, so a connector whose streams all wait for one waits for the next completed full sync. Streams that still have a snapshot keep streaming from `position` in the next run if the source can stream a subset.
 
 A source raises it for lost history and for changes that make the index wrong in a way the stream can't repair. It does not raise it for failures that pass, such as a lost connection: those fail the job or are retried by the source, and the position stays.
 
@@ -118,26 +123,29 @@ async def release_streaming_resources(self):
 
 Removes what streaming syncs of this connector left on the backend, such as a replication slot. The method can be called several times and when nothing exists, and it uses `self.connector_id` to find what belongs to the connector.
 
-The framework calls it in two situations.
+The framework calls it in these situations.
 
-**Streaming was turned off.** The scheduler calls it on its regular pass over a connector when the source supports streaming, streaming is off and the connector has no streaming job that is pending, in progress, suspended or canceling. Streaming is off when
+| Situation | Who calls it | When |
+| --- | --- | --- |
+| Streaming is off and the connector has no streaming job | The scheduler | Once per connector and service process |
+| A streaming job that was turned off was not turned on again in time | The scheduler | On its first pass after `release_at`, after it cleared `position` and set every stream to `snapshot: pending` |
+| No stream is selected for streaming anymore | The scheduler | At once, there is nothing to resume |
+| The configuration changed in a field that is not in `position_safe_fields` | The worker that claims the job, or the scheduler when the job is not running | Before the job gets the new configuration. The source is built with the configuration the position was read with, so the server it pointed at is released |
+| The streaming job document was missing and is created again | The scheduler | After it created the document, unless a full or incremental sync is waiting or running |
+| The connector was deleted while one of its jobs ran | The job | A full, incremental or streaming job that finds its connector document gone, or marked as deleted by the connector API, ends in `error` and calls the method before it closes the source |
 
-- the connector has selected streams and none has the sync mode `streaming`, or
-- the connector has no selected streams and `scheduling.streaming.enabled` is not set.
+Streaming is off when `scheduling.streaming.enabled` is not set on the connector, or the connector has selected streams and none has the sync mode `streaming`.
 
-It is called once per connector and service process, and again after streaming was on in between. A running streaming job notices a changed selection within seconds, is suspended and resumed with the new selection, see "Changed settings" in [STREAMING.md](../STREAMING.md). If nothing is selected for streaming anymore it fails, and the scheduler's next pass releases the resources.
-
-**The connector was deleted while one of its jobs ran.** A full, incremental or streaming job that finds its connector document gone, or marked as deleted by the connector API, ends in `error` and calls the method before it closes the source. A streaming job that was suspended at that moment notices when a service resumes it.
+**Turning streaming off is a pause with a deadline.** Clearing `scheduling.streaming.enabled`, or canceling the streaming job, ends the job as `canceled`. The position and what the source holds for it are kept until `release_at` on the job: `service.streaming_pause_retention` seconds later (24 hours), or `scheduling.streaming.pause_retention` seconds if the connector document has it. Setting the flag again before that continues from `position`. After the deadline the resources are released and streaming needs a full sync. A source should document what a pause costs on the backend. See "Turning streaming off" in [STREAMING.md](../STREAMING.md).
 
 What the framework cannot detect, and what therefore leaves resources behind:
 
 | Situation | Why | What to do |
 | --- | --- | --- |
-| The connector is deleted while it has no job that runs or is resumed later: the streaming job was canceled or failed, streaming is paused, or the service never runs again | The scheduler does not visit deleted connectors, and no job is left to notice | Remove the resources by hand. Sources name them after the connector id, see the page of the source |
-| The configuration is changed to another server or database | The running job ends as `canceled` and the method runs with the current configuration, the old server is unknown | Turn streaming off, wait for the release, then change the configuration. Otherwise remove the resources on the old server by hand |
-| The service is shut down for good, or no service serves the connector anymore | No process is left to call the method | Turn streaming off first, or remove the resources by hand |
-| A connector with a stream selected for streaming has `scheduling.streaming.enabled` cleared and its streaming job canceled | This is a pause: the resources are what lets streaming continue without a full sync | Select another sync mode for the streams to turn streaming off. A source should document what a pause costs on the backend |
-| The release itself fails, for example because the backend is down | It is logged and tried again on the next scheduler pass, but only while the service runs and the connector exists | Check the log |
+| The connector is deleted while none of its jobs runs: the streaming job is canceled, failed or suspended, or the service never runs again | The scheduler does not visit deleted connectors, and no job is left to notice | Remove the resources by hand. Sources name them after the connector id, see the page of the source |
+| The configuration is changed to another server while that server can't be reached | The release with the old configuration fails, it is logged and not tried again | Remove the resources on the old server by hand |
+| The service is shut down for good, or no service serves the connector anymore | No process is left to call the method | Turn streaming off and wait for the release first, or remove the resources by hand |
+| The release itself fails, for example because the backend is down | A paused job keeps `release_at` and the scheduler tries again on its next pass, but only while the service runs and the connector exists | Check the log |
 
 A backend should be protected against abandoned resources independently of the connector, for example with `max_slot_wal_keep_size` on PostgreSQL.
 
@@ -147,22 +155,25 @@ The framework hands the id of the connector to the source before it validates, d
 
 ## What the framework guarantees
 
-- A position is only saved, and only reported through `checkpoints_saved`, when everything before it has an outcome in Elasticsearch.
+- A position is only saved, and only reported through `position_saved`, when everything before it has an outcome in Elasticsearch.
+- A position is only saved by the worker that holds the job: the save carries the sequence number the job document was read with, see [operations.md](operations.md#write-path-fencing).
 - Streaming and content syncs of one connector never write at the same time, see [STREAMING.md](../STREAMING.md).
 - A streaming job only deletes documents the source reported as deleted or truncated, and documents a basic sync rule excludes when the source yields them.
 
 What it does not guarantee:
 
 - Exactly-once. Changes after the last saved position are applied again after a crash. A source has to make that harmless.
-- A single reader at every moment. A job that could not report for `service.streaming_takeover_timeout` (60 seconds), because its worker hung or Elasticsearch did not answer, is taken over by another service. A service does not take over a job it runs itself. The first worker stops without writing positions or job state once it reads the `worker_id` of the other on the job, which it checks every 5 seconds, or at its next report or bulk request. Until then both can read from the source, and when it can't reach Elasticsearch it reads on. Only one of them writes: see [operations.md](operations.md#write-path-fencing). A backend that allows one reader per position, as a replication slot does, refuses the second reader meanwhile: the source retries or the job fails and is started again.
-- An immediate restart. A streaming job that fails for a reason other than a lost position is created again when `scheduling.streaming.enabled` is set, after the delay described in [STREAMING.md](../STREAMING.md): 15 seconds, doubled for every failure in the last hour, up to 15 minutes. What the backend keeps for the connector grows during that time.
+- A single reader at every moment. A job that could not report for `service.streaming_takeover_timeout` (60 seconds), because its worker hung or Elasticsearch did not answer, is taken over by another service. A service does not take over a job it runs itself. The first worker stops without writing the position or job state once it reads the `worker_id` of the other on the job, which it checks every 5 seconds, or at its next report or bulk request. Until then both can read from the source, and when it can't reach Elasticsearch it reads on. Only one of them writes: see [operations.md](operations.md#write-path-fencing). A backend that allows one reader per position, as a replication slot does, refuses the second reader meanwhile: the source retries or the job fails and is started again.
+- An immediate restart. A streaming job that fails ends as `error` and the scheduler moves it back to `pending` at `restart.next_attempt_at`: 15 seconds after the failure, doubled for every failure in a row, up to 15 minutes. The delay is stored on the job, so it survives a restart of the services. A job that ran for 15 minutes counts its failures from zero again. What the backend keeps for the connector grows while the job waits.
 
 ## Checklist for a new source
 
 1. The full sync reads its start position before its first row, or reads at a snapshot that belongs to the position.
 2. Streaming yields the ids of the full sync. Test that with the same rows through both paths.
-3. Checkpoints at transaction boundaries and when idle, with a `source_time` from the backend. Reads that can be cancelled.
-4. `StreamingResyncRequired` when the history is gone, with a reason an operator can act on.
-5. `checkpoints_saved` if the backend keeps history per consumer.
-6. `release_streaming_resources` if streaming creates anything on the backend, with names derived from the connector id.
-7. Clear errors when the backend is not set up for streaming, before anything is created on it.
+3. One `StreamPosition` at transaction boundaries and when idle, with a `source_time` from the backend. Reads that can be cancelled.
+4. A position that every stream was read through. Start from `self.streaming_position()`, and from the start positions of the streams without one.
+5. `StreamingResyncRequired` when the history is gone, with a reason an operator can act on.
+6. `position_saved` if the backend keeps history per consumer.
+7. `release_streaming_resources` if streaming creates anything on the backend, with names derived from the connector id.
+8. `position_safe_fields` with the configuration fields that do not decide which data the position belongs to.
+9. Clear errors when the backend is not set up for streaming, before anything is created on it.
