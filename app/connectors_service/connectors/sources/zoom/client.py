@@ -5,7 +5,7 @@
 #
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import aiohttp
 from aiohttp import ClientResponseError
@@ -16,6 +16,7 @@ from connectors.utils import (
     CancellableSleeps,
     RetryStrategy,
     get_base64_value,
+    naive_utcnow,
     retryable,
 )
 
@@ -92,7 +93,7 @@ class ZoomAPIToken:
         if cached_value:
             return cached_value
 
-        now = datetime.utcnow()
+        now = naive_utcnow()
         access_token, expires_in = await self._fetch_token()
         self._token_cache.set_value(access_token, now + timedelta(seconds=expires_in))
 
@@ -279,7 +280,7 @@ class ZoomClient:
 
     async def get_recordings(self, user_id):
         # Zoom recording does not retrieve data that is more than 4 months old.
-        end_date = datetime.utcnow()
+        end_date = naive_utcnow()
         for _ in range(self.configuration["recording_age"]):
             start_date = end_date + timedelta(days=-30)
             url = APIS["RECORDING"].format(
@@ -304,7 +305,7 @@ class ZoomClient:
 
     async def get_chats(self, user_id, chat_type):
         # Zoom chat does not retrieve data that is more than 6 months old.
-        end_date = datetime.utcnow()
+        end_date = naive_utcnow()
         start_date = end_date + timedelta(days=-180)
         url = APIS["CHAT"].format(
             base_url=BASE_URL,

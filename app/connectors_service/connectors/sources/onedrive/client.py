@@ -6,7 +6,7 @@
 
 
 import os
-from datetime import datetime, timedelta
+from datetime import timedelta
 from functools import cached_property
 from urllib import parse
 
@@ -39,6 +39,7 @@ from connectors.utils import (
     CacheWithTimeout,
     CancellableSleeps,
     RetryStrategy,
+    naive_utcnow,
     retryable,
 )
 
@@ -127,7 +128,7 @@ class AccessToken:
         ) as response:
             token_reponse = await response.json()
             self.access_token = token_reponse["access_token"]
-            self.token_expires_at = datetime.utcnow() + timedelta(
+            self.token_expires_at = naive_utcnow() + timedelta(
                 seconds=int(token_reponse.get("expires_in", 0))
             )
             self._token_cache.set_value(self.access_token, self.token_expires_at)

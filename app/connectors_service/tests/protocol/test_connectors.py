@@ -41,7 +41,7 @@ from connectors.protocol import (
     SyncJobIndex,
 )
 from connectors.protocol.connectors import ProtocolError
-from connectors.utils import ACCESS_CONTROL_INDEX_PREFIX, iso_utc
+from connectors.utils import ACCESS_CONTROL_INDEX_PREFIX, iso_utc, naive_utcnow
 from tests.commons import AsyncIterator
 
 HERE = os.path.dirname(__file__)
@@ -195,7 +195,7 @@ INDEX_NAME = "index_name"
 
 def test_utc():
     # All dates are in ISO 8601 UTC so we can serialize them
-    now = datetime.utcnow()
+    now = naive_utcnow()
     then = json.loads(json.dumps({"date": iso_utc(when=now)}))["date"]
     assert now.isoformat() == then
 
@@ -678,7 +678,7 @@ async def test_connector_next_sync(
     next_run.return_value = mock_next_run
     connector = Connector(elastic_index=index, doc_source=connector_doc)
 
-    assert connector.next_sync(job_type, datetime.utcnow()) == expected_next_sync
+    assert connector.next_sync(job_type, naive_utcnow()) == expected_next_sync
 
 
 @pytest.mark.asyncio
@@ -1448,7 +1448,7 @@ async def test_connector_update_last_sync_scheduled_at_by_job_type(
     doc_id = "2"
     seq_no = 2
     primary_term = 1
-    new_ts = datetime.utcnow() + timedelta(seconds=30)
+    new_ts = naive_utcnow() + timedelta(seconds=30)
     connector_doc = {
         "_id": doc_id,
         "_seq_no": seq_no,

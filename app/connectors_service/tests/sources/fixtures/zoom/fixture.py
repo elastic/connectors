@@ -7,7 +7,7 @@
 """Module to responsible to generate Zoom documents using the Flask framework."""
 
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from flask import Flask, request
 
@@ -113,7 +113,7 @@ class ZoomAPI:
             return date.strftime("%Y-%m-%dT%H:%M:%SZ")
 
         args = request.args
-        current_date = datetime.utcnow()
+        current_date = datetime.now(timezone.utc).replace(tzinfo=None)
         if args.get("to") == _format_recording_date(date=current_date) and args.get(
             "from"
         ) == _format_recording_date(date=current_date + timedelta(days=-30)):

@@ -282,7 +282,7 @@ class TestTransientElasticsearchRetrier:
 
         await retrier.execute_with_retry(_func)
 
-        assert patch_sleep.not_called()
+        patch_sleep.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_execute_with_retry_429_with_recovery(self, patch_sleep):

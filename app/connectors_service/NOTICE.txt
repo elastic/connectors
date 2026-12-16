@@ -49,7 +49,7 @@ THE SOFTWARE.
 
 
 PyYAML
-6.0.1
+6.0.4
 MIT License
 Copyright (c) 2017-2021 Ingy döt Net
 Copyright (c) 2006-2016 Kirill Simonov
@@ -311,9 +311,9 @@ Apache Software License
 
 
 SQLAlchemy
-2.0.1
-MIT License
-Copyright 2005-2023 SQLAlchemy authors and contributors <see AUTHORS file>.
+2.0.58
+MIT
+Copyright 2005-2026 SQLAlchemy authors and contributors <see AUTHORS file>.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
 this software and associated documentation files (the "Software"), to deal in
@@ -1793,8 +1793,8 @@ limitations under the License.
 
 
 asyncpg
-0.29.0
-Apache Software License
+0.32.0
+Apache-2.0
 Copyright (C) 2016-present the asyncpg authors and contributors.
 
                                  Apache License
@@ -2921,29 +2921,6 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-
-cron-schedule-triggers
-0.0.11
-MIT License
-Copyright (c) 2018 The Python Packaging Authority
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 cryptography
 50.0.0
@@ -6047,9 +6024,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 oracledb
-2.3.0
-Apache Software License; Universal Permissive License (UPL)
-Copyright (c) 2016, 2024 Oracle and/or its affiliates.
+3.4.2
+UPL-1.0 OR Apache-2.0
+Copyright (c) 2016, 2025 Oracle and/or its affiliates.
 
 This software is dual-licensed to you under the Universal Permissive License
 (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl and Apache License
@@ -7224,9 +7201,9 @@ THE SOFTWARE.
 
 
 pytz
-2019.3
+2026.6
 MIT License
-Copyright (c) 2003-2018 Stuart Bishop <stuart@stuartbishop.net>
+Copyright (c) 2003-2019 Stuart Bishop <stuart@stuartbishop.net>
 
 Permission is hereby granted, free of charge, to any person obtaining a
 copy of this software and associated documentation files (the "Software"),
@@ -8522,7 +8499,7 @@ SOFTWARE.
 
 
 uvloop
-0.20.0
+0.23.0
 Apache Software License; MIT License
 Copyright (C) 2016-present the uvloop authors and contributors.
 

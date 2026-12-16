@@ -23,7 +23,8 @@ def main(args=None):
     It initialises an event loop, creates a component and runs the component.
     Additionally, signals are handled for graceful termination of the component.
     """
-    loop = asyncio.get_event_loop()
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     logger.info("Running agent")
     component = ConnectorsAgentComponent()
 

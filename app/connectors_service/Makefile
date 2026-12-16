@@ -1,15 +1,15 @@
 .PHONY: install clean typecheck lint autoformat test ftest ftrace install run default-config docker-build docker-run docker-push fips-ftest
 
-# Use python3 if it is Python 3.11, otherwise try python3.11 (the only supported version for now).
+# Use python3 if it is Python 3.11 or newer, otherwise try python3.11.
 PYTHON ?= python3
 PYTHON_VERSION := $(shell $(PYTHON) -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>/dev/null)
-CHECK_UNSUPPORTED_PYTHON_VERSION := $(shell $(PYTHON) -c "import sys; print(0 if sys.version_info[:2] == (3,11) else 1)" 2>/dev/null)
+CHECK_UNSUPPORTED_PYTHON_VERSION := $(shell $(PYTHON) -c "import sys; print(0 if sys.version_info[:2] >= (3,11) else 1)" 2>/dev/null)
 ifeq ($(CHECK_UNSUPPORTED_PYTHON_VERSION),1)
   ifneq ($(shell command -v python3.11 2>/dev/null),)
     PYTHON = python3.11
   else ifneq ($(MAKECMDGOALS),clean)
     # `make clean` only removes files, so it must work without Python 3.11 (e.g. on the DRA prep agent).
-    $(error "Unsupported python version: $(PYTHON) (version $(PYTHON_VERSION)) is not 3.11 and python3.11 is not available.")
+    $(error "Unsupported python version: $(PYTHON) (version $(PYTHON_VERSION)) is older than 3.11 and python3.11 is not available.")
   endif
 endif
 

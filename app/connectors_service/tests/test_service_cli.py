@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import signal
+import threading
 from unittest.mock import ANY, AsyncMock, Mock, call, patch
 
 import pytest
@@ -39,16 +40,13 @@ def test_main_exits_on_sigterm(mock_responses):
         f"{host}/_ingest/pipeline/search-default-ingestion", headers=headers
     )
 
-    async def kill():
-        await asyncio.sleep(0.2)
-        os.kill(os.getpid(), signal.SIGTERM)
-
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    loop.create_task(kill())
-
-    CliRunner().invoke(main, [])
-    loop.close()
+    # main() creates its own event loop, so the signal is sent from a timer thread.
+    timer = threading.Timer(0.2, os.kill, args=(os.getpid(), signal.SIGTERM))
+    timer.start()
+    try:
+        CliRunner().invoke(main, [])
+    finally:
+        timer.cancel()
 
 
 @pytest.mark.parametrize("option", ["-v", "--version"])
@@ -72,7 +70,7 @@ async def test_shutdown_signal_registered(
     patch_preflight_check.return_value.run = AsyncMock(return_value=(True, False))
     loop = Mock()
     await _start_service([], {"elasticsearch": {}}, loop)
-    assert loop.add_signal_handler.has_calls(
+    loop.add_signal_handler.assert_has_calls(
         [call(signal.SIGINT, ANY), call(signal.SIGTERM, ANY)]
     )
 
@@ -268,19 +266,26 @@ def test_unknown_service_type(set_env):
 
 
 @patch("connectors.service_cli._get_uvloop")
-@patch("connectors.service_cli.asyncio")
-def test_uvloop_success(patched_asyncio, patched_uvloop):
-    get_event_loop(True)
-    assert patched_asyncio.set_event_loop_policy.called_once_with(
-        patched_uvloop.EventLoopPolicy()
-    )
+def test_uvloop_success(patched_uvloop):
+    expected_loop = asyncio.new_event_loop()
+    patched_uvloop.return_value.new_event_loop.return_value = expected_loop
+    try:
+        assert get_event_loop(True) is expected_loop
+        patched_uvloop.return_value.new_event_loop.assert_called_once_with()
+    finally:
+        asyncio.set_event_loop(None)
+        expected_loop.close()
 
 
 @patch("connectors.service_cli._get_uvloop", side_effect=Exception("import fails"))
-@patch("connectors.service_cli.asyncio")
 @patch("connectors.service_cli.logger")
-def test_uvloop_error(patched_logger, patched_asyncio, patched_uvloop):
-    get_event_loop(True)
-    patched_logger.warning.assert_any_call(
-        "Unable to enable uvloop: import fails. Running with default event loop"
-    )
+def test_uvloop_error(patched_logger, patched_uvloop):
+    loop = get_event_loop(True)
+    try:
+        assert isinstance(loop, asyncio.AbstractEventLoop)
+        patched_logger.warning.assert_any_call(
+            "Unable to enable uvloop: import fails. Running with default event loop"
+        )
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()

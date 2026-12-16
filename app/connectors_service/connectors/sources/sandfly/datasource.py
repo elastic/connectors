@@ -16,6 +16,7 @@ from connectors_sdk.utils import (
 
 from connectors.es.sink import OP_INDEX
 from connectors.sources.sandfly.client import SandflyClient
+from connectors.utils import naive_utcnow
 
 CURSOR_SEQUENCE_ID_KEY = "sequence_id"
 
@@ -202,7 +203,7 @@ class SandflyDataSource(BaseDataSource):
 
         self._logger.debug(f"SANDFLY VALIDATE_LICENSE : [{customer}] : [{expiry}]")
 
-        now = datetime.utcnow()
+        now = naive_utcnow()
         expiry_date = extract_sandfly_date(expiry)
         if expiry_date < now:
             msg = f"Sandfly Server [{self.server_url}] license has expired [{expiry}]"
@@ -258,7 +259,7 @@ class SandflyDataSource(BaseDataSource):
                 None,
             )
 
-        now = datetime.utcnow()
+        now = naive_utcnow()
         then = now + timedelta(days=-self.fetch_days)
         time_since = format_sandfly_date(date=then, flag=True)
 

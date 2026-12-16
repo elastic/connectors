@@ -302,10 +302,16 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_aggregate_present(
 
 
 def future_with_result(result):
-    future = asyncio.Future()
+    future = asyncio.get_running_loop().create_future()
     future.set_result(result)
 
     return future
+
+
+def awaitable_result(result):
+    # The future must be created when the mock is called (inside the running loop),
+    # not when the test is decorated: Python 3.14 has no implicit current event loop.
+    return lambda *args, **kwargs: future_with_result(result)
 
 
 @pytest.mark.asyncio
@@ -321,7 +327,7 @@ async def test_validate_config_when_database_name_invalid_then_raises_exception(
 
     with mock.patch(
         "motor.motor_asyncio.AsyncIOMotorClient.list_database_names",
-        return_value=future_with_result(server_database_names),
+        side_effect=awaitable_result(server_database_names),
     ):
         async with create_mongo_source(
             database=configured_database_name,
@@ -352,11 +358,11 @@ async def test_validate_config_when_collection_name_invalid_then_raises_exceptio
     with (
         mock.patch(
             "motor.motor_asyncio.AsyncIOMotorClient.list_database_names",
-            return_value=future_with_result(server_database_names),
+            side_effect=awaitable_result(server_database_names),
         ),
         mock.patch(
             "motor.motor_asyncio.AsyncIOMotorDatabase.list_collection_names",
-            return_value=future_with_result(server_collection_names),
+            side_effect=awaitable_result(server_collection_names),
         ),
     ):
         async with create_mongo_source(
@@ -379,11 +385,11 @@ async def test_validate_config_when_collection_name_invalid_then_raises_exceptio
 )
 @mock.patch(
     "motor.motor_asyncio.AsyncIOMotorClient.list_database_names",
-    return_value=future_with_result(["hello"]),
+    side_effect=awaitable_result(["hello"]),
 )
 @mock.patch(
     "motor.motor_asyncio.AsyncIOMotorDatabase.list_collection_names",
-    return_value=future_with_result(["first"]),
+    side_effect=awaitable_result(["first"]),
 )
 async def test_validate_config_when_collection_access_unauthorized(
     patch_validate_collection, patch_list_database_names, patch_list_collection_names
@@ -429,7 +435,7 @@ async def test_validate_config_when_collection_access_unauthorized_and_no_admin_
 @pytest.mark.asyncio
 @mock.patch(
     "motor.motor_asyncio.AsyncIOMotorDatabase.validate_collection",
-    return_value=future_with_result(None),
+    side_effect=awaitable_result(None),
 )
 async def test_validate_config_when_configuration_valid_then_does_not_raise(
     patch_validate_connection,
@@ -647,11 +653,11 @@ async def test_ssl_successful_connection(
         with (
             mock.patch(
                 "motor.motor_asyncio.AsyncIOMotorClient.list_database_names",
-                return_value=future_with_result(["db"]),
+                side_effect=awaitable_result(["db"]),
             ),
             mock.patch(
                 "motor.motor_asyncio.AsyncIOMotorDatabase.list_collection_names",
-                return_value=future_with_result(["col"]),
+                side_effect=awaitable_result(["col"]),
             ),
         ):
             await source.validate_config()

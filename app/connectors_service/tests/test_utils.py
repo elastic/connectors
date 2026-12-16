@@ -40,6 +40,8 @@ from connectors.utils import (
     html_to_text,
     is_expired,
     iterable_batches_generator,
+    naive_utcfromtimestamp,
+    naive_utcnow,
     next_run,
     parse_datetime_string,
     retryable,
@@ -273,7 +275,7 @@ async def test_mem_queue():
     async def remove_data():
         await asyncio.sleep(0.1)
         size, item = await queue.get()
-        assert (size, item) == (64, "small stuff")
+        assert (size, item) == (asizeof.asizeof("small stuff"), "small stuff")
         await asyncio.sleep(0)
         await queue.get()  # removes the 2kb
         assert not queue.full()
@@ -875,7 +877,22 @@ def test_is_expired():
     assert actual_response is True
 
 
-@freeze_time("2023-02-18 14:25:26.158843", tz_offset=-4)
+@freeze_time("2023-02-18 14:25:26.158843")
+def test_naive_utcnow():
+    now = naive_utcnow()
+
+    assert now.tzinfo is None
+    assert now == datetime(2023, 2, 18, 14, 25, 26, 158843)
+
+
+def test_naive_utcfromtimestamp():
+    result = naive_utcfromtimestamp(1677162326)
+
+    assert result.tzinfo is None
+    assert result == datetime(2023, 2, 23, 14, 25, 26)
+
+
+@freeze_time("2023-02-18 14:25:26.158843")
 def test_evaluate_timedelta():
     """This method tests adding seconds to the current utc time"""
     # Execute

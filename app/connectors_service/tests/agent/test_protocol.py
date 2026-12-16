@@ -111,6 +111,7 @@ class TestConnectorCheckingHandler:
         unit_mock = Mock()
         unit_mock.unit_type = proto.UnitType.OUTPUT
         unit_mock.config.source = {"elasticsearch": {"api_key": 123}}
+        unit_mock.config.type = "elasticsearch"
 
         client_mock.units = [unit_mock, input_mock]
 
@@ -123,7 +124,9 @@ class TestConnectorCheckingHandler:
 
         await checkin_handler.apply_from_client()
 
-        assert config_wrapper_mock.try_update.called_once_with(unit_mock.config.source)
+        config_wrapper_mock.try_update.assert_called_once_with(
+            connector_id="test-id", service_type="test-service", output_unit=unit_mock
+        )
         assert not service_manager_mock.restart.called
 
     @pytest.mark.asyncio
@@ -152,7 +155,9 @@ class TestConnectorCheckingHandler:
 
         await checkin_handler.apply_from_client()
 
-        assert config_wrapper_mock.try_update.called_once_with(unit_mock)
+        config_wrapper_mock.try_update.assert_called_once_with(
+            connector_id="test-id", service_type="test-service", output_unit=unit_mock
+        )
         assert service_manager_mock.restart.called
 
     @pytest.mark.asyncio
@@ -188,7 +193,7 @@ class TestConnectorCheckingHandler:
         await checkin_handler.apply_from_client()
 
         # Only ES output from the policy should be used by connectors component
-        assert config_wrapper_mock.try_update.called_once()
+        config_wrapper_mock.try_update.assert_called_once()
         _, called_kwargs = config_wrapper_mock.try_update.call_args
         called_output_unit = called_kwargs.get("output_unit")
         assert called_output_unit.config.id == "config-es"
@@ -233,7 +238,7 @@ class TestConnectorCheckingHandler:
         await checkin_handler.apply_from_client()
 
         # First ES output from the policy should be used by connectors component
-        assert config_wrapper_mock.try_update.called_once()
+        config_wrapper_mock.try_update.assert_called_once()
         _, called_kwargs = config_wrapper_mock.try_update.call_args
         called_output_unit = called_kwargs.get("output_unit")
         assert called_output_unit.config.id == "config-es-2"

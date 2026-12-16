@@ -61,7 +61,12 @@ from connectors.sources.sharepoint.sharepoint_online.utils import (
 from connectors.sources.sharepoint.sharepoint_online.validator import (
     SharepointOnlineAdvancedRulesValidator,
 )
-from connectors.utils import ConcurrentTasks, html_to_text, iterable_batches_generator
+from connectors.utils import (
+    ConcurrentTasks,
+    html_to_text,
+    iterable_batches_generator,
+    naive_utcnow,
+)
 
 
 def _is_page_published(version_string):
@@ -1771,7 +1776,7 @@ class SharepointOnlineDataSource(BaseDataSource):
             drive_item["lastModifiedDateTime"], TIMESTAMP_FORMAT
         )
 
-        if max_drive_item_age and modified_date < datetime.utcnow() - timedelta(
+        if max_drive_item_age and modified_date < naive_utcnow() - timedelta(
             days=max_drive_item_age
         ):
             self._logger.warning(
@@ -1814,7 +1819,7 @@ class SharepointOnlineDataSource(BaseDataSource):
         # same everything. But it will already be an absolutely new document.
         # Therefore every time we try to download the attachment we say that
         # it was just recently created so that framework would always re-download it.
-        new_timestamp = datetime.utcnow()
+        new_timestamp = naive_utcnow()
 
         doc = {
             "_id": attachment["odata.id"],

@@ -395,7 +395,6 @@ async def test_get_entities_exception():
 
 @pytest.mark.asyncio
 async def test_get_content():
-    mock_get_via_session = AsyncMock(return_value=MagicMock())
     mock_download_extract = AsyncMock(return_value=MagicMock())
     mock_file_metadata = AsyncMock(return_value=MagicMock())
     async with create_source(NotionDataSource) as source:
@@ -407,7 +406,8 @@ async def test_get_content():
             ),
         ):
             await source.get_content(FILE_BLOCK, URL)
-            assert mock_get_via_session.called_once_with(url=URL)
+            mock_file_metadata.assert_awaited_once_with(FILE_BLOCK, URL)
+            mock_download_extract.assert_awaited_once()
 
 
 @pytest.mark.asyncio
