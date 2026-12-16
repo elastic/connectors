@@ -154,32 +154,24 @@ async def main():
         section("Full and incremental syncs while Elasticsearch rejects and delays")
         stop = rig.writers()
         await faults(item_429=0.01, bulk_429=0.1, delay=0.3)
-        try:
-            doc = await connector.sync("full", expect=None, timeout=900)
-        except TimeoutError:
-            jobs = await connector.jobs("full")
-            doc = jobs[0]
-            log(
-                f"full sync under faults: not finished after 15 minutes, indexed {doc.get('indexed_document_count')}"
-            )
+        # With part of every bulk request rejected a sync writes about a hundred documents per second, known from round one.
+        job = await connector.create_job("full")
+        await asyncio.sleep(300)
+        doc = await connector.job(job)
         log(
-            f"full sync under faults: {doc['status']}, indexed {doc['indexed_document_count']}, deleted {doc['deleted_document_count']}, error: {str(doc.get('error'))[:200]}"
+            f"full sync under faults: {doc['status']} after 300 s, indexed {doc.get('indexed_document_count')}, deleted {doc.get('deleted_document_count')}"
         )
-        try:
-            doc2 = await connector.sync("incremental", expect=None, timeout=900)
-            log(
-                f"incremental sync under faults: {doc2['status']}, error: {str(doc2.get('error'))[:200]}"
-            )
-        except TimeoutError:
-            # Known from round one: with part of every bulk request rejected a sync writes about a hundred documents per second.
-            log("incremental sync under faults: not finished after 15 minutes")
+        check(
+            doc["status"] in ("in_progress", "completed"),
+            f"the full sync survives rejected and delayed bulk requests ({doc['status']}: {str(doc.get('error'))[:200]})",
+        )
         await faults()
+        doc = await connector.wait_job(job, timeout=2400)
+        check(
+            doc["status"] == "completed",
+            f"the full sync completes once Elasticsearch accepts everything ({doc['status']}: {str(doc.get('error'))[:200]})",
+        )
         await stop()
-        if doc["status"] != "completed":
-            check(
-                doc["deleted_document_count"] == 0,
-                "the failed full sync deleted nothing",
-            )
         await rig.streaming_recovers(
             "after faulty full sync", timeout=200, full_sync_allowed=True
         )

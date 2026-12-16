@@ -82,7 +82,7 @@ def encode(value):
     return str(value).replace("%", "%25").replace("_", "%5F")
 
 
-es = AsyncElasticsearch(ES_URL, request_timeout=120)
+es = AsyncElasticsearch(ES_URL, request_timeout=900)
 
 
 async def api(method, path, body=None, client=None):

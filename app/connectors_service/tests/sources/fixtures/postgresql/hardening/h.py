@@ -373,8 +373,13 @@ class Connector:
         return (await self.es.get(index=".elastic-connectors", id=self.cid))["_source"]
 
     async def update(self, doc):
+        # The service writes to the document too.
         await self.es.update(
-            index=".elastic-connectors", id=self.cid, doc=doc, refresh=True
+            index=".elastic-connectors",
+            id=self.cid,
+            doc=doc,
+            refresh=True,
+            retry_on_conflict=5,
         )
 
     async def select(self, streams):

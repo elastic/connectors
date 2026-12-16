@@ -103,9 +103,14 @@ async def main():
                         EVERYTHING,
                         timeout=180,
                     )
-                slots = await rig.admin.fetch(
-                    "SELECT slot_name FROM pg_replication_slots WHERE database = current_database()"
-                )
+                # A streaming job is in progress before it has dropped the slot of the full sync before the last.
+                for _ in range(60):
+                    slots = await rig.admin.fetch(
+                        "SELECT slot_name FROM pg_replication_slots WHERE database = current_database()"
+                    )
+                    if len(slots) == 1:
+                        break
+                    await asyncio.sleep(1)
                 check(
                     len(slots) == 1,
                     f"{label}: one slot is left ({[r['slot_name'] for r in slots]})",

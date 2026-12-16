@@ -128,7 +128,7 @@ async def wide():
         )
         await connector.expect_clean(
             admin,
-            [small, Table("jdoc", ["k"], where="k = 1")],
+            [small, Table("jdoc", ["k"])],
             "every row is indexed, whatever the size of its values",
             allow=(),
         )

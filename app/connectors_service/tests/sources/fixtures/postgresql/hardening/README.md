@@ -47,6 +47,8 @@ Environment: `PGH_SUFFIX` (appended to connector ids, so runs against several se
 | `$PY s10.py 10 [point ...]` | SIGKILL of the service at the points named in `killpoint.py`: after the slot is created, after the last page, before a position is saved, before and after the slot is told, before and after the slot of the previous full sync is dropped, before a full sync writes its final state |
 | `$PY s11.py zombie [takeover seconds] [n]` | The worker of the streaming job is frozen (SIGSTOP) past the takeover time, another service takes over, the first one wakes up. `rejected`: documents the mapping rejects in a stream and in a full sync. `lag`: `sync_health` idle, under load and with PostgreSQL frozen. `epochs`: document versions across job types, deletes and inserts of the same keys |
 | `$PY s12.py 2` | The slot is invalidated at `max_slot_wal_keep_size` while the service is frozen and during a full sync. Needs a server with a small limit, such as 64MB |
+| `$PY s13.py 240` | Soak: minutes of mixed writes through `netproxy.py`, a schema change every 4 minutes, a fault every 7, incremental and full syncs, an oracle check every 5 minutes |
+| `$PY s14.py 3` | Full syncs of streamed, incremental and full tables while rows are written, each followed by an incremental sync, with `cursor_overlap` 0 |
 
 A scenario prints `ok` or `FAIL` per check and ends with `ALL CHECKS PASSED` or the list of failed checks. A killed full or incremental job is marked as failed by the harness (`Rig.abandon_content_jobs`), which is what the job cleanup of the service does after five minutes.
 

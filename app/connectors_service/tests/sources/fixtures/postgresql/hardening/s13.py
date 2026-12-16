@@ -181,6 +181,13 @@ async def main():
                     timeout=900,
                 )
                 rig.check_monitor(f"minute {minute}")
+                if minute % 10 == 0:
+                    doc = await connector.sync("incremental", expect=None, timeout=1800)
+                    count(f"incremental {doc['status']}")
+                    if doc["status"] == "completed":
+                        await rig.clean(
+                            f"minute {minute}: incremental tables", list(INCREMENTAL)
+                        )
                 stop_writers = rig.writers(3, pause=0.1)
 
         await stop_writers()

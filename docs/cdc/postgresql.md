@@ -17,7 +17,7 @@ The framework side is described in [README.md](README.md).
 | A table with a `DEFERRABLE` primary key has `REPLICA IDENTITY FULL` | PostgreSQL does not use a deferrable key as replica identity | `ALTER TABLE "public"."orders" REPLICA IDENTITY FULL` |
 | The table is not unlogged and its primary key has no generated column | PostgreSQL does not log the changes of an unlogged table and does not publish generated columns | "it is unlogged", "its primary key has a generated column" |
 | Two free replication slots and one free WAL sender (`max_replication_slots`, `max_wal_senders`, 10 each by default) | One slot serves the stream, a full sync creates a second one and the first is dropped after it completed. One connection while a job runs | "Increase max_replication_slots", "Increase max_wal_senders" |
-| A primary, or a standby of PostgreSQL 16 or later | Older standbys can't decode | "Connect to the primary" |
+| A primary, or a standby of PostgreSQL 16 or later with `hot_standby_feedback = on` | Older standbys can't decode. Without feedback the primary removes catalog rows the slot needs, and the standby invalidates the slot: a full sync on every such conflict | "Connect to the primary", and a resync error that names the conflict |
 
 Strongly recommended: `max_slot_wal_keep_size`. Without it a slot that nobody reads keeps WAL until the disk of the server is full. With it PostgreSQL invalidates the slot instead, and the connector asks for a full sync. A full sync logs a warning when it is not set. Size it for the WAL of a full sync plus a comfortable outage of the service, and never below a few minutes of peak WAL, see "How far the slot trails".
 
@@ -70,6 +70,8 @@ What the full sync does while it waits:
 - After "Wait for open transactions" (`slot_creation_timeout`, 300 seconds) it fails with the same names. PostgreSQL drops the half-made slot when the connection closes.
 - The stream is not affected: it continues from the slot and the positions of the last completed full sync, and the next scheduled full sync tries again.
 
+On a standby a new slot also waits for the primary to log which transactions are running. A busy primary does that every 15 seconds, an idle one only when something is written: creating the slot took 7 to 64 seconds on an idle primary. `SELECT pg_log_standby_snapshot()` on the primary ends the wait. The warning then names no transaction.
+
 There is no retry inside the job. A transaction that has been idle for minutes rarely ends within the next ones, and a full sync that waits holds the stream paused. Raise the setting for databases with long batch transactions, and look for prepared transactions (`SELECT * FROM pg_prepared_xacts`) when a full sync fails this way for no visible reason.
 
 ### Tables that are not streamed
@@ -86,7 +88,7 @@ Changes made after the first page of a table are not in its documents until the 
 
 A full sync that is interrupted continues from its saved checkpoints ([CHECKPOINTS.md](../CHECKPOINTS.md)). Its snapshot is gone with the connection, the slot is not. The resumed sync keeps the slot when it exists, is not invalidated and still starts at the position in the checkpoints. It reads the remaining rows as they are now, and streaming repeats every change since the start of the slot over them, which ends in the current rows.
 
-If the slot can't be kept, because it is gone, invalidated or was dropped by a streaming job that ran in between, the resumed sync creates a new one and reads the streamed tables from their first row again. Rows that were read before the new slot starts could otherwise have changes that are in no slot.
+If the slot can't be kept, because it is gone, invalidated, on a server that lacks its history, or was read by a streaming job that ran in between, the full sync does not continue. It starts over as a new full sync with a new slot and reads every table again. What the interrupted sync wrote can't be completed into a consistent copy: a row it read and that was deleted before the new slot starts is in no slot, and a continued sync does not delete documents it wrote itself.
 
 A streaming job that runs between a failed full sync and its resume has a position from before the new slot. It fails with "Run a full sync" and the positions are removed, so streaming is down until the full sync completed.
 
@@ -239,6 +241,7 @@ The values still cross the network once per change, from the slot. A publication
 | Elasticsearch is slow or down | Nothing is acknowledged, the slot does not advance, WAL accumulates. Status updates keep the replication connection alive while nothing is read, and the job continues when Elasticsearch answers again. With several services, another one can try to take the job over after 60 seconds: it fails on the active slot and the job ends in `error` |
 | The slot falls more than `max_slot_wal_keep_size` behind | PostgreSQL invalidates it (`wal_status = lost`). The job fails with `StreamingResyncRequired`, the positions are removed, the next full sync creates a new slot |
 | The slot is dropped by someone | The same |
+| A slot on a standby is invalidated by a recovery conflict | The connection ends with "conflict with recovery", the job connects again, finds the slot invalidated and asks for a full sync. Set `hot_standby_feedback = on` on the standby |
 | Failover to a standby | The slot does not exist on the new primary: the same. If something copied the slot, the job continues when the new primary has everything the connector read, and asks for a full sync when it does not, see "Failover and restored servers" |
 | A connection stays open and delivers nothing | Noticed within the statement timeout or the network timeout, see "Connections that go silent". The sync fails or the stream connects again, nothing is deleted |
 | A transaction that wrote is open, or prepared and never finished, when a full sync creates its slot | The full sync waits, names the transaction in the log and fails after "Wait for open transactions". The stream continues |
@@ -296,12 +299,15 @@ DROP PUBLICATION "elastic_my_connector_1a2b3c4d";
 - A publication someone else created must not have a row filter and must not use `publish_via_partition_root`: the full sync and the streaming job fail with the reason. A column list has to contain the primary key.
 - Failover needs a full sync unless something copies the slot to the new primary. Slots are not created with the failover option of PostgreSQL 17. A server set back in time on its timeline is not detected.
 - Table names decide document ids, and a connector refuses tables whose ids can collide ([document-ids.md](document-ids.md)).
-- Logical decoding on a standby (PostgreSQL 16) is allowed by the checks and was not tested. The publication has to exist on the primary.
+- Logical decoding on a standby (PostgreSQL 16) needs the publication on the primary and `hot_standby_feedback = on` on the standby.
 - The replication connection supports password authentication only: no GSSAPI, SSPI or client certificates, and no channel binding. It sends a status update every 10 seconds, so `wal_sender_timeout` has to stay above that.
 - A numeric or other key whose driver value prints differently from its SQL text works, because both syncs build ids from the driver value. It is the reason the type of a key column can't change without a full sync.
 - Managed services were not tested, see "Managed services" for what a review of their documentation found.
 - Several schemas need several connectors, as for full syncs. Each has its own slot.
 - Limits of the framework apply: takeover after a crash takes `service.streaming_takeover_timeout` (60 seconds), a failing job is started again after a delay of 15 seconds to 15 minutes while the slot retains WAL, and a worker that can't reach Elasticsearch keeps the slot until it stops, so the worker that took its job over retries `retry_count` times and then fails ([README.md](README.md)).
+- Through PgBouncer in transaction mode the connector needs prepared statement support: PgBouncer 1.21 or later with `max_prepared_statements` above 0. Without it statements fail now and then with "prepared statement does not exist": 3 of 8 syncs in one run, a stream that fell behind in another, nothing in a third, and never with it. Nothing is deleted by a sync that fails this way. Replication connections pass through PgBouncer 1.26.
+- One connector applies about 7,000 to 8,500 changes per second. A burst above that is applied later: after about ten million row changes in eight minutes the stream was still behind sixteen minutes after the writes stopped.
+- A row whose document exceeds the field limit of the index stops the streaming job, and every job after it, until the limit is raised or the row is changed. The framework treats that error as one that must not be skipped.
 - Test results, including what was not tested, are in [postgresql-test-report.md](postgresql-test-report.md).
 
 ## Managed services

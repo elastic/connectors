@@ -25,6 +25,7 @@ PROXY_PORT = int(os.environ.get("PGH_PROXY_PORT", "19691"))
 QUERY_TIMEOUT = 8
 NETWORK_TIMEOUT = 8
 WAL_SENDER_TIMEOUT = 10
+SLOT_TIMEOUT = 45
 
 
 def replication(link):
@@ -58,6 +59,8 @@ async def main():
         config={
             "query_timeout": QUERY_TIMEOUT,
             "network_timeout": NETWORK_TIMEOUT,
+            # A stall while the slot is created ends after this time: the request has no reply to ask for.
+            "slot_creation_timeout": SLOT_TIMEOUT,
             "retry_count": 2,
         },
     )

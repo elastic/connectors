@@ -40,7 +40,14 @@ class ContainerService(Service):
         shutil.copy(self.config, os.path.join(SVC_DIR, "config.yml"))
         self.log_file = open(self.log_path, "a")
         self.process = subprocess.Popen(
-            ["docker", "exec", SVC, "elastic-ingest", "-c", "/cfg/config.yml"],
+            [
+                "docker",
+                "exec",
+                SVC,
+                "sh",
+                "-c",
+                "echo $$ > /tmp/service.pid; exec elastic-ingest -c /cfg/config.yml",
+            ],
             stdout=self.log_file,
             stderr=subprocess.STDOUT,
         )
@@ -48,14 +55,18 @@ class ContainerService(Service):
         return self
 
     def stop(self, timeout=60):
-        docker("exec", SVC, "pkill", "-INT", "-f", "elastic-ingest", check_=False)
+        docker(
+            "exec", SVC, "sh", "-c", "kill -INT $(cat /tmp/service.pid)", check_=False
+        )
         try:
             self.process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             self.kill()
 
     def kill(self):
-        docker("exec", SVC, "pkill", "-KILL", "-f", "elastic-ingest", check_=False)
+        docker(
+            "exec", SVC, "sh", "-c", "kill -KILL $(cat /tmp/service.pid)", check_=False
+        )
         self.process.wait()
 
 
