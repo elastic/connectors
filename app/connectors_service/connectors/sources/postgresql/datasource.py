@@ -534,7 +534,16 @@ class PostgreSQLDataSource(BaseDataSource):
     async def _tables(self):
         selected = self._selected_tables()
         if selected is None:
+            unreadable = set()
+            if is_wildcard(configured_tables(self.postgresql_client.tables)):
+                # information_schema lists a table on any privilege, such as SELECT on some of its columns.
+                unreadable = await self.postgresql_client.unreadable_tables()
             async for table in self.postgresql_client.get_tables_to_fetch():
+                if table in unreadable:
+                    self._logger.warning(
+                        f"Skipping table '{table}', user '{self.postgresql_client.user}' has no SELECT privilege on the whole table"
+                    )
+                    continue
                 yield table
             return
 
@@ -905,6 +914,7 @@ class PostgreSQLDataSource(BaseDataSource):
             return None
 
         await replication.ensure_publication(list(tables))
+        await replication.check_row_filters(set(tables))
 
         positions = {
             state["lsn"]
@@ -988,6 +998,7 @@ class PostgreSQLDataSource(BaseDataSource):
                 missing,
                 f"publication '{replication.name}' does not contain the table anymore",
             )
+        await replication.check_row_filters({table.name for table in tables})
         return tables
 
     async def _current_rows(self, table, keys):

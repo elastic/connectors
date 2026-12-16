@@ -88,6 +88,8 @@ class PostgreSQLClient:
         self.connection_pool = None
         self.connection = None
         self._logger = logger_
+        # Tables with date or time values the driver can't decode, which are read as NULL.
+        self._out_of_range = set()
 
     def set_logger(self, logger_):
         self._logger = logger_
@@ -185,6 +187,8 @@ class PostgreSQLClient:
                 QueryCanceledError,
                 ReadOnlySQLTransactionError,
                 SnapshotLostError,
+                ValueError,
+                OverflowError,
             ],
         )(func)
 
@@ -199,6 +203,10 @@ class PostgreSQLClient:
                 retry_count=self.retry_count,
             )
         }
+
+    async def unreadable_tables(self):
+        rows = await self.rows(self.queries.unreadable_tables(schema=self.schema))
+        return {table for [table] in rows}
 
     async def table_columns(self, table):
         return [
@@ -251,16 +259,19 @@ class PostgreSQLClient:
         self._logger.debug(f"Streaming records from database for table '{table}'")
         record_count = 0
         while True:
-            query = self.queries.table_data(
-                schema=self.schema,
-                table=table,
-                order_by=order_by,
-                limit=self.fetch_size,
-                where=where,
-            )
-            column_names, rows = await self._snapshot_page(  # pyright: ignore
-                query, parameters, snapshot
-            )
+
+            async def _read(select, where=where, parameters=parameters):
+                query = self.queries.table_data(
+                    schema=self.schema,
+                    table=table,
+                    order_by=order_by,
+                    limit=self.fetch_size,
+                    where=where,
+                    select=select,
+                )
+                return await self._snapshot_page(query, parameters, snapshot)
+
+            column_names, rows = await self._representable(table, order_by, _read)
             record_count += len(rows)
             yield column_names[:-1], rows
 
@@ -270,6 +281,23 @@ class PostgreSQLClient:
             parameters = self.queries.position_parameters(rows[-1][-1])
             await asyncio.sleep(0)
         self._logger.info(f"Found {record_count} records from table '{table}'")
+
+    async def _representable(self, table, keep, read, alias=None):
+        """Runs `read`, and again with date and time values outside the range of Python as NULL when the driver can't decode a row.
+
+        One such value would otherwise fail every sync of the table.
+        """
+        if table not in self._out_of_range:
+            try:
+                return await read(None)
+            except (ValueError, OverflowError) as e:
+                self._logger.warning(
+                    f"Table '{table}' has a date or time value that Python can't represent ({e}). "
+                    "Values before year 1, after year 9999 and the time 24:00 are indexed as null."
+                )
+                self._out_of_range.add(table)
+        columns = await self.table_columns(table)
+        return await read(self.queries.representable(columns, keep, alias))
 
     async def _snapshot_page(self, query, parameters, snapshot):
         if snapshot is None or snapshot.name is None:
@@ -321,12 +349,18 @@ class PostgreSQLClient:
         Returns the column names of the table and one row per key: the key in the types of
         its columns, followed by the values of the row or by `NULL`s if there is no such row.
         """
-        query = self.queries.rows_by_key(schema=self.schema, table=table, key=key)
         parameters = {
             f"key_{index}": [values[index] for values in keys]
             for index in range(len(key))
         }
-        column_names, rows = await self._page(query, parameters)  # pyright: ignore
+
+        async def _read(select):
+            query = self.queries.rows_by_key(
+                schema=self.schema, table=table, key=key, select=select
+            )
+            return await self._page(query, parameters)
+
+        column_names, rows = await self._representable(table, key, _read, alias="t")
         return column_names[len(key) :], rows
 
     async def replication_connection(self):

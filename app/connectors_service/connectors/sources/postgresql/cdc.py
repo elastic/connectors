@@ -41,6 +41,9 @@ STATUS_INTERVAL = 10
 RETRY_INTERVAL = 2
 MAX_RETRY_INTERVAL = 30
 
+# pg_class.relpersistence of a table that is neither unlogged nor temporary.
+PERMANENT = "p"
+
 INSUFFICIENT_PRIVILEGE = "42501"
 UNDEFINED_OBJECT = "42704"
 OBJECT_IN_USE = "55006"
@@ -83,6 +86,8 @@ class TableIdentity:
     replica_identity: str
     key: tuple
     identity_columns: tuple
+    persistence: str = PERMANENT
+    generated_key: bool = False
 
     def problem(self, schema):
         """Why the changes of the table can't be mapped to documents, `None` if they can."""
@@ -90,6 +95,10 @@ class TableIdentity:
         fix = f"Run: ALTER TABLE {name} REPLICA IDENTITY DEFAULT"
         if not self.key:
             return f"Table '{self.table}' can't be streamed: it has no primary key, which identifies its documents."
+        if self.persistence != PERMANENT:
+            return f"Table '{self.table}' can't be streamed: it is unlogged, so its changes are not in the log PostgreSQL replicates."
+        if self.generated_key:
+            return f"Table '{self.table}' can't be streamed: its primary key has a generated column, which PostgreSQL does not publish."
         if self.replica_identity == pgoutput.REPLICA_IDENTITY_NOTHING:
             return f"Table '{self.table}' can't be streamed: it has REPLICA IDENTITY NOTHING, so PostgreSQL does not log which row an update or delete changed. {fix}"
         if self.replica_identity == pgoutput.REPLICA_IDENTITY_INDEX and not set(
@@ -208,7 +217,15 @@ class LogicalReplication:
     async def table_identities(self):
         """The `TableIdentity` of every table of the schema by table name."""
         identities = {}
-        for table, oid, replica_identity, key, identity_columns in await self._rows(
+        for (
+            table,
+            oid,
+            replica_identity,
+            key,
+            identity_columns,
+            persistence,
+            generated_key,
+        ) in await self._rows(
             self._client.queries.table_identities(schema=self._client.schema)
         ):
             identities[table] = TableIdentity(
@@ -217,6 +234,8 @@ class LogicalReplication:
                 replica_identity,
                 tuple(key or ()),
                 tuple(identity_columns or ()),
+                persistence,
+                generated_key,
             )
         return identities
 
@@ -252,6 +271,32 @@ class LogicalReplication:
             )
             if schema == self._client.schema
         }
+
+    async def check_row_filters(self, tables):
+        """Raises if the publication leaves out rows of `tables`, whose changes streaming would never see."""
+        filtered = sorted(
+            table
+            for schema, table in await self._rows(
+                self._client.queries.publication_row_filters(name=self.name)
+            )
+            if schema == self._client.schema and table in tables
+        )
+        if filtered:
+            msg = (
+                f"Publication '{self.name}' has a row filter on {', '.join(filtered)}: changes of the rows it excludes are not published, "
+                "so their documents would never be updated or deleted. Remove the WHERE clause from the publication, sync rules filter documents."
+            )
+            raise StreamingSetupError(msg)
+
+    async def published_as_root(self, oid, streamed):
+        """The streamed tables whose changes arrive as changes of the partitioned table `oid`."""
+        below = {
+            partition
+            for [partition] in await self._rows(
+                self._client.queries.partitions(oid=oid)
+            )
+        }
+        return sorted(table.name for table in streamed if table.oid in below)
 
     async def ensure_publication(self, tables):
         """Makes the publication of the connector publish every change of `tables`."""
@@ -646,6 +691,16 @@ class ChangeStream:
                 raise StreamingResyncRequired(
                     replaced.stream, "the table was dropped and created again"
                 )
+            partitions = await self._replication.published_as_root(
+                relation.oid, self._tables.values()
+            )
+            if partitions:
+                name = self._replication.name
+                msg = (
+                    f"Publication '{name}' publishes the changes of {', '.join(partitions)} as changes of the partitioned table "
+                    f"'{relation.schema}.{relation.name}', which is not a stream. Run: ALTER PUBLICATION {quote_identifier(name)} SET (publish_via_partition_root = false)"
+                )
+                raise StreamingSetupError(msg)
             return
         if (relation.schema, relation.name) != (schema, table.name):
             raise StreamingResyncRequired(

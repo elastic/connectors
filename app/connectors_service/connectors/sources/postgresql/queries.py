@@ -27,11 +27,29 @@ def literal(value):
 
 
 def relation(schema, table):
-    return f"{ident(schema)}.{ident(table)}"
+    """A table without the rows of the tables that inherit from it, which are streams of their own."""
+    return f"ONLY {ident(schema)}.{ident(table)}"
 
 
 def regclass(schema, table):
     return f"CAST({literal(quote_identifier(schema) + '.' + quote_identifier(table))} AS regclass)"
+
+
+def _python_limits(type_):
+    """Condition for the values of a date or time type that `datetime` can hold, `None` for other types."""
+    if type_ == "date":
+        return (
+            "{c} BETWEEN DATE '0001-01-01' AND DATE '9999-12-31' OR NOT isfinite({c})"
+        )
+    if type_.startswith("timestamp") and type_.endswith("without time zone"):
+        return "{c} BETWEEN TIMESTAMP '0001-01-01' AND TIMESTAMP '9999-12-31 23\\:59\\:59.999999' OR NOT isfinite({c})"
+    if type_.startswith("timestamp") and type_.endswith("with time zone"):
+        return "{c} BETWEEN TIMESTAMPTZ '0001-01-01 00\\:00\\:00+00' AND TIMESTAMPTZ '9999-12-31 23\\:59\\:59.999999+00' OR NOT isfinite({c})"
+    if type_.startswith("time") and type_.endswith("without time zone"):
+        return "{c} < TIME '24\\:00\\:00'"
+    if type_.startswith("time") and type_.endswith("with time zone"):
+        return "CAST({c} AS time) < TIME '24\\:00\\:00'"
+    return None
 
 
 class PostgreSQLQueries(Queries):
@@ -65,6 +83,15 @@ class PostgreSQLQueries(Queries):
             f"SELECT c.relname FROM pg_catalog.pg_class c "
             f"JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
             f"WHERE n.nspname = {literal(kwargs['schema'])}"
+        )
+
+    def unreadable_tables(self, **kwargs):
+        """Query to get the tables of the schema the user may not read completely"""
+        return (
+            f"SELECT c.relname FROM pg_catalog.pg_class c "
+            f"JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            f"WHERE n.nspname = {literal(kwargs['schema'])} AND c.relkind = 'r' "
+            f"AND NOT has_table_privilege(c.oid, 'SELECT')"
         )
 
     def table_columns(self, **kwargs):
@@ -106,10 +133,28 @@ class PostgreSQLQueries(Queries):
         )
         where = f" WHERE {kwargs['where']}" if kwargs.get("where") else ""
         return (
-            f'SELECT *, ARRAY[{position}] AS "{POSITION_COLUMN}" '
+            f'SELECT {kwargs.get("select") or "*"}, ARRAY[{position}] AS "{POSITION_COLUMN}" '
             f"FROM {relation(kwargs['schema'], kwargs['table'])}{where} "
             f"ORDER BY {columns} LIMIT {kwargs['limit']}"
         )
+
+    def representable(self, columns, keep, alias=None):
+        """Select list in which date and time values outside the range of Python are `NULL`.
+
+        The columns in `keep` are selected as they are.
+        """
+        prefix = f"{alias}." if alias else ""
+        selected = []
+        for column in columns:
+            name = prefix + ident(column.name)
+            limits = None if column in keep else _python_limits(column.type)
+            if limits is None:
+                selected.append(name)
+            else:
+                selected.append(
+                    f"CASE WHEN {limits.format(c=name)} THEN {name} END AS {ident(column.name)}"
+                )
+        return ", ".join(selected)
 
     def after(self, columns):
         """Condition for the rows after a position"""
@@ -158,7 +203,7 @@ class PostgreSQLQueries(Queries):
             for index, column in enumerate(key)
         )
         return (
-            f"SELECT k.*, t.* FROM (SELECT {typed} FROM unnest({arrays}) AS u({texts})) AS k "
+            f"SELECT k.*, {kwargs.get('select') or 't.*'} FROM (SELECT {typed} FROM unnest({arrays}) AS u({texts})) AS k "
             f"LEFT JOIN {relation(kwargs['schema'], kwargs['table'])} AS t ON {join}"
         )
 
@@ -173,15 +218,21 @@ class PostgreSQLQueries(Queries):
         )
 
     def table_identities(self, **kwargs):
-        """Query to get name, oid, replica identity, primary key columns and replica identity index columns of every table of the schema"""
+        """Query to get name, oid, replica identity, primary key columns, replica identity index columns, persistence
+        and whether the primary key has a generated column, for every table of the schema"""
         index_columns = (
             "(SELECT array_agg(CAST(a.attname AS text) ORDER BY array_position(i.indkey, a.attnum)) "
             "FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
             "WHERE i.indrelid = c.oid AND i.{flag})"
         )
+        generated_key = (
+            "EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
+            "WHERE i.indrelid = c.oid AND i.indisprimary AND a.attgenerated <> '')"
+        )
         return (
             f"SELECT CAST(c.relname AS text), CAST(c.oid AS bigint), CAST(c.relreplident AS text), "
-            f"{index_columns.format(flag='indisprimary')}, {index_columns.format(flag='indisreplident')} "
+            f"{index_columns.format(flag='indisprimary')}, {index_columns.format(flag='indisreplident')}, "
+            f"CAST(c.relpersistence AS text), {generated_key} "
             f"FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
             f"WHERE n.nspname = {literal(kwargs['schema'])} AND c.relkind = 'r'"
         )
@@ -197,6 +248,24 @@ class PostgreSQLQueries(Queries):
         return (
             f"SELECT CAST(schemaname AS text), CAST(tablename AS text) "
             f"FROM pg_publication_tables WHERE pubname = {literal(kwargs['name'])}"
+        )
+
+    def publication_row_filters(self, **kwargs):
+        """Query to get the tables a publication only publishes some rows of. Before PostgreSQL 15 there is no such column and no row."""
+        return (
+            f"SELECT CAST(n.nspname AS text), CAST(c.relname AS text) "
+            f"FROM pg_publication p JOIN pg_publication_rel r ON r.prpubid = p.oid "
+            f"JOIN pg_class c ON c.oid = r.prrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+            f"WHERE p.pubname = {literal(kwargs['name'])} AND to_jsonb(r) ->> 'prqual' IS NOT NULL"
+        )
+
+    def partitions(self, **kwargs):
+        """Query to get the oids of a partitioned table and of everything below it, nothing for another kind of table"""
+        return (
+            f"WITH RECURSIVE tree AS ("
+            f"SELECT c.oid FROM pg_class c WHERE c.oid = {int(kwargs['oid'])} AND c.relkind = 'p' "
+            f"UNION ALL SELECT i.inhrelid FROM pg_inherits i JOIN tree ON i.inhparent = tree.oid) "
+            f"SELECT CAST(oid AS bigint) FROM tree"
         )
 
     def replication_slot(self, **kwargs):

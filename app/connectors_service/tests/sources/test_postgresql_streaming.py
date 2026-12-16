@@ -31,10 +31,12 @@ from connectors.sources.postgresql.cdc import (
     object_name,
 )
 from connectors.sources.postgresql.client import (
+    Column,
     ExportedSnapshot,
     PostgreSQLClient,
     SnapshotLostError,
 )
+from connectors.sources.postgresql.queries import PostgreSQLQueries
 from connectors.sources.postgresql.replication import (
     Keepalive,
     ReplicationServerError,
@@ -149,6 +151,11 @@ class FakeReplicatedDatabase(FakeDatabase):
         self.settings = [170002, "logical", False, True, False, "1GB"]
         self.replica_identities = {}
         self.identity_columns = {}
+        self.persistence = {}
+        self.generated_keys = set()
+        self.row_filters = []
+        # Oids of a partitioned table and of what is below it, by the oid of the partitioned table.
+        self.partitions = {}
         self.oids = {}
         self.publication = None
         self.slot = None
@@ -191,8 +198,19 @@ class FakeReplicatedDatabase(FakeDatabase):
                     self.replica_identities.get(name, "d"),
                     [column.name for column in self.key(name)] or None,
                     self.identity_columns.get(name),
+                    self.persistence.get(name, "p"),
+                    name in self.generated_keys,
                 )
                 for name in self.data
+            ]
+        if query == queries.publication_row_filters(name=NAME):
+            return [("public", name) for name in self.row_filters]
+        if query.startswith("WITH RECURSIVE tree"):
+            return [
+                (oid,)
+                for root, below in self.partitions.items()
+                if query == queries.partitions(oid=root)
+                for oid in below
             ]
         if query == queries.publication(name=NAME):
             if self.publication is None:
@@ -512,6 +530,102 @@ async def test_full_sync_refuses_a_table_whose_changes_do_not_identify_rows(
     assert message in await failed_full_sync(connector_index)
     # In a publication such a table would refuse updates and deletes.
     assert database.executed == []
+
+
+async def test_full_sync_refuses_an_unlogged_table(es, connector_index, database):
+    database.data = {"a": table(1)}
+    database.persistence["a"] = "u"
+    select(connector_index, streaming=["a"])
+
+    assert "it is unlogged" in await failed_full_sync(connector_index)
+    assert database.executed == []
+
+
+async def test_full_sync_refuses_a_generated_primary_key(es, connector_index, database):
+    database.data = {"a": table(1)}
+    database.generated_keys.add("a")
+    select(connector_index, streaming=["a"])
+
+    assert "generated column" in await failed_full_sync(connector_index)
+    assert database.executed == []
+
+
+async def test_catalog_does_not_offer_streaming_for_tables_postgresql_does_not_publish(
+    database,
+):
+    database.data = {"a": table(1), "unlogged": table(1), "generated": table(1)}
+    database.persistence["unlogged"] = "u"
+    database.generated_keys.add("generated")
+
+    catalog = await source(database).discover()
+
+    assert {
+        stream_.name: "streaming" in stream_.supported_sync_modes
+        for stream_ in catalog.streams
+    } == {stream("a"): True, stream("unlogged"): False, stream("generated"): False}
+
+
+async def test_full_sync_refuses_a_publication_with_a_row_filter(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1)}
+    database.publication = {
+        "all": False,
+        "complete": True,
+        "tables": {("public", "a")},
+    }
+    database.row_filters = ["a"]
+    select(connector_index, streaming=["a"])
+
+    assert "has a row filter on a" in await failed_full_sync(connector_index)
+    assert database.slot is None
+
+
+async def test_streaming_refuses_a_publication_with_a_row_filter(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.row_filters = ["a"]
+
+    assert "has a row filter on a" in await failed_streaming(connector_index)
+    assert position(connector_index, "a") == "0/1000"
+
+
+async def test_streaming_fails_when_changes_arrive_as_changes_of_the_partitioned_table(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.partitions[999] = [999, database.oid("a")]
+    database.changes(
+        database.relation("a", name="parent", oid=999),
+        *database.transaction(0x1100, update(999, ("1", "x", "1"))),
+    )
+
+    error = await failed_streaming(connector_index)
+
+    assert "SET (publish_via_partition_root = false)" in error
+    assert "changes of a as changes of the partitioned table 'public.parent'" in error
+    assert position(connector_index, "a") == "0/1000"
+
+
+async def test_streaming_skips_a_partitioned_table_without_streamed_partitions(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.partitions[999] = [999, 998]
+    database.changes(
+        database.relation("a", name="parent", oid=999),
+        *database.transaction(0x1100, update(999, ("1", "x", "1"))),
+    )
+    _, _, task = start_streaming(connector_index)
+
+    await streamed(connector_index, database, 0x1100)
+    await stop(task)
+
+    assert set(es.docs) == ids("a", 1)
 
 
 @pytest.mark.parametrize(
@@ -1589,10 +1703,11 @@ async def test_client_reads_without_the_snapshot_once_it_is_gone():
 
 
 class FakeEngine:
-    def __init__(self, fail_on=None):
+    def __init__(self, fail_on=None, undecodable=None):
         self.statements = []
         self.options = []
         self.fail_on = fail_on
+        self.undecodable = undecodable
 
     def connect(self):
         return self
@@ -1612,6 +1727,9 @@ class FakeEngine:
             raise DBAPIError(
                 str(statement), None, Exception("invalid snapshot identifier")
             )
+        if self.undecodable and str(statement).startswith(self.undecodable + " "):
+            msg = "year 10000 is out of range"
+            raise ValueError(msg)
         return Mock(keys=Mock(return_value=["id"]), fetchall=Mock(return_value=[(1,)]))
 
     async def exec_driver_sql(self, statement):
@@ -1653,9 +1771,51 @@ async def test_client_reads_rows_by_their_keys_as_text():
         'SELECT k.*, t.* FROM (SELECT CAST(text_0 AS integer) AS "_sync_key_0", '
         'CAST(text_1 AS character varying(8)) AS "_sync_key_1" '
         "FROM unnest(CAST(:key_0 AS text[]), CAST(:key_1 AS text[])) AS u(text_0, text_1)) AS k "
-        'LEFT JOIN "public"."orders" AS t ON t."seq" = k."_sync_key_0" AND t."tenant" = k."_sync_key_1"'
+        'LEFT JOIN ONLY "public"."orders" AS t ON t."seq" = k."_sync_key_0" AND t."tenant" = k."_sync_key_1"'
     )
     assert client.engine.options == [{"isolation_level": "AUTOCOMMIT"}]
+
+
+async def test_client_reads_values_python_cannot_hold_as_null():
+    client = real_client()
+    client.engine = FakeEngine(undecodable="SELECT k.*, t.*")
+    columns = [
+        Column("id", "integer", "N", 0),
+        Column("day", "date", "D", None),
+        Column("at", "timestamp(3) with time zone", "D", None),
+        Column("name", "text", "S", None),
+    ]
+    client.table_columns = AsyncMock(return_value=columns)
+
+    await client.rows_by_key("orders", columns[:1], [("1",)])
+    await client.rows_by_key("orders", columns[:1], [("2",)])
+
+    statements = [statement for statement, _ in client.engine.statements]
+    guarded = (
+        "SELECT k.*, t.\"id\", CASE WHEN t.\"day\" BETWEEN DATE '0001-01-01' AND DATE '9999-12-31' "
+        'OR NOT isfinite(t."day") THEN t."day" END AS "day", '
+        "CASE WHEN t.\"at\" BETWEEN TIMESTAMPTZ '0001-01-01 00:00:00+00' AND TIMESTAMPTZ '9999-12-31 23:59:59.999999+00' "
+        'OR NOT isfinite(t."at") THEN t."at" END AS "at", t."name" FROM'
+    )
+    assert statements[0].startswith("SELECT k.*, t.* FROM")
+    # The table is read this way from then on.
+    assert [statement[: len(guarded)] for statement in statements[1:]] == [
+        guarded,
+        guarded,
+    ]
+
+
+def test_queries_keep_the_columns_a_table_is_ordered_by():
+    key = Column("at", "time without time zone", "D", 0)
+    other = Column("until", "time(3) with time zone", "D", None)
+    queries = PostgreSQLQueries()
+
+    assert queries.representable([key, other], [key]) == (
+        '"at", CASE WHEN CAST("until" AS time) < TIME \'24\\:00\\:00\' THEN "until" END AS "until"'
+    )
+    assert queries.representable([key], []) == (
+        'CASE WHEN "at" < TIME \'24\\:00\\:00\' THEN "at" END AS "at"'
+    )
 
 
 async def test_client_runs_statements_and_opens_replication_connections():

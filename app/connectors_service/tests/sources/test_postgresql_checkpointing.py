@@ -77,6 +77,8 @@ class FakeDatabase:
     def __init__(self):
         self.data = {}
         self.hidden = set()
+        # Tables the user sees in information_schema and may not select from.
+        self.unreadable = set()
         self.failing = {}
         self.query_results = {}
         self.read_ids = []
@@ -134,6 +136,9 @@ class FakeDatabase:
             if row[column.name] is not None
         ]
         return str(max(values)) if values else None
+
+    async def unreadable_tables(self):
+        return set(self.unreadable)
 
     async def table_pages(
         self, table, order_by, where=None, parameters=None, snapshot=None
@@ -535,6 +540,38 @@ async def test_table_the_user_can_no_longer_see_keeps_its_documents(
 
     assert set(es.docs) == ids("a", 1) | ids("b", 1)
     assert streams(connector_index)[stream("b")]["complete"] is True
+
+
+async def test_table_the_user_may_only_read_some_columns_of_is_skipped(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2), "b": table(1, 2)}
+    await full_sync(connector_index)
+
+    # information_schema still lists the table, and SELECT * fails.
+    database.unreadable = {"b"}
+    database.failing = {"b": Exception("permission denied for table b")}
+    database.data["a"].rows.pop()
+    await full_sync(connector_index)
+
+    assert set(es.docs) == ids("a", 1) | ids("b", 1, 2)
+    assert streams(connector_index)[stream("b")] == {
+        "stream": stream("b"),
+        "state": None,
+        "complete": False,
+    }
+
+
+async def test_listed_table_the_user_may_not_read_fails_the_sync(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1)}
+    database.unreadable = {"b"}
+    database.failing = {"b": Exception("permission denied for table b")}
+
+    _, job_index = await run_job(connector_index, tables="a, b")
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
 
 
 async def test_dropped_table_loses_its_documents_while_another_is_kept(

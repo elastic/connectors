@@ -175,6 +175,8 @@ class CursorAsync:
                 schema=SCHEMA, table=CUSTOMER_TABLE
             ):
                 return [("ids",)]
+            elif self.query == query_object.unreadable_tables(schema=SCHEMA):
+                return []
             elif self.query == query_object.existing_tables(schema=SCHEMA):
                 return [(TABLE,), (CUSTOMER_TABLE,)]
             elif self.query == query_object.table_columns(schema=SCHEMA, table=TABLE):
@@ -1196,7 +1198,7 @@ def test_queries_quote_names_and_escape_colons():
 
     assert queries.table_data(schema="s", table='t"a:b', order_by=key, limit=5) == (
         'SELECT *, ARRAY[CAST("k""1" AS text)] AS "_sync_position" '
-        'FROM "s"."t""a\\:b" ORDER BY "k""1" LIMIT 5'
+        'FROM ONLY "s"."t""a\\:b" ORDER BY "k""1" LIMIT 5'
     )
     assert queries.after(key) == (
         '("k""1") > (CAST(CAST(:key_0 AS text) AS my"ty\\:pe))'
@@ -1204,7 +1206,7 @@ def test_queries_quote_names_and_escape_colons():
     assert queries.rows_by_key(schema="s", table="t", key=key) == (
         'SELECT k.*, t.* FROM (SELECT CAST(text_0 AS my"ty\\:pe) AS "_sync_key_0" '
         "FROM unnest(CAST(:key_0 AS text[])) AS u(text_0)) AS k "
-        'LEFT JOIN "s"."t" AS t ON t."k""1" = k."_sync_key_0"'
+        'LEFT JOIN ONLY "s"."t" AS t ON t."k""1" = k."_sync_key_0"'
     )
     assert "nspname = 'o''b\\:c'" in queries.schema_columns(schema="o'b:c")
     assert "table_schema = 'o''b'" in queries.all_tables(database="d", schema="o'b")
@@ -1371,13 +1373,13 @@ LABEL = Column("label", "text", "S", None)
         (
             [ID],
             None,
-            'SELECT *, ARRAY[CAST("id" AS text)] AS "_sync_position" FROM "public"."emp_table" ORDER BY "id" LIMIT 50',
+            'SELECT *, ARRAY[CAST("id" AS text)] AS "_sync_position" FROM ONLY "public"."emp_table" ORDER BY "id" LIMIT 50',
         ),
         (
             [TENANT, SEQ],
             PostgreSQLQueries().after([TENANT, SEQ]),
             (
-                'SELECT *, ARRAY[CAST("tenant" AS text), CAST("Seq No" AS text)] AS "_sync_position" FROM "public"."emp_table" '
+                'SELECT *, ARRAY[CAST("tenant" AS text), CAST("Seq No" AS text)] AS "_sync_position" FROM ONLY "public"."emp_table" '
                 'WHERE ("tenant", "Seq No") > (CAST(CAST(:key_0 AS text) AS character varying(20)), CAST(CAST(:key_1 AS text) AS bigint)) '
                 'ORDER BY "tenant", "Seq No" LIMIT 50'
             ),
@@ -1415,7 +1417,7 @@ def test_cursor_high_water_query():
     )
 
     assert query == (
-        'SELECT CAST("updated_at" AS text) AS "_sync_position" FROM "public"."emp_table" '
+        'SELECT CAST("updated_at" AS text) AS "_sync_position" FROM ONLY "public"."emp_table" '
         'WHERE "updated_at" IS NOT NULL ORDER BY "updated_at" DESC LIMIT 1'
     )
 
@@ -1708,9 +1710,10 @@ async def test_get_docs_reads_tables_without_counting_or_scanning_them():
 
     queries = PostgreSQLQueries()
     assert connection.queries == [
+        queries.unreadable_tables(schema=SCHEMA),
         queries.all_tables(database="xe", schema=SCHEMA),
         queries.table_columns(schema=SCHEMA, table=TABLE),
-        'SELECT *, ARRAY[CAST("ids" AS text)] AS "_sync_position" FROM "public"."emp_table" ORDER BY "ids" LIMIT 50',
+        'SELECT *, ARRAY[CAST("ids" AS text)] AS "_sync_position" FROM ONLY "public"."emp_table" ORDER BY "ids" LIMIT 50',
     ]
     assert [doc["_timestamp"] for doc in docs] == [TIME, TIME]
 
