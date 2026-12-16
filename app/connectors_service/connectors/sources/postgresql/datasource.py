@@ -1420,6 +1420,11 @@ class PostgreSQLDataSource(SqlDocumentIds):
             where = queries.after(order_by)
             parameters = queries.position_parameters([last["value"], *last["pk"]])
 
+        high_water = None
+        if queries.cursor_ceiling(cursor) is not None:
+            # Read before the rows, so every row up to it is one this sync reads.
+            high_water = await self._cursor_high_water(table, columns)
+
         unsaved = 0
         last_position = None
         async for doc, position in self._table_docs(
@@ -1430,19 +1435,19 @@ class PostgreSQLDataSource(SqlDocumentIds):
                 last_position = position
             unsaved += 1
             if unsaved == CHECKPOINT_ROWS and last_position is not None:
-                yield await self._cursor_checkpoint(stream, cursor, last_position)
+                yield await self._cursor_checkpoint(
+                    stream, cursor, last_position, high_water
+                )
                 unsaved = 0
         if unsaved and last_position is not None:
-            yield await self._cursor_checkpoint(stream, cursor, last_position)
+            yield await self._cursor_checkpoint(
+                stream, cursor, last_position, high_water
+            )
 
-    async def _cursor_checkpoint(self, stream, cursor, position):
+    async def _cursor_checkpoint(self, stream, cursor, position, high_water):
         value, *pk = position
-        ceiling = await self.postgresql_client.cursor_ceiling(cursor, value)
-        if ceiling != value:
+        state = {"column": cursor.name, "value": value, "pk": pk}
+        if await self.postgresql_client.cursor_ceiling(cursor, value) != value:
             # Rows above the ceiling are read again by every sync until the ceiling has passed them.
-            value, pk = ceiling, None
-        return Checkpoint(
-            stream,
-            {"cursor": {"column": cursor.name, "value": value, "pk": pk}}
-            | self._id_state(),
-        )
+            state = high_water
+        return Checkpoint(stream, {"cursor": state} | self._id_state())

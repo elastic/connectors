@@ -1477,36 +1477,40 @@ def test_cursor_high_water_query():
     )
 
     assert query == (
-        'SELECT CAST(LEAST("updated_at", now()) AS text) AS "_sync_position" FROM ONLY "public"."emp_table" '
-        'WHERE "updated_at" IS NOT NULL ORDER BY "updated_at" DESC LIMIT 1'
+        'SELECT CAST("updated_at" AS text) AS "_sync_position" FROM ONLY "public"."emp_table" '
+        'WHERE "updated_at" IS NOT NULL AND "updated_at" <= now() ORDER BY "updated_at" DESC LIMIT 1'
     )
 
 
+NOT_ABOVE_EVERY_NUMBER = (
+    "\"c\" IS NOT NULL AND CAST(\"c\" AS text) NOT IN ('NaN', 'Infinity')"
+)
+
+
 @pytest.mark.parametrize(
-    "type_, value, where",
+    "type_, where",
     [
-        ("bigint", '"c"', '"c" IS NOT NULL'),
-        ("double precision", '"c"', '"c" IS NOT NULL AND "c" <> \'NaN\''),
-        ("numeric(10,2)", '"c"', '"c" IS NOT NULL AND "c" <> \'NaN\''),
+        ("bigint", '"c" IS NOT NULL'),
+        ("real", NOT_ABOVE_EVERY_NUMBER),
+        ("double precision", NOT_ABOVE_EVERY_NUMBER),
+        ("numeric(10,2)", NOT_ABOVE_EVERY_NUMBER),
         (
             "timestamp(3) without time zone",
-            "LEAST(\"c\", (now() AT TIME ZONE 'UTC') + interval '14 hours')",
-            '"c" IS NOT NULL',
+            "\"c\" IS NOT NULL AND \"c\" <= (now() AT TIME ZONE 'UTC') + interval '14 hours'",
         ),
         (
             "date",
-            "LEAST(\"c\", CAST((now() AT TIME ZONE 'UTC') + interval '14 hours' AS date))",
-            '"c" IS NOT NULL',
+            "\"c\" IS NOT NULL AND \"c\" <= CAST((now() AT TIME ZONE 'UTC') + interval '14 hours' AS date)",
         ),
     ],
 )
-def test_cursor_high_water_is_a_value_later_rows_can_pass(type_, value, where):
+def test_cursor_high_water_is_a_value_later_rows_can_pass(type_, where):
     query = PostgreSQLQueries().cursor_high_water(
         schema=SCHEMA, table=TABLE, column=Column("c", type_, "X", None)
     )
 
     assert query == (
-        f'SELECT CAST({value} AS text) AS "_sync_position" FROM ONLY "public"."emp_table" '
+        'SELECT CAST("c" AS text) AS "_sync_position" FROM ONLY "public"."emp_table" '
         f'WHERE {where} ORDER BY "c" DESC LIMIT 1'
     )
 
@@ -1639,6 +1643,28 @@ async def test_cursor_high_water(rows, expected):
     client = create_client(engine)
 
     assert await client.cursor_high_water(TABLE, UPDATED_AT) == expected
+
+
+@pytest.mark.asyncio
+async def test_cursor_ceiling_asks_the_database_what_is_in_the_future():
+    engine = FakeEngine([POSITION_COLUMN], [[("2024-05-01 00:00:00+00",)]])
+    client = create_client(engine)
+
+    ceiling = await client.cursor_ceiling(UPDATED_AT, "infinity")
+
+    assert ceiling == "2024-05-01 00:00:00+00"
+    assert engine.executed == [
+        (PostgreSQLQueries().cursor_ceiling(UPDATED_AT), {"key_0": "infinity"})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cursor_ceiling_of_a_type_without_one_is_the_value():
+    engine = FakeEngine([POSITION_COLUMN], [])
+    client = create_client(engine)
+
+    assert await client.cursor_ceiling(ID, "7") == "7"
+    assert engine.executed == []
 
 
 @pytest.mark.asyncio

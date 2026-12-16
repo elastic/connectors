@@ -267,14 +267,16 @@ class PostgreSQLQueries(Queries):
         """Query to get the highest value of a column as text, at most its ceiling"""
         column = kwargs["column"]
         name = ident(column.name)
-        ceiling = _cursor_ceiling(column.type)
-        value = f"LEAST({name}, {ceiling})" if ceiling else name
         where = f"{name} IS NOT NULL"
+        ceiling = _cursor_ceiling(column.type)
+        if ceiling:
+            where += f" AND {name} <= {ceiling}"
         if column.type.startswith(NAN_TYPES):
-            where += f" AND {name} <> 'NaN'"
+            # Compared as text, numeric has no infinity before PostgreSQL 14.
+            where += f" AND CAST({name} AS text) NOT IN ('NaN', 'Infinity')"
         return (
             # Unnamed, the text would get the name of the column and ORDER BY would sort by it.
-            f'SELECT CAST({value} AS text) AS "{POSITION_COLUMN}" FROM {relation(kwargs["schema"], kwargs["table"])} '
+            f'SELECT CAST({name} AS text) AS "{POSITION_COLUMN}" FROM {relation(kwargs["schema"], kwargs["table"])} '
             f"WHERE {where} ORDER BY {name} DESC LIMIT 1"
         )
 
