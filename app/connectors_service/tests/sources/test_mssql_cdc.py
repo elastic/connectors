@@ -426,7 +426,10 @@ def small_pages():
 @pytest.fixture
 def es():
     fake = FakeElasticsearch()
-    with patch("connectors.es.sink.ESManagementClient", return_value=fake):
+    with (
+        patch("connectors.es.sink.ESManagementClient", return_value=fake),
+        patch("connectors.sync_job_runner.ESManagementClient", return_value=fake),
+    ):
         yield fake
 
 
@@ -1745,3 +1748,19 @@ async def test_streaming_needs_a_full_sync_after_the_id_setting_changed(
 
     table_name = "order%5Fitems" if after else "order_items"
     assert set(es.docs) == {f"xe_dbo_{table_name}_{key}" for key in (1, 2, 3, 4, 5)}
+
+
+async def test_streaming_needs_a_full_sync_after_the_index_was_created_again(
+    es, sync, database, orders
+):
+    await sync.full()
+    assert sync.position("orders") is not None
+    es.replace_index(INDEX)
+    database.insert("orders", row(4))
+
+    error = await sync.failed()
+
+    assert "no full sync stored a change data capture position for the table" in error
+    assert "Run a full sync." in error
+    assert sync.state("orders") is None
+    assert es.docs == {}

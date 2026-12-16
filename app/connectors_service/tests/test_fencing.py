@@ -7,6 +7,7 @@
 through the real job runner, orchestrator, extractor and sink."""
 
 import asyncio
+import copy
 import time
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -75,7 +76,10 @@ def no_waiting():
 @pytest.fixture(name="es")
 def fake_elasticsearch():
     fake = FakeElasticsearch()
-    with patch("connectors.es.sink.ESManagementClient", return_value=fake):
+    with (
+        patch("connectors.es.sink.ESManagementClient", return_value=fake),
+        patch("connectors.sync_job_runner.ESManagementClient", return_value=fake),
+    ):
         yield fake
 
 
@@ -296,7 +300,9 @@ async def test_sink_versions_index_and_delete_operations():
 async def test_sink_fails_on_a_write_that_a_later_claim_overtook():
     client = FakeElasticsearch()
     client.versions["a"] = 9 << ELAPSED_BITS
-    checkpoints = SyncCheckpoints(None, JobType.INCREMENTAL, "fingerprint")
+    checkpoints = SyncCheckpoints(
+        None, JobType.INCREMENTAL, "fingerprint", "destination"
+    )
     sink = new_sink(
         client,
         queue_of(("a", {"title": "old"})),
@@ -317,7 +323,9 @@ async def test_sink_records_a_document_that_is_too_large():
         FakeElasticsearch(),
         queue_of(("big", {"body": "x" * 2_000_000, "_sync_stream": "t"})),
         max_text_document_size=1,
-        checkpoints=SyncCheckpoints(None, JobType.INCREMENTAL, "fingerprint"),
+        checkpoints=SyncCheckpoints(
+            None, JobType.INCREMENTAL, "fingerprint", "destination"
+        ),
         rejected=rejected,
     )
 
@@ -893,7 +901,7 @@ async def test_lag_is_unknown_when_the_source_does_not_report_it(
 
 
 def test_checkpoints_report_the_stream_that_is_furthest_behind():
-    checkpoints = SyncCheckpoints(None, JobType.STREAMING, "fingerprint")
+    checkpoints = SyncCheckpoints(None, JobType.STREAMING, "fingerprint", "destination")
     assert checkpoints.applied_source_time() is None
 
     checkpoints.acknowledge(Checkpoint("a", {"p": 1}, True, source_time=100.0), 1)
@@ -977,3 +985,32 @@ async def test_job_runs_when_the_index_setting_can_not_be_changed(
     await stop(task)
 
     es.ensure_gc_deletes.assert_awaited_once_with(INDEX, 1800)
+
+
+@pytest.mark.parametrize(
+    "job_type", [JobType.FULL, JobType.INCREMENTAL, JobType.STREAMING]
+)
+async def test_stale_worker_does_not_drop_the_checkpoints_of_a_changed_index(
+    es, connector_index, source, job_type
+):
+    stored_position(connector_index, 1)
+    source.tables = {STREAM: rows(1, 2)}
+    saved = copy.deepcopy(connector_index.source["sync_cursor"])
+    es.replace_index(INDEX)
+    lookup = es.get_index_uuids
+
+    async def _later_claim(index):
+        connector_index.source["write_epoch"] += 1
+        return await lookup(index)
+
+    es.get_index_uuids = _later_claim
+    if job_type == JobType.STREAMING:
+        runner, _, task = start(connector_index)
+        await asyncio.wait_for(task, timeout=10)
+    else:
+        runner, _ = await run_job(
+            connector_index, job_type=job_type, source_klass=FakeStreamingSource
+        )
+
+    assert runner.checkpoints.invalidated
+    assert connector_index.source["sync_cursor"] == saved

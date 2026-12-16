@@ -20,16 +20,22 @@ from elasticsearch import ApiError, ConflictError
 
 from connectors.es.index import DocumentNotFoundError
 from connectors.es.sink import OP_DELETE, OP_INDEX
-from connectors.protocol import JobStatus, JobType
+from connectors.protocol import Connector, JobStatus, JobType
+from connectors.services.job_scheduling import JobSchedulingService
 from connectors.sync_job_runner import SyncJobStartError
 from tests.fake_sources import FakeCheckpointingSource
 from tests.test_checkpointing import (
     INDEX,
+    INDEX_UUID,
+    OTHER_INDEX,
     FakeElasticsearch,
     FakeIndex,
+    checkpoint_state,
     create_job,
+    destination,
     previously_synced,
     real_sleep,
+    run_job,
     settle,
     streams,
     until,
@@ -104,7 +110,10 @@ def no_waiting():
 @pytest.fixture(name="es")
 def fake_elasticsearch():
     fake = FakeElasticsearch()
-    with patch("connectors.es.sink.ESManagementClient", return_value=fake):
+    with (
+        patch("connectors.es.sink.ESManagementClient", return_value=fake),
+        patch("connectors.sync_job_runner.ESManagementClient", return_value=fake),
+    ):
         yield fake
 
 
@@ -141,9 +150,17 @@ def fake_source(monkeypatch):
     return FakeStreamingSource
 
 
-def start(connector_index, content_sync_waiting=False, earlier_streaming_sync=False):
+def start(
+    connector_index,
+    content_sync_waiting=False,
+    earlier_streaming_sync=False,
+    index_name=INDEX,
+):
     runner, job_index = create_job(
-        connector_index, job_type=JobType.STREAMING, source_klass=FakeStreamingSource
+        connector_index,
+        job_type=JobType.STREAMING,
+        source_klass=FakeStreamingSource,
+        index_name=index_name,
     )
     job_index.content_sync_waiting_or_running = AsyncMock(
         return_value=content_sync_waiting
@@ -158,6 +175,7 @@ def start(connector_index, content_sync_waiting=False, earlier_streaming_sync=Fa
 def stored_position(connector_index, offset):
     connector_index.source["sync_cursor"] = {
         "checkpoint": {
+            "destination": f"{INDEX}/{INDEX_UUID}",
             "streams": [
                 {"stream": STREAM, "state": {"offset": offset}, "complete": True}
             ],
@@ -475,6 +493,7 @@ async def test_resync_of_several_streams_clears_all_their_positions(
 ):
     connector_index.source["sync_cursor"] = {
         "checkpoint": {
+            "destination": f"{INDEX}/{INDEX_UUID}",
             "streams": [
                 {"stream": name, "state": {"offset": 0}, "complete": True}
                 for name in (STREAM, "u", "kept")
@@ -654,3 +673,127 @@ async def test_streaming_makes_way_when_its_source_reaches_no_checkpoint(
 
     assert job_index.source["status"] == JobStatus.SUSPENDED.value
     assert streams(connector_index)[STREAM]["state"] == {"offset": 1}
+
+
+async def scheduler_creates_a_streaming_sync(connector_index):
+    connector = Connector(
+        connector_index, {"_id": "1", "_source": dict(connector_index.source)}
+    )
+    connector.streaming_sync_scheduling["enabled"] = True
+    sync_job_index = Mock(
+        streaming_sync_exists=AsyncMock(return_value=False),
+        content_sync_waiting_or_running=AsyncMock(return_value=False),
+        recent_streaming_failures=AsyncMock(return_value=[]),
+        create=AsyncMock(),
+    )
+    await JobSchedulingService._keep_streaming_sync_alive(
+        Mock(sync_job_index=sync_job_index), connector
+    )
+    return sync_job_index.create.await_count == 1
+
+
+def _another_index(es):
+    es.replace_index(OTHER_INDEX)
+    return OTHER_INDEX
+
+
+def _recreated_index(es):
+    es.replace_index(INDEX)
+    return INDEX
+
+
+def _deleted_index(es):
+    es.replace_index(INDEX)
+    es.indices = {}
+    return INDEX
+
+
+@pytest.mark.parametrize(
+    "change",
+    [_another_index, _recreated_index, _deleted_index],
+    ids=["another index", "recreated index", "deleted index"],
+)
+async def test_streaming_does_not_continue_on_a_changed_index(
+    es, connector_index, source, change
+):
+    es.seed(previously_synced(STREAM, 1))
+    stored_position(connector_index, 1)
+    source.changes = [
+        (1, OP_INDEX, {"title": "before the position"}),
+        (2, OP_INDEX, {"title": "after the position"}),
+    ]
+    assert await scheduler_creates_a_streaming_sync(connector_index)
+
+    index_name = change(es)
+    runner, job_index, task = start(connector_index, index_name=index_name)
+    await task
+
+    assert runner.checkpoints.invalidated
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "Run a full sync" in job_index.source["error"]
+    assert source.started_from == []
+    assert es.docs == {}
+    assert checkpoint_state(connector_index) == {
+        "destination": destination(es, index_name),
+        "streams": [{"stream": STREAM, "state": None, "complete": False}],
+        "snapshot": None,
+    }
+    assert reported(job_index)[-1]["status"] == "error"
+    assert "cursor" not in reported(job_index)[-1]
+    assert not await scheduler_creates_a_streaming_sync(connector_index)
+
+    source.tables = {STREAM: {1: {"title": "row"}}}
+    await run_job(
+        connector_index, source_klass=FakeStreamingSource, index_name=index_name
+    )
+    assert set(es.docs) == {"t-1"}
+    assert await scheduler_creates_a_streaming_sync(connector_index)
+
+    _, job_index, task = start(connector_index, index_name=index_name)
+    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 2})
+    await stop(task)
+
+    assert source.started_from == [0]
+    assert es.docs["t-2"]["title"] == "after the position"
+    assert checkpoint_state(connector_index)["destination"] == destination(
+        es, index_name
+    )
+
+
+async def test_streaming_that_stops_before_its_source_fails_drops_the_position_of_another_index(
+    es, connector_index, source
+):
+    stored_position(connector_index, 1)
+    es.replace_index(INDEX)
+    source.fails_with = None
+
+    with patch.object(
+        FakeStreamingSource, "ping", AsyncMock(side_effect=ConnectionError("down"))
+    ):
+        _, job_index, task = start(connector_index)
+        await task
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert checkpoint_state(connector_index) == {
+        "destination": destination(es),
+        "streams": [],
+        "snapshot": None,
+    }
+    assert not await scheduler_creates_a_streaming_sync(connector_index)
+
+
+async def test_streaming_continues_on_an_alias_that_was_not_repointed(
+    es, connector_index, source
+):
+    es.indices = {"backing-1": "uuid-of-backing-1"}
+    es.aliases = {INDEX: "backing-1"}
+    stored_position(connector_index, 1)
+    connector_index.source["sync_cursor"]["checkpoint"]["destination"] = destination(es)
+    source.changes = [(1, OP_INDEX, {}), (2, OP_INDEX, {})]
+
+    runner, _, task = start(connector_index)
+    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 2})
+    await stop(task)
+
+    assert not runner.checkpoints.invalidated
+    assert source.started_from == [1]

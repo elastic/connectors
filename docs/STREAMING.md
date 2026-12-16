@@ -69,7 +69,7 @@ They never write at the same time:
 
 A document can be stale, missing or back in the index while the changes made during a full sync are repeated. It is correct once the stream caught up.
 
-A streaming sync needs a full sync first. When its position can't be continued, the source raises `StreamingResyncRequired` for one or several streams: the job fails, their positions are removed and the next completed full sync stores new ones.
+A streaming sync needs a full sync first. When its position can't be continued, the source raises `StreamingResyncRequired` for one or several streams: the job fails, their positions are removed and the next completed full sync stores new ones. A position belongs to the index it was stored for: on another index, or one that was deleted and created again, a streaming sync gets no position and fails the same way, see [Destination index](CHECKPOINTS.md#destination-index).
 
 After every save the source is told which positions are stored (`checkpoints_saved`), so it can let the backend discard older history. When streaming is turned off or the connector is deleted while a job runs, the source is asked to remove what it left on the backend (`release_streaming_resources`).
 

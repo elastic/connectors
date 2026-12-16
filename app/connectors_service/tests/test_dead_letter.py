@@ -1516,7 +1516,9 @@ async def test_sink_hands_over_the_rejected_document():
             ("b", {"title": "refused", "_sync_stream": "t"}),
             ("c", {"title": "fine", "_sync_stream": "t"}),
         ),
-        checkpoints=SyncCheckpoints(None, JobType.INCREMENTAL, "fingerprint"),
+        checkpoints=SyncCheckpoints(
+            None, JobType.INCREMENTAL, "fingerprint", "destination"
+        ),
         rejected=rejected,
     )
 
@@ -1537,7 +1539,9 @@ async def test_sink_hands_over_a_document_that_is_too_large():
         FakeElasticsearch(),
         queue_of(("big", {"body": "x" * 2_000_000, "_sync_stream": "t"})),
         max_text_document_size=1,
-        checkpoints=SyncCheckpoints(None, JobType.INCREMENTAL, "fingerprint"),
+        checkpoints=SyncCheckpoints(
+            None, JobType.INCREMENTAL, "fingerprint", "destination"
+        ),
         rejected=rejected,
     )
 
@@ -1560,7 +1564,9 @@ async def test_sink_is_not_held_up_by_a_queue_that_can_not_write():
     sink = new_sink(
         client,
         queue_of(*((key, {"title": key}) for key in "abcd")),
-        checkpoints=SyncCheckpoints(None, JobType.INCREMENTAL, "fingerprint"),
+        checkpoints=SyncCheckpoints(
+            None, JobType.INCREMENTAL, "fingerprint", "destination"
+        ),
         rejected=rejected,
     )
 
@@ -1591,7 +1597,10 @@ def source(monkeypatch):
 @pytest.fixture
 def es():
     fake = FakeElasticsearch()
-    with patch("connectors.es.sink.ESManagementClient", return_value=fake):
+    with (
+        patch("connectors.es.sink.ESManagementClient", return_value=fake),
+        patch("connectors.sync_job_runner.ESManagementClient", return_value=fake),
+    ):
         yield fake
 
 
