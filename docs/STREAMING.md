@@ -73,7 +73,7 @@ class MyDataSource(BaseDataSource):
 - Inserts, updates and replaces index the current document (`updateLookup`), deletes delete it.
 - Dropping or renaming the collection, and a resume token that is no longer in the oplog, need a full sync.
 - Advanced sync rules are not supported by streaming syncs.
-- Views and time series collections can't be streamed. A full sync stores no position for them and discovery offers `full` only.
+- Views, time series collections, `system.` collections and the collections of the `admin`, `config` and `local` databases can't be streamed. A full sync stores no position for them and discovery offers `full` only. A streaming sync on one fails and says so.
 
 ## Elasticsearch without the job type
 
