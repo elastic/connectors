@@ -14,6 +14,7 @@ Event loop
 import functools
 from datetime import datetime, timezone
 
+from connectors_sdk.catalog import SYNC_MODE_STREAMING
 from elasticsearch import ConflictError
 
 from connectors.catalog import CatalogPublisher
@@ -23,7 +24,9 @@ from connectors.config import (
 )
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
+from connectors.es.index_watcher import IndexWatch, IndexWatcher
 from connectors.protocol import (
+    CONNECTORS_INDEX,
     ConnectorIndex,
     DataSourceError,
     JobStatus,
@@ -33,6 +36,8 @@ from connectors.protocol import (
     ServiceTypeNotSupportedError,
     Status,
     SyncJobIndex,
+    scheduling_wake_up_query,
+    supported_connectors_query,
 )
 from connectors.protocol.connectors import RUNNING_STATUSES
 from connectors.services.base import BaseService
@@ -53,6 +58,20 @@ from connectors.utils import ConcurrentTasks, get_source_klass
 # The name under which a scheduler writes the streaming job while no worker holds it.
 SCHEDULER = "scheduler"
 
+STREAMING_SETTINGS_FIELDS = ("scheduling.streaming", "selected_streams")
+
+
+def streaming_settings(streaming_scheduling, selected_streams):
+    """What a user changes about streaming and expects the scheduler to act on at once."""
+    selected = None
+    if isinstance(selected_streams, list):
+        selected = sorted(
+            (str(stream.get("name")), str(stream.get("cursor_field") or ""))
+            for stream in selected_streams
+            if stream.get("sync_mode") == SYNC_MODE_STREAMING
+        )
+    return (streaming_scheduling.get("enabled", False) is True, selected)
+
 
 class JobSchedulingService(BaseService):
     name = "schedule"
@@ -63,6 +82,8 @@ class JobSchedulingService(BaseService):
         self.heartbeat_interval = self.service_config["heartbeat"]
         self.source_list = config["sources"]
         self.first_run = True
+        # The streaming settings of each connector as the scheduler last acted on them.
+        self._streaming_settings = {}
         self.last_wake_up_time = datetime.now(timezone.utc)
         self.max_concurrency = self.service_config.get(
             "max_concurrent_scheduling_tasks"
@@ -80,10 +101,20 @@ class JobSchedulingService(BaseService):
         super().stop()
         self.schedule_tasks_pool.cancel()
 
+    def _streaming_settings_changed(self, hit):
+        source = hit.get("_source") or {}
+        streaming = (source.get("scheduling") or {}).get("streaming") or {}
+        return streaming_settings(
+            streaming, source.get("selected_streams")
+        ) != self._streaming_settings.get(hit["_id"], streaming_settings({}, None))
+
     async def _schedule(self, connector):
         # To do some first-time stuff
         just_started = self.first_run
         self.first_run = False
+        self._streaming_settings[connector.id] = streaming_settings(
+            connector.streaming_sync_scheduling, connector.selected_streams
+        )
 
         if self.running is False:
             connector.log_debug("Skipping run because service is terminating")
@@ -359,6 +390,23 @@ class JobSchedulingService(BaseService):
             self.logger.debug("No service types configured")
         connector_ids = list(self.connectors.keys())
 
+        self.index_watcher = IndexWatcher(
+            self.es_config,
+            self.service_config,
+            [
+                IndexWatch(
+                    CONNECTORS_INDEX,
+                    scheduling_wake_up_query(native_service_types, connector_ids),
+                    candidates=supported_connectors_query(
+                        native_service_types, connector_ids
+                    ),
+                    source=STREAMING_SETTINGS_FIELDS,
+                    changed=self._streaming_settings_changed,
+                )
+            ],
+            self.logger,
+        )
+
         self.logger.info(
             f"Job Scheduling Service started, listening to events from {self.es_config['host']}"
         )
@@ -389,8 +437,9 @@ class JobSchedulingService(BaseService):
                 if not self.running:
                     break
                 self.last_wake_up_time = datetime.now(timezone.utc)
-                await self._sleeps.sleep(self.idling)
+                await self.index_watcher.wait(self.idling)
         finally:
+            await self.index_watcher.close()
             if self.connector_index is not None:
                 self.connector_index.stop_waiting()
                 await self.connector_index.close()

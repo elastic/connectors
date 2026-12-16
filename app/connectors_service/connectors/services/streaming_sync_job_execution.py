@@ -5,7 +5,8 @@
 #
 from functools import cached_property
 
-from connectors.protocol import JobStatus, JobType
+from connectors.config import streaming_takeover_timeout
+from connectors.protocol import JobStatus, JobType, streaming_execution_wake_up_query
 from connectors.protocol.connectors import RUNNING_STATUSES
 from connectors.services.job_execution import JobExecutionService
 from connectors.streaming_state import (
@@ -57,6 +58,13 @@ class StreamingSyncJobExecutionService(JobExecutionService):
             )
             return False
         return True
+
+    def _wake_up_query(self, native_service_types, connector_ids):
+        return streaming_execution_wake_up_query(
+            native_service_types,
+            connector_ids,
+            streaming_takeover_timeout(self.service_config),
+        )
 
     async def _jobs_to_run(self, connector_ids):
         async for sync_job in self.sync_job_index.streaming_jobs(connector_ids):

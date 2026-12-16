@@ -220,3 +220,16 @@ def test_pause_retention_of_a_connector_overrides_the_service_setting():
         )
         == 600
     )
+
+
+def test_long_polling_is_on_by_default():
+    service = add_defaults({})["service"]
+
+    assert service["long_poll"] is True
+    assert 0 < service["long_poll_min_interval"] < service["idling"]
+
+
+def test_long_polling_can_be_turned_off():
+    service = add_defaults({"service": {"long_poll": False}})["service"]
+
+    assert service["long_poll"] is False

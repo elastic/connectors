@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from connectors.es.index import DocumentNotFoundError
 from connectors.protocol import Connector, JobStatus
 from connectors.services.job_scheduling import JobSchedulingService
 from connectors.streaming_state import (
@@ -439,3 +440,25 @@ async def test_configuration_change_that_keeps_the_position(connector_index, sou
     assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
     assert job["generation"] == 2
     assert source.released == []
+
+
+async def test_scheduling_a_connector_remembers_its_streaming_settings(connector_index):
+    connector = Connector(
+        connector_index, {"_id": "1", "_source": connector_index.source}
+    )
+    connector.prepare = AsyncMock(side_effect=DocumentNotFoundError())
+    service = scheduler(connector_index)
+    service.first_run = False
+    service.running = True
+    service.connectors = {}
+    service.config = {"sources": {}}
+    service._streaming_settings = {}
+
+    await service._schedule(connector)
+
+    selected = sorted(
+        (stream["name"], stream.get("cursor_field") or "")
+        for stream in STREAMING
+        if stream["sync_mode"] == "streaming"
+    )
+    assert service._streaming_settings == {"1": (True, selected)}
