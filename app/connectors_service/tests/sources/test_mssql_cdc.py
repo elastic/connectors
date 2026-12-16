@@ -949,6 +949,8 @@ async def test_streaming_fails_when_change_data_capture_is_disabled_for_a_table_
     assert sync.position("other") is not None
 
 
+# Two streaming runs with a held write take longer than the limit of the suite when coverage is measured.
+@pytest.mark.fail_slow(5)
 async def test_crash_between_the_tables_of_one_transaction_loses_no_change(
     es, sync, database, orders
 ):
