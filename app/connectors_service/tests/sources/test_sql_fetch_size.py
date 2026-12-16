@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import pytest
-from connectors_sdk.source import ConfigurableFieldValueError
+from connectors_sdk.source import ConfigurableFieldValueError, DataSourceConfiguration
 
 from connectors.sources.mssql import MSSQLDataSource
 from connectors.sources.oracle import OracleDataSource
@@ -64,3 +64,18 @@ async def test_validate_config_accepts_an_empty_or_positive_fetch_size(
         await source.validate_config()
 
     assert source.configuration["fetch_size"] == (fetch_size or 50)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_class", SOURCES)
+async def test_validate_config_accepts_a_configuration_without_the_field(source_class):
+    configuration = source_class.get_default_configuration()
+    del configuration["fetch_size"]
+    configuration["port"]["value"] = 1
+    source = source_class(configuration=DataSourceConfiguration(configuration))
+    fill_required_fields(source)
+
+    try:
+        await source.validate_config()
+    finally:
+        await source.close()
