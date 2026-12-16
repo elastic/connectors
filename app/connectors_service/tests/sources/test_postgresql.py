@@ -1356,8 +1356,51 @@ def test_cursor_high_water_query():
 
     assert query == (
         'SELECT CAST("updated_at" AS text) AS "_sync_position" FROM "public"."emp_table" '
-        'WHERE "updated_at" IS NOT NULL ORDER BY "updated_at" DESC LIMIT 1'
+        'WHERE "updated_at" IS NOT NULL AND "updated_at" <= now() ORDER BY "updated_at" DESC LIMIT 1'
     )
+
+
+NOT_ABOVE_EVERY_NUMBER = (
+    "\"c\" IS NOT NULL AND CAST(\"c\" AS text) NOT IN ('NaN', 'Infinity')"
+)
+
+
+@pytest.mark.parametrize(
+    "type_, where",
+    [
+        ("bigint", '"c" IS NOT NULL'),
+        ("real", NOT_ABOVE_EVERY_NUMBER),
+        ("double precision", NOT_ABOVE_EVERY_NUMBER),
+        ("numeric(10,2)", NOT_ABOVE_EVERY_NUMBER),
+        (
+            "timestamp(3) without time zone",
+            "\"c\" IS NOT NULL AND \"c\" <= (now() AT TIME ZONE 'UTC') + interval '14 hours'",
+        ),
+        (
+            "date",
+            "\"c\" IS NOT NULL AND \"c\" <= CAST((now() AT TIME ZONE 'UTC') + interval '14 hours' AS date)",
+        ),
+    ],
+)
+def test_cursor_high_water_is_a_value_later_rows_can_pass(type_, where):
+    query = PostgreSQLQueries().cursor_high_water(
+        schema=SCHEMA, table=TABLE, column=Column("c", type_, "X", None)
+    )
+
+    assert query == (
+        'SELECT CAST("c" AS text) AS "_sync_position" FROM "public"."emp_table" '
+        f'WHERE {where} ORDER BY "c" DESC LIMIT 1'
+    )
+
+
+def test_cursor_ceiling_query():
+    queries = PostgreSQLQueries()
+
+    assert queries.cursor_ceiling(UPDATED_AT) == (
+        "SELECT CAST(LEAST(CAST(CAST(:key_0 AS text) AS timestamp with time zone), now()) AS text) "
+        'AS "_sync_position"'
+    )
+    assert queries.cursor_ceiling(Column("version", "bigint", "N", None)) is None
 
 
 KEY = [Column("tenant", "text", "S", 0), Column("seq", "integer", "N", 1)]
@@ -1478,6 +1521,28 @@ async def test_cursor_high_water(rows, expected):
     client = create_client(engine)
 
     assert await client.cursor_high_water(TABLE, UPDATED_AT) == expected
+
+
+@pytest.mark.asyncio
+async def test_cursor_ceiling_asks_the_database_what_is_in_the_future():
+    engine = FakeEngine([POSITION_COLUMN], [[("2024-05-01 00:00:00+00",)]])
+    client = create_client(engine)
+
+    ceiling = await client.cursor_ceiling(UPDATED_AT, "infinity")
+
+    assert ceiling == "2024-05-01 00:00:00+00"
+    assert engine.executed == [
+        (PostgreSQLQueries().cursor_ceiling(UPDATED_AT), {"key_0": "infinity"})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cursor_ceiling_of_a_type_without_one_is_the_value():
+    engine = FakeEngine([POSITION_COLUMN], [])
+    client = create_client(engine)
+
+    assert await client.cursor_ceiling(ID, "7") == "7"
+    assert engine.executed == []
 
 
 @pytest.mark.asyncio
