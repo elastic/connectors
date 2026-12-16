@@ -171,6 +171,10 @@ Proof of concept. These sources sync like PostgreSQL: the same streams, checkpoi
 
 A row comparison `(cursor, key) > (last cursor, last key)` is written out with `OR`, which all three understand.
 
+MySQL runs the query of an advanced sync rule once, as it is written, and reads its result from an unbuffered cursor, `fetch_size` rows at a time. `LIMIT`/`OFFSET` pages are separate statements, between which MySQL can change the order of rows that tie in an `ORDER BY`, so a row would be read twice and another never. See [cdc/mysql.md](cdc/mysql.md#advanced-sync-rule-queries).
+
+A `fetch_size` of 0 or less fails the validation of the configuration of PostgreSQL, MySQL, Microsoft SQL Server and Oracle, also for a connector that was saved before the field had a validation. With 0 a read returns no rows without an error, and the full sync would delete every document. An empty `fetch_size` uses the default, 5000 for MySQL and 50 for the others.
+
 When a synced table is no longer listed and the user cannot see tables it has no privilege on, the connector cannot tell a dropped table from a hidden one. The sync fails and deletes nothing. Grant the privilege from the table above, or list the tables to sync in `tables`: a table that is listed and cannot be read fails the sync, and one that is no longer listed has its documents deleted.
 
 Microsoft SQL Server makes readers wait for uncommitted rows unless `READ_COMMITTED_SNAPSHOT` is on. With the default a sync waits for a late commit, with snapshot reads `cursor_overlap` covers it as in PostgreSQL. A `rowversion` column works as a cursor column.

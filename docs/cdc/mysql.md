@@ -87,7 +87,7 @@ Every table is a stream `table:<table>`, as for full syncs.
 - With selected streams, a streaming sync follows the tables that are selected with the sync mode `streaming`. A job fails when no table is selected for it. Tables selected as `full` or `incremental` are not streamed.
 - Without a selection it follows the configured tables, or with `*` every table a full sync stored a position for.
 - The catalog lists `streaming` as a sync mode of every table when the server meets the [requirements](#server-requirements).
-- Advanced sync rules are queries, which a row change can't be matched against. A streaming sync with advanced rules fails.
+- Advanced sync rules are queries, which a row change can't be matched against. A streaming sync with advanced rules fails. See [Advanced sync rule queries](#advanced-sync-rule-queries) for how a full sync reads them.
 
 Tables without a primary key are not synced by full syncs and are not streamed.
 
@@ -212,6 +212,30 @@ With `scheduling.streaming.enabled` the scheduler creates a streaming job while 
 - **Lag.** The position of the connector is in `sync_cursor.checkpoint.streams[].state.binlog` on the connector document. With GTIDs, `SELECT GTID_SUBTRACT(@@global.gtid_executed, '<position>')` is what the connector has not applied yet.
 - **Load on the server.** One binlog dump connection and one idle connection per streaming job. The server sends the events of every database and filters nothing, so a busy server costs network and CPU on the connector even when the followed tables are quiet.
 - **Many tables.** Every checkpoint is written for every followed table, and every saved position is reported per table to the sync job. With hundreds of followed tables that is hundreds of small requests per `elasticsearch.bulk.checkpoint.interval`.
+
+## Advanced sync rule queries
+
+Only a full sync runs advanced sync rules. Every query is a stream `query:<hash of the rule>`, which is complete or run again: a query can't be continued after a row.
+
+A query runs once, as it is written, on a connection of its own, and its result is read from an unbuffered cursor, `fetch_size` rows at a time. The connector holds one batch in memory and the server sends the next rows as they are read.
+
+The query is not read in `LIMIT`/`OFFSET` pages. Every page is a statement of its own, and MySQL does not return rows that tie in an `ORDER BY` in the same order for every statement, also not inside one transaction. A page then repeats a row of an earlier page and another row is on no page, while every page has the expected length. The sync completes and deletes the document of the row it never read. Measured against MySQL 8.3 with 20,000 rows and a `fetch_size` of 500, with and without concurrent updates:
+
+| Query | Read in pages | Read through one cursor |
+| --- | --- | --- |
+| `SELECT * FROM items ORDER BY category` (20 categories) | 20,000 rows read, 14 twice, 14 never | 20,000 rows read, each once |
+| `SELECT id, category, COUNT(*) AS n FROM items GROUP BY id, category ORDER BY category` | 20,000 rows read, 1,969 twice, 1,969 never | 20,000 rows read, each once |
+| `SELECT * FROM items`, which was paged in primary key order | 20,000 rows read, each once | 20,000 rows read, each once |
+
+What follows from one statement:
+
+- **The query is not rewritten.** No `ORDER BY` or `LIMIT` is added and no row count is taken first, so a query with its own `ORDER BY`, `LIMIT`, `UNION`, common table expression or trailing comment is read as written. A trailing semicolon is removed.
+- **One view of the data.** An InnoDB statement reads the rows as they were when it started, so no transaction is opened around it.
+- **A stream that ends early fails the sync.** A lost connection, `KILL QUERY` or `max_execution_time` raises an error in the middle of the result. The stream gets no checkpoint and no document is deleted. A statement that fails before its first row is retried, a stream that fails later is not, because it can't continue where it stopped.
+- **`net_write_timeout` is one hour for the session of the query.** The server ends a statement whose rows are not read for `net_write_timeout` seconds, 60 by default, and Elasticsearch can hold the connector back for longer. When the variable can't be set the connector logs a warning and the query runs with the value of the server.
+- **The statement stays open for as long as the rows are synced.** Its read view keeps InnoDB from purging old row versions for that time, as any long-running query does.
+
+The id columns of a rule are checked before its query runs: a query that does not return them, or tables without a primary key in a rule without `id_columns`, fail the sync with `QueryIdColumnsError` and nothing is deleted.
 
 ## Values
 
