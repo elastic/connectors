@@ -237,6 +237,22 @@ class ESManagementClient(ESClient):
 
         return None
 
+    async def get_index_uuids(self, index_name):
+        """Keyed by concrete index, since an alias or data stream has several. `None` if Elasticsearch left out a UUID."""
+        response = await self._retrier.execute_with_retry(
+            partial(self.client.indices.get, index=index_name, ignore_unavailable=True)
+        )
+        uuids = {
+            name: definition.get("settings", {}).get("index", {}).get("uuid")
+            for name, definition in response.items()
+        }
+        if not all(uuids.values()):
+            logger.warning(
+                f"Elasticsearch returned no UUID for the indices behind {index_name}"
+            )
+            return None
+        return uuids
+
     async def upsert(self, _id, index_name, doc):
         return await self._retrier.execute_with_retry(
             partial(

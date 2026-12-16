@@ -58,7 +58,10 @@ def small_pages():
 @pytest.fixture
 def es():
     fake = FakeElasticsearch()
-    with patch("connectors.es.sink.ESManagementClient", return_value=fake):
+    with (
+        patch("connectors.es.sink.ESManagementClient", return_value=fake),
+        patch("connectors.sync_job_runner.ESManagementClient", return_value=fake),
+    ):
         yield fake
 
 
@@ -241,16 +244,79 @@ def test_field_mapping(type_, category, mapping):
     assert field_mapping(Column("c", type_, category, None)) == mapping
 
 
+@pytest.mark.parametrize("stored", ["absent", None])
 async def test_without_a_selection_every_configured_table_is_synced(
-    es, connector_index, database
+    es, connector_index, database, stored
 ):
+    database.data = {"a": table(1), "b": table(1), "c": table(1)}
+    if stored is None:
+        connector_index.source["selected_streams"] = None
+
+    await full_sync(connector_index, tables=["a", "b"])
+
+    assert set(es.docs) == ids("a", 1) | ids("b", 1)
+    assert es.mappings == {}
+
+    database.data["a"].rows.append(row(2, updated_at=5))
+    await incremental_sync(connector_index, tables=["a", "b"])
+
+    assert set(es.docs) == ids("a", 1, 2) | ids("b", 1)
+
+
+async def test_empty_selection_selects_no_table(es, connector_index, database):
     database.data = {"a": table(1), "b": table(1)}
     select(connector_index)
 
     await full_sync(connector_index)
 
+    assert database.read_ids == []
+    assert es.docs == {}
+
+    await incremental_sync(connector_index)
+
+    assert database.read_ids == []
+    assert es.docs == {}
+
+
+async def test_deselecting_every_table_deletes_their_documents_like_deselecting_one(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1)}
+    await full_sync(connector_index)
+
+    select(connector_index)
+    database.data["a"].rows.append(row(2, updated_at=5))
+    database.read_ids.clear()
+    await incremental_sync(connector_index)
+
+    assert database.read_ids == []
     assert set(es.docs) == ids("a", 1) | ids("b", 1)
-    assert es.mappings == {}
+
+    await full_sync(connector_index)
+
+    assert database.read_ids == []
+    assert es.docs == {}
+    assert {
+        stream_["state"]["retired"] for stream_ in streams(connector_index).values()
+    } == {True}
+
+
+async def test_empty_selection_does_not_resume_a_full_sync_without_a_selection(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2, 3, 4, 5, 6)}
+    es.hold("xe_public_a_5")
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: stream("a") in snapshot_streams(connector_index))
+    await crash(job, connector_index, es)
+
+    select(connector_index)
+    database.read_ids.clear()
+    await full_sync(connector_index)
+
+    assert database.read_ids == []
+    assert es.docs == {}
 
 
 async def test_full_sync_reads_only_the_selected_tables(es, connector_index, database):

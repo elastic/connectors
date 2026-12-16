@@ -11,7 +11,7 @@ import re
 from unittest.mock import patch
 
 import pytest
-from connectors_sdk.source import STREAM_FIELD
+from connectors_sdk.source import STREAM_FIELD, DataSourceConfiguration
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.checkpoints import SNAPSHOT_FIELD
@@ -31,6 +31,7 @@ from tests.test_checkpointing import (
     FakeIndex,
     checkpoint_state,
     crash,
+    destination,
     real_sleep,
     snapshot_streams,
     streams,
@@ -76,6 +77,14 @@ class FakeTableSnapshot(TableSnapshot):
         self.closed = True
 
 
+class FakeQueries(PostgreSQLQueries):
+    def __init__(self, database):
+        self.database = database
+
+    def cursor_ceiling(self, column):
+        return None if self.database.ceiling is None else "SELECT ceiling"
+
+
 class FakeDatabase:
     """Stands in for `PostgreSQLClient` with tables in memory.
 
@@ -87,10 +96,12 @@ class FakeDatabase:
     def __init__(self):
         self.data = {}
         self.hidden = set()
+        # What the database takes for now, cursor values above it are in the future.
+        self.ceiling = None
         self.failing = {}
         self.query_results = {}
         self.read_ids = []
-        self.queries = PostgreSQLQueries()
+        self.queries = FakeQueries(self)
         self.user = "admin"
         self.tables = None
         self.fetch_size = None
@@ -150,8 +161,14 @@ class FakeDatabase:
             row[column.name]
             for row in self.data[table].rows
             if row[column.name] is not None
+            and (self.ceiling is None or row[column.name] <= self.ceiling)
         ]
         return str(max(values)) if values else None
+
+    async def cursor_ceiling(self, column, value):
+        if self.ceiling is None or int(value) <= self.ceiling:
+            return value
+        return str(self.ceiling)
 
     async def table_pages(
         self, table, order_by, where=None, parameters=None, snapshot=None
@@ -239,7 +256,10 @@ def small_pages():
 @pytest.fixture
 def es():
     fake = FakeElasticsearch()
-    with patch("connectors.es.sink.ESManagementClient", return_value=fake):
+    with (
+        patch("connectors.es.sink.ESManagementClient", return_value=fake),
+        patch("connectors.sync_job_runner.ESManagementClient", return_value=fake),
+    ):
         yield fake
 
 
@@ -281,6 +301,7 @@ def configuration(**values):
         "fetch_size": 2,
         "cursor_column": "updated_at",
         "cursor_overlap": 0,
+        "deconflicted_ids": False,
     }
     for name, value in (defaults | values).items():
         config[name]["value"] = value
@@ -384,6 +405,7 @@ async def test_full_sync_reads_every_table_as_a_stream(es, connector_index, data
                 "complete": True,
             },
         ],
+        "destination": destination(es),
         "snapshot": None,
     }
 
@@ -669,7 +691,7 @@ async def test_interrupted_full_sync_does_not_run_a_finished_query_again(
     assert set(es.docs) == ids("a", 1, 2, 3, 4) | ids("b", 1, 2, 3, 4)
 
 
-async def test_skipped_query_keeps_the_documents_it_wrote_before(
+async def test_query_that_does_not_return_its_id_columns_fails_the_sync_and_deletes_nothing(
     es, connector_index, database
 ):
     database.data = {"a": table(1, 2), "b": table(1, 2)}
@@ -684,12 +706,20 @@ async def test_skipped_query_keeps_the_documents_it_wrote_before(
         QUERY_A: (QUERY_COLUMNS, [(1, "one")]),
         QUERY_B: (["name"], [("one",)]),
     }
+    _, job_index = await run_job(connector_index, filtering=filtering)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "does not return its id columns public_b_id" in job_index.source["error"]
+    assert job_index.source["deleted_document_count"] == 0
+    assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2)
+
+    database.query_results[QUERY_B] = (QUERY_COLUMNS, [(2, "two")])
     await full_sync(connector_index, filtering=filtering)
 
-    assert set(es.docs) == ids("a", 1) | ids("b", 1, 2)
+    assert set(es.docs) == ids("a", 1) | ids("b", 2)
 
 
-async def test_query_on_tables_without_a_key_keeps_the_documents_it_wrote_before(
+async def test_query_on_tables_without_a_key_fails_the_sync_and_deletes_nothing(
     es, connector_index, database
 ):
     database.data = {"a": table(1, 2)}
@@ -699,6 +729,25 @@ async def test_query_on_tables_without_a_key_keeps_the_documents_it_wrote_before
 
     database.data = {"a": table(1, 2, key=())}
     database.query_results = {QUERY_A: (QUERY_COLUMNS, [(1, "one")])}
+    _, job_index = await run_job(connector_index, filtering=filtering)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "have no primary key" in job_index.source["error"]
+    assert set(es.docs) == ids("a", 1, 2)
+
+
+async def test_query_that_returns_no_rows_deletes_the_documents_it_wrote_before(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2), "b": table(1, 2)}
+    database.query_results = {
+        QUERY_A: (QUERY_COLUMNS, [(1, "one"), (2, "two")]),
+        QUERY_B: (QUERY_COLUMNS, [(1, "one"), (2, "two")]),
+    }
+    filtering = advanced_rules(RULE_A, RULE_B)
+    await full_sync(connector_index, filtering=filtering)
+
+    database.query_results[QUERY_B] = (QUERY_COLUMNS, [])
     await full_sync(connector_index, filtering=filtering)
 
     assert set(es.docs) == ids("a", 1, 2)
@@ -737,26 +786,49 @@ async def test_full_sync_fails_and_deletes_nothing_when_a_query_fails(
     assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2)
 
 
-async def test_full_sync_replaces_the_documents_of_rows_whose_id_changed(
-    es, connector_index, database
-):
+def text_pairs():
     columns = {"id": "text", "name": "text"}
     rows = [("7", "plain"), ("1", "2_3"), ("1_2", "3"), ("a_b", "c")]
-    database.data = {
-        "t": FakeTable(
-            *({"id": id_, "name": name} for id_, name in rows),
-            key=("id", "name"),
-            columns=columns,
-        )
-    }
-    # ("1", "2_3") and ("1_2", "3") shared xe_public_t_1_2_3 before `_` was escaped
-    es.seed(
-        legacy("xe_public_t_7_plain")
-        | legacy("xe_public_t_1_2_3")
-        | legacy("xe_public_t_a_b_c")
+    return FakeTable(
+        *({"id": id_, "name": name} for id_, name in rows),
+        key=("id", "name"),
+        columns=columns,
     )
 
-    await full_sync(connector_index, cursor_column="")
+
+# ("1", "2_3") and ("1_2", "3") share xe_public_t_1_2_3 in the released ids.
+RELEASED_PAIR_IDS = ("xe_public_t_7_plain", "xe_public_t_1_2_3", "xe_public_t_a_b_c")
+
+
+async def test_full_sync_keeps_the_released_ids_and_warns_about_keys_that_share_one(
+    es, connector_index, database
+):
+    database.data = {"t": text_pairs()}
+    for doc_id in RELEASED_PAIR_IDS:
+        es.seed(legacy(doc_id))
+    warned = []
+
+    with patch.object(
+        PostgreSQLDataSource,
+        "_warn_ambiguous_ids",
+        lambda self, names: warned.extend(names),
+    ):
+        _, job_index = await run_job(connector_index, cursor_column="")
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert set(es.docs) == set(RELEASED_PAIR_IDS)
+    assert job_index.source["deleted_document_count"] == 0
+    assert warned == ["table 't'"]
+
+
+async def test_full_sync_with_deconflicted_ids_replaces_the_documents_of_rows_whose_id_changes(
+    es, connector_index, database
+):
+    database.data = {"t": text_pairs()}
+    for doc_id in RELEASED_PAIR_IDS:
+        es.seed(legacy(doc_id))
+
+    await full_sync(connector_index, cursor_column="", deconflicted_ids=True)
 
     assert set(es.docs) == {
         "xe_public_t_7_plain",
@@ -812,6 +884,111 @@ async def test_incremental_sync_reads_the_rows_above_the_cursor(
     await incremental_sync(connector_index)
 
     assert database.read_ids == []
+
+
+async def test_full_sync_does_not_save_a_cursor_value_in_the_future(
+    es, connector_index, database
+):
+    database.data = {"a": FakeTable(row(1, 10), row(2, 900))}
+    database.ceiling = 30
+    await full_sync(connector_index)
+
+    assert streams(connector_index)[stream("a")]["state"]["cursor"] == cursor("10")
+
+    database.data["a"].rows[0].update(name="changed later", updated_at=40)
+    database.ceiling = 50
+    database.read_ids.clear()
+    await incremental_sync(connector_index)
+
+    assert database.read_ids == ["a_1", "a_2"]
+    assert es.docs["xe_public_a_1"]["public_a_name"] == "changed later"
+    assert streams(connector_index)[stream("a")]["state"] == {"cursor": cursor("40")}
+
+
+async def test_incremental_sync_does_not_save_a_cursor_value_in_the_future(
+    es, connector_index, database
+):
+    database.data = {"a": FakeTable(row(1, 10), row(2, 20))}
+    await full_sync(connector_index)
+
+    a = database.data["a"].rows
+    a[0].update(name="from a fast clock", updated_at=900)
+    database.ceiling = 30
+    await incremental_sync(connector_index)
+
+    assert es.docs["xe_public_a_1"]["public_a_name"] == "from a fast clock"
+    assert streams(connector_index)[stream("a")]["state"] == {"cursor": cursor("20")}
+
+    a[1].update(name="changed later", updated_at=40)
+    database.ceiling = 50
+    database.read_ids.clear()
+    await incremental_sync(connector_index)
+
+    # The row from the future is read again until the ceiling has passed it.
+    assert database.read_ids == ["a_2", "a_1"]
+    assert es.docs["xe_public_a_2"]["public_a_name"] == "changed later"
+    assert streams(connector_index)[stream("a")]["state"] == {"cursor": cursor("40")}
+
+    database.ceiling = 1000
+    await incremental_sync(connector_index)
+
+    assert streams(connector_index)[stream("a")]["state"] == {
+        "cursor": cursor("900", ["1"])
+    }
+
+
+async def test_incremental_sync_saves_no_cursor_value_when_every_row_is_in_the_future(
+    es, connector_index, database
+):
+    database.data = {"a": FakeTable(row(1, 900))}
+    database.ceiling = 30
+    await full_sync(connector_index)
+    database.data["a"].rows.append(row(2, 950))
+    await incremental_sync(connector_index)
+
+    assert set(es.docs) == ids("a", 1, 2)
+    assert streams(connector_index)[stream("a")]["state"]["cursor"] == cursor(None)
+
+
+async def test_incremental_sync_does_not_save_nan_as_cursor_value(
+    es, connector_index, database
+):
+    database.data = {"a": FakeTable(row(1, 10), row(2, 20))}
+    await full_sync(connector_index)
+
+    a = database.data["a"].rows
+    a[0].update(name="changed", updated_at=30)
+    with patch(
+        "connectors.sources.postgresql.datasource.NOT_A_CURSOR_POSITION", ("40",)
+    ):
+        a[1].update(name="not a number", updated_at=40)
+        await incremental_sync(connector_index)
+
+    assert es.docs["xe_public_a_2"]["public_a_name"] == "not a number"
+    assert streams(connector_index)[stream("a")]["state"] == {
+        "cursor": cursor("30", ["1"])
+    }
+
+
+async def test_incremental_sync_that_reads_only_nan_keeps_the_saved_cursor_value(
+    es, connector_index, database
+):
+    database.data = {"a": FakeTable(row(1, 10), row(2, 20))}
+    await full_sync(connector_index)
+
+    with patch(
+        "connectors.sources.postgresql.datasource.NOT_A_CURSOR_POSITION", ("40",)
+    ):
+        database.data["a"].rows[0].update(name="not a number", updated_at=40)
+        await incremental_sync(connector_index)
+        database.read_ids.clear()
+        await incremental_sync(connector_index)
+
+    assert database.read_ids == ["a_1"]
+    assert es.docs["xe_public_a_1"]["public_a_name"] == "not a number"
+    assert streams(connector_index)[stream("a")]["state"] == {
+        "cursor": cursor("20", ["2"])
+    }
 
 
 async def test_incremental_sync_reads_rows_that_share_a_cursor_value_once(
@@ -1198,3 +1375,222 @@ async def test_table_without_a_primary_key_opens_no_snapshot(
     await full_sync(connector_index)
 
     assert database.table_snapshots == []
+
+
+def colliding_tables():
+    user = FakeTable(
+        {"tenant": "role", "id": 5, "name": "a", "updated_at": 1},
+        key=("tenant", "id"),
+        columns={"tenant": "text"} | COLUMNS,
+    )
+    return {"user": user, "user_role": table(5)}
+
+
+ON = {"deconflicted_ids": True}
+
+
+def id_scheme(connector_index):
+    return (connector_index.source["sync_cursor"] or {}).get("deconflicted_ids")
+
+
+def keyed(*keys):
+    """A table with the key `(tenant, id)`."""
+    rows = [
+        {"tenant": tenant, "id": id_, "name": "a", "updated_at": 1}
+        for tenant, id_ in keys
+    ]
+    return FakeTable(*rows, key=("tenant", "id"), columns={"tenant": "text"} | COLUMNS)
+
+
+async def test_ids_of_existing_connectors_are_the_released_ones(
+    es, connector_index, database
+):
+    database.data = {
+        "emp_table": table(7),
+        "emp_table_west": table(7, 8),
+        "site": keyed(("north", 7)),
+    }
+
+    await full_sync(connector_index)
+
+    assert set(es.docs) == {
+        "xe_public_emp_table_7",
+        "xe_public_emp_table_west_7",
+        "xe_public_emp_table_west_8",
+        "xe_public_site_north_7",
+    }
+    assert id_scheme(connector_index) is False
+    assert all(
+        "deconflicted_ids" not in stream_["state"]
+        for stream_ in streams(connector_index).values()
+    )
+
+
+async def test_deconflicted_ids_sync_tables_whose_released_ids_collide(
+    es, connector_index, database
+):
+    database.data = colliding_tables() | {"user_role_x": keyed(("a_b", 1), ("50%,", 2))}
+
+    await full_sync(connector_index, **ON)
+
+    assert set(es.docs) == {
+        "xe_public_user_role_5",
+        "xe_public_user%5Frole_5",
+        "xe_public_user%5Frole%5Fx_a%5Fb_1",
+        "xe_public_user%5Frole%5Fx_50%25%2C_2",
+    }
+    assert es.docs["xe_public_user_role_5"]["table"] == "user"
+    assert es.docs["xe_public_user%5Frole_5"]["table"] == "user_role"
+    assert id_scheme(connector_index) is True
+    assert all(
+        stream_["state"]["deconflicted_ids"] is True
+        for stream_ in streams(connector_index).values()
+    )
+
+
+async def test_incremental_sync_writes_the_deconflicted_ids_of_the_full_sync(
+    es, connector_index, database
+):
+    database.data = colliding_tables()
+    await full_sync(connector_index, **ON)
+
+    for fake_table in database.data.values():
+        for existing in fake_table.rows:
+            existing["updated_at"] = 2
+            existing["name"] = "changed"
+    database.data["user"].rows.append(
+        {"tenant": "role_x", "id": 6, "name": "new", "updated_at": 3}
+    )
+    await incremental_sync(connector_index, **ON)
+
+    assert {
+        doc_id: doc[f"public_{doc['table']}_name"] for doc_id, doc in es.docs.items()
+    } == {
+        "xe_public_user_role_5": "changed",
+        "xe_public_user%5Frole_5": "changed",
+        "xe_public_user_role%5Fx_6": "new",
+    }
+    assert id_scheme(connector_index) is True
+    assert all(
+        stream_["state"]["deconflicted_ids"] is True
+        for stream_ in streams(connector_index).values()
+    )
+
+
+async def test_deconflicted_ids_sync_queries_whose_released_ids_collide(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1), "a_b": table(1)}
+    joined = {"tables": ["b", "a"], "query": "select 1", "id_columns": ["id"]}
+    single = {"tables": ["a_b"], "query": "select 2"}
+    database.query_results = {
+        "select 1": (QUERY_COLUMNS, [(1, "one")]),
+        "select 2": (QUERY_COLUMNS, [(1, "two")]),
+    }
+
+    await full_sync(connector_index, filtering=advanced_rules(joined, single), **ON)
+
+    assert set(es.docs) == {"xe_public_a,b_1", "xe_public_a%5Fb_1"}
+
+
+@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
+async def test_full_sync_after_the_id_setting_changed_leaves_one_document_per_row(
+    es, connector_index, database, before, after
+):
+    database.data = {"emp_table": table(7, 8), "plain": table(1)}
+    ids_ = {
+        False: {"xe_public_emp_table_7", "xe_public_emp_table_8", "xe_public_plain_1"},
+        True: {
+            "xe_public_emp%5Ftable_7",
+            "xe_public_emp%5Ftable_8",
+            "xe_public_plain_1",
+        },
+    }
+
+    await full_sync(connector_index, deconflicted_ids=before)
+    assert set(es.docs) == ids_[before]
+
+    await full_sync(connector_index, deconflicted_ids=after)
+
+    assert set(es.docs) == ids_[after]
+    assert id_scheme(connector_index) is after
+
+
+async def test_interrupted_full_sync_starts_over_after_the_id_setting_changed(
+    es, connector_index, database
+):
+    database.data = {"emp_table": table(1, 2, 3, 4, 5, 6)}
+    es.hold("xe_public_emp_table_5")
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(
+        lambda: (
+            (snapshot_streams(connector_index).get(stream("emp_table")) or {}).get(
+                "state"
+            )
+            is not None
+        )
+    )
+    await crash(job, connector_index, es)
+    database.read_ids.clear()
+
+    await full_sync(connector_index, **ON)
+
+    assert database.read_ids == [f"emp_table_{key}" for key in range(1, 7)]
+    assert set(es.docs) == {f"xe_public_emp%5Ftable_{key}" for key in range(1, 7)}
+
+
+@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
+async def test_incremental_sync_fails_until_a_full_sync_wrote_the_new_ids(
+    es, connector_index, database, before, after
+):
+    database.data = {"emp_table": table(7)}
+    await full_sync(connector_index, deconflicted_ids=before)
+    docs = dict(es.docs)
+    cursor_before = connector_index.source["sync_cursor"]
+    database.data["emp_table"].rows.append(row(8, updated_at=2))
+    database.read_ids.clear()
+
+    _, job_index = await run_job(
+        connector_index, job_type=JobType.INCREMENTAL, deconflicted_ids=after
+    )
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert (
+        f"'Deconflicted document ids' is {'on' if after else 'off'} and no full sync has completed with that setting"
+        in job_index.source["error"]
+    )
+    assert "Run a full sync." in job_index.source["error"]
+    assert database.read_ids == []
+    assert es.docs == docs
+    assert connector_index.source["sync_cursor"] == cursor_before
+
+    await full_sync(connector_index, deconflicted_ids=after)
+    database.data["emp_table"].rows.append(row(9, updated_at=3))
+    await incremental_sync(connector_index, deconflicted_ids=after)
+
+    table_name = "emp%5Ftable" if after else "emp_table"
+    assert set(es.docs) == {f"xe_public_{table_name}_{key}" for key in (7, 8, 9)}
+
+
+async def test_first_sync_with_deconflicted_ids_has_to_be_a_full_sync(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    es.seed(legacy("xe_public_a_1"))
+
+    _, job_index = await run_job(connector_index, job_type=JobType.INCREMENTAL, **ON)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "Run a full sync." in job_index.source["error"]
+    assert set(es.docs) == {"xe_public_a_1"}
+
+
+def test_configuration_from_before_the_id_setting_means_released_ids(database):
+    config = configuration()
+    del config["deconflicted_ids"]
+
+    source = PostgreSQLDataSource(DataSourceConfiguration(config))
+
+    assert source.configuration["deconflicted_ids"] is True
+    assert source._deconflicted_ids is False

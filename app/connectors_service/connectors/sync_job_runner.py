@@ -34,6 +34,7 @@ from connectors.config import (
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
 from connectors.es.license import requires_platinum_license
+from connectors.es.management_client import ESManagementClient
 from connectors.es.sink import (
     BULK_RESPONSES,
     CREATES_QUEUED,
@@ -207,8 +208,12 @@ class SyncJobRunner:
             if self.sync_job.is_content_sync():
                 self.data_provider.set_selected_streams(self.connector.selected_streams)
 
-            self.checkpoints = self._load_checkpoints()
+            self.checkpoints = await self._load_checkpoints()
             if self.checkpoints is not None:
+                if self.checkpoints.invalidated:
+                    self.sync_job.log_info(
+                        f"The checkpoints were not saved for the current index {self.sync_job.index_name}, reading everything"
+                    )
                 if self.checkpoints.resumed:
                     self.sync_job.log_info(
                         f"Resuming the unfinished full sync {self.checkpoints.snapshot_id}"
@@ -316,19 +321,37 @@ class SyncJobRunner:
             if self.data_provider is not None:
                 await self.data_provider.close()
 
-    def _load_checkpoints(self):
+    async def _load_checkpoints(self):
         if (
             not self.sync_job.is_content_sync()
             or getattr(self.source_klass, "checkpointing_enabled", False) is not True
         ):
             return None
 
+        # The orchestrator and its client only exist once the source was validated.
+        client = ESManagementClient(self.es_config)
+        try:
+            destination = await self._destination(client)
+        finally:
+            await client.close()
+
         return SyncCheckpoints(
             self.connector.sync_cursor,
             self.sync_job.job_type,
             self._job_fingerprint(),
+            destination,
             resume=self.bulk_options.get("checkpoint", {}).get("resume", True),
         )
+
+    async def _destination(self, client):
+        """Changes when the index name changes, the index is created again or an alias gets other indices.
+
+        `None` if the index does not exist or has no UUID.
+        """
+        uuids = await client.get_index_uuids(self.sync_job.index_name)
+        if not uuids:
+            return None
+        return f"{self.sync_job.index_name}/{','.join(sorted(uuids.values()))}"
 
     def _job_fingerprint(self):
         """Changes with the settings that decide which documents a sync writes and how."""
@@ -338,7 +361,7 @@ class SyncJobRunner:
             dict(self.sync_job.pipeline),
         ]
         selected_streams = self.data_provider.selected_streams()
-        if selected_streams:
+        if selected_streams is not None:
             settings.append(selection_fingerprint(selected_streams))
         return hashlib.sha256(
             json.dumps(settings, sort_keys=True, default=str).encode(UTF_8)
@@ -593,6 +616,11 @@ class SyncJobRunner:
             index_name=self.sync_job.index_name, language_code=self.sync_job.language
         )
         if self.checkpoints is not None:
+            if self.checkpoints.destination is None:
+                # The index did not exist when the checkpoints were loaded.
+                self.checkpoints.destination = await self._destination(
+                    self.sync_orchestrator.es_management_client
+                )
             await self.sync_orchestrator.prepare_checkpoint_fields(
                 self.sync_job.index_name
             )

@@ -6,7 +6,7 @@
 import aiomysql
 from connectors_sdk.source import ConfigurableFieldValueError
 
-from connectors.sources.mysql.client import MySQLClient, row2doc
+from connectors.sources.mysql.client import MySQLClient, generate_id, row2doc
 from connectors.sources.mysql.common import (
     DEFAULT_FETCH_SIZE,
     RETRIES,
@@ -15,7 +15,9 @@ from connectors.sources.mysql.common import (
 )
 from connectors.sources.mysql.validator import MySQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
+    QueryIdColumnsError,
     configured_tables,
+    document_id_configuration,
     is_wildcard,
 )
 from connectors.sources.shared.database.sql_source import (
@@ -105,6 +107,7 @@ class MySqlDataSource(CheckpointedSqlSource):
                 "required": False,
                 "type": "int",
                 "ui_restrictions": ["advanced"],
+                "validations": [{"type": "greater_than", "constraint": 0}],
             },
             "retry_count": {
                 "default_value": RETRIES,
@@ -116,6 +119,7 @@ class MySqlDataSource(CheckpointedSqlSource):
                 "ui_restrictions": ["advanced"],
             },
             **cursor_configuration(order=11),
+            **document_id_configuration(order=14),
         }
 
     def mysql_client(self):
@@ -147,15 +151,15 @@ class MySqlDataSource(CheckpointedSqlSource):
         """
         await super().validate_config()
         self._table_cursor_columns()
-        await self._remote_validation()
+        await self._remote_validation(self.mysql_client())
 
     @retryable(
         retries=RETRIES,
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
-    async def _remote_validation(self):
-        async with self.mysql_client() as client:
+    async def _remote_validation(self, mysql_client):
+        async with mysql_client as client:
             async with client.connection.cursor() as cursor:
                 await self._validate_database_accessible(cursor)
                 await self._validate_tables_accessible(cursor)
@@ -191,6 +195,7 @@ class MySqlDataSource(CheckpointedSqlSource):
         Yields:
             The document of every row, and checkpoints from which an interrupted sync continues.
         """
+        self._full_sync_writes_ids()
         read_streams = set()
         tables_can_be_hidden = False
         async with self.mysql_client() as client:
@@ -242,6 +247,7 @@ class MySqlDataSource(CheckpointedSqlSource):
         Yields:
             The document of every such row, and checkpoints from which the next incremental sync continues.
         """
+        self._incremental_sync_keeps_ids(sync_cursor)
         if filtering and filtering.has_advanced_rules():
             self._logger.warning(
                 "Incremental syncs do not run advanced sync rules. Changes are picked up by the next full sync."
@@ -259,6 +265,15 @@ class MySqlDataSource(CheckpointedSqlSource):
 
     def _id_prefix(self, tables):
         return "_".join(sorted(tables))
+
+    def _id_names(self):
+        return []
+
+    def _doc_id(self, tables, row, key_names):
+        if self._deconflicted_ids:
+            tables = tables if isinstance(tables, list) else [tables]
+            return self._deconflicted_id(tables, row, key_names)
+        return generate_id(tables, row, key_names)
 
     def _id_columns(self, columns):
         return [column for column in columns if column.key_position is not None]
@@ -286,6 +301,7 @@ class MySqlDataSource(CheckpointedSqlSource):
                 primary_key_columns=id_columns,
                 table=table,
                 timestamp=last_update_time,
+                make_id=self._doc_id,
             )
 
         return make_doc
@@ -310,6 +326,7 @@ class MySqlDataSource(CheckpointedSqlSource):
                 yield self.serialize(doc=doc)  # noqa: ASYNC119
 
     async def _yield_docs_custom_query(self, client, tables, query, id_columns):
+        await client.begin_query_snapshot()
         primary_key_columns = [
             await client.get_primary_key_column_names(table) for table in tables
         ]
@@ -321,10 +338,7 @@ class MySqlDataSource(CheckpointedSqlSource):
             primary_key_columns = id_columns
 
         if not primary_key_columns:
-            self._logger.warning(
-                f"Skipping tables {format_list(tables)} from database {self.database} since no primary key is associated with them. Assign primary key to the tables to index it in the next sync interval."
-            )
-            return
+            raise QueryIdColumnsError.no_key(tables, query)
 
         last_update_times = list(
             filter(
@@ -334,11 +348,9 @@ class MySqlDataSource(CheckpointedSqlSource):
         )
         column_names = await client.get_column_names_for_query(query)
 
-        if set(primary_key_columns) - set(column_names):
-            self._logger.warning(
-                f"Skipping query {query} for tables {', '.join(tables)} as primary key column name/id_column is not present in query."
-            )
-            return
+        missing = set(primary_key_columns) - set(column_names)
+        if missing:
+            raise QueryIdColumnsError.not_returned(tables, query, missing)
 
         async for row in client.yield_rows_for_query(query, primary_key_columns):
             yield row2doc(
@@ -347,6 +359,7 @@ class MySqlDataSource(CheckpointedSqlSource):
                 primary_key_columns=primary_key_columns,
                 table=tables,
                 timestamp=max(last_update_times) if len(last_update_times) else None,
+                make_id=self._doc_id,
             )
 
     async def get_tables_to_fetch(self):

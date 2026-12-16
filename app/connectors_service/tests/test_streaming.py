@@ -22,6 +22,7 @@ from tests.test_checkpointing import (
     FakeElasticsearch,
     FakeIndex,
     create_job,
+    destination,
     previously_synced,
     real_sleep,
     streams,
@@ -69,7 +70,10 @@ def no_waiting():
 @pytest.fixture(name="es")
 def fake_elasticsearch():
     fake = FakeElasticsearch()
-    with patch("connectors.es.sink.ESManagementClient", return_value=fake):
+    with (
+        patch("connectors.es.sink.ESManagementClient", return_value=fake),
+        patch("connectors.sync_job_runner.ESManagementClient", return_value=fake),
+    ):
         yield fake
 
 
@@ -110,12 +114,13 @@ def start(connector_index, content_sync_waiting=False):
     return runner, job_index, asyncio.create_task(runner.execute())
 
 
-def stored_position(connector_index, offset):
+def stored_position(es, connector_index, offset):
     connector_index.source["sync_cursor"] = {
         "checkpoint": {
             "streams": [
                 {"stream": STREAM, "state": {"offset": offset}, "complete": True}
             ],
+            "destination": destination(es),
             "snapshot": None,
         }
     }
@@ -135,7 +140,7 @@ async def stop(task):
 
 async def test_streaming_applies_changes_without_sweeping(es, connector_index, source):
     es.seed(previously_synced(STREAM, 1, 2, 3))
-    stored_position(connector_index, 0)
+    stored_position(es, connector_index, 0)
     source.changes = [
         (4, OP_INDEX, {"title": "new"}),
         (2, OP_INDEX, {"title": "changed"}),
@@ -170,7 +175,7 @@ async def test_streaming_applies_changes_without_sweeping(es, connector_index, s
 
 
 async def test_streaming_resumes_from_the_saved_position(es, connector_index, source):
-    stored_position(connector_index, 1)
+    stored_position(es, connector_index, 1)
     source.changes = [
         (1, OP_INDEX, {"title": "before the position"}),
         (2, OP_INDEX, {"title": "after the position"}),
@@ -188,7 +193,7 @@ async def test_streaming_resumes_from_the_saved_position(es, connector_index, so
 async def test_streaming_makes_way_for_a_waiting_content_sync(
     es, connector_index, source
 ):
-    stored_position(connector_index, 0)
+    stored_position(es, connector_index, 0)
     source.changes = [(1, OP_INDEX, {"title": "new"})]
     _, job_index, task = start(connector_index)
     await until(lambda: "t-1" in es.docs)
@@ -203,7 +208,7 @@ async def test_streaming_makes_way_for_a_waiting_content_sync(
 async def test_streaming_does_not_start_while_a_content_sync_waits(
     es, connector_index, source
 ):
-    stored_position(connector_index, 0)
+    stored_position(es, connector_index, 0)
     source.changes = [(1, OP_INDEX, {"title": "new"})]
     _, job_index, task = start(connector_index, content_sync_waiting=True)
     await task
@@ -216,13 +221,13 @@ async def test_streaming_does_not_start_while_a_content_sync_waits(
 async def test_streaming_stops_without_saving_when_its_position_was_moved(
     es, connector_index, source
 ):
-    stored_position(connector_index, 0)
+    stored_position(es, connector_index, 0)
     source.changes = [(1, OP_INDEX, {"title": "new"})]
     _, job_index, task = start(connector_index)
     await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 1})
 
     # A full sync that ran at the same time ends with the position it started at.
-    stored_position(connector_index, 0)
+    stored_position(es, connector_index, 0)
     source.changes.append((2, OP_INDEX, {"title": "newer"}))
     await task
 
@@ -233,7 +238,7 @@ async def test_streaming_stops_without_saving_when_its_position_was_moved(
 async def test_streaming_that_needs_a_resync_fails_and_clears_its_position(
     es, connector_index, source
 ):
-    stored_position(connector_index, 0)
+    stored_position(es, connector_index, 0)
     source.fails_with = StreamingResyncRequired(STREAM, "history lost")
     _, job_index, task = start(connector_index)
     await task
@@ -257,7 +262,7 @@ async def test_streaming_needs_a_source_that_supports_it(es, connector_index):
 async def test_stream_state_stays_on_the_connector_without_the_checkpoint_endpoint(
     es, connector_index, source
 ):
-    stored_position(connector_index, 0)
+    stored_position(es, connector_index, 0)
     source.changes = [(1, OP_INDEX, {"title": "new"})]
     runner, job_index, task = start(connector_index)
     job_index.api.connector_sync_job_checkpoint.side_effect = ApiError(
