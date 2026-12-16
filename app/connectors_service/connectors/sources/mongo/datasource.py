@@ -316,12 +316,27 @@ class MongoDataSource(BaseDataSource):
         doc[STREAM_FIELD] = self._stream_name()
         return doc
 
+    async def _is_collection(self):
+        """Views and time series collections have no change stream."""
+        db = self.get_client()[self.configuration["database"]]
+        try:
+            found = await db.list_collections(
+                filter={"name": self.configuration["collection"]},
+                authorizedCollections=True,
+                nameOnly=True,
+            )
+            return all(
+                [info.get("type", "collection") == "collection" async for info in found]
+            )
+        except OperationFailure:
+            return True
+
     async def _change_stream_start(self, session=None):
         """The position a change stream has to start from to see every write that a read started now can miss."""
         response = await self.get_client().admin.command("ping", session=session)
         operation_time = response.get("operationTime")
         # Only replica set members report an operation time.
-        if operation_time is None:
+        if operation_time is None or not await self._is_collection():
             return None
         return {"cluster_time": [operation_time.time, operation_time.inc]}
 
@@ -437,7 +452,7 @@ class MongoDataSource(BaseDataSource):
         if not state:
             raise StreamingResyncRequired(
                 stream,
-                "no full sync stored a change stream position, which needs a replica set",
+                "no full sync stored a change stream position, which needs a collection on a replica set or a sharded cluster",
             )
         cluster_time = state.get("cluster_time")
         db = self.get_client()[self.configuration["database"]]

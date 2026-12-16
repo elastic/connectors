@@ -401,10 +401,16 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_aggregate_present(
             ) | {"session": client_mock.start_session.return_value}
 
 
-def mongo_client(ping_response=None):
+def mongo_client(ping_response=None, collection_type="collection"):
     client = MagicMock()
     client.admin.command = AsyncMock(return_value=ping_response or {})
     client.start_session = AsyncMock()
+    client.__getitem__.return_value.list_collections = AsyncMock(
+        return_value=AsyncIterator(
+            items=[{"name": DEFAULT_COLLECTION, "type": collection_type}],
+            reusable=True,
+        )
+    )
     return client
 
 
@@ -1066,8 +1072,7 @@ async def test_full_sync_ends_with_the_position_it_started_at(ping_response, pos
     ],
 )
 async def test_discover_returns_the_collection_as_one_stream(ping_response, modes):
-    client = MagicMock()
-    client.admin.command = AsyncMock(return_value=ping_response)
+    client = mongo_client(ping_response)
     collection = client.__getitem__.return_value.__getitem__.return_value
     collection.find = AsyncIterator(
         items=[
@@ -1139,3 +1144,20 @@ async def test_selection_decides_whether_the_collection_is_streamed(selected, st
                 async for _ in source.get_docs_streaming():
                     pass
             collection.watch.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collection_type", ["view", "timeseries"])
+async def test_views_and_time_series_collections_are_not_streamed(collection_type):
+    client = mongo_client({"operationTime": Timestamp(1700000000, 7)}, collection_type)
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.with_options.return_value = collection
+    collection.find = AsyncIterator(items=[{"_id": 1}], reusable=True)
+
+    async with create_mongo_source() as source:
+        source.client = client
+        items = [item async for item in source.get_docs()]
+        catalog = await source.discover()
+
+    assert items[-1] == Checkpoint(STREAM, None, complete=True)
+    assert catalog.streams[0].supported_sync_modes == ["full"]
