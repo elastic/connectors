@@ -22,7 +22,6 @@ from dataclasses import dataclass
 
 from connectors_sdk.source import (
     STREAM_FIELD,
-    BaseDataSource,
     Checkpoint,
     ConfigurableFieldValueError,
 )
@@ -31,8 +30,8 @@ from connectors.es.sink import OP_INDEX
 from connectors.sources.shared.database.generic_database import (
     ID_ANY,
     ID_NUMBER,
-    check_query_ids,
-    check_table_ids,
+    RETIRED,
+    SqlDocumentIds,
 )
 
 TABLE_STREAM_PREFIX = "table:"
@@ -40,8 +39,6 @@ QUERY_STREAM_PREFIX = "query:"
 POSITION_COLUMN = "_sync_position"
 CHECKPOINT_ROWS = 1000
 DEFAULT_CURSOR_OVERLAP = 300
-# State of a stream whose documents a full sync deleted, the next one forgets the stream.
-RETIRED = {"retired": True}
 
 DATETIME = "datetime"
 NUMERIC = "numeric"
@@ -189,7 +186,7 @@ async def keyset_pages(
         parameters = queries.position_parameters(rows[-1][-1])
 
 
-class CheckpointedSqlSource(BaseDataSource):
+class CheckpointedSqlSource(SqlDocumentIds):
     """A data source that reads tables as streams."""
 
     overlap_categories = (DATETIME, NUMERIC)
@@ -216,23 +213,31 @@ class CheckpointedSqlSource(BaseDataSource):
     def _id_values(self, column):
         return ID_NUMBER if column.category == NUMERIC else ID_ANY
 
-    async def _check_table_ids(self, client, tables):
+    async def _check_table_ids(self, client, tables):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Raises `DocumentIdCollisionError` if rows of two of the tables can get the same document id."""
 
         async def key_values(table):
-            columns = await client.table_columns(table)
-            return [self._id_values(column) for column in self._id_columns(columns)]
+            key = self._id_columns(await client.table_columns(table))
+            return [self._id_values(column) for column in key]
 
-        await check_table_ids(
+        await super()._check_table_ids(
             {table: self._id_prefix([table]) for table in tables}, key_values
+        )
+
+    async def _warn_ambiguous_key(self, table, key):  # pyright: ignore[reportIncompatibleMethodOverride]
+        async def key_values(_):
+            return [self._id_values(column) for column in key]
+
+        await super()._warn_ambiguous_key(
+            table, key_values, [column.name for column in key]
         )
 
     def _check_query_ids(self, queries):
         """Raises `DocumentIdCollisionError` if rows of two advanced rule queries can get the same document id.
 
-        `queries` are pairs of the tables of a rule and the number of its id columns.
+        `queries` are pairs of the tables of a rule and the number of its id columns. Queries on the same tables share ids.
         """
-        check_query_ids(
+        super()._check_query_ids(
             [
                 (tables, self._id_prefix(tables), id_columns)
                 for tables, id_columns in queries
@@ -313,6 +318,7 @@ class CheckpointedSqlSource(BaseDataSource):
                 yield Checkpoint(stream, None)
             return
 
+        await self._warn_ambiguous_key(table, self._id_columns(columns))
         state = (checkpoint.state if checkpoint is not None else None) or {}
         position = state.get("pk")
         if "cursor" in state:
@@ -333,10 +339,15 @@ class CheckpointedSqlSource(BaseDataSource):
             yield doc, None
             unsaved += 1
             if unsaved == CHECKPOINT_ROWS:
-                yield Checkpoint(stream, {"pk": position, "cursor": cursor_state})
+                yield Checkpoint(
+                    stream,
+                    {"pk": position, "cursor": cursor_state} | self._id_state(),
+                )
                 unsaved = 0
         yield Checkpoint(
-            stream, {"pk": position, "cursor": cursor_state}, complete=True
+            stream,
+            {"pk": position, "cursor": cursor_state} | self._id_state(),
+            complete=True,
         )
 
     async def _cursor_high_water(self, client, table, columns):
@@ -411,6 +422,7 @@ class CheckpointedSqlSource(BaseDataSource):
             )
             return
 
+        await self._warn_ambiguous_key(table, self._id_columns(columns))
         checkpoint = self.checkpoint(stream)
         state = (checkpoint.state if checkpoint is not None else None) or {}
         last = state.get("cursor") or {}
@@ -449,5 +461,7 @@ class CheckpointedSqlSource(BaseDataSource):
     def _cursor_checkpoint(self, stream, cursor, position):
         value, *pk = position
         return Checkpoint(
-            stream, {"cursor": {"column": cursor.name, "value": value, "pk": pk}}
+            stream,
+            {"cursor": {"column": cursor.name, "value": value, "pk": pk}}
+            | self._id_state(),
         )

@@ -120,9 +120,19 @@ What a full sync does with the documents of a table:
 | Has no primary key | Kept if the table was synced before, with a warning on every sync. A table that never had one is skipped |
 | `tables` is `*` and the user lost all privileges on the table, so `information_schema.tables` no longer lists it while `pg_class` does | Kept if the table was synced before, with a warning on every sync |
 | Dropped, or removed from `tables` | Deleted |
-| Query of an advanced sync rule that is skipped because its id columns are missing | Kept |
+| Query of an advanced sync rule that does not return its id columns, or whose tables have no primary key while the rule has no `id_columns` | The sync fails and deletes nothing. The error names the query and the columns |
+| Query of an advanced sync rule that runs and returns no rows | Its documents are deleted |
+| Two tables of the sync are certain to give rows the same document id, with "Deconflicted document ids" off | The sync fails before it reads and deletes nothing |
 
 While the documents of a table are kept, a full sync only deletes in the streams it read completely. Documents from before PostgreSQL saved checkpoints have no `_sync_stream` and are deleted by the first full sync that keeps no table. To delete kept documents, drop the table or list the tables to sync in `tables`.
+
+### Document ids
+
+The setting "Deconflicted document ids" (`deconflicted_ids`) chooses between the ids of the last release and ids that no two rows share. It is on for new connectors and off for connectors that exist. Changing it changes document ids and costs one full sync:
+
+- An interrupted full sync from before the change is not continued, because the configuration is part of what a snapshot is resumed for.
+- Incremental syncs fail with `'Deconflicted document ids' is on and no full sync has completed with that setting` and index nothing. A completed full sync stores the setting in `sync_cursor`, and an incremental sync compares it.
+- The next full sync indexes every row under its new id and deletes the documents with the old ids when it completes. Until then the index has both. A table whose documents it keeps, because it can't read the table, keeps the old ids.
 
 ### Incremental sync
 
@@ -164,7 +174,9 @@ A row comparison `(cursor, key) > (last cursor, last key)` is written out with `
 
 When a synced table is no longer listed and the user cannot see tables it has no privilege on, the connector cannot tell a dropped table from a hidden one. The sync fails and deletes nothing. Grant the privilege from the table above, or list the tables to sync in `tables`: a table that is listed and cannot be read fails the sync, and one that is no longer listed has its documents deleted.
 
-A query of an advanced sync rule that is skipped because its id columns are missing is complete, so its documents are deleted.
+An advanced sync rule query of MySQL or SQL Server that does not return its id columns, or whose tables have no primary key while the rule has no `id_columns`, fails the sync and deletes nothing, as for PostgreSQL. A query that runs and returns no rows is complete, so its documents are deleted.
+
+"Deconflicted document ids" works as for PostgreSQL, see [Document ids](#document-ids). With it off the ids are the ones of the released connectors, and a sync of tables that are certain to give rows the same document id fails before it reads. SQL Server and Oracle documents have column names in lower case, so with the setting off rows that only differ in one of two key columns with the same lower-case name share an id, and the sync warns about the table. With it on the id has the value of every key column.
 
 Microsoft SQL Server makes readers wait for uncommitted rows unless `READ_COMMITTED_SNAPSHOT` is on. With the default a sync waits for a late commit, with snapshot reads `cursor_overlap` covers it as in PostgreSQL. A `rowversion` column works as a cursor column.
 
