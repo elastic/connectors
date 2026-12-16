@@ -262,6 +262,15 @@ class MySqlDataSource(CheckpointedSqlSource):
         tables_can_be_hidden = False
         async with self.mysql_client() as client:
             if filtering and filtering.has_advanced_rules():
+                self._check_query_ids(
+                    [
+                        (
+                            rule.get("tables", []),
+                            await self._query_id_columns(client, rule),
+                        )
+                        for rule in filtering.get_advanced_rules()
+                    ]
+                )
                 for rule in filtering.get_advanced_rules():
                     tables = rule.get("tables", [])
                     query = rule.get("query", "")
@@ -280,6 +289,7 @@ class MySqlDataSource(CheckpointedSqlSource):
             else:
                 binlog_position = await self._snapshot_binlog_position(client)
                 tables, tables_can_be_hidden = await self._tables(client)
+                await self._check_table_ids(client, tables)
                 for table in tables:
                     read_streams.add(self._table_stream(table))
                     async for item in self._snapshot_table(client, table):
@@ -304,6 +314,7 @@ class MySqlDataSource(CheckpointedSqlSource):
 
         async with self.mysql_client() as client:
             tables, _ = await self._tables(client)
+            await self._check_table_ids(client, tables)
             for table in tables:
                 async for item in self._incremental_table(client, table):
                     yield self._with_binlog_position(  # noqa: ASYNC119
@@ -524,6 +535,7 @@ class MySqlDataSource(CheckpointedSqlSource):
                 positions.append(state[BINLOG_STATE])
 
         async with self.mysql_client() as client:
+            await self._check_table_ids(client, (await self._tables(client))[0])
             variables = await client.global_variables(SERVER_VARIABLES)
             check_server(variables)
             check_privileges(
@@ -602,6 +614,22 @@ class MySqlDataSource(CheckpointedSqlSource):
                         last_checkpoint = time.monotonic()
         except BinlogResyncRequired as e:
             raise self._resync_required(e, states) from e
+
+    def _id_prefix(self, tables):
+        return "_".join(sorted(tables))
+
+    def _id_columns(self, columns):
+        return [column for column in columns if column.key_position is not None]
+
+    async def _query_id_columns(self, client, rule):
+        if rule.get("id_columns"):
+            return len(rule["id_columns"])
+        return sum(
+            [
+                len(await client.get_primary_key_column_names(table))
+                for table in rule.get("tables", [])
+            ]
+        )
 
     async def _doc_factory(self, client, table, columns):
         id_columns = [
