@@ -43,6 +43,7 @@ from connectors.config import (
     streaming_pause_retention,
     streaming_takeover_timeout,
 )
+from connectors.dead_letter import dead_letter_queue
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
 from connectors.es.license import requires_platinum_license
@@ -371,6 +372,8 @@ class SyncJobRunner:
             self.sync_job.log_info("Job terminated. Cleaning up.")
             if self.sync_orchestrator is not None:
                 await self.sync_orchestrator.close()
+            if self._rejected is not None:
+                await self._rejected.close()
             if self.data_provider is not None:
                 await self.data_provider.close()
 
@@ -444,6 +447,13 @@ class SyncJobRunner:
                 else None,
                 window=self.bulk_options.get("error_monitor", {}).get(
                     "error_window_seconds", DEFAULT_ERROR_WINDOW_SECONDS
+                ),
+                dead_letter=dead_letter_queue(
+                    self.sync_job,
+                    self.connector,
+                    self.es_config,
+                    write_epoch=self._write_epoch(),
+                    continues=continues,
                 ),
             )
 
@@ -684,6 +694,9 @@ class SyncJobRunner:
         and its dead letter entry is written or the job document has counted it as failed."""
         if self._fence is None or self._rejected is None:
             return
+        if self._rejected.version != self._rejected_reported:
+            await self._fence.renew()
+        await self._rejected.settle()
         if self._rejected.version != self._rejected_reported:
             await self._fence.renew()
 
@@ -1057,6 +1070,7 @@ class SyncJobRunner:
             self.checkpoints.acknowledged_operations,
             time.monotonic(),
         )
+        await self._rejected.settle()
         mark = WriteFence.mark()
         doc = {"position": position, "checkpointed_at": iso_utc()}
         rejected_version = self._rejected.version
@@ -1083,6 +1097,8 @@ class SyncJobRunner:
             SYNC_HEALTH: self._sync_health(sync_status),
         } | self._streaming_counters()
         if self._rejected is not None:
+            # The last position is only saved past entries that are written or counted as failed.
+            await self._rejected.close()
             doc.update(self._rejected_record())
         streams = self._changed_stream_counts(
             sync_status, doc["error"] if sync_status == JobStatus.ERROR else None
@@ -1384,6 +1400,7 @@ class SyncJobRunner:
 
         final = {}
         if self._rejected is not None:
+            await self._rejected.close()
             final["fields"] = self._rejected.to_doc() | {
                 SYNC_HEALTH: self._sync_health(sync_status)
             }

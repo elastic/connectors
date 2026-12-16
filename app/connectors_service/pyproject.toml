@@ -196,6 +196,7 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 "tests/*" = ["B017", "S101", "S", "ASYNC110"]
 "tests/conftest.py" = ["EM"]
 "tests/sources/fixtures/released_document_ids/generate.py" = ["T20"]
+"tests/sources/fixtures/dead_letter/hardening/**" = ["T20", "ASYNC", "B905", "EM", "PLW1510"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["connectors", "tests"]

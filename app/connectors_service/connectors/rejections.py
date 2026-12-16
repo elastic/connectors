@@ -26,6 +26,7 @@ class RejectedDocuments:
     Arguments:
     - `stored` -- the sync job document of a job that continues, which may hold an earlier record
     - `window` -- seconds over which `recent_count` looks back
+    - `dead_letter` -- a `DeadLetterQueue` that also gets every rejected document -- default: `None`
     """
 
     def __init__(self, logger_, stored=None, window=300, dead_letter=None):
@@ -41,6 +42,12 @@ class RejectedDocuments:
         self.version = 0
         # Counted since this run of the job started.
         self.by_stream = {}
+        self._dead_letter = dead_letter
+        if dead_letter is not None:
+            dead_letter.on_change = self._changed
+
+    def _changed(self):
+        self.version += 1
 
     def add(self, doc_id, operation, stream, error, status=None, document=None):
         error = error if isinstance(error, dict) else {"reason": str(error)}
@@ -63,6 +70,8 @@ class RejectedDocuments:
         self.version += 1
         self._recent.add()
         self._log(entry)
+        if self._dead_letter is not None:
+            self._dead_letter.offer(entry, document, error)
 
     def _log(self, entry):
         minute = int(time.monotonic() // 60)
@@ -87,4 +96,15 @@ class RejectedDocuments:
             REJECTED_DOCUMENT_COUNT: self.count,
             REJECTED_DOCUMENTS: list(self._recorded),
         }
+        if self._dead_letter is not None:
+            doc.update(self._dead_letter.to_doc())
         return doc
+
+    async def settle(self):
+        """Returns once the dead letter entry of every document rejected so far is written or counted as failed."""
+        if self._dead_letter is not None:
+            await self._dead_letter.drain()
+
+    async def close(self):
+        if self._dead_letter is not None:
+            await self._dead_letter.close()

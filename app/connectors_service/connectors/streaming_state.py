@@ -35,7 +35,20 @@ from datetime import datetime, timedelta, timezone
 from connectors_sdk.catalog import SYNC_MODE_STREAMING
 from connectors_sdk.utils import iso_utc
 
-DEAD_LETTER_SETTINGS = ()
+from connectors.dead_letter import (
+    DEAD_LETTER_DATA_STREAM,
+    DEAD_LETTER_ENABLED,
+    DEAD_LETTER_MAX_DOCUMENT_SIZE,
+    DEAD_LETTER_RETENTION,
+)
+
+# Where rejected documents go does not change what the source reads.
+DEAD_LETTER_SETTINGS = (
+    DEAD_LETTER_ENABLED,
+    DEAD_LETTER_DATA_STREAM,
+    DEAD_LETTER_RETENTION,
+    DEAD_LETTER_MAX_DOCUMENT_SIZE,
+)
 
 STREAMING_JOB_SUFFIX = "-streaming"
 # The name the position of the reader has among the checkpoints the sink acknowledges.

@@ -771,6 +771,26 @@ async def test_connector_without_a_selection_streams_what_the_full_sync_read(job
     assert all(stream["snapshot"] == SNAPSHOT_DONE for stream in streams.values())
 
 
+async def test_dead_letter_settings_keep_the_position(jobs):
+    await create(jobs)
+    select(jobs, "t")
+    full_sync(jobs, "s1", t={"lsn": 5})
+    await refreshed(jobs)
+    job = await read(jobs)
+    await job.take("A", doc={"position": {"lsn": 9}})
+
+    jobs.connectors["1"]["configuration"] = jobs.connectors["1"]["configuration"] | {
+        "dead_letter_enabled": {"value": True},
+        "dead_letter_retention": {"value": "7d"},
+    }
+    refresh = await refreshed(jobs)
+
+    assert not refresh.invalidated
+    assert refresh.reasons == ["the configuration changed"]
+    assert stored(jobs)["position"] == {"lsn": 9}
+    assert stored(jobs)["streams"]["t"]["snapshot"] == SNAPSHOT_DONE
+
+
 async def test_configuration_that_points_at_other_data_forgets_the_snapshots(jobs):
     await create(jobs)
     select(jobs, "t")

@@ -580,6 +580,7 @@ class Sink:
                             (document or {}).get(STREAM_FIELD),
                             error,
                             status,
+                            document=document,
                         )
                     self.error_monitor.track_error(DocumentIngestionError(message))
                     if do_log:
@@ -775,6 +776,7 @@ class Sink:
                                     "type": DOCUMENT_TOO_LARGE,
                                     "reason": f"{serialized_size} bytes serialized, above elasticsearch.bulk.max_text_document_size",
                                 },
+                                document=doc["doc"],
                             )
                         continue
                 # Flush before adding if this doc would overflow either cap.
