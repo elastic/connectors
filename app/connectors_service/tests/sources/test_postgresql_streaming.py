@@ -847,6 +847,35 @@ async def test_streaming_follows_a_changed_primary_key(es, connector_index, data
     assert set(es.docs) == ids("a", 2, 10)
 
 
+async def test_streaming_deletes_the_document_of_a_key_stored_in_another_form(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2)}
+    await prepared(es, connector_index, database, "a")
+    es.docs["xe_public_a_1.0"] = es.docs.pop("xe_public_a_1")
+    names = [column.name for column in database.data["a"].columns]
+    stored = {"id": "1.00", "name": "row 1", "updated_at": 1}
+
+    async def rows_by_key(table_name, key, keys):
+        # Both forms of the key are equal to the one the row has now.
+        return names, [(*values, *(stored[name] for name in names)) for values in keys]
+
+    database.rows_by_key = rows_by_key
+    database.changes(
+        database.relation("a"),
+        *database.transaction(
+            0x1100,
+            update(database.oid("a"), ("1.00", "x", "1"), old=("1.0", None, None)),
+        ),
+    )
+    _, _, task = start_streaming(connector_index)
+
+    await streamed(connector_index, database, 0x1100)
+    await stop(task)
+
+    assert set(es.docs) == ids("a", 2, "1.00")
+
+
 async def test_streaming_reads_the_final_row_of_a_key_that_changed_several_times(
     es, connector_index, database
 ):
@@ -1584,6 +1613,9 @@ class FakeEngine:
                 str(statement), None, Exception("invalid snapshot identifier")
             )
         return Mock(keys=Mock(return_value=["id"]), fetchall=Mock(return_value=[(1,)]))
+
+    async def exec_driver_sql(self, statement):
+        self.statements.append((statement, None))
 
 
 async def test_client_reads_a_page_in_an_exported_snapshot():

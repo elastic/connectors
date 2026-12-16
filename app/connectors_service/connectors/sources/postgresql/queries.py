@@ -3,6 +3,7 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+from connectors.sources.postgresql.replication import quote_identifier, quote_literal
 from connectors.sources.shared.database.generic_database import Queries
 
 POSITION_COLUMN = "_sync_position"
@@ -10,6 +11,27 @@ KEY_COLUMN = "_sync_key"
 # pg_type.typcategory
 DATETIME_CATEGORY = "D"
 NUMERIC_CATEGORY = "N"
+
+
+def escape_colons(sql):
+    """SQLAlchemy reads `:name` as a parameter, also inside a quoted name."""
+    return sql.replace(":", "\\:")
+
+
+def ident(name):
+    return escape_colons(quote_identifier(name))
+
+
+def literal(value):
+    return escape_colons(quote_literal(value))
+
+
+def relation(schema, table):
+    return f"{ident(schema)}.{ident(table)}"
+
+
+def regclass(schema, table):
+    return f"CAST({literal(quote_identifier(schema) + '.' + quote_identifier(table))} AS regclass)"
 
 
 class PostgreSQLQueries(Queries):
@@ -21,7 +43,7 @@ class PostgreSQLQueries(Queries):
 
     def all_tables(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get all tables"""
-        return f"SELECT table_name FROM information_schema.tables WHERE table_catalog = '{kwargs['database']}' and table_schema = '{kwargs['schema']}'"
+        return f"SELECT table_name FROM information_schema.tables WHERE table_catalog = {literal(kwargs['database'])} and table_schema = {literal(kwargs['schema'])}"
 
     def table_primary_key(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get the primary key"""
@@ -31,7 +53,7 @@ class PostgreSQLQueries(Queries):
             f"JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
             f"JOIN pg_class t ON t.oid = i.indrelid "
             f"JOIN pg_constraint c ON c.conindid = i.indexrelid "
-            f"""WHERE i.indrelid = '"{kwargs["schema"]}"."{kwargs["table"]}"'::regclass """
+            f"WHERE i.indrelid = {regclass(kwargs['schema'], kwargs['table'])} "
             f"AND t.relkind = 'r' "
             f"AND c.contype = 'p' "
             f"ORDER BY array_position(i.indkey, a.attnum)"
@@ -42,7 +64,7 @@ class PostgreSQLQueries(Queries):
         return (
             f"SELECT c.relname FROM pg_catalog.pg_class c "
             f"JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-            f"WHERE n.nspname = '{kwargs['schema']}'"
+            f"WHERE n.nspname = {literal(kwargs['schema'])}"
         )
 
     def table_columns(self, **kwargs):
@@ -53,7 +75,7 @@ class PostgreSQLQueries(Queries):
             f"JOIN pg_type t ON t.oid = a.atttypid "
             f"JOIN pg_class c ON c.oid = a.attrelid "
             f"LEFT JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY(i.indkey) AND c.relkind = 'r' "
-            f"""WHERE a.attrelid = '"{kwargs["schema"]}"."{kwargs["table"]}"'::regclass """
+            f"WHERE a.attrelid = {regclass(kwargs['schema'], kwargs['table'])} "
             f"AND a.attnum > 0 AND NOT a.attisdropped "
             f"ORDER BY a.attnum"
         )
@@ -67,7 +89,7 @@ class PostgreSQLQueries(Queries):
             f"JOIN pg_attribute a ON a.attrelid = c.oid "
             f"JOIN pg_type t ON t.oid = a.atttypid "
             f"LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey) "
-            f"WHERE n.nspname = '{kwargs['schema']}' AND c.relkind = 'r' "
+            f"WHERE n.nspname = {literal(kwargs['schema'])} AND c.relkind = 'r' "
             f"AND has_table_privilege(c.oid, 'SELECT') "
             f"AND a.attnum > 0 AND NOT a.attisdropped "
             f"ORDER BY c.relname, a.attnum"
@@ -78,20 +100,20 @@ class PostgreSQLQueries(Queries):
 
         The last column of the result is the position of the row: its `order_by` values as text.
         """
-        columns = ", ".join(f'"{column.name}"' for column in kwargs["order_by"])
+        columns = ", ".join(ident(column.name) for column in kwargs["order_by"])
         position = ", ".join(
-            f'CAST("{column.name}" AS text)' for column in kwargs["order_by"]
+            f"CAST({ident(column.name)} AS text)" for column in kwargs["order_by"]
         )
         where = f" WHERE {kwargs['where']}" if kwargs.get("where") else ""
         return (
             f'SELECT *, ARRAY[{position}] AS "{POSITION_COLUMN}" '
-            f'FROM "{kwargs["schema"]}"."{kwargs["table"]}"{where} '
+            f"FROM {relation(kwargs['schema'], kwargs['table'])}{where} "
             f"ORDER BY {columns} LIMIT {kwargs['limit']}"
         )
 
     def after(self, columns):
         """Condition for the rows after a position"""
-        names = ", ".join(f'"{column.name}"' for column in columns)
+        names = ", ".join(ident(column.name) for column in columns)
         values = ", ".join(
             self._position_value(column, index) for index, column in enumerate(columns)
         )
@@ -104,18 +126,18 @@ class PostgreSQLQueries(Queries):
             value += f" - make_interval(secs => {int(overlap)})"
         elif overlap and column.category == NUMERIC_CATEGORY:
             value += f" - {int(overlap)}"
-        return f'"{column.name}" >= {value}'
+        return f"{ident(column.name)} >= {value}"
 
     def has_cursor(self, column):
-        return f'"{column.name}" IS NOT NULL'
+        return f"{ident(column.name)} IS NOT NULL"
 
     def cursor_high_water(self, **kwargs):
         """Query to get the highest value of a column as text"""
-        column = kwargs["column"].name
+        column = ident(kwargs["column"].name)
         return (
             # Unnamed, the text would get the name of the column and ORDER BY would sort by it.
-            f'SELECT CAST("{column}" AS text) AS "{POSITION_COLUMN}" FROM "{kwargs["schema"]}"."{kwargs["table"]}" '
-            f'WHERE "{column}" IS NOT NULL ORDER BY "{column}" DESC LIMIT 1'
+            f'SELECT CAST({column} AS text) AS "{POSITION_COLUMN}" FROM {relation(kwargs["schema"], kwargs["table"])} '
+            f"WHERE {column} IS NOT NULL ORDER BY {column} DESC LIMIT 1"
         )
 
     def rows_by_key(self, **kwargs):
@@ -128,16 +150,16 @@ class PostgreSQLQueries(Queries):
         arrays = ", ".join(f"CAST(:key_{index} AS text[])" for index in range(len(key)))
         texts = ", ".join(f"text_{index}" for index in range(len(key)))
         typed = ", ".join(
-            f'CAST(text_{index} AS {column.type}) AS "{KEY_COLUMN}_{index}"'
+            f'CAST(text_{index} AS {escape_colons(column.type)}) AS "{KEY_COLUMN}_{index}"'
             for index, column in enumerate(key)
         )
         join = " AND ".join(
-            f't."{column.name}" = k."{KEY_COLUMN}_{index}"'
+            f't.{ident(column.name)} = k."{KEY_COLUMN}_{index}"'
             for index, column in enumerate(key)
         )
         return (
             f"SELECT k.*, t.* FROM (SELECT {typed} FROM unnest({arrays}) AS u({texts})) AS k "
-            f'LEFT JOIN "{kwargs["schema"]}"."{kwargs["table"]}" AS t ON {join}'
+            f"LEFT JOIN {relation(kwargs['schema'], kwargs['table'])} AS t ON {join}"
         )
 
     def replication_settings(self):
@@ -161,28 +183,30 @@ class PostgreSQLQueries(Queries):
             f"SELECT CAST(c.relname AS text), CAST(c.oid AS bigint), CAST(c.relreplident AS text), "
             f"{index_columns.format(flag='indisprimary')}, {index_columns.format(flag='indisreplident')} "
             f"FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-            f"WHERE n.nspname = '{kwargs['schema']}' AND c.relkind = 'r'"
+            f"WHERE n.nspname = {literal(kwargs['schema'])} AND c.relkind = 'r'"
         )
 
     def publication(self, **kwargs):
         """Query to get whether a publication covers all tables and whether it publishes every kind of change"""
         return (
             f"SELECT puballtables, pubinsert AND pubupdate AND pubdelete AND pubtruncate "
-            f"FROM pg_publication WHERE pubname = '{kwargs['name']}'"
+            f"FROM pg_publication WHERE pubname = {literal(kwargs['name'])}"
         )
 
     def publication_tables(self, **kwargs):
         return (
             f"SELECT CAST(schemaname AS text), CAST(tablename AS text) "
-            f"FROM pg_publication_tables WHERE pubname = '{kwargs['name']}'"
+            f"FROM pg_publication_tables WHERE pubname = {literal(kwargs['name'])}"
         )
 
     def replication_slot(self, **kwargs):
         """Query to get the row of a replication slot as JSON, its columns differ between versions"""
-        return f"SELECT CAST(to_jsonb(s) AS text) FROM pg_replication_slots s WHERE slot_name = '{kwargs['name']}'"
+        return f"SELECT CAST(to_jsonb(s) AS text) FROM pg_replication_slots s WHERE slot_name = {literal(kwargs['name'])}"
 
     def drop_replication_slot(self, **kwargs):
-        return f"SELECT CAST(pg_drop_replication_slot('{kwargs['name']}') AS text)"
+        return (
+            f"SELECT CAST(pg_drop_replication_slot({literal(kwargs['name'])}) AS text)"
+        )
 
     def terminate_backend(self, **kwargs):
         return f"SELECT pg_terminate_backend({kwargs['pid']})"
@@ -192,7 +216,7 @@ class PostgreSQLQueries(Queries):
 
     def _position_value(self, column, index):
         # The driver wants a parameter in the Python type of its SQL type, and a position is stored as text.
-        return f"CAST(CAST(:key_{index} AS text) AS {column.type})"
+        return f"CAST(CAST(:key_{index} AS text) AS {escape_colons(column.type)})"
 
     def all_schemas(self):
         """Query to get all schemas of database"""

@@ -7,7 +7,7 @@
 
 import ssl
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from ipaddress import (
     IPv4Address,
@@ -31,6 +31,7 @@ from asyncpg.types import (
     Path,
     Point,
     Polygon,
+    Range,
 )
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
 from connectors_sdk.source import (
@@ -699,7 +700,7 @@ def test_table_primary_key_query():
         "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
         "JOIN pg_class t ON t.oid = i.indrelid "
         "JOIN pg_constraint c ON c.conindid = i.indexrelid "
-        'WHERE i.indrelid = \'"test_schema"."test_table"\'::regclass '
+        'WHERE i.indrelid = CAST(\'"test_schema"."test_table"\' AS regclass) '
         "AND t.relkind = 'r' "
         "AND c.contype = 'p' "
         "ORDER BY array_position(i.indkey, a.attnum)"
@@ -724,7 +725,7 @@ def test_table_primary_key_query_with_special_characters():
         "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
         "JOIN pg_class t ON t.oid = i.indrelid "
         "JOIN pg_constraint c ON c.conindid = i.indexrelid "
-        'WHERE i.indrelid = \'"test-schema"."test_table-with.special"chars"\'::regclass '
+        'WHERE i.indrelid = CAST(\'"test-schema"."test_table-with.special""chars"\' AS regclass) '
         "AND t.relkind = 'r' "
         "AND c.contype = 'p' "
         "ORDER BY array_position(i.indkey, a.attnum)"
@@ -1151,6 +1152,65 @@ async def test_serialize_bitstring():
 
 
 @pytest.mark.asyncio
+async def test_serialize_types_json_has_no_form_for():
+    async with create_postgresql_source() as source:
+        doc = {
+            "interval": timedelta(days=1, hours=2, minutes=3, seconds=4),
+            "negative": -timedelta(seconds=1, microseconds=500000),
+            "intervals": [timedelta(0)],
+            "range": Range(1, 5),
+            "open": Range(None, Decimal("10.5"), upper_inc=True),
+            "empty": Range(empty=True),
+            "nan": float("nan"),
+            "infinity": Decimal("Infinity"),
+            "finite": [float("-inf"), 1.5],
+        }
+
+        assert source.serialize(doc) == {
+            "interval": "P1DT2H3M4S",
+            "negative": "-P0DT0H0M1.5S",
+            "intervals": ["P0DT0H0M0S"],
+            "range": {"gte": 1, "lt": 5},
+            "open": {"lte": 10.5},
+            "empty": {"empty": True},
+            "nan": None,
+            "infinity": None,
+            "finite": [None, 1.5],
+        }
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        PostgreSQLQueries().table_columns(schema='s"x', table="t'y:z"),
+        PostgreSQLQueries().table_primary_key(schema='s"x', table="t'y:z"),
+    ],
+)
+def test_queries_quote_the_names_of_a_relation(query):
+    assert """CAST('"s""x"."t''y\\:z"' AS regclass)""" in query
+
+
+def test_queries_quote_names_and_escape_colons():
+    queries = PostgreSQLQueries()
+    key = [Column('k"1', 'my"ty:pe', "U", 0)]
+
+    assert queries.table_data(schema="s", table='t"a:b', order_by=key, limit=5) == (
+        'SELECT *, ARRAY[CAST("k""1" AS text)] AS "_sync_position" '
+        'FROM "s"."t""a\\:b" ORDER BY "k""1" LIMIT 5'
+    )
+    assert queries.after(key) == (
+        '("k""1") > (CAST(CAST(:key_0 AS text) AS my"ty\\:pe))'
+    )
+    assert queries.rows_by_key(schema="s", table="t", key=key) == (
+        'SELECT k.*, t.* FROM (SELECT CAST(text_0 AS my"ty\\:pe) AS "_sync_key_0" '
+        "FROM unnest(CAST(:key_0 AS text[])) AS u(text_0)) AS k "
+        'LEFT JOIN "s"."t" AS t ON t."k""1" = k."_sync_key_0"'
+    )
+    assert "nspname = 'o''b\\:c'" in queries.schema_columns(schema="o'b:c")
+    assert "table_schema = 'o''b'" in queries.all_tables(database="d", schema="o'b")
+
+
+@pytest.mark.asyncio
 async def test_serialize_all_special_types():
     """Test serialization of all PostgreSQL special types together"""
     # Setup
@@ -1503,7 +1563,7 @@ def test_table_columns_query():
         "JOIN pg_type t ON t.oid = a.atttypid "
         "JOIN pg_class c ON c.oid = a.attrelid "
         "LEFT JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY(i.indkey) AND c.relkind = 'r' "
-        """WHERE a.attrelid = '"public"."emp_table"'::regclass """
+        """WHERE a.attrelid = CAST('"public"."emp_table"' AS regclass) """
         "AND a.attnum > 0 AND NOT a.attisdropped "
         "ORDER BY a.attnum"
     )

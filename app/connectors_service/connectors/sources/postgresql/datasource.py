@@ -5,7 +5,10 @@
 #
 import hashlib
 import json
+import math
 from dataclasses import dataclass
+from datetime import timedelta
+from decimal import Decimal
 from ipaddress import (
     IPv4Address,
     IPv4Interface,
@@ -16,6 +19,7 @@ from ipaddress import (
 )
 from uuid import UUID
 
+from asyncpg import Record
 from asyncpg.exceptions._base import InternalClientError
 from asyncpg.types import (
     BitString,
@@ -26,6 +30,7 @@ from asyncpg.types import (
     Path,
     Point,
     Polygon,
+    Range,
 )
 from connectors_sdk.catalog import (
     SYNC_MODE_FULL,
@@ -152,6 +157,17 @@ class StreamingSnapshot:
     def close(self):
         if self.connection is not None:
             self.connection.close()  # pyright: ignore
+
+
+def interval_text(value):
+    """An interval as an ISO 8601 duration. The driver has already turned months into 30 days."""
+    sign = "-" if value < timedelta(0) else ""
+    value = abs(value)
+    minutes, seconds = divmod(value.seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if value.microseconds:
+        seconds = f"{seconds}.{value.microseconds:06d}".rstrip("0")
+    return f"{sign}P{value.days}DT{hours}H{minutes}M{seconds}S"
 
 
 def field_mapping(column):
@@ -408,6 +424,27 @@ class PostgreSQLDataSource(BaseDataSource):
                     return str(value)
                 case BitString():
                     return value.as_string()
+                case timedelta():
+                    return interval_text(value)
+                case Range():
+                    if value.isempty:
+                        return {"empty": True}
+                    bounds = {
+                        ("gte" if value.lower_inc else "gt"): value.lower,
+                        ("lte" if value.upper_inc else "lt"): value.upper,
+                    }
+                    return {
+                        bound: _serialize(limit)
+                        for bound, limit in bounds.items()
+                        if limit is not None
+                    }
+                case Record():
+                    return {k: _serialize(v) for k, v in value.items()}
+                case float() if not math.isfinite(value):
+                    # JSON has no NaN and no infinity.
+                    return None
+                case Decimal() if not value.is_finite():
+                    return None
                 case list() | tuple():
                     return [_serialize(item) for item in value]
                 case dict():
@@ -970,18 +1007,19 @@ class PostgreSQLDataSource(BaseDataSource):
             )
             exists = width + column_names.index(key_names[0])
             for row in rows:
+                key = dict(zip(key_names, row[:width], strict=True))
+                deleted = {
+                    "_id": self._doc_id(table.name, key, key_names),
+                    STREAM_FIELD: table.stream,
+                }
                 if row[exists] is None:
-                    key = dict(zip(key_names, row[:width], strict=True))
-                    doc = {
-                        "_id": self._doc_id(table.name, key, key_names),
-                        STREAM_FIELD: table.stream,
-                    }
-                    yield doc, None, OP_DELETE
-                else:
-                    doc = self._row_doc(
-                        table.name, column_names, row[width:], key_names
-                    )
-                    yield doc, None, OP_INDEX
+                    yield deleted, None, OP_DELETE
+                    continue
+                doc = self._row_doc(table.name, column_names, row[width:], key_names)
+                if doc["_id"] != deleted["_id"]:
+                    # An update can store an equal key that prints differently, such as 1.0 as 1.00, and the id is built from the printed key.
+                    yield deleted, None, OP_DELETE
+                yield doc, None, OP_INDEX
 
     async def get_docs_streaming(self, filtering=None):
         """Streams the changes of the selected tables from the replication slot of the connector.

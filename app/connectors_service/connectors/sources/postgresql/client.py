@@ -312,7 +312,8 @@ class PostgreSQLClient:
     async def execute(self, statement):
         async with self.engine.connect() as connection:  # pyright: ignore
             await connection.execution_options(isolation_level="AUTOCOMMIT")
-            await connection.execute(text(statement))
+            # Not `text()`, which would read a colon in a quoted name as a parameter.
+            await connection.exec_driver_sql(statement)
 
     async def rows_by_key(self, table, key, keys):
         """Reads the rows with the primary keys `keys`, which are tuples of text values.
