@@ -127,12 +127,8 @@ async def main():
                 f"entries {total}, distinct dedupe keys {keys}, distinct document ids {by_doc}, keys seen more than once {len(exact)}"
             )
             check(
-                by_doc == written,
-                f"every rejected row has an entry ({by_doc} of {written})",
-            )
-            check(
-                total - len(exact) <= written + 0 or keys == written,
-                "duplicates share a dedupe key",
+                total - len(exact) == written,
+                f"every rejected row has one entry once duplicates are collapsed ({total} entries, {len(exact)} keys twice, about {by_doc} document ids)",
             )
             check(total >= written, "no rejection is missing from the data stream")
             job_ids = {j["id"] for j in jobs}

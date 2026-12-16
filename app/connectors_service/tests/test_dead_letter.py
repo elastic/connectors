@@ -695,6 +695,7 @@ async def test_rejection_is_appended_with_every_field():
         "dead_letter_data_stream": NAME,
         "dead_letter_document_count": 1,
         "dead_letter_failed_count": 0,
+        "dead_letter_withheld_count": 0,
         "dead_letter_error": None,
     }
     assert cluster.closed
@@ -711,8 +712,10 @@ async def test_reason_keeps_its_cause_behind_a_long_value():
     }
 
     rejected.add("t-1", OP_INDEX, "t", error, 400, document={"v": "x"})
-    rejected.add("t-2", OP_INDEX, "t", {"type": "x", "reason": "short"}, 400)
-    rejected.add("t-3", OP_INDEX, "t", "not a dictionary", 400)
+    rejected.add(
+        "t-2", OP_INDEX, "t", {"type": "x", "reason": "short"}, 400, document={"v": 1}
+    )
+    rejected.add("t-3", OP_INDEX, "t", "not a dictionary", 400, document={"v": 1})
     await rejected.close()
 
     long, short, text = (doc["reason"] for doc in cluster.docs)
@@ -869,6 +872,162 @@ async def test_rejected_delete_is_appended_without_a_document():
     assert doc["dedupe_key"]
 
 
+async def test_entry_without_a_document_is_for_unrestricted_readers_only():
+    cluster = FakeCluster()
+    queue = new_queue(cluster)
+    error = {
+        "type": "version_conflict_engine_exception",
+        "reason": "Preview of field's value: 'secret of the document'",
+    }
+
+    queue.offer(
+        entry("t-1", OP_DELETE, reason=error["reason"], type=error["type"]),
+        None,
+        error,
+    )
+    await queue.close()
+
+    (doc,) = cluster.docs
+    assert doc["_allow_access_control"] == ["dead_letter:withheld"]
+    assert doc["document_withheld"] == "no_document"
+    assert doc["reason"] is None
+    assert doc["reason_type"] == "version_conflict_engine_exception"
+    assert "secret" not in json.dumps(doc)
+    assert queue.to_doc()["dead_letter_withheld_count"] == 0
+
+
+@pytest.mark.parametrize("max_document_size", [1, 20, 40, 200])
+async def test_identities_are_never_cut(max_document_size):
+    cluster = FakeCluster()
+    queue = new_queue(cluster, max_document_size=max_document_size)
+    allowed = [
+        "user:alice@example.com",
+        "group:engineering-leads",
+        "user:bob@example.com",
+        "é" * 5000,
+    ]
+
+    queue.offer(
+        entry("t-1"),
+        {"_allow_access_control": allowed, "id": "t-1", "body": "x" * 10_000},
+    )
+    await queue.close()
+
+    (doc,) = cluster.docs
+    assert doc["_allow_access_control"] == allowed
+    assert doc["document"]["_allow_access_control"] == allowed
+    assert doc["document_truncated"] is True
+    assert "document_withheld" not in doc
+
+
+async def test_identity_given_as_one_string_is_stored_as_it_is():
+    cluster = FakeCluster()
+    queue = new_queue(cluster)
+
+    queue.offer(entry("t-1"), {"_allow_access_control": "user:alice", "id": 1})
+    queue.offer(entry("t-2"), {"_allow_access_control": [], "id": 2})
+    queue.offer(entry("t-3"), {"_allow_access_control": None, "id": 3})
+    await queue.close()
+
+    one, empty, none = cluster.docs
+    assert one["_allow_access_control"] == ["user:alice"]
+    # The content index shows a document with an empty list to every reader as well.
+    assert empty["_allow_access_control"] == []
+    assert "_allow_access_control" not in none
+
+
+@pytest.mark.parametrize(
+    "identities, withheld",
+    [
+        (["user:alice", "x" * 32_767], "access_control_too_large"),
+        (["é" * 16_384], "access_control_too_large"),
+        (["user:" + "x" * 1000] * 1100, "access_control_too_large"),
+        (["user:alice", 7], "access_control_invalid"),
+        (["user:alice", ["user:bob"]], "access_control_invalid"),
+        ({"user": "alice"}, "access_control_invalid"),
+        (7, "access_control_invalid"),
+    ],
+)
+async def test_identities_that_can_not_be_stored_whole_fail_closed(
+    identities, withheld
+):
+    cluster = FakeCluster()
+    logger = Mock()
+    queue = new_queue(cluster, logger)
+    error = {
+        "type": "document_parsing_exception",
+        "reason": "Preview of field's value: 'secret'",
+    }
+
+    queue.offer(
+        entry("t-1", reason=error["reason"]),
+        {"_allow_access_control": identities, "title": "secret"},
+        error,
+    )
+    await queue.close()
+
+    (doc,) = cluster.docs
+    assert doc["_allow_access_control"] == ["dead_letter:withheld"]
+    assert doc["document_withheld"] == withheld
+    assert "document" not in doc
+    assert doc["reason"] is None
+    assert "secret" not in json.dumps(doc)
+    assert (doc["document_id"], doc["stream"], doc["reason_type"]) == (
+        "t-1",
+        "t",
+        "document_parsing_exception",
+    )
+    assert queue.to_doc()["dead_letter_withheld_count"] == 1
+    assert queue.written_count == 1
+    assert "can't be stored whole" in logger.warning.call_args.args[0]
+
+
+async def test_identities_at_the_limits_are_stored():
+    cluster = FakeCluster()
+    queue = new_queue(cluster)
+    allowed = ["x" * 32_766, *["user:" + "y" * 995] * 1000]
+
+    queue.offer(entry("t-1"), {"_allow_access_control": allowed, "id": 1})
+    await queue.close()
+
+    (doc,) = cluster.docs
+    assert doc["_allow_access_control"] == allowed
+
+
+async def test_identifying_fields_are_never_cut():
+    cluster = FakeCluster()
+    long = "i" * 3000
+    queue = new_queue(
+        cluster,
+        max_document_size=10,
+        connector_id="c" * 3000,
+        sync_job_id="j" * 3000,
+        index_name="n" * 200,
+    )
+
+    queue.offer(entry(long, stream="s" * 3000), {"id": long, "body": "x" * 1000})
+    await queue.close()
+
+    (doc,) = cluster.docs
+    assert doc["document_id"] == long
+    assert doc["stream"] == "s" * 3000
+    assert doc["connector_id"] == "c" * 3000
+    assert doc["sync_job_id"] == "j" * 3000
+    assert doc["index_name"] == "n" * 200
+    assert len(doc["dedupe_key"]) == 64
+    assert doc["document_truncated"] is True
+
+
+def test_field_name_is_left_out_and_not_cut():
+    serialized, clipped, truncated = clip_document(
+        {"id": 1, "department_of_alice": "x", "department": "y"}, 20
+    )
+
+    assert truncated is True
+    assert set(clipped) <= {"id", "department_of_alice", "department"}
+    assert json.loads(serialized) == clipped
+
+
 async def test_access_control_is_kept_on_the_entry_and_in_a_cut_document():
     cluster = FakeCluster()
     queue = new_queue(cluster, max_document_size=200)
@@ -884,8 +1043,10 @@ async def test_access_control_is_kept_on_the_entry_and_in_a_cut_document():
     cut, whole = cluster.docs
     assert cut["document_truncated"] is True
     assert cut["_allow_access_control"] == allowed
+    assert cut["document"]["_allow_access_control"] == allowed
     assert whole["_allow_access_control"] == allowed
     assert whole["document"]["_allow_access_control"] == allowed
+    assert whole["document"]["id"] == "t-2"
 
 
 async def test_stored_document_respects_the_size_of_the_connector():
@@ -1175,10 +1336,11 @@ async def test_busy_cluster_is_retried_a_limited_number_of_times(error):
     await until(lambda: queue.failed_count == 1)
 
     assert cluster.calls.count("bulk") == 4
-    cluster.bulk_errors = []
     queue.offer(entry("2"))
+    await queue.drain()
+    assert cluster.calls.count("bulk") == 4
+    assert queue.failed_count == 2
     await queue.close()
-    assert [doc["document_id"] for doc in cluster.docs] == ["2"]
 
 
 async def test_append_succeeds_on_a_retry():
@@ -1579,12 +1741,14 @@ async def test_job_completes_when_the_client_can_not_be_built(
 async def test_drain_waits_for_the_entries_that_were_offered():
     cluster = FakeCluster()
     cluster.hold = asyncio.Event()
-    queue = new_queue(cluster, drain_timeout=5)
+    queue = new_queue(cluster)
 
     await queue.drain()
     queue.offer(entry("1"), {"n": 1})
     drained = asyncio.create_task(queue.drain())
     await until(lambda: cluster.requests)
+    for _ in range(100):
+        await real_sleep(0)
     assert not drained.done()
 
     cluster.hold.set()
@@ -1594,17 +1758,170 @@ async def test_drain_waits_for_the_entries_that_were_offered():
     await queue.drain()
 
 
-async def test_drain_gives_up_after_its_timeout():
+async def test_drain_does_not_wait_for_entries_offered_after_it_started():
     cluster = FakeCluster()
     cluster.hold = asyncio.Event()
-    queue = new_queue(cluster, drain_timeout=0.05, close_timeout=0.05)
+    queue = new_queue(cluster, batch_size=1)
+
+    queue.offer(entry("1"), {"n": 1})
+    drained = asyncio.create_task(queue.drain())
+    await until(lambda: cluster.requests)
+    queue.offer(entry("2"), {"n": 2})
+    queue.offer(entry("3"), {"n": 3})
+    cluster.hold.set()
+    cluster.hold = asyncio.Event()
+
+    await drained
+    assert queue.written_count == 1
+    cluster.hold.set()
+    await queue.close()
+    assert queue.written_count == 3
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        api_error(429, "es_rejected_execution_exception"),
+        TransportConnectionError("Elasticsearch is gone"),
+        asyncio.TimeoutError(),
+    ],
+)
+async def test_drain_returns_once_the_retries_are_used_up(error):
+    cluster = FakeCluster()
+    cluster.bulk_errors = [error] * 100
+    queue = new_queue(cluster, max_retries=3)
 
     queue.offer(entry("1"), {"n": 1})
     await queue.drain()
 
-    assert queue.written_count == 0
+    assert (queue.written_count, queue.failed_count) == (0, 1)
+    assert cluster.calls.count("bulk") == 4
+    assert "did not take entries after 3 retries" in queue.to_doc()["dead_letter_error"]
     await queue.close()
+
+
+async def test_entries_behind_a_request_that_was_given_up_fail_at_once():
+    cluster = FakeCluster()
+    cluster.bulk_errors = [api_error(503)] * 100
+    queue = new_queue(cluster, max_retries=2, batch_size=10)
+
+    with patch.object(dead_letter.time, "monotonic", return_value=1000.0):
+        for number in range(100):
+            queue.offer(entry(str(number)), {"n": number})
+        await queue.drain()
+        assert queue.failed_count == 100
+        assert cluster.calls.count("bulk") == 3
+
+    cluster.bulk_errors = []
+    with patch.object(
+        dead_letter.time,
+        "monotonic",
+        return_value=1000.0 + dead_letter.SETUP_RETRY_INTERVAL + 1,
+    ):
+        queue.offer(entry("later"), {"n": 0})
+        await queue.drain()
+    assert queue.written_count == 1
+    assert queue.to_doc()["dead_letter_error"] is None
+    await queue.close()
+
+
+async def test_drain_returns_when_the_queue_is_closed():
+    cluster = FakeCluster()
+    cluster.hold = asyncio.Event()
+    queue = new_queue(cluster, close_timeout=0.05)
+
+    queue.offer(entry("1"), {"n": 1})
+    drained = asyncio.create_task(queue.drain())
+    await until(lambda: cluster.requests)
+    await queue.close()
+    await drained
+
     assert queue.failed_count == 1
+
+
+async def test_position_waits_for_a_slow_data_stream_without_a_time_limit(
+    es, connector_index, source, no_waiting
+):
+    source.tables = {"t": rows(1, 2, 3)}
+    es.rejected = {"t-2"}
+    cluster = FakeCluster()
+    cluster.hold = asyncio.Event()
+    runner, job_index = enabled_job(connector_index)
+
+    with patch.object(dead_letter, "ESClient", return_value=cluster):
+        job = asyncio.create_task(runner.execute())
+        await until(lambda: cluster.requests)
+        reports = len(job_index.reports)
+        for _ in range(3000):
+            await real_sleep(0)
+        assert connector_index.cursor_writes() == []
+        assert not job.done()
+        # The job keeps reporting, which is what renews its lease.
+        assert len(job_index.reports) > reports
+        cluster.hold.set()
+        await job
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert job_index.source["dead_letter_document_count"] == 1
+
+
+async def test_position_is_saved_after_the_failure_is_on_the_job(
+    es, connector_index, source, no_waiting
+):
+    source.tables = {"t": rows(1, 2, 3)}
+    es.rejected = {"t-2"}
+    cluster = FakeCluster()
+    cluster.bulk_errors = [api_error(503)] * 100
+    runner, job_index = enabled_job(connector_index)
+    order = []
+    report = job_index.update_by_script
+    update = connector_index.update_by_script
+
+    async def job_script(doc_id, script, **kwargs):
+        result = await report(doc_id, script, **kwargs)
+        if job_index.source.get("dead_letter_failed_count"):
+            order.append("failure on the job")
+        return result
+
+    async def connector_script(doc_id, script, **kwargs):
+        if "cursor" in script["params"]:
+            order.append("position")
+        return await update(doc_id, script, **kwargs)
+
+    job_index.update_by_script = job_script
+    connector_index.update_by_script = connector_script
+
+    with patch.object(dead_letter, "ESClient", return_value=cluster):
+        await runner.execute()
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert job_index.source["dead_letter_failed_count"] == 1
+    assert "position" in order
+    assert order.index("failure on the job") < order.index("position")
+
+
+async def test_position_is_not_saved_when_the_failure_can_not_be_recorded(
+    es, connector_index, source, no_waiting
+):
+    source.tables = {"t": rows(1, 2, 3)}
+    es.rejected = {"t-2"}
+    cluster = FakeCluster()
+    cluster.bulk_errors = [api_error(403)] * 100
+    runner, job_index = enabled_job(connector_index)
+    report = job_index.update_by_script
+
+    async def job_script(doc_id, script, **kwargs):
+        if script["params"].get("doc", {}).get("dead_letter_failed_count"):
+            raise api_error(503, "unavailable_shards_exception")
+        return await report(doc_id, script, **kwargs)
+
+    job_index.update_by_script = job_script
+
+    with patch.object(dead_letter, "ESClient", return_value=cluster):
+        with pytest.raises(ApiError):
+            await runner.execute()
+
+    assert connector_index.cursor_writes() == []
 
 
 async def test_position_is_saved_after_the_entry_was_written(

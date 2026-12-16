@@ -315,8 +315,8 @@ async def main():
                 f"a user with read on {names} {'can' if can else 'can not'} read search-a-dlq by name",
             )
             check(
-                not in_wildcard,
-                f"a search of that user over search-* returns no dead letter entry ({len(in_wildcard)} hits)",
+                bool(in_wildcard) == sees,
+                f"a search of that user over search-* returns {'the' if in_wildcard else 'no'} dead letter entries, the data stream is visible ({len(in_wildcard)} hits)",
             )
         await es.security.delete_user(username=role)
         await es.security.delete_role(name=role)

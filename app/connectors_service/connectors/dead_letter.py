@@ -24,13 +24,14 @@ DEAD_LETTER_MAX_DOCUMENT_SIZE = "dead_letter_max_document_size"
 
 DEAD_LETTER_DOCUMENT_COUNT = "dead_letter_document_count"
 DEAD_LETTER_FAILED_COUNT = "dead_letter_failed_count"
+DEAD_LETTER_WITHHELD_COUNT = "dead_letter_withheld_count"
 DEAD_LETTER_ERROR = "dead_letter_error"
 
 DEFAULT_NAME_SUFFIX = "-dlq"
 TEMPLATE_PREFIX = "connectors-dlq-"
 # Above the templates of Fleet and of the built-in data streams, so a broader pattern of a user does not win.
 TEMPLATE_PRIORITY = 1000
-TEMPLATE_VERSION = 1
+TEMPLATE_VERSION = 2
 MAX_NAME_BYTES = 255 - len(TEMPLATE_PREFIX)
 INVALID_NAME_CHARACTERS = set('\\/*?"<>| ,#:')
 
@@ -50,9 +51,17 @@ DEFAULT_BATCH_SIZE = 500
 DEFAULT_BATCH_MAX_MEM_SIZE = 5
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_INTERVAL = 2
-DEFAULT_REQUEST_TIMEOUT = 30
+DEFAULT_REQUEST_TIMEOUT = 10
 DEFAULT_CLOSE_TIMEOUT = 30
-DEFAULT_DRAIN_TIMEOUT = 5
+# Elasticsearch refuses a keyword value above this many bytes.
+MAX_ACCESS_CONTROL_VALUE_SIZE = 32_766
+# Well below a bulk request of the queue, so one entry with its access control always fits in one.
+MAX_ACCESS_CONTROL_SIZE = 1024 * 1024
+# No source names an identity like this, so only a reader without document level security sees the entry.
+NO_READER = "dead_letter:withheld"
+WITHHELD_ACCESS_CONTROL_TOO_LARGE = "access_control_too_large"
+WITHHELD_ACCESS_CONTROL_INVALID = "access_control_invalid"
+WITHHELD_NO_DOCUMENT = "no_document"
 MAX_RETRY_DELAY = 30
 SETUP_RETRY_INTERVAL = 60
 FAILURE_LOG_INTERVAL = 60
@@ -64,6 +73,10 @@ NON_JSON_COST = 32
 
 _ACTION = b'{"create":{}}'
 _SERIALIZER = JsonSerializer()
+
+
+class AccessControlNotStorableError(Exception):
+    """The reason is what `document_withheld` says."""
 
 
 class DeadLetterUnavailableError(Exception):
@@ -179,6 +192,7 @@ def index_template(data_stream):
                     "dedupe_key": {"type": "keyword"},
                     "document_size": {"type": "long"},
                     "document_truncated": {"type": "boolean"},
+                    "document_withheld": {"type": "keyword"},
                     ACCESS_CONTROL: {
                         "type": "keyword",
                         "fields": {"keyword": {"type": "keyword"}},
@@ -269,7 +283,13 @@ class _Clip:
             if self.left <= 0:
                 self.cut = True
                 break
-            name = self._text(str(key))
+            name = str(key)
+            size = len(name.encode("utf-8", "replace"))
+            if size > self.left:
+                # Half a field name could be the name of another field.
+                self.cut = True
+                break
+            self.left -= size
             copied[name] = self.copy(item)
         return copied
 
@@ -290,6 +310,28 @@ class _Clip:
             return copied
         self.left -= 8 if isinstance(value, int | float | type(None)) else NON_JSON_COST
         return value
+
+
+def access_control_of(document):
+    """Returns the identities that may read the document, `None` when it has none, or raises when they can't be stored whole."""
+    if ACCESS_CONTROL not in document:
+        return None
+    identities = document[ACCESS_CONTROL]
+    if identities is None:
+        return None
+    if isinstance(identities, str):
+        identities = [identities]
+    if not isinstance(identities, list | tuple) or not all(
+        isinstance(identity, str) for identity in identities
+    ):
+        raise AccessControlNotStorableError(WITHHELD_ACCESS_CONTROL_INVALID)
+    total = 0
+    for identity in identities:
+        size = len(identity.encode("utf-8", "replace"))
+        total += size
+        if size > MAX_ACCESS_CONTROL_VALUE_SIZE or total > MAX_ACCESS_CONTROL_SIZE:
+            raise AccessControlNotStorableError(WITHHELD_ACCESS_CONTROL_TOO_LARGE)
+    return list(identities)
 
 
 def clip_document(document, max_size):
@@ -360,6 +402,7 @@ class DeadLetterQueue:
         self.settings = settings
         self.written_count = stored.get(DEAD_LETTER_DOCUMENT_COUNT) or 0
         self.failed_count = stored.get(DEAD_LETTER_FAILED_COUNT) or 0
+        self.withheld_count = stored.get(DEAD_LETTER_WITHHELD_COUNT) or 0
         self.error = None
         self.on_change = None
         self._es_config = es_config
@@ -380,7 +423,9 @@ class DeadLetterQueue:
         self._retry_interval = options.get("retry_interval", DEFAULT_RETRY_INTERVAL)
         self._request_timeout = options.get("request_timeout", DEFAULT_REQUEST_TIMEOUT)
         self._close_timeout = options.get("close_timeout", DEFAULT_CLOSE_TIMEOUT)
-        self._drain_timeout = options.get("drain_timeout", DEFAULT_DRAIN_TIMEOUT)
+        self._offered = 0
+        self._settled = 0
+        self._progress = asyncio.Event()
         self._buffer = deque()
         self._buffered_size = 0
         self._in_flight = 0
@@ -400,6 +445,7 @@ class DeadLetterQueue:
             DEAD_LETTER_DATA_STREAM: self.name,
             DEAD_LETTER_DOCUMENT_COUNT: self.written_count,
             DEAD_LETTER_FAILED_COUNT: self.failed_count,
+            DEAD_LETTER_WITHHELD_COUNT: self.withheld_count,
             DEAD_LETTER_ERROR: self.error,
         }
 
@@ -419,12 +465,14 @@ class DeadLetterQueue:
             )
             return
         self._buffer.append(line)
+        self._offered += 1
         self._idle.clear()
         self._buffered_size += len(line)
         self.start()
         self._wake.set()
 
     def _line(self, entry, document, error):
+        """An entry is readable by who could read the rejected document, and by nobody with restricted access when that is not known."""
         doc = {
             "@timestamp": entry.get("at"),
             "connector_id": self._connector_id,
@@ -435,22 +483,40 @@ class DeadLetterQueue:
             "operation": entry.get("operation"),
             "status": entry.get("status"),
             "reason_type": entry.get("type"),
-            "reason": full_reason(error) or entry.get("reason"),
             "write_epoch": self._write_epoch,
         }
         digest = hashlib.sha256(
             _dumps([self._sync_job_id, doc["operation"], doc["document_id"]])
         )
+        withheld = None
+        access_control = None
         if not isinstance(document, dict):
+            withheld = WITHHELD_NO_DOCUMENT
+        else:
+            try:
+                access_control = access_control_of(document)
+            except AccessControlNotStorableError as e:
+                withheld = str(e)
+                self.withheld_count += 1
+                self._logger.warning(
+                    f"Withholding the rejected document '{doc['document_id']}' from the dead letter data stream '{self.name}': "
+                    f"its '{ACCESS_CONTROL}' can't be stored whole ({withheld})"
+                )
+
+        if withheld is not None:
+            if isinstance(document, dict):
+                digest.update(str(approximate_size(document)).encode("utf-8"))
+                doc["document_size"] = approximate_size(document)
             doc["dedupe_key"] = digest.hexdigest()
+            # The text of Elasticsearch can quote values of a document this entry does not show.
+            doc["reason"] = None
+            doc["document_withheld"] = withheld
+            doc[ACCESS_CONTROL] = [NO_READER]
             return _dumps(doc)
 
-        if ACCESS_CONTROL in document:
-            doc[ACCESS_CONTROL] = _Clip(self.settings.max_document_size).copy(
-                document[ACCESS_CONTROL]
-            )
+        body = {key: value for key, value in document.items() if key != ACCESS_CONTROL}
         serialized, clipped, truncated = clip_document(
-            document, self.settings.max_document_size
+            body, self.settings.max_document_size
         )
         digest.update(
             _dumps(
@@ -462,6 +528,14 @@ class DeadLetterQueue:
                 sort_keys=True,
             )
         )
+        if access_control is not None:
+            digest.update(_dumps(access_control))
+            doc[ACCESS_CONTROL] = access_control
+            # The identities are stored whole, on top of the size of the document.
+            serialized = _dumps({ACCESS_CONTROL: access_control})[:-1] + (
+                b"," + serialized[1:] if clipped else b"}"
+            )
+        doc["reason"] = full_reason(error) or entry.get("reason")
         doc["dedupe_key"] = digest.hexdigest()
         doc["document_size"] = approximate_size(document)
         doc["document_truncated"] = truncated
@@ -510,6 +584,7 @@ class DeadLetterQueue:
                 except Exception as e:
                     self._failed(self._in_flight, e)
                 self._in_flight = 0
+                self._settle(len(batch))
                 self._buffered_size -= size
             self._idle.set()
 
@@ -537,6 +612,7 @@ class DeadLetterQueue:
         client = self._options()
         pending = batch
         reason = None
+        refused = False
         for attempt in range(self._max_retries + 1):
             self._in_flight = len(pending)
             if attempt:
@@ -556,6 +632,7 @@ class DeadLetterQueue:
                 if e.status_code in TRANSIENT_STATUS_CODES:
                     continue
                 self._prepared = False
+                refused = True
                 break
             except (TransportError, asyncio.TimeoutError, OSError) as e:
                 reason = e
@@ -564,6 +641,7 @@ class DeadLetterQueue:
             items = response.get("items") or []
             if len(items) != len(pending):
                 reason = "the bulk response does not match the request"
+                refused = True
                 break
             retry = []
             dropped = 0
@@ -587,6 +665,11 @@ class DeadLetterQueue:
                 break
 
         self._in_flight = 0
+        if pending and not refused:
+            # The entries behind this request fail at once, so nothing that waits for them waits for retries of its own.
+            self._prepared = False
+            self._prepare_after = time.monotonic() + SETUP_RETRY_INTERVAL
+            self.error = f"The dead letter data stream '{self.name}' did not take entries after {self._max_retries} retries, trying again in {SETUP_RETRY_INTERVAL} seconds: {reason}"
         if pending:
             self._failed(len(pending), reason)
         self._changed()
@@ -777,15 +860,19 @@ class DeadLetterQueue:
         self._logger.info(f"Created the dead letter data stream '{self.name}'")
 
     async def drain(self):
-        """Waits, for at most `drain_timeout` seconds, until every entry that was offered is written or counted."""
-        if self._task is None or self._closed or self._idle.is_set():
-            return
-        try:
-            await asyncio.wait_for(self._idle.wait(), self._drain_timeout)
-        except asyncio.TimeoutError:
-            self._logger.debug(
-                f"Entries for the dead letter data stream '{self.name}' are still waiting after {self._drain_timeout} seconds"
-            )
+        """Returns once every entry offered before the call is written or counted as failed.
+
+        It has no timeout of its own: an entry is given up after the retries of its request,
+        and after that the queue fails entries at once until it sets the data stream up again.
+        """
+        target = self._offered
+        while self._settled < target and not self._closed:
+            self._progress.clear()
+            await self._progress.wait()
+
+    def _settle(self, count):
+        self._settled += count
+        self._progress.set()
 
     async def close(self):
         """Writes what is buffered, for at most `close_timeout` seconds."""
@@ -806,6 +893,7 @@ class DeadLetterQueue:
             except Exception as e:
                 self._logger.warning(f"The dead letter queue failed: {e}")
         self._closed = True
+        self._progress.set()
         left = len(self._buffer) + self._in_flight
         if left:
             self._buffer.clear()
@@ -839,7 +927,11 @@ def dead_letter_queue(
         write_epoch=write_epoch,
         stored={
             key: sync_job.get(key)
-            for key in (DEAD_LETTER_DOCUMENT_COUNT, DEAD_LETTER_FAILED_COUNT)
+            for key in (
+                DEAD_LETTER_DOCUMENT_COUNT,
+                DEAD_LETTER_FAILED_COUNT,
+                DEAD_LETTER_WITHHELD_COUNT,
+            )
         }
         if continues
         else None,

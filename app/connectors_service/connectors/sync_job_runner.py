@@ -499,14 +499,14 @@ class SyncJobRunner:
         return mark
 
     async def _record_rejections(self):
-        """A position only moves past a rejected document once the job document has its record."""
-        if self._rejected is not None:
-            await self._rejected.settle()
-        if (
-            self._fence is not None
-            and self._rejected is not None
-            and self._rejected.version != self._rejected_reported
-        ):
+        """A position only moves past a rejected document once the job document has its record,
+        and its dead letter entry is written or the job document has counted it as failed."""
+        if self._fence is None or self._rejected is None:
+            return
+        if self._rejected.version != self._rejected_reported:
+            await self._fence.renew()
+        await self._rejected.settle()
+        if self._rejected.version != self._rejected_reported:
             await self._fence.renew()
 
     def _sync_health(self, job_status=JobStatus.IN_PROGRESS):
