@@ -65,7 +65,7 @@ Returning from `get_docs` therefore means that everything was enumerated, except
 
 Nothing is deleted when the sync fails or is interrupted. The resumed sync deletes once it finishes, and documents read before the interruption are safe because they have the snapshot id.
 
-Documents that are deleted in the source while a snapshot runs can stay in the index until the next full sync.
+Documents that are deleted in the source while a snapshot runs can stay in the index until the next full sync. The same goes for a row that changes after it was read, also in the time between an interruption and the sync that continues: a continued sync does not read it again. An incremental or streaming sync picks the change up, the next full sync otherwise.
 
 An incremental sync deletes one kind of document: when the source yields a document that the basic sync rules exclude, the copy that was indexed before it stopped matching is deleted by id.
 

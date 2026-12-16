@@ -593,6 +593,14 @@ class ChangeStream:
                         yield event
                 except Exception as e:
                     self.close()
+                    if (
+                        isinstance(e, ReplicationServerError)
+                        and e.sqlstate == UNDEFINED_OBJECT
+                    ):
+                        # The slot was checked, so what the server misses is the publication.
+                        raise StreamingResyncRequired(
+                            self.streams, f"PostgreSQL can't publish the changes: {e}"
+                        ) from e
                     failures += 1
                     if not self._retryable(e) or failures > self._retry_count:
                         raise

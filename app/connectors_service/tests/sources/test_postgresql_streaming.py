@@ -15,7 +15,11 @@ from collections import deque
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from connectors_sdk.source import STREAM_FIELD, DataSourceConfiguration
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    DataSourceConfiguration,
+    StreamingResyncRequired,
+)
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 
 from connectors.protocol import JobStatus, JobType
@@ -1458,6 +1462,22 @@ async def test_streaming_does_not_retry_other_errors(es, connector_index, databa
     assert len(database.started_from) == 1
 
 
+async def test_streaming_needs_a_full_sync_when_the_publication_is_dropped_while_it_runs(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.changes(
+        ReplicationServerError({"C": "42704", "M": 'publication "p" does not exist'})
+    )
+
+    error = await failed_streaming(connector_index)
+
+    assert 'publication "p" does not exist. Run a full sync.' in error
+    assert position(connector_index, "a") is None
+    assert len(database.started_from) == 1
+
+
 @pytest.mark.parametrize(
     "slot, reason",
     [
@@ -2072,7 +2092,7 @@ async def test_change_stream_closes_a_connection_that_cannot_start(database):
     refused = ReplicationServerError({"C": "42704", "M": "publication does not exist"})
 
     with patch.object(FakeConnection, "start_replication", side_effect=refused):
-        with pytest.raises(ReplicationServerError):
+        with pytest.raises(StreamingResyncRequired):
             await events_until_position(change_stream(database), 0x1100)
 
     assert [connection.closed for connection in database.connections] == [True]
