@@ -170,6 +170,7 @@ class FakeDatabase:
         self.user = "admin"
         self.tables = "*"
         self.fetch_size = None
+        self.variables = {}
 
     def client(self, **kwargs):
         self.tables = kwargs.get("tables", "*")
@@ -209,6 +210,9 @@ class FakeDatabase:
 
     async def cdc_access(self):
         return False, False, False
+
+    async def global_variables(self, names):
+        return {name: self.variables[name] for name in names if name in self.variables}
 
     async def get_last_update_time(self, table):
         return None

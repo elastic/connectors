@@ -507,6 +507,7 @@ A source must take the time from the backend and only say "nothing left to read"
 | MongoDB | The cluster time in the resume token of the last event | The resume token of an empty batch, which is the newest oplog entry the server scanned. A replica set writes one at least every 10 seconds |
 | PostgreSQL | The timestamp of the commit message | The clock in a keepalive message, which the server sends when it has sent everything. The stream asks for one every 10 seconds |
 | SQL Server | The commit time of the last captured LSN (`sys.fn_cdc_map_lsn_to_time`) | The clock of the server, in the same statement, when a table is at the last captured LSN. The position has the time of the table that is furthest behind, and none until every table was at the last captured LSN once. This is the lag behind the change tables: a stopped capture job is not visible here, the stream warns about that separately |
+| MySQL | The timestamp of the row event | The time a heartbeat event arrived, which the server sends every 2 seconds when it has nothing else |
 
 ### What the framework publishes
 
@@ -541,6 +542,8 @@ Measured, each source against its own server in Docker:
 | MongoDB, 100 writes per second | 5.0 to 8.9 seconds. Checkpoints are 500 changes apart |
 | MongoDB, Elasticsearch slowed down to 33 operations per second against 400 written, threshold 10 seconds | The lag grew to 38 seconds. `lagging` and `stalled` in `sync_health`, one warning. A minute after Elasticsearch was fast again: 9 seconds, "caught up" in the log, index equal to the collection |
 | MongoDB frozen for 30 seconds | Last checkpoint up to 26 seconds old, lag up to 29.5 seconds, `lagging` and `stalled`, `healthy` afterwards |
+| MySQL, idle and with 5 inserts per second | 1.9 to 2.1 and 0.9 to 2.1 seconds. A probe row was searchable 0.1 to 1.7 seconds after its insert |
+| MySQL frozen for 40 seconds, threshold 15 seconds | The lag grew to 32 seconds, `lagging`, `healthy` afterwards |
 | PostgreSQL, idle and with 5 inserts per second | 1.2 to 10.1 and 0.4 to 10.1 seconds. A probe row was searchable 0.1 to 0.3 seconds after its insert |
 | PostgreSQL frozen for 40 seconds, threshold 15 seconds | The lag grew to 36 seconds, `lagging`, `healthy` afterwards |
 | SQL Server, idle and with 5 inserts per second | 0.0 to 2.0 and 0.0 to 0.1 seconds. A probe row was searchable 2.1 to 4.1 seconds after its insert: the capture job needs that long, and the lag does not count it |
