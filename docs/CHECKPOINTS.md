@@ -106,7 +106,7 @@ What a full sync does with the documents of a table:
 | `tables` is `*` and the user has no `SELECT` privilege on the whole table, only on some columns or only other privileges | Skipped with a warning. Kept if the table was synced before |
 | Dropped, or removed from `tables` | Deleted |
 | Query of an advanced sync rule that is skipped because its id columns are missing | Kept |
-| Two tables of the sync can give rows the same document id | The sync fails before it reads and deletes nothing ([cdc/document-ids.md](cdc/document-ids.md)) |
+| Two tables of the sync can give rows the same document id, and `deconflicted_ids` is off | The sync fails before it reads and deletes nothing ([cdc/document-ids.md](cdc/document-ids.md)) |
 
 A table is read without the rows of tables that inherit from it (`FROM ONLY`), which are streams of their own.
 
@@ -175,6 +175,14 @@ A query of an advanced sync rule that is skipped because its id columns are miss
 
 Microsoft SQL Server makes readers wait for uncommitted rows unless `READ_COMMITTED_SNAPSHOT` is on. With the default a sync waits for a late commit, with snapshot reads `cursor_overlap` covers it as in PostgreSQL. A `rowversion` column works as a cursor column.
 
-A sync of tables that can give rows the same document id fails before it reads, as for PostgreSQL ([cdc/document-ids.md](cdc/document-ids.md)).
+With `deconflicted_ids` off, a sync of tables that can give rows the same document id fails before it reads, as for PostgreSQL.
+
+### Document ids
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `deconflicted_ids` | `true` for a new connector, `false` for one that existed before the field | Builds ids that rows of different tables can't share. Applies to PostgreSQL, MySQL, Microsoft SQL Server and Oracle |
+
+Changing it changes document ids: incremental and streaming syncs fail until a full sync has indexed every row again, which also deletes the documents with the old ids. An incremental sync of a connector with `deconflicted_ids` that never completed a full sync fails too. [cdc/document-ids.md](cdc/document-ids.md) has the ids, the rule for new and existing connectors and what a change costs.
 
 Not covered yet: `float` (MySQL) keys or cursors, numeric positions in Oracle sessions whose decimal separator changes between syncs, and names with `%` (MySQL) or `:` (SQL Server, Oracle).

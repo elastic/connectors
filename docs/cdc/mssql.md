@@ -199,6 +199,8 @@ Permissions of the connector's user:
 
 `fetch_size` does not apply to the stream, which reads 1000 change rows per statement.
 
+"Deconflicted document ids" (`deconflicted_ids`) chooses how document ids are built, for every sync type. See [document-ids.md](document-ids.md) before changing it.
+
 Start a streaming sync as described in [Streaming syncs](../STREAMING.md): on demand, or kept alive with `scheduling.streaming.enabled`.
 
 ## Failure modes
@@ -212,6 +214,7 @@ Start a streaming sync as described in [Streaming syncs](../STREAMING.md): on de
 | The position is older than the change table (retention, or the stream was off too long) | `StreamingResyncRequired`, the position of the table is removed | Run a full sync. Raise the retention if it happens again |
 | The cleanup job deletes rows that are being read | `StreamingResyncRequired`. No position past the deleted rows is saved | Run a full sync |
 | CDC is disabled for a table, or the table is dropped | `StreamingResyncRequired` in the next round | Run a full sync, which also removes the documents of a dropped table |
+| "Deconflicted document ids" was changed | `StreamingResyncRequired` for every streamed table when the next job starts | Run a full sync, which indexes every row under its new id and deletes the documents with the old ids, see [document-ids.md](document-ids.md#changing-it) |
 | The capture job or SQL Server Agent is not running | The job keeps running and applies nothing. A warning every minute, if the user has `VIEW DATABASE STATE` | Start the Agent, `EXEC sys.sp_cdc_start_job`. The stream catches up, nothing is lost |
 | A column was added | The stream continues and indexes the column as `null`, with a warning | Create a second capture instance, see [Schema changes](#schema-changes) |
 | The old capture instance is dropped before the stream reached the new one | `StreamingResyncRequired` | Run a full sync. Wait for the log line about the switch next time |

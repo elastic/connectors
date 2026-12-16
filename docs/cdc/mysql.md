@@ -56,7 +56,7 @@ The reader asks the server for a heartbeat every 2 seconds, so a read never wait
 
 A streaming sync writes the document a full sync writes for the same row:
 
-- The id is built by the same function from the primary key values (`<table>_<key values>`).
+- The id is built by the same function from the primary key values: `<table>_<key values>`, with the table name encoded when "Deconflicted document ids" is on ([document-ids.md](document-ids.md)).
 - The fields are built by the same `row2doc` and `serialize` from the row image of the binary log. The reader first converts every value to what `aiomysql` returns for the column, see [Values](#values).
 - `_timestamp` is the commit time of the change.
 
@@ -158,6 +158,8 @@ A missing privilege fails the job with the `GRANT` statement to run. If the priv
 | --- | --- | --- |
 | `binlog_server_id` | empty | The server id the streaming sync registers with. It must differ from the id of every server, replica and other connector of the topology. Empty picks a random id between 2,000,000,000 and 4,294,967,294 for every connection |
 
+"Deconflicted document ids" (`deconflicted_ids`) chooses how document ids are built, for every sync type. See [document-ids.md](document-ids.md) before changing it.
+
 A random id needs no coordination between connectors. If it collides with another replica, the server ends one of the two connections and the reader connects again with a new id. With a configured id a collision fails the job with an error that names the id.
 
 The connector registers with the host name `elastic-connectors`, so `SHOW REPLICAS` lists it with its server id.
@@ -173,6 +175,7 @@ The connector registers with the host name `elastic-connectors`, so `SHOW REPLIC
 | GTID position has transactions the server never executed (failover to a replica that was behind) | Job fails, position kept | It continues once the server caught up. If the transactions were lost, run a full sync |
 | `TRUNCATE`, `DROP TABLE` or `RENAME TABLE` of a followed table, or the table is gone after a DDL statement | Full sync of that table. A restarted job follows the other tables | Run a full sync |
 | The primary key of a followed table changed | Full sync of that table | Run a full sync |
+| "Deconflicted document ids" was changed | Full sync of every followed table, which indexes every row under its new id and deletes the documents with the old ids | Run a full sync, see [document-ids.md](document-ids.md#changing-it) |
 | `DROP DATABASE` of the configured database | Full sync of every followed table | |
 | A followed table was changed by a statement that is not in row format, by a row without all columns, or by a partial JSON update | Full sync of that table | Fix the session setting, run a full sync |
 | A compressed transaction, or a transaction with a tagged GTID while the position is a GTID set | Full sync of every followed table | Turn compression off. Tagged GTIDs: the full sync then stores a file position |
