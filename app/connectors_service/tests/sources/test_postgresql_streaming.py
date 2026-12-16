@@ -2884,3 +2884,14 @@ async def test_slot_read_by_a_backend_the_user_may_not_end_is_not_dropped(databa
     assert "read by backend 815 of another user" in str(error.value)
     assert "SELECT pg_terminate_backend(815)" in str(error.value)
     assert NAME in database.slots
+
+
+async def test_client_says_what_did_not_answer_when_the_driver_times_out():
+    client = real_client()
+    client.retry_count = 1
+    client.engine = Mock(connect=Mock(side_effect=asyncio.TimeoutError()))
+
+    with pytest.raises(TimeoutError, match="did not answer.*within 300 seconds"):
+        await client.rows("SELECT 1")
+    with pytest.raises(TimeoutError, match="PostgreSQL on .* did not answer"):
+        await client.get_cursor("SELECT 1")

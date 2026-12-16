@@ -197,9 +197,10 @@ async def main():
         log(
             f"connector status: {(await connector.doc())['status']}, error: {str((await connector.doc()).get('error'))[:200]}"
         )
+        docs_now = await doc_count(connector)
         check(
-            await doc_count(connector) == docs_before,
-            "nothing was deleted while the primary was unreachable",
+            docs_now == docs_before,
+            f"nothing was deleted while the primary was unreachable ({docs_before} documents, then {docs_now})",
         )
         positions = await connector.positions()
         check(
@@ -258,10 +259,13 @@ async def main():
             )
             log(f"streaming job on the new primary: {resync[0]['error'][:400]}")
             if FAILOVER_SLOT or MANUAL_SLOT:
-                expected = "left timeline" if WRITE_PAST else "after the end of the log"
+                # Without more writes the promotion alone can move the log of the new primary past the stored position.
+                expected = ["left timeline"] + (
+                    [] if WRITE_PAST else ["after the end of the log"]
+                )
                 check(
-                    expected in resync[0]["error"],
-                    f"the resync error says the new primary lacks changes ('{expected}')",
+                    any(text in resync[0]["error"] for text in expected),
+                    f"the resync error says the new primary lacks changes ({' or '.join(expected)})",
                 )
             await asyncio.sleep(15)
             jobs = await connector.jobs("streaming")
@@ -273,9 +277,10 @@ async def main():
                 not await connector.jobs("streaming", ("pending", "in_progress")),
                 "no streaming job runs without a position",
             )
+            docs_now = await doc_count(connector)
             check(
-                await doc_count(connector) == docs_before,
-                "nothing was deleted by the failed streaming jobs",
+                docs_now == docs_before,
+                f"nothing was deleted by the failed streaming jobs ({docs_before} documents, then {docs_now})",
             )
             await connector.oracle(
                 standby,

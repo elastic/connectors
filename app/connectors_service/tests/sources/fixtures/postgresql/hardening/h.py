@@ -38,6 +38,8 @@ LOGS = os.environ.get(
     "PGH_LOGS", os.path.join(tempfile.gettempdir(), "postgresql-hardening")
 )
 os.makedirs(LOGS, exist_ok=True)
+# Appended to connector ids and service names, so runs against several servers can share one Elasticsearch.
+SUFFIX = os.environ.get("PGH_SUFFIX", "")
 
 started = time.monotonic()
 failures = []
@@ -150,8 +152,10 @@ class Service:
         extra="",
         log_level="INFO",
         env=None,
+        service_extra="",
     ):
         self.name = name
+        connector_ids = [cid + SUFFIX for cid in connector_ids]
         self.config = os.path.join(LOGS, f"config-{name}.yml")
         self.log_path = os.path.join(LOGS, f"service-{name}.log")
         self.process = None
@@ -163,7 +167,7 @@ class Service:
         with open(self.config, "w") as f:
             f.write(
                 f"elasticsearch:\n  host: {es_url or ES_URL}\n  bulk:\n    checkpoint:\n      interval: {checkpoint_interval}\n{extra}"
-                f"service:\n  idling: {idling}\n  heartbeat: 30\n  job_cleanup_interval: 30\n  log_level: {log_level}\n"
+                f"service:\n  idling: {idling}\n  heartbeat: 30\n  job_cleanup_interval: 30\n  log_level: {log_level}\n{service_extra}"
                 f"connectors:\n{connectors}"
             )
         open(self.log_path, "w").close()
@@ -295,6 +299,7 @@ class Connector:
         es_client=None,
         **config,
     ):
+        cid += SUFFIX
         self.cid = cid
         self.index = index or f"search-{cid}"
         self.database = database
