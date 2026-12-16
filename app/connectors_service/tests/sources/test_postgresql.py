@@ -1907,3 +1907,21 @@ async def test_client_keeps_a_table_snapshot_after_a_value_it_cannot_decode():
         await client._snapshot_page("SELECT 1", None, snapshot)
 
     assert snapshot.connection is connection
+
+
+@pytest.mark.asyncio
+async def test_client_ends_the_table_snapshots_that_are_open_when_it_closes():
+    client = create_client()
+    connections = [AsyncMock(), AsyncMock()]
+    client.engine = Mock(
+        connect=AsyncMock(side_effect=connections), dispose=AsyncMock()
+    )
+
+    read = await client.table_snapshot()
+    await read.close()
+    await client.table_snapshot()
+    await client.close()
+
+    assert [connection.close.await_count for connection in connections] == [1, 1]
+    assert client._table_snapshots == []
+    client.engine.dispose.assert_awaited_once()

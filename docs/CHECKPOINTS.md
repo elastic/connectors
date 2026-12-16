@@ -87,6 +87,30 @@ Every table is a stream named `table:<schema>.<table>`. With advanced sync rules
 
 A table is read in primary key order, `fetch_size` rows per statement. Every 1000 rows a checkpoint saves the primary key of the last row as text, which the next statement casts back to the column types. An interrupted full sync continues after the saved row and does not read complete tables again. A query of an advanced sync rule cannot be continued: it is complete or it is run again.
 
+Every table is read in one `REPEATABLE READ`, `READ ONLY` transaction of its own, so all its pages see the table as it was when the transaction started. Read in separate statements, a row whose primary key moved from in front of the reader to behind it was in no page: the sync missed it and deleted its document, and a row that moved the other way was indexed twice. Changes made after the transaction started are not in the documents until the next sync.
+
+What the transaction costs: it holds back vacuum in the whole database for as long as the table is read, like `pg_dump` of that table, and it keeps one more connection open. It turns `idle_in_transaction_session_timeout` off for itself, because it is idle while Elasticsearch indexes a page.
+
+When the snapshot is not there for all of a table, the rows are read as they are at the time of each statement:
+
+| Case | What is read without the snapshot |
+| --- | --- |
+| The transaction can't be opened, for example behind a pooler in statement mode | The whole table, with a warning |
+| The transaction is lost, because the connection dropped or a standby cancelled it for a recovery conflict | The rest of the table, with a warning |
+| The full sync was interrupted and continues | The rest of the table is read in a new transaction, which starts later than the one of the interrupted part |
+
+In these cases a row whose key moves across the position of the reader, or across the saved position between the start of the interrupted sync and the continued one, is missed and its document deleted, or it is indexed under both keys. The next full sync repairs both, and an incremental sync indexes a missed row if the change also moved its cursor column. Tables whose primary keys are never updated are not affected. To get one snapshot after an interruption, start the full sync over with `elasticsearch.bulk.checkpoint.resume: false`.
+
+Measured on PostgreSQL 17 with a table of 300,000 rows, while two writers moved about 150 keys per second to the front of the table and as many to its end, deleted 80 rows per second and updated 1,500:
+
+| Full sync | Rows without a document after the sync | Rows with two documents |
+| --- | --- | --- |
+| Every page in its own statement, as before, 2 runs | 1,892 and 2,696 | 1,924 and 2,691 |
+| One transaction per table, 4 runs | 0 | 0 |
+| Stopped half way and continued 20 seconds later, 2 runs | 2,552 and 2,656 | 3,106 and 2,709 |
+
+The transaction was open for 24 to 27 seconds per sync and the table collected up to 68,000 dead tuples in that time, against 27,000 without it. Autovacuum removed them afterwards.
+
 What a full sync does with the documents of a table:
 
 | Table | Documents |

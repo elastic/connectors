@@ -80,6 +80,7 @@ class PostgreSQLClient:
         self.ssl_enabled = ssl_enabled
         self.ssl_ca = ssl_ca
         self.queries = PostgreSQLQueries()
+        self._table_snapshots = []
         self.connection_pool = None
         self.connection = None
         self._logger = logger_
@@ -96,6 +97,10 @@ class PostgreSQLClient:
         )
 
     async def close(self):
+        # A sync that is stopped does not get to end the snapshot of the table it reads, and disposing the engine leaves its connection open.
+        for snapshot in self._table_snapshots:
+            await snapshot.close()
+        self._table_snapshots = []
         if "engine" in self.__dict__:
             await self.engine.dispose()
 
@@ -273,7 +278,12 @@ class PostgreSQLClient:
             if connection is not None:
                 await TableSnapshot(connection).close()
             return None
-        return TableSnapshot(connection)
+        snapshot = TableSnapshot(connection)
+        self._table_snapshots = [
+            opened for opened in self._table_snapshots if opened.connection is not None
+        ]
+        self._table_snapshots.append(snapshot)
+        return snapshot
 
     async def _snapshot_page(self, query, parameters, snapshot):
         if snapshot is not None and snapshot.connection is not None:
