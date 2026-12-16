@@ -24,6 +24,7 @@ from connectors.sources.mysql import (
     row2doc,
 )
 from connectors.sources.mysql.client import QuerySnapshotLostError
+from connectors.sources.shared.database.generic_database import QueryIdColumnsError
 from connectors.utils import iso_utc
 from tests.commons import AsyncIterator
 from tests.sources.support import create_source
@@ -734,112 +735,138 @@ async def test_fetch_documents(patch_connection_pool):
         assert document in document_list
 
 
-@freeze_time(TIME)
-@pytest.mark.asyncio
-async def test_fetch_documents_when_used_custom_query_then_sort_pk_cols(
-    patch_connection_pool, patch_row2doc
-):
-    primary_key_col = ["cd", "ab"]
-    column = "column"
-
-    document = {
-        "Table": "table_name",
-        "_id": "table_name_",
-        "_timestamp": TIME,
-        f"table_name_{column}": "table1",
-    }
-
-    patch_row2doc.return_value = document
-
+async def custom_query_documents(last_update_time):
     async with create_source(MySqlDataSource) as source:
         await setup_mysql_source(source, DATABASE)
         source.mysql_client = as_async_context_manager_mock(
             mocked_mysql_client(
-                pk_cols=[primary_key_col],
-                table_cols=[column],
-                last_update_times=[TIME],
-                documents=[document],
+                pk_cols=[["cd", "ab"]],
+                table_cols=["ab", "cd", "column"],
+                last_update_times=[last_update_time],
+                documents=[(1, 2, "value")],
                 custom_query=True,
             )
         )
 
-        document_list = []
-        async for document in source.fetch_documents(
-            tables=[TABLE_ONE], query="SELECT * FROM *"
-        ):
-            document_list.append(document)
+        return [
+            document
+            async for document in source.fetch_documents(
+                tables=[TABLE_ONE], query="SELECT * FROM *"
+            )
+        ]
 
-        if len(document_list):
-            assert document in document_list
 
-        if patch_row2doc is not None and patch_row2doc.call_args is not None:
-            assert patch_row2doc.call_args.kwargs == {
-                "row": {
-                    "Table": "table_name",
-                    "_id": "table_name_",
-                    "_timestamp": TIME,
-                    "table_name_column": "table1",
-                },
-                "column_names": ["column"],
-                # primary key columns are now sorted
-                "primary_key_columns": ["ab", "cd"],
-                "table": ["table1"],
-                "timestamp": TIME,
-            }
+@freeze_time(TIME)
+@pytest.mark.asyncio
+async def test_fetch_documents_when_used_custom_query_then_sort_pk_cols(
+    patch_connection_pool,
+):
+    (document,) = await custom_query_documents(TIME)
+
+    assert document["_id"] == f"{TABLE_ONE}_1_2"
+    assert document["_timestamp"] == TIME
 
 
 @freeze_time(TIME)
 @pytest.mark.asyncio
 async def test_fetch_documents_when_custom_query_used_and_update_time_none(
-    patch_connection_pool, patch_row2doc
+    patch_connection_pool,
 ):
-    primary_key_col = ["cd", "ab"]
-    column = "column"
+    (document,) = await custom_query_documents(None)
 
-    document = {
-        "Table": "table_name",
-        "_id": "table_name_",
-        "_timestamp": TIME,
-        f"table_name_{column}": "table1",
-    }
+    assert document["_id"] == f"{TABLE_ONE}_1_2"
+    assert document["_timestamp"] is not None
 
-    patch_row2doc.return_value = document
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "primary_key, id_columns, query_columns, message",
+    [
+        ([], None, ["id", "name"], "have no primary key"),
+        (["id"], None, ["name"], "does not return its id columns id"),
+        (["id"], ["sku"], ["id", "name"], "does not return its id columns sku"),
+    ],
+)
+async def test_fetch_documents_fails_when_a_custom_query_has_no_id_columns(
+    primary_key, id_columns, query_columns, message
+):
     async with create_source(MySqlDataSource) as source:
         await setup_mysql_source(source, DATABASE)
-        source.mysql_client = as_async_context_manager_mock(
-            mocked_mysql_client(
-                pk_cols=[primary_key_col],
-                table_cols=[column],
-                last_update_times=[None],
-                documents=[document],
-                custom_query=True,
-            )
+        client = mocked_mysql_client(
+            pk_cols=[primary_key],
+            table_cols=query_columns,
+            last_update_times=[TIME],
+            documents=[(1, "one")],
+            custom_query=True,
         )
+        source.mysql_client = as_async_context_manager_mock(client)
 
-        document_list = []
-        async for document in source.fetch_documents(
-            tables=[TABLE_ONE], query="SELECT * FROM *"
-        ):
-            document_list.append(document)
+        with pytest.raises(QueryIdColumnsError, match=message):
+            async for _ in source.fetch_documents(
+                tables=[TABLE_ONE],
+                query="SELECT * FROM table1",
+                id_columns=id_columns,
+            ):
+                pass
 
-        if len(document_list):
-            assert document in document_list
+        client.yield_rows_for_query.assert_not_called()
 
-        if patch_row2doc is not None and patch_row2doc.call_args is not None:
-            assert patch_row2doc.call_args.kwargs == {
-                "row": {
-                    "Table": "table_name",
-                    "_id": "table_name_",
-                    "_timestamp": TIME,
-                    "table_name_column": "table1",
-                },
-                "column_names": ["column"],
-                "primary_key_columns": ["ab", "cd"],
-                "table": ["table1"],
-                # Should be called with an empty timestamp without failing on a comparison needed for max(...)
-                "timestamp": None,
+
+@pytest.mark.asyncio
+async def test_get_docs_fails_when_an_advanced_rule_query_has_no_id_columns():
+    filtering = Filter(
+        {
+            ADVANCED_SNIPPET: {
+                "value": [
+                    {"tables": [TABLE_ONE], "query": "SELECT id, name FROM table1"},
+                    {"tables": [TABLE_TWO], "query": "SELECT name FROM table2"},
+                ]
             }
+        }
+    )
+    async with create_source(MySqlDataSource) as source:
+        await setup_mysql_source(source, DATABASE)
+        client = MagicMock()
+        client.begin_query_snapshot = AsyncMock()
+        client.get_primary_key_column_names = AsyncMock(return_value=["id"])
+        client.get_last_update_time = AsyncMock(return_value=None)
+        client.get_column_names_for_query = AsyncMock(
+            side_effect=[["id", "name"], ["name"]]
+        )
+        client.yield_rows_for_query = AsyncIterator([(1, "one"), (2, "two")])
+        source.mysql_client = as_async_context_manager_mock(client)
+
+        ids = []
+        with pytest.raises(QueryIdColumnsError, match="SELECT name FROM table2"):
+            async for doc, _ in source.get_docs(filtering=filtering):
+                ids.append(doc["_id"])
+
+    assert ids == [f"{TABLE_ONE}_1", f"{TABLE_ONE}_2"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_documents_fails_on_duplicate_column_names_before_reading_rows():
+    duplicate_column = aiomysql.OperationalError(1060, "Duplicate column name 'id'")
+    async with create_source(MySqlDataSource) as source:
+        await setup_mysql_source(source, DATABASE)
+        client = mocked_mysql_client(
+            pk_cols=[["id"], ["id"]],
+            last_update_times=[TIME, TIME],
+            documents=[],
+            custom_query=True,
+        )
+        client.get_column_names_for_query = AsyncMock(side_effect=duplicate_column)
+        source.mysql_client = as_async_context_manager_mock(client)
+
+        with pytest.raises(aiomysql.OperationalError, match="1060"):
+            async for _ in source.fetch_documents(
+                tables=[TABLE_ONE, TABLE_TWO],
+                query="SELECT a.id, b.id FROM table1 a JOIN table2 b ON b.a_id = a.id",
+                id_columns=["id"],
+            ):
+                pass
+
+        client.yield_rows_for_query.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1658,10 +1685,11 @@ async def test_yield_docs_custom_query_with_no_primary_key(patch_connection_pool
         client = await setup_mysql_client()
 
         async with client:
-            async for docs in source._yield_docs_custom_query(
-                client, "table", "SELECT * FROM table", []
-            ):
-                assert None is docs
+            with pytest.raises(QueryIdColumnsError, match="have no primary key"):
+                async for _ in source._yield_docs_custom_query(
+                    client, ["table"], "SELECT * FROM table", []
+                ):
+                    pass
 
 
 @pytest.mark.asyncio
