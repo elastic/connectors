@@ -16,6 +16,7 @@ from connectors.sources.shared.database.generic_database import (
     ID_ANY,
     ID_NUMBER,
     QueryIdColumnsError,
+    Row,
     SqlDocumentIds,
     document_id_configuration,
     hash_id,
@@ -198,14 +199,21 @@ class MSSQLDataSource(SqlDocumentIds):
             column_names=primary_key_columns, schema=self.schema, tables=tables
         )
 
+    async def _key_columns(self, tables):
+        """The key columns by the names of the database, in the order `get_primary_key` has their field names."""
+        columns = []
+        for table in tables:
+            columns.extend(await self.mssql_client.get_table_primary_key(table))
+        return sorted(columns)
+
     async def yield_rows_for_query(self, primary_key_columns, tables, query=None):
         if query is None:
             streamer = self.mssql_client.data_streamer(table=tables[0])
         else:
             streamer = self.mssql_client.data_streamer(query=query)
-        column_names = await anext(streamer)
+        columns = await anext(streamer)
         column_names = map_column_names(
-            column_names=column_names, schema=self.schema, tables=tables
+            column_names=columns, schema=self.schema, tables=tables
         )
 
         missing = set(primary_key_columns) - set(column_names)
@@ -213,8 +221,7 @@ class MSSQLDataSource(SqlDocumentIds):
             raise QueryIdColumnsError.not_returned(tables, query, missing)
 
         async for row in streamer:
-            row = dict(zip(column_names, row, strict=True))
-            yield row
+            yield Row(column_names, columns, row)
 
     def _id_prefix(self, tables):
         return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
@@ -222,9 +229,9 @@ class MSSQLDataSource(SqlDocumentIds):
     def _id_names(self):
         return [self.database, self.schema]
 
-    def _doc_id(self, tables, row, key_names):
+    def _doc_id(self, tables, row, key_names, key_columns=None):
         if self._deconflicted_ids:
-            return self._deconflicted_id(tables, row, key_names)
+            return self._deconflicted_id(tables, row, key_names, key_columns)
         return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
 
     async def _key_id_values(self, table):
@@ -264,7 +271,9 @@ class MSSQLDataSource(SqlDocumentIds):
             )
             raise
 
-    async def fetch_documents_from_query(self, tables, query, id_columns):
+    async def fetch_documents_from_query(
+        self, tables, query, id_columns, id_column_names=None
+    ):
         """Fetches all the data from the given query and format them in Elasticsearch documents
 
         Args:
@@ -279,7 +288,10 @@ class MSSQLDataSource(SqlDocumentIds):
         )
         try:
             docs_generator = self._yield_docs_custom_query(
-                tables=tables, query=query, id_columns=id_columns
+                tables=tables,
+                query=query,
+                id_columns=id_columns,
+                id_column_names=id_column_names,
             )
             async for doc in docs_generator:
                 yield doc
@@ -289,11 +301,17 @@ class MSSQLDataSource(SqlDocumentIds):
             )
             raise
 
-    async def _yield_docs_custom_query(self, tables, query, id_columns=None):
+    async def _yield_docs_custom_query(
+        self, tables, query, id_columns=None, id_column_names=None
+    ):
+        """`id_column_names` are the id columns of the rule as it has them, `id_columns` their field names."""
         primary_key_columns = await self.get_primary_key(tables=tables)
+        key_columns = None
+        if self._deconflicted_ids:
+            key_columns = await self._key_columns(tables)
 
         if id_columns:
-            primary_key_columns = id_columns
+            primary_key_columns, key_columns = id_columns, id_column_names
 
         if not primary_key_columns:
             raise QueryIdColumnsError.no_key(tables, query)
@@ -321,7 +339,7 @@ class MSSQLDataSource(SqlDocumentIds):
             tables=tables,
             query=query,
         ):
-            doc_id = self._doc_id(tables, row, primary_key_columns)
+            doc_id = self._doc_id(tables, row, primary_key_columns, key_columns)
 
             yield self.serialize(
                 doc=self.row2doc(
@@ -344,12 +362,17 @@ class MSSQLDataSource(SqlDocumentIds):
                         f'Unable to fetch last_updated_time for table "{table}"'
                     )
                     last_update_time = None
+                key_columns = None
+                if self._deconflicted_ids or len(keys) > 1:
+                    key_columns = await self._key_columns([table])
                 if len(keys) > 1:
-                    await self._warn_ambiguous_key(table, self._key_id_values)
+                    await self._warn_ambiguous_key(
+                        table, self._key_id_values, key_columns
+                    )
                 async for row in self.yield_rows_for_query(
                     primary_key_columns=keys, tables=[table]
                 ):
-                    doc_id = self._doc_id([table], row, keys)
+                    doc_id = self._doc_id([table], row, keys, key_columns)
                     yield self.serialize(
                         doc=self.row2doc(
                             row=row,
@@ -392,7 +415,10 @@ class MSSQLDataSource(SqlDocumentIds):
                     )
 
                 async for row in self.fetch_documents_from_query(
-                    tables=tables, query=query, id_columns=id_columns
+                    tables=tables,
+                    query=query,
+                    id_columns=id_columns,
+                    id_column_names=rule.get("id_columns"),
                 ):
                     yield row, None
         else:

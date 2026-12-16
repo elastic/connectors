@@ -53,6 +53,7 @@ from connectors.sources.shared.database.generic_database import (
     ID_UUID,
     RETIRED,
     QueryIdColumnsError,
+    Row,
     SqlDocumentIds,
     configured_tables,
     document_id_configuration,
@@ -373,9 +374,9 @@ class PostgreSQLDataSource(SqlDocumentIds):
     def _id_names(self):
         return [self.database, self.schema]
 
-    def _doc_id(self, tables, row, key_names):
+    def _doc_id(self, tables, row, key_names, key_columns=None):
         if self._deconflicted_ids:
-            return self._deconflicted_id(tables, row, key_names)
+            return self._deconflicted_id(tables, row, key_names, key_columns)
         return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
 
     async def _key_id_values(self, table):
@@ -436,15 +437,16 @@ class PostgreSQLDataSource(SqlDocumentIds):
             tables=[table],
         )
         try:
-            async for column_names, rows in self.postgresql_client.table_pages(
+            key_columns = [column.name for column in key]
+            async for columns, rows in self.postgresql_client.table_pages(
                 table, order_by, where, parameters, snapshot=snapshot
             ):
                 column_names = map_column_names(
-                    column_names=column_names, schema=self.schema, tables=[table]
+                    column_names=columns, schema=self.schema, tables=[table]
                 )
                 for *values, position in rows:
-                    row = dict(zip(column_names, values, strict=True))
-                    doc_id = self._doc_id([table], row, key_names)
+                    row = Row(column_names, columns, values)
+                    doc_id = self._doc_id([table], row, key_names, key_columns)
                     doc = self.row2doc(row=row, doc_id=doc_id, table=table)
                     doc[STREAM_FIELD] = stream
                     yield self.serialize(doc=doc), position
@@ -477,7 +479,9 @@ class PostgreSQLDataSource(SqlDocumentIds):
             return
 
         if len(key) > 1:
-            await self._warn_ambiguous_key(table, self._key_id_values)
+            await self._warn_ambiguous_key(
+                table, self._key_id_values, [column.name for column in key]
+            )
         state = (checkpoint.state if checkpoint is not None else None) or {}
         position = state.get("pk")
         where, parameters = None, None
@@ -536,26 +540,28 @@ class PostgreSQLDataSource(SqlDocumentIds):
         self._logger.info(
             f"Fetching records for {tables} tables using custom query: {query}"
         )
-        id_columns, _ = await self.get_primary_key(tables=tables)
+        id_columns, key_columns = await self.get_primary_key(tables=tables)
         if rule.get("id_columns"):
+            key_columns = rule["id_columns"]
             id_columns = map_column_names(
-                column_names=rule["id_columns"], schema=self.schema, tables=tables
+                column_names=key_columns, schema=self.schema, tables=tables
             )
         if not id_columns:
             raise QueryIdColumnsError.no_key(tables, query)
 
         streamer = self.postgresql_client.data_streamer(query)
         try:
+            columns = await anext(streamer)
             column_names = map_column_names(
-                column_names=await anext(streamer), schema=self.schema, tables=tables
+                column_names=columns, schema=self.schema, tables=tables
             )
             missing = set(id_columns) - set(column_names)
             if missing:
                 raise QueryIdColumnsError.not_returned(tables, query, missing)
 
             async for values in streamer:
-                row = dict(zip(column_names, values, strict=True))
-                doc_id = self._doc_id(tables, row, id_columns)
+                row = Row(column_names, columns, values)
+                doc_id = self._doc_id(tables, row, id_columns, key_columns)
                 doc = self.row2doc(row=row, doc_id=doc_id, table=tables)
                 doc[STREAM_FIELD] = stream
                 yield self.serialize(doc=doc), None
@@ -663,7 +669,9 @@ class PostgreSQLDataSource(SqlDocumentIds):
             return
 
         if len(key) > 1:
-            await self._warn_ambiguous_key(table, self._key_id_values)
+            await self._warn_ambiguous_key(
+                table, self._key_id_values, [column.name for column in key]
+            )
         checkpoint = self.checkpoint(stream)
         state = (checkpoint.state if checkpoint is not None else None) or {}
         last = state.get("cursor") or {}

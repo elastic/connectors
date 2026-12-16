@@ -14,6 +14,7 @@ from connectors.sources.shared.database.generic_database import (
     DEFAULT_RETRY_COUNT,
     ID_ANY,
     ID_NUMBER,
+    Row,
     SqlDocumentIds,
     document_id_configuration,
     map_column_names,
@@ -203,8 +204,10 @@ class OracleDataSource(SqlDocumentIds):
             if row_count > 0:
                 # Query to get the table's primary key
                 self._logger.debug(f"Total {row_count} rows found in table '{table}'")
-                keys = await self.oracle_client.get_table_primary_key(table=table)
-                keys = map_column_names(column_names=keys, tables=[table])
+                key_columns = await self.oracle_client.get_table_primary_key(
+                    table=table
+                )
+                keys = map_column_names(column_names=key_columns, tables=[table])
                 if keys:
                     try:
                         last_update_time = (
@@ -218,17 +221,19 @@ class OracleDataSource(SqlDocumentIds):
                         )
                         last_update_time = None
                     if len(keys) > 1:
-                        await self._warn_ambiguous_key(table, self._key_id_values)
+                        await self._warn_ambiguous_key(
+                            table, self._key_id_values, key_columns
+                        )
                     streamer = self.oracle_client.data_streamer(table=table)
-                    column_names = await anext(streamer)
+                    columns = await anext(streamer)
                     column_names = map_column_names(
-                        column_names=column_names, tables=[table]
+                        column_names=columns, tables=[table]
                     )
                     async for row in streamer:
-                        row = dict(zip(column_names, row, strict=True))
+                        row = Row(column_names, columns, row)
                         row.update(
                             {
-                                "_id": self._doc_id(table, row, keys),
+                                "_id": self._doc_id(table, row, keys, key_columns),
                                 "_timestamp": last_update_time or iso_utc(),
                                 "Database": self.database,
                                 "Table": table,
@@ -250,9 +255,9 @@ class OracleDataSource(SqlDocumentIds):
     def _id_names(self):
         return [self.database]
 
-    def _doc_id(self, table, row, key_names):
+    def _doc_id(self, table, row, key_names, key_columns=None):
         if self._deconflicted_ids:
-            return self._deconflicted_id([table], row, key_names)
+            return self._deconflicted_id([table], row, key_names, key_columns)
         keys_value = "".join(
             f"{value}_" for key in key_names if (value := row.get(key)) is not None
         )
