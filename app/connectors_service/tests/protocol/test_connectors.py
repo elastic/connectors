@@ -39,6 +39,9 @@ from connectors.protocol import (
     Status,
     SyncJob,
     SyncJobIndex,
+    job_execution_wake_up_query,
+    scheduling_wake_up_query,
+    supported_connectors_query,
 )
 from connectors.protocol.connectors import ProtocolError
 from connectors.utils import ACCESS_CONTROL_INDEX_PREFIX, iso_utc
@@ -2614,3 +2617,70 @@ async def test_streaming_job_queries(get_all_docs, set_env):
     assert [job async for job in sync_job_index.stale_streaming_jobs(["1"])] == [stale]
     filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
     assert {"range": {"last_seen": {"lte": "now-60s"}}} in filters
+
+
+def test_scheduling_wake_up_query_without_supported_connectors():
+    assert scheduling_wake_up_query([], []) is None
+    assert scheduling_wake_up_query() is None
+
+
+@pytest.mark.parametrize(
+    "native_service_types, connector_ids",
+    [(["mongodb"], []), ([], ["1"]), (["mongodb"], ["1"])],
+)
+def test_scheduling_wake_up_query_matches_connectors_to_act_on(
+    native_service_types, connector_ids
+):
+    query = scheduling_wake_up_query(native_service_types, connector_ids)
+
+    supported, state = query["bool"]["filter"]
+    assert supported == supported_connectors_query(native_service_types, connector_ids)
+    assert state == {
+        "bool": {
+            "should": [
+                {"terms": {"status": ["created", "configured"]}},
+                {"term": {"filtering.draft.validation.state": "edited"}},
+            ],
+            "minimum_should_match": 1,
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "job_types, expected",
+    [
+        (["full", "incremental"], ["full", "incremental"]),
+        ("access_control", ["access_control"]),
+    ],
+)
+def test_job_execution_wake_up_query_leaves_out_running_jobs(job_types, expected):
+    assert job_execution_wake_up_query(job_types, ["mongodb"], ["1", "2"]) == {
+        "bool": {
+            "filter": [
+                {"terms": {"job_type": expected}},
+                {
+                    "bool": {
+                        "should": [
+                            {"terms": {"connector.service_type": ["mongodb"]}},
+                            {"terms": {"connector.id": ["1", "2"]}},
+                        ],
+                        "minimum_should_match": 1,
+                    }
+                },
+            ],
+            "must_not": [{"terms": {"status": ["in_progress", "canceling"]}}],
+        }
+    }
+
+
+def test_job_execution_wake_up_query_for_connector_ids_only():
+    query = job_execution_wake_up_query(["full"], [], ["1"])
+
+    assert query["bool"]["filter"][1]["bool"]["should"] == [
+        {"terms": {"connector.id": ["1"]}}
+    ]
+
+
+def test_job_execution_wake_up_query_without_supported_connectors():
+    assert job_execution_wake_up_query(["full"], [], []) is None
+    assert job_execution_wake_up_query(["full"]) is None

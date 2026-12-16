@@ -7,11 +7,14 @@ from functools import cached_property
 
 from connectors.es.client import License
 from connectors.es.index import DocumentNotFoundError
+from connectors.es.index_watcher import IndexWatch, IndexWatcher
 from connectors.es.license import requires_platinum_license
 from connectors.protocol import (
+    JOBS_INDEX,
     ConnectorIndex,
     DataSourceError,
     SyncJobIndex,
+    job_execution_wake_up_query,
 )
 from connectors.services.base import BaseService
 from connectors.sync_job_runner import SyncJobRunner
@@ -118,6 +121,20 @@ class JobExecutionService(BaseService):
 
         connector_ids = list(self.connectors.keys())
 
+        self.index_watcher = IndexWatcher(
+            self.es_config,
+            self.service_config,
+            [
+                IndexWatch(
+                    JOBS_INDEX,
+                    job_execution_wake_up_query(
+                        self.job_types, native_service_types, connector_ids
+                    ),
+                )
+            ],
+            self.logger,
+        )
+
         self.logger.info(
             f"{self.display_name.capitalize()} service started, listening to events from {self.es_config['host']}"
         )
@@ -152,9 +169,10 @@ class JobExecutionService(BaseService):
                 # Immediately break instead of sleeping
                 if not self.running:
                     break
-                await self._sleeps.sleep(self.idling)
+                await self.index_watcher.wait(self.idling)
         finally:
             await self.sync_job_pool.join()
+            await self.index_watcher.close()
             if self.connector_index is not None:
                 self.connector_index.stop_waiting()
                 await self.connector_index.close()

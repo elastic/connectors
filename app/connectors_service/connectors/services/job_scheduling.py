@@ -17,7 +17,9 @@ from datetime import datetime, timezone
 from connectors.catalog import DEFAULT_DISCOVERY_INTERVAL, CatalogPublisher
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
+from connectors.es.index_watcher import IndexWatch, IndexWatcher
 from connectors.protocol import (
+    CONNECTORS_INDEX,
     ConnectorIndex,
     DataSourceError,
     JobStatus,
@@ -27,6 +29,7 @@ from connectors.protocol import (
     ServiceTypeNotSupportedError,
     Status,
     SyncJobIndex,
+    scheduling_wake_up_query,
 )
 from connectors.services.base import BaseService
 from connectors.utils import ConcurrentTasks, get_source_klass
@@ -208,6 +211,18 @@ class JobSchedulingService(BaseService):
             self.logger.debug("No service types configured")
         connector_ids = list(self.connectors.keys())
 
+        self.index_watcher = IndexWatcher(
+            self.es_config,
+            self.service_config,
+            [
+                IndexWatch(
+                    CONNECTORS_INDEX,
+                    scheduling_wake_up_query(native_service_types, connector_ids),
+                )
+            ],
+            self.logger,
+        )
+
         self.logger.info(
             f"Job Scheduling Service started, listening to events from {self.es_config['host']}"
         )
@@ -238,8 +253,9 @@ class JobSchedulingService(BaseService):
                 if not self.running:
                     break
                 self.last_wake_up_time = datetime.now(timezone.utc)
-                await self._sleeps.sleep(self.idling)
+                await self.index_watcher.wait(self.idling)
         finally:
+            await self.index_watcher.close()
             if self.connector_index is not None:
                 self.connector_index.stop_waiting()
                 await self.connector_index.close()
