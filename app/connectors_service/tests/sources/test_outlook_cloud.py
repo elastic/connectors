@@ -907,6 +907,7 @@ async def test_sync_all_mail_folders_indexes_only_user_folders(graph):
         )
 
     async with create_outlook_cloud_source(sync_all_mail_folders=True) as source:
+        source._dls_enabled = MagicMock(return_value=True)
         documents = [document async for document, _ in source.get_docs()]
 
     assert {d["_id"]: d["folder_name"] for d in documents} == {
@@ -917,6 +918,7 @@ async def test_sync_all_mail_folders_indexes_only_user_folders(graph):
     assert {d["type"] for d in documents} == {"Mail"}
     for document in documents:
         assert_conforms(document)
+        assert document[ACCESS_CONTROL] == ["user_id:user-1"]
     # Excluded subtrees are never entered, and folders without children are not listed.
     for skipped in ("id-drafts", "id-searchfolders", "id-deleteditems", "sub", "deep"):
         assert not requests_to(graph, children_url(skipped))
@@ -2638,3 +2640,17 @@ async def test_each_mailbox_is_reachable_only_by_its_own_identity(graph):
         granted = granted_identities(identities[owner["id"]])
         assert_reachable_by_owner(identities[owner["id"]], own)
         assert not [d for d in other if granted & set(d[ACCESS_CONTROL])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_user",
+    [{"displayName": "No id"}, {"id": ""}, {"id": "  "}, {"id": None}, {"id": 7}, None],
+)
+async def test_get_users_fails_when_a_user_has_no_valid_id(graph, bad_user):
+    # Without an id the identity document would get an empty `_id`, and the real one would be deleted.
+    graph.get(USERS_URL, payload={"value": [user("u1"), bad_user]})
+
+    async with create_outlook_cloud_source() as source:
+        with pytest.raises(ValueError, match="no id"):
+            [u async for u in source.client.get_users()]

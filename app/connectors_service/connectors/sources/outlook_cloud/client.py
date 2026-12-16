@@ -197,6 +197,12 @@ class OutlookCloudClient:
                 # A partial user list would make an access-control sync delete identities.
                 msg = "unexpected users response"
                 raise ValueError(msg)
+            for user in users:
+                user_id = user.get("id") if isinstance(user, dict) else None
+                if not isinstance(user_id, str) or not user_id.strip():
+                    # An unnamed user would be written under an empty `_id` and its real identity deleted.
+                    msg = "unexpected users response: a user has no id"
+                    raise ValueError(msg)
             yield users
             url = page.get("@odata.nextLink")  # pyright: ignore[reportAttributeAccessIssue]
 
