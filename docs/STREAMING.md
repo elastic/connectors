@@ -135,7 +135,7 @@ A changed setting that changes document ids needs a full sync before the stream 
 
 ## Positions
 
-The reader has one position, because one reader follows one change log. It is saved to `position` on the job at most every `elasticsearch.bulk.checkpoint.interval` seconds and when the job stops. Only a position whose operations all have a final outcome in Elasticsearch is saved, so a restarted job repeats operations and never skips one. Repeating is harmless: operations on one id are applied in order and deleting a missing document is not an error. A position past a rejected document is saved in the same write as the record of that document.
+The reader has one position, because one reader follows one change log. It is saved to `position` on the job at most every `elasticsearch.bulk.checkpoint.interval` seconds and when the job stops. Only a position whose operations all have a final outcome in Elasticsearch is saved, so a restarted job repeats operations and never skips one. Repeating is harmless: operations on one id are applied in order and deleting a missing document is not an error. A position past a rejected document is saved in the same write as the record of that document. With a [dead letter data stream](cdc/operations.md#dead-letter-data-stream), the entry of the document is written or counted as failed before that.
 
 Every write of the job, a save of the position included, is sent with the sequence number the document was read with, and with the id of the worker and the write epoch of its claim. Elasticsearch only applies it to a document that still has all three. A worker that gets a conflict reads the document again. If it no longer names the claim of the worker, or the job is no longer running, the worker stops and saves nothing.
 
