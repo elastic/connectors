@@ -53,6 +53,11 @@ class JobExecutionService(BaseService):
     def should_execute(self, connector, sync_job):
         raise NotImplementedError()
 
+    def _wake_up_query(self, native_service_types, connector_ids):
+        return job_execution_wake_up_query(
+            self.job_types, native_service_types, connector_ids
+        )
+
     async def _jobs_to_run(self, connector_ids):
         async for sync_job in self.sync_job_index.pending_jobs(
             connector_ids=connector_ids,
@@ -127,9 +132,7 @@ class JobExecutionService(BaseService):
             [
                 IndexWatch(
                     JOBS_INDEX,
-                    job_execution_wake_up_query(
-                        self.job_types, native_service_types, connector_ids
-                    ),
+                    self._wake_up_query(native_service_types, connector_ids),
                 )
             ],
             self.logger,

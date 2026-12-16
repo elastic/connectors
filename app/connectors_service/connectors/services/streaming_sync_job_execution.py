@@ -5,7 +5,7 @@
 #
 from functools import cached_property
 
-from connectors.protocol import JobType
+from connectors.protocol import JobType, streaming_execution_wake_up_query
 from connectors.services.job_execution import JobExecutionService
 
 
@@ -35,6 +35,9 @@ class StreamingSyncJobExecutionService(JobExecutionService):
 
     def should_execute(self, connector, sync_job):
         return True
+
+    def _wake_up_query(self, native_service_types, connector_ids):
+        return streaming_execution_wake_up_query(native_service_types, connector_ids)
 
     async def _jobs_to_run(self, connector_ids):
         async for sync_job in super()._jobs_to_run(connector_ids):

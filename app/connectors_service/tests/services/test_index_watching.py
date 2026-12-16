@@ -5,6 +5,7 @@
 #
 import asyncio
 import time
+from dataclasses import replace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -15,8 +16,11 @@ from connectors.protocol import (
     CONNECTORS_INDEX,
     JOBS_INDEX,
     JobType,
+    content_execution_wake_up_query,
     job_execution_wake_up_query,
     scheduling_wake_up_query,
+    streaming_execution_wake_up_query,
+    supported_connectors_query,
 )
 from connectors.services.access_control_sync_job_execution import (
     AccessControlSyncJobExecutionService,
@@ -25,6 +29,9 @@ from connectors.services.content_sync_job_execution import (
     ContentSyncJobExecutionService,
 )
 from connectors.services.job_scheduling import JobSchedulingService
+from connectors.services.streaming_sync_job_execution import (
+    StreamingSyncJobExecutionService,
+)
 from tests.commons import AsyncIterator
 from tests.es.test_index_watcher import FakeElasticsearch
 from tests.services.test_base import CONFIG_FILE
@@ -33,19 +40,25 @@ SERVICES = [
     pytest.param(
         JobSchedulingService,
         "connectors.services.job_scheduling",
-        IndexWatch(CONNECTORS_INDEX, scheduling_wake_up_query([], ["1"])),
+        IndexWatch(
+            CONNECTORS_INDEX,
+            scheduling_wake_up_query([], ["1"]),
+            candidates=supported_connectors_query([], ["1"]),
+            source=("scheduling.streaming",),
+        ),
         id="schedule",
     ),
     pytest.param(
         ContentSyncJobExecutionService,
         "connectors.services.job_execution",
-        IndexWatch(
-            JOBS_INDEX,
-            job_execution_wake_up_query(
-                [JobType.FULL.value, JobType.INCREMENTAL.value], [], ["1"]
-            ),
-        ),
+        IndexWatch(JOBS_INDEX, content_execution_wake_up_query([], ["1"])),
         id="sync_content",
+    ),
+    pytest.param(
+        StreamingSyncJobExecutionService,
+        "connectors.services.job_execution",
+        IndexWatch(JOBS_INDEX, streaming_execution_wake_up_query([], ["1"])),
+        id="sync_streaming",
     ),
     pytest.param(
         AccessControlSyncJobExecutionService,
@@ -65,6 +78,7 @@ def index_mock():
     index.close = AsyncMock()
     index.supported_connectors = Mock(side_effect=lambda **_: AsyncIterator([]))
     index.pending_jobs = Mock(side_effect=lambda **_: AsyncIterator([]))
+    index.stale_streaming_jobs = Mock(side_effect=lambda *_: AsyncIterator([]))
     return index
 
 
@@ -111,6 +125,8 @@ async def test_service_waits_on_its_index_between_polls(
 
         await service.run()
 
+    if watch.candidates is not None:
+        watch = replace(watch, changed=service._streaming_settings_changed)
     watcher_klass.assert_called_once_with(
         service.es_config, service.service_config, [watch], service.logger
     )
@@ -207,3 +223,178 @@ async def test_service_with_long_polling_off_sleeps(
 
     client_klass.assert_not_called()
     assert indices.supported_connectors.call_count == 3
+
+
+def fake_client(es):
+    client = Mock()
+    client.client = es
+    client.close = AsyncMock()
+    return client
+
+
+async def polls_while(service, indices, es, writes, pace=0.02):
+    """Runs the service against the fake Elasticsearch and returns how often its loop ran while `writes` were made."""
+    with (
+        patch("connectors.es.index_watcher.ESClient", return_value=fake_client(es)),
+        patch("connectors.es.index_watcher.VISIBILITY_DELAYS", (0,)),
+    ):
+        running = asyncio.ensure_future(service.run())
+        await asyncio.sleep(0.1)
+        before = indices.supported_connectors.call_count
+        for index, source in writes:
+            es.write(index, source=source)
+            await asyncio.sleep(pace)
+        await asyncio.sleep(0.1)
+        polls = indices.supported_connectors.call_count - before
+
+        service.stop()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+    return polls
+
+
+def job(job_type, status, job_id=None, **fields):
+    return (
+        JOBS_INDEX,
+        {
+            "_id": job_id or f"1-{job_type}",
+            "job_type": job_type,
+            "status": status,
+            "connector": {"id": "1", "service_type": "mongodb"},
+            **fields,
+        },
+    )
+
+
+EXECUTION_SERVICES = [
+    pytest.param(klass, "connectors.services.job_execution", id=klass.name)
+    for klass in (
+        ContentSyncJobExecutionService,
+        AccessControlSyncJobExecutionService,
+        StreamingSyncJobExecutionService,
+    )
+]
+
+
+@pytest.mark.parametrize(
+    "service_klass, indices", EXECUTION_SERVICES, indirect=["indices"]
+)
+@pytest.mark.asyncio
+async def test_reports_of_a_running_streaming_job_wake_no_execution_service(
+    service_klass, indices, set_env
+):
+    es = FakeElasticsearch()
+    es.create(JOBS_INDEX)
+    service = make_service(service_klass)
+    service.idling = 30
+    service.service_config["long_poll_min_interval"] = 0.01
+    reports = [
+        job("streaming", "in_progress", indexed_document_count=count)
+        for count in range(20)
+    ]
+
+    assert await polls_while(service, indices, es, reports) == 0
+    assert len(es.searches) > 0
+
+
+@pytest.mark.parametrize(
+    "service_klass, write, polls",
+    [
+        (StreamingSyncJobExecutionService, job("streaming", "pending"), 1),
+        (StreamingSyncJobExecutionService, job("streaming", "suspended"), 1),
+        (StreamingSyncJobExecutionService, job("full", "completed"), 1),
+        (StreamingSyncJobExecutionService, job("full", "error"), 1),
+        (StreamingSyncJobExecutionService, job("full", "pending"), 0),
+        (StreamingSyncJobExecutionService, job("access_control", "completed"), 0),
+        (ContentSyncJobExecutionService, job("streaming", "suspended"), 1),
+        (ContentSyncJobExecutionService, job("streaming", "pending"), 0),
+        (AccessControlSyncJobExecutionService, job("streaming", "suspended"), 0),
+    ],
+)
+@pytest.mark.parametrize(
+    "indices", ["connectors.services.job_execution"], indirect=True
+)
+@pytest.mark.asyncio
+async def test_execution_service_wakes_up_for_the_jobs_it_waits_for(
+    service_klass, write, polls, indices, set_env
+):
+    es = FakeElasticsearch()
+    es.create(JOBS_INDEX)
+    service = make_service(service_klass)
+    service.idling = 30
+
+    assert await polls_while(service, indices, es, [write]) == polls
+
+
+def connector_document(**fields):
+    return (
+        CONNECTORS_INDEX,
+        {"_id": "1", "service_type": "mongodb", "status": "connected", **fields},
+    )
+
+
+def streaming(enabled):
+    return {"scheduling": {"streaming": {"enabled": enabled}}}
+
+
+@pytest.mark.parametrize(
+    "indices", ["connectors.services.job_scheduling"], indirect=True
+)
+@pytest.mark.asyncio
+async def test_scheduler_wakes_up_when_streaming_is_turned_on_or_off(indices, set_env):
+    es = FakeElasticsearch()
+    es.create(CONNECTORS_INDEX)
+    service = make_service(JobSchedulingService)
+    service.idling = 30
+    service.service_config["long_poll_min_interval"] = 0.01
+
+    def seen(enabled):
+        service._streaming_settings["1"] = (enabled,)
+
+    assert await polls_while(service, indices, es, [connector_document()]) == 0
+
+    service = make_service(JobSchedulingService)
+    service.idling = 30
+    service.service_config["long_poll_min_interval"] = 0.01
+    with (
+        patch("connectors.es.index_watcher.ESClient", return_value=fake_client(es)),
+        patch("connectors.es.index_watcher.VISIBILITY_DELAYS", (0,)),
+    ):
+        running = asyncio.ensure_future(service.run())
+        await asyncio.sleep(0.1)
+        polls = indices.supported_connectors.call_count
+
+        async def write(document, wakes_up):
+            nonlocal polls
+            es.write(*document[:1], source=document[1])
+            await asyncio.sleep(0.1)
+            assert indices.supported_connectors.call_count - polls == wakes_up
+            polls = indices.supported_connectors.call_count
+
+        await write(connector_document(**streaming(True)), 1)
+        seen(True)
+        # Heartbeats and sync bookkeeping of a connector that streams.
+        await write(connector_document(**streaming(True), last_seen="later"), 0)
+        await write(connector_document(**streaming(True), last_synced="later"), 0)
+        await write(connector_document(**streaming(False)), 1)
+        seen(False)
+        await write(connector_document(**streaming(False), last_seen="later"), 0)
+        await write(connector_document(last_seen="even later"), 0)
+
+        service.stop()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+
+def test_scheduler_remembers_the_streaming_settings_it_acted_on(set_env):
+    service = make_service(JobSchedulingService)
+    on = {"_id": "1", "_source": streaming(True)}
+    off = {"_id": "1", "_source": {}}
+
+    assert service._streaming_settings_changed(on)
+    assert not service._streaming_settings_changed(off)
+
+    service._streaming_settings["1"] = (True,)
+
+    assert not service._streaming_settings_changed(on)
+    assert service._streaming_settings_changed(off)

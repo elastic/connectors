@@ -4,7 +4,9 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import asyncio
+import re
 import time
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -31,8 +33,82 @@ def api_error(status, type_="status_exception", reason="nope"):
     )
 
 
+def _values(source, field):
+    values = [source]
+    for part in field.split("."):
+        values = [
+            item
+            for value in values
+            if isinstance(value, dict) and part in value
+            for item in (
+                value[part] if isinstance(value[part], list) else [value[part]]
+            )
+        ]
+    return values
+
+
+def _date(value):
+    relative = re.fullmatch(r"now-(\d+)s", value)
+    if relative:
+        return datetime.now(timezone.utc) - timedelta(seconds=int(relative[1]))
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def matches(query, doc):
+    """Evaluates the part of the query DSL the wake-up queries use against `{"_id": ..., **source}`."""
+    ((kind, body),) = query.items()
+    if kind == "bool":
+        clauses = {
+            key: value if isinstance(value, list) else [value]
+            for key, value in body.items()
+            if key != "minimum_should_match"
+        }
+        should = [matches(clause, doc) for clause in clauses.get("should", [])]
+        required = clauses.get("filter", []) + clauses.get("must", [])
+        needed = body.get("minimum_should_match", 0 if required or not should else 1)
+        return (
+            all(matches(clause, doc) for clause in required)
+            and not any(matches(clause, doc) for clause in clauses.get("must_not", []))
+            and sum(should) >= needed
+        )
+    ((field, expected),) = body.items()
+    values = _values(doc, field)
+    if kind == "term":
+        return expected in values
+    if kind == "terms":
+        return any(value in expected for value in values)
+    if kind == "range":
+        return any(
+            all(
+                {
+                    "lte": _date(value) <= _date(bound),
+                    "gt": _date(value) > _date(bound),
+                }[operator]
+                for operator, bound in expected.items()
+            )
+            for value in values
+        )
+    raise NotImplementedError(kind)
+
+
+def _included(source, fields):
+    included = {}
+    for field in fields:
+        value, target = source, included
+        parts = field.split(".")
+        for part in parts[:-1]:
+            value = value.get(part) if isinstance(value, dict) else None
+            target = target.setdefault(part, {})
+        if isinstance(value, dict) and parts[-1] in value:
+            target[parts[-1]] = value[parts[-1]]
+    return included
+
+
 class FakeElasticsearch:
-    """Holds global checkpoint requests the way Elasticsearch does."""
+    """Holds global checkpoint requests the way Elasticsearch does.
+
+    A write with `source` is a document the queries of a search are evaluated against.
+    """
 
     def __init__(self):
         self.indices = {}
@@ -58,16 +134,24 @@ class FakeElasticsearch:
         del self.indices[index]
         self._notify()
 
-    def write(self, index, relevant=False, searchable=True, shard=0):
+    def write(self, index, relevant=False, searchable=True, shard=0, source=None):
         if index not in self.indices:
             self.create(index)
         state = self.indices[index]
         state["checkpoints"][shard] += 1
+        if source is not None:
+            # A document has one version, the one that was written last.
+            state["docs"] = [
+                doc
+                for doc in state["docs"]
+                if doc["source"] is None or doc["source"]["_id"] != source["_id"]
+            ]
         state["docs"].append(
             {
                 "seq_no": state["checkpoints"][shard],
                 "relevant": relevant,
                 "searchable": searchable,
+                "source": source,
             }
         )
         self._notify()
@@ -163,12 +247,42 @@ class FakeElasticsearch:
             if doc["searchable"] and doc["seq_no"] > above
         ]
         hits = [{"sort": [max(doc["seq_no"] for doc in docs)]}] if docs else []
-        return {
-            "hits": {"hits": hits},
-            "aggregations": {
-                "relevant": {"doc_count": sum(1 for doc in docs if doc["relevant"])}
-            },
+
+        def found(doc, filter_):
+            if doc["source"] is None:
+                return doc["relevant"]
+            return matches(filter_, doc["source"])
+
+        aggregations = {
+            "relevant": {
+                "doc_count": sum(found(doc, aggs["relevant"]["filter"]) for doc in docs)
+            }
         }
+        if "candidates" in aggs:
+            top_hits = aggs["candidates"]["aggs"]["hits"]["top_hits"]
+            candidates = [
+                doc
+                for doc in docs
+                if doc["source"] is not None
+                and matches(aggs["candidates"]["filter"], doc["source"])
+            ]
+            aggregations["candidates"] = {
+                "doc_count": len(candidates),
+                "hits": {
+                    "hits": {
+                        "hits": [
+                            {
+                                "_id": doc["source"]["_id"],
+                                "_source": _included(
+                                    doc["source"], top_hits["_source"]
+                                ),
+                            }
+                            for doc in candidates[: top_hits["size"]]
+                        ]
+                    }
+                },
+            }
+        return {"hits": {"hits": hits}, "aggregations": aggregations}
 
 
 class Logs:
@@ -967,4 +1081,85 @@ async def test_minimum_interval_has_a_lower_bound(es, es_client, logs):
 
     assert 2 <= len(long_polls(es)) <= 0.35 / index_watcher.SMALLEST_MIN_INTERVAL + 1
     assert logs.warnings == []
+    await watcher.close()
+
+
+CANDIDATES = {"term": {"service_type": "mongodb"}}
+
+
+def watch_with_candidates(changed):
+    return IndexWatch(
+        INDEX, QUERY, candidates=CANDIDATES, source=("flag",), changed=changed
+    )
+
+
+@pytest.mark.asyncio
+async def test_candidate_that_changed_wakes_up(es, es_client, logs):
+    asked = []
+
+    def changed(hit):
+        asked.append(hit)
+        return hit["_source"]["flag"]
+
+    watcher = make_watcher(logs, [watch_with_candidates(changed)])
+    document = {"_id": "1", "service_type": "mongodb", "flag": True, "other": 1}
+    later(0.05, es.write, INDEX, source=document)
+
+    cause, waited = await timed(watcher.wait(LONG_IDLING))
+
+    assert cause is WakeUp.ADVANCED
+    assert waited < 1
+    assert asked == [{"_id": "1", "_source": {"flag": True}}]
+    assert es.searches[0]["aggs"]["candidates"] == {
+        "filter": CANDIDATES,
+        "aggs": {
+            "hits": {
+                "top_hits": {
+                    "size": index_watcher.MAX_CANDIDATES,
+                    "_source": ["flag"],
+                }
+            }
+        },
+    }
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_candidates_that_did_not_change_do_not_wake_up(es, es_client, logs):
+    watcher = make_watcher(logs, [watch_with_candidates(lambda hit: False)])
+    later(0.05, es.write, INDEX, source={"_id": "1", "service_type": "mongodb"})
+    later(0.06, es.write, INDEX, source={"_id": "2", "service_type": "mysql"})
+
+    cause, waited = await timed(watcher.wait(IDLING))
+
+    assert cause is WakeUp.TIMEOUT
+    assert waited >= IDLING
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_documents_that_are_no_candidates_are_not_asked_about(
+    es, es_client, logs
+):
+    changed = Mock(return_value=True)
+    watcher = make_watcher(logs, [watch_with_candidates(changed)])
+    later(0.05, es.write, INDEX, source={"_id": "2", "service_type": "mysql"})
+
+    assert await watcher.wait(IDLING) is WakeUp.TIMEOUT
+    changed.assert_not_called()
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_more_candidates_than_one_look_takes_wake_up(es, es_client, logs):
+    changed = Mock(return_value=False)
+    watcher = make_watcher(logs, [watch_with_candidates(changed)])
+
+    def write_two():
+        es.write(INDEX, source={"_id": "1", "service_type": "mongodb"})
+        es.write(INDEX, source={"_id": "2", "service_type": "mongodb"})
+
+    with patch("connectors.es.index_watcher.MAX_CANDIDATES", 1):
+        later(0.05, write_two)
+        assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
     await watcher.close()

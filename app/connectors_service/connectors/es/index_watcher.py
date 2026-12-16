@@ -12,6 +12,7 @@ service cares about was written, or when the polling interval passed.
 
 import asyncio
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
@@ -35,6 +36,9 @@ REQUEST_TIMEOUT_MARGIN = 10
 DEADLINE_GRACE = 1
 TRANSIENT_STATUSES = (408, 429)
 
+# The most candidates `changed` is asked about in one look, more than that wakes the service up.
+MAX_CANDIDATES = 100
+
 NO_CHECKPOINT = -1
 
 
@@ -52,10 +56,17 @@ class _Outcome(Enum):
 
 @dataclass(frozen=True)
 class IndexWatch:
-    """An index to watch, and the query that selects the documents whose writes matter."""
+    """An index to watch, and the query that selects the documents whose writes matter.
+
+    A write to a document that matches `candidates` matters when `changed` returns true for
+    the hit, which has the `source` fields. This is for fields that are not mapped.
+    """
 
     index: str
     query: dict | None
+    candidates: dict | None = None
+    source: tuple = ()
+    changed: Callable | None = None
 
 
 class _Budget:
@@ -86,6 +97,9 @@ class _WatchState:
     def __init__(self, watch, min_interval):
         self.index = watch.index
         self.query = watch.query
+        self.candidates = watch.candidates
+        self.source = list(watch.source)
+        self.changed = watch.changed
         self.min_interval = min_interval
         self.budget = _Budget(BURST, min_interval * BUSY_INTERVAL_FACTOR)
         self.checkpoints = None
@@ -314,6 +328,16 @@ class IndexWatcher:
     async def _relevant_change(self, watch):
         """Looks at the writes above `searched`, giving them time to become searchable."""
         target = watch.target
+        aggs = {"relevant": {"filter": watch.query}}
+        if watch.candidates is not None:
+            aggs["candidates"] = {
+                "filter": watch.candidates,
+                "aggs": {
+                    "hits": {
+                        "top_hits": {"size": MAX_CANDIDATES, "_source": watch.source}
+                    }
+                },
+            }
         for delay in VISIBILITY_DELAYS:
             await asyncio.sleep(delay)
             response = await self._request().search(
@@ -323,12 +347,15 @@ class IndexWatcher:
                 size=1,
                 source=False,
                 track_total_hits=False,
-                aggs={"relevant": {"filter": watch.query}},
+                aggs=aggs,
                 expand_wildcards="hidden",
             )
             hits = response["hits"]["hits"]
             visible = hits[0]["sort"][0] if hits else watch.searched
-            if response["aggregations"]["relevant"]["doc_count"] > 0:
+            aggregations = response["aggregations"]
+            if aggregations["relevant"]["doc_count"] > 0 or _candidate_changed(
+                watch, aggregations
+            ):
                 watch.searched = visible
                 return True
             if visible >= target:
@@ -357,6 +384,16 @@ class IndexWatcher:
         if watch.unavailable_until is not None:
             self._logger.info(f"Long polling {watch.index} works again")
             watch.unavailable_until = None
+
+
+def _candidate_changed(watch, aggregations):
+    if watch.candidates is None:
+        return False
+    candidates = aggregations["candidates"]
+    hits = candidates["hits"]["hits"]["hits"]
+    return candidates["doc_count"] > len(hits) or any(
+        watch.changed(hit) for hit in hits
+    )
 
 
 def _error_details(error):

@@ -14,15 +14,28 @@ Elasticsearch answers when the index is written to, or when the timeout passes. 
 
 | Service | Index | Wake-up query |
 |---|---|---|
-| Job scheduling | `.elastic-connectors` | connectors of this service with status `created` or `configured`, or with edited sync rules |
-| Content sync job execution | `.elastic-connectors-sync-jobs` | `full` and `incremental` jobs of this service's connectors that are not `in_progress` or `canceling` |
+| Job scheduling | `.elastic-connectors` | connectors of this service with status `created` or `configured`, with edited sync rules, or whose `scheduling.streaming.enabled` changed |
+| Content sync job execution | `.elastic-connectors-sync-jobs` | `full` and `incremental` jobs of this service's connectors that are not `in_progress` or `canceling`, and their `streaming` jobs that stopped |
 | Access control sync job execution | `.elastic-connectors-sync-jobs` | `access_control` jobs of this service's connectors that are not `in_progress` or `canceling` |
+| Streaming sync job execution | `.elastic-connectors-sync-jobs` | `streaming` jobs of this service's connectors that are `pending` or `suspended`, and their `full` and `incremental` jobs that ended |
 
 The scheduler only reads `.elastic-connectors`. It wakes up for the states it acts on right away: a new connector gets its configuration schema, a changed configuration is validated, edited sync rules are validated. Handling a connector moves it out of that state, so the scheduler's own writes don't wake it up. Sync bookkeeping and heartbeats on the connector document don't wake it up either, which keeps the number of pings to the data source where it was. Schedules are checked by the regular poll.
 
 The job execution services wake up for a job they can start (new or suspended) and for a job that ended, because that frees its connector and a slot for the next pending job. Progress and heartbeat writes of running jobs keep the status `in_progress` and are ignored.
 
 The job cleanup service works on a timer and does not long poll.
+
+### Streaming
+
+A streaming job and the content syncs of its connector take turns, see [STREAMING.md](STREAMING.md), so each of the two services also wakes up when the other one is done:
+
+- The streaming service wakes up for a streaming job it can start (`pending` or `suspended`) and for a `full` or `incremental` job that ended as `completed`, `canceled` or `error`, because a streaming job does not start while a content sync is waiting or running.
+- The content service wakes up for a streaming job that is `suspended`, `canceled` or `error`, because a content sync does not start while the streaming job runs.
+- A running streaming job reports every few seconds. These writes keep the status `in_progress` and wake no service up.
+
+The scheduler wakes up when `scheduling.streaming.enabled` of a connector is turned on or off. The field is not mapped, so a query can't select it. The scheduler remembers the value it last acted on per connector, and the search after a write returns the value of the connectors that were written to. It wakes up when one differs. Its own writes, heartbeats and sync bookkeeping leave the value as it is.
+
+The regular poll finds what depends on time passing: a streaming job whose worker stopped reporting is taken over at the first poll after 60 seconds without a report. The scheduler creates the streaming job of a connector at the first poll after its full sync completed.
 
 ## Settings
 
