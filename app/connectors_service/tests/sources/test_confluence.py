@@ -1540,6 +1540,36 @@ async def test_get_docs_uses_correct_content_query_for_data_source_type(
 
 
 @pytest.mark.asyncio
+@freeze_time("2024-04-02T09:53:15.818621+00:00")
+async def test_get_docs_raises_when_a_page_listing_cannot_be_read():
+    """The page and blog post listings run in self.fetchers. A listing that
+    stops part-way must fail the sync instead of letting it complete with the
+    rest of the space missing (#2393)."""
+
+    async def broken_listing(api_query):
+        msg = "Response payload is not completed"
+        raise aiohttp.ClientPayloadError(msg)
+        yield  # pragma: no cover
+
+    async with create_confluence_source() as source:
+        source.confluence_client.data_source_type = CONFLUENCE_CLOUD
+        source.confluence_client.fetch_spaces = MagicMock(
+            return_value=AsyncIterator([copy(SPACE)])
+        )
+        with mock.patch.object(
+            ConfluenceDataSource,
+            "fetch_documents",
+            side_effect=[AsyncIterator([]), broken_listing("page")],
+        ):
+            documents = []
+            with pytest.raises(aiohttp.ClientPayloadError):
+                async for document, _ in source.get_docs():
+                    documents.append(document)
+
+        assert [document["type"] for document in documents] == ["Space"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "data_source_type", [CONFLUENCE_CLOUD, CONFLUENCE_DATA_CENTER, CONFLUENCE_SERVER]
 )
