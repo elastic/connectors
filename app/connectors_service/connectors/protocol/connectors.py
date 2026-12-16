@@ -110,6 +110,10 @@ _FENCED_CURSOR_SCRIPT = (
 )
 
 
+# Other processes update these documents too, a scripted update that meets one of them is run again.
+SCRIPT_RETRIES = 5
+
+
 def _painless(source, **params):
     return {"lang": "painless", "source": source, "params": params}
 
@@ -479,7 +483,9 @@ class SyncJob(ESDocument):
             "lease_timeout": lease_timeout,
         }
         await self.index.update_by_script(
-            doc_id=self.id, script=_painless(_CLAIM_SCRIPT, doc=doc)
+            doc_id=self.id,
+            script=_painless(_CLAIM_SCRIPT, doc=doc),
+            retry_on_conflict=SCRIPT_RETRIES,
         )
 
     async def report(self, worker_id, doc):
@@ -492,6 +498,7 @@ class SyncJob(ESDocument):
                 statuses=list(RUNNING_STATUSES),
                 doc=doc,
             ),
+            retry_on_conflict=SCRIPT_RETRIES,
         )
         return response["result"] != "noop"
 
@@ -866,6 +873,7 @@ class Connector(ESDocument):
             doc_id=self.id,
             script=_painless(_RESERVE_EPOCH_SCRIPT, floor=floor, step=step),
             source_includes=["write_epoch_counter"],
+            retry_on_conflict=SCRIPT_RETRIES,
         )
         return response["get"]["_source"]["write_epoch_counter"]
 
@@ -874,6 +882,7 @@ class Connector(ESDocument):
         response = await self.index.update_by_script(
             doc_id=self.id,
             script=_painless(_REGISTER_EPOCH_SCRIPT, epoch=write_epoch),
+            retry_on_conflict=SCRIPT_RETRIES,
         )
         return response["result"] != "noop"
 
@@ -885,6 +894,7 @@ class Connector(ESDocument):
         response = await self.index.update_by_script(
             doc_id=self.id,
             script=_painless(_FENCED_CURSOR_SCRIPT, epoch=write_epoch, cursor=cursor),
+            retry_on_conflict=SCRIPT_RETRIES,
         )
         return response["result"] != "noop"
 

@@ -246,7 +246,13 @@ class FakeIndex:
         self._merge(self.source, copy.deepcopy(doc))
 
     async def update_by_script(
-        self, doc_id, script, if_seq_no=None, if_primary_term=None, source_includes=None
+        self,
+        doc_id,
+        script,
+        if_seq_no=None,
+        if_primary_term=None,
+        source_includes=None,
+        retry_on_conflict=None,
     ):
         """Runs the scripts of `connectors.protocol.connectors` the way Elasticsearch does."""
         code, params, source = script["source"], script["params"], self.source

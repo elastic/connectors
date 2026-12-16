@@ -2718,6 +2718,8 @@ async def test_sync_job_report_tells_whether_the_worker_still_runs_the_job(
 
     assert await sync_job.report("worker-a", {"indexed_document_count": 3}) is reported
 
+    # Reports, the cancel API and the stream state of the job meet on the document.
+    assert index.update_by_script.await_args.kwargs["retry_on_conflict"] == 5
     script = index.update_by_script.await_args.kwargs["script"]
     assert "ctx._source.worker_id == params.worker_id" in script["source"]
     assert "ctx.op = 'none'" in script["source"]
@@ -2757,6 +2759,7 @@ async def test_connector_write_epochs():
     assert await connector.reserve_write_epoch() == 9
     kwargs = index.update_by_script.await_args.kwargs
     assert kwargs["source_includes"] == ["write_epoch_counter"]
+    assert kwargs["retry_on_conflict"] == 5
     assert kwargs["script"]["params"] == {"floor": 0, "step": 1}
 
     assert await connector.register_write_epoch(9)

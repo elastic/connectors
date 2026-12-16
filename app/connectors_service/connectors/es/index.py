@@ -252,11 +252,13 @@ class ESIndex(ESClient):
         if_seq_no=None,
         if_primary_term=None,
         source_includes=None,
+        retry_on_conflict=None,
     ):
         options = {
             "if_seq_no": if_seq_no,
             "if_primary_term": if_primary_term,
             "source_includes": source_includes,
+            "retry_on_conflict": retry_on_conflict,
         }
         return await self._retrier.execute_with_retry(
             partial(
