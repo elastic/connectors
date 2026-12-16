@@ -47,3 +47,7 @@ A scenario prints `ok` or `FAIL` per check and ends with `ALL CHECKS PASSED` or 
 ## Topology
 
 `topology/` has the scenarios that need more than one server: failover to a standby with and without a synchronized slot (`t1_failover.py`), logical decoding on a standby (`t2_standby.py`), pgbouncer in transaction mode (`t3_pgbouncer.py`), stock Elasticsearch (`t4_stock.py`), authentication and TLS of both connections (`t5_auth.py`) and uvloop (`t6_uvloop.py`). `topology/README.txt` says how to start the servers and run them. They use their own copy of `h.py` with other ports.
+
+## Scale
+
+`scale/` has the scenarios with 12 million rows, 600 tables, wide rows, a write load ramp, a full sync that overlaps key moves, and the soak. `scale/README.txt` says how to run them.
