@@ -666,7 +666,18 @@ Seen in the final pass and not fixed, in framework code this work did not change
 
 ### Soak
 
-SOAK
+Three connectors on a three-member replica set (7.0), one service that reaches Elasticsearch through the fault proxy, 450 writes per second in total, one connector with its stream selected. It ran next to the last chains of the final pass. Each round: the writers run, one fault is injected, the writers stop, the oracle compares every index with its collection.
+
+| | |
+| --- | --- |
+| Duration | 193 minutes, 110 rounds |
+| Writes | 1,905,716 |
+| Faults | 10 `SIGKILL` and 6 `SIGINT` of the service, 1 `SIGKILL` during a full sync, 7 step-downs and 8 step-downs during a full sync, 9 primaries killed, 6 primaries and 6 secondaries frozen, Elasticsearch hanging 9 times and 7 times during a full sync, answering 503 10 times, 429 5 times, slow 8 times, 9 full syncs next to streaming, 9 rounds without a fault |
+| Oracle | 110 of 110 rounds equal, no failed streaming job left at a check. Half of the rounds converged within 4.2 s of the last write, the slowest took 106 s |
+| Full syncs | 75 requested, 75 completed |
+| Memory of the service | 51 to 140 MB, no growth |
+
+The script failed in its last line, the summary record, after the last round. The numbers are from the round records.
 
 ### Open limits, with evidence
 
