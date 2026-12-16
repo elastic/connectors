@@ -305,3 +305,11 @@ It fits the stream contract (position = version, one stream per table) and is th
 **Falling back to a snapshot inside the streaming job when the position is lost.** Rejected as for MongoDB: a full sync is a different job type with its own scheduling, deletion sweep and exclusion from the stream. The job fails with a clear error instead.
 
 **Failing the job when the capture job does not run.** Rejected because nothing is lost while it is stopped, and a failed job would have to be restarted by hand after a maintenance window that the stream could have waited out.
+
+## Decided changes
+
+Decided on 16 December 2026. The code on this branch does not do this yet.
+
+- **Document ids.** Done, as the one change of this list. Deconflicted ids are behind a flag per connector, on for new connectors and off for existing ones. See [document ids](document-ids.md).
+- **Position.** The streaming position moves from `sync_cursor` on the connector to the streaming job document `<connector_id>-streaming`. See [Streaming syncs](../STREAMING.md#decided-changes).
+- **Stopping a stream.** A stopped stream keeps its position for 24 hours by default, then releases what it holds on the server. Here nothing is held on the server; the position is lost on its own when the change table retention passes.

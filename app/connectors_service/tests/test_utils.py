@@ -285,6 +285,37 @@ async def test_mem_queue():
 
 
 @pytest.mark.asyncio
+async def test_mem_queue_put_continues_when_a_slot_is_free():
+    queue = MemQueue(maxsize=1, refresh_interval=30, refresh_timeout=60)
+    await queue.put("first")
+
+    async def take_one():
+        await asyncio.sleep(0.01)
+        await queue.get()
+
+    started = time.monotonic()
+    await asyncio.gather(queue.put("second"), take_one())
+
+    assert time.monotonic() - started < 0.5
+    assert queue.qsize() == 1
+
+
+@pytest.mark.asyncio
+async def test_mem_queue_put_leaves_no_timeout_task_behind():
+    queue = MemQueue(maxsize=1, refresh_interval=30, refresh_timeout=60)
+    await queue.put("first")
+    before = asyncio.all_tasks()
+
+    put = asyncio.create_task(queue.put("second"))
+    await asyncio.sleep(0)
+    await queue.get()
+    await put
+    await asyncio.sleep(0)
+
+    assert asyncio.all_tasks() == before
+
+
+@pytest.mark.asyncio
 async def test_mem_queue_too_large_item():
     """
     When an item is added to the queue that is larger than the queue capacity then the item is discarded

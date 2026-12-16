@@ -11,23 +11,50 @@ One connector syncs one collection. The stream is named `<database>.<collection>
 ### Full sync
 
 1. The connector opens a causally consistent session and sends `ping`. The `operationTime` of the answer is the start position.
-2. It reads the collection in `_id` order through the `_id` index and writes every document. Every 1000 documents it yields a [checkpoint](../CHECKPOINTS.md) with the last `_id`, the start position and the number of documents read.
-3. When the read ends it deletes the documents of the index it did not read, and stores `{"cluster_time": [seconds, increment]}` as the position of the stream.
+2. It reads the collection in `_id` order through the `_id` index, in chunks of 1000 documents, and writes every document. Each chunk is one `find` that starts after the last `_id` and is read in one answer of the server, at most 16 MB. After each chunk it yields a [checkpoint](../CHECKPOINTS.md) with the last `_id`, the start position and the number of documents read.
+3. When the read ends it deletes the documents of the index it did not read, and stores the position of the stream.
 
 The position is taken before the read, so every change the read can have missed is at or after it. With a read preference that allows secondaries, the session makes a secondary that is behind wait until it has the start position.
+
+What happens to the changes made while the read runs depends on whether streaming is in use:
+
+| Streaming | Changes during the full sync | Stored position |
+| --- | --- | --- |
+| In use: the stream is selected with the sync mode `streaming`, or the stored position is a resume token (a streaming sync or a full sync of this kind wrote it) | The full sync reads the change stream itself, see [Change stream during a full sync](#change-stream-during-a-full-sync) | `{"resume_token": {...}}`, where the full sync stopped reading the stream |
+| Not known to be in use | Not read. A streaming sync that is started later repeats them from the start position | `{"cluster_time": [seconds, increment]}`, the start position |
+
+#### Change stream during a full sync
+
+The full sync opens the change stream at the start position, in the session of the read, and takes turns: one chunk of the collection, then the changes the stream has at that moment, then the checkpoint, which also holds the resume token.
+
+- A change is applied like in a streaming sync: `insert`, `update` and `replace` index the document as it is now, `delete` deletes it.
+- A change is only read from the stream when every chunk that was read before it is already handed to Elasticsearch, and a chunk is only requested when the changes before it are. Operations on one id are applied in the order they were handed over, so a change never ends up under an older copy of its document.
+- The read of the next chunk waits, through the session, for a secondary that does not have the last change of the stream yet.
+- After a chunk the stream gets three times as long as the chunk took, at least half a second. When more changes arrive than that, the stream falls behind the read. It does not hold the read up.
+- When the read ends, the stream is read until it passed the time of the last chunk, for at most 60 seconds. The index then holds every write the read saw and every change before it. After 60 seconds the sync logs a warning and completes, and the streaming sync applies the rest.
+- The sweep at the end only deletes documents that neither the read nor a change wrote.
+
+The oplog only has to keep the changes since the last saved position: `elasticsearch.bulk.checkpoint.interval` seconds (30) while the sync runs, and the time between two attempts of an interrupted sync. The duration of the full sync does not matter. Streaming continues from the stored token and repeats nothing.
+
+This ends the sync, without deleting anything, and makes the next full sync start from the beginning:
+
+- The saved token left the oplog while the sync was interrupted (`ChangeStreamHistoryLost`).
+- The collection was dropped or renamed, or its database dropped, while the sync ran.
+
+A change stream that fails for another reason (an election, a restart) is opened again after its last change at the next chunk, for up to 5 minutes. A user without `changeStream` fails such a full sync at once with the missing action.
 
 #### Resuming
 
 A full sync that was interrupted is continued by the next full sync, if the configuration, sync rules and pipeline did not change:
 
 - It reads on after the saved `_id`. The position is saved every `elasticsearch.bulk.checkpoint.interval` seconds (30) or 50,000 documents, checked every 5 seconds. What was written after the last save is read twice: up to 69,000 documents in the tests, whatever the size of the collection. A clean stop saves the position first.
-- The start position stays the one of the first attempt. A change stream from there has every change that any of the attempts missed, also in the part an earlier attempt read.
+- The start position stays the one of the first attempt. A change stream from there has every change that any of the attempts missed, also in the part an earlier attempt read. A full sync that reads the change stream continues it after the saved token and applies what changed in between, also to the part an earlier attempt read.
 - Documents are deleted once, when the read reached the end. Until then nothing is deleted, whatever interrupted the sync.
 - A sync that was interrupted after its read ended only deletes.
 
-A read that loses its server or its cursor (election, restart, a cursor the server removed) continues after the last document it read, for up to 5 minutes. Then the sync fails and the next one continues from the saved `_id`.
+A chunk whose read loses its server (election, restart) is read again, for up to 5 minutes. Then the sync fails and the next one continues from the saved `_id`. No cursor stays open between two chunks, so a read that is held up for hours, for example by Elasticsearch, has no cursor the server could remove.
 
-The saved `_id` is [canonical Extended JSON](https://www.mongodb.com/docs/manual/reference/mongodb-extended-json/), so it comes back with the BSON type of every value. The read continues with `min` on the hinted `_id` index. An index bound follows the BSON comparison order over all types: a collection with numbers, strings, embedded documents, ObjectIds and dates as `_id` is continued at any point, also between two types. `$gt` would only compare within the type of the saved value.
+The saved `_id` is [canonical Extended JSON](https://www.mongodb.com/docs/manual/reference/mongodb-extended-json/), so it comes back with the BSON type of every value. Every chunk starts with `min` on the hinted `_id` index. An index bound follows the BSON comparison order over all types: a collection with numbers, strings, embedded documents, ObjectIds and dates as `_id` is continued at any point, also between two types. `$gt` would only compare within the type of the saved value.
 
 What is resumed:
 
@@ -39,7 +66,26 @@ What is resumed:
 | Advanced rule `aggregate` | No, it starts again. The `_id` of its results need not be unique or ordered |
 | View, time series collection | No, it starts again. They have no `_id` index |
 
-Reading along the `_id` index costs one index lookup per document. In the test a full sync of 2,000,000 small documents took 12% longer than the unordered read. For ObjectIds and other ids that grow with time this is the order the documents were written in. A collection with random ids that is much larger than the cache of the server is read slower than before.
+#### Read order
+
+Reading along the `_id` index costs one index lookup per document. With everything in the cache of the server the read takes 2% of a full sync, in any order.
+
+For ObjectIds and other ids that grow with time the order of the index is the order the documents were written in, which is how they lie in the files. For random ids (UUIDs, hashes, random strings) it is a random order in the files:
+
+| Collection with random ids | Read along `_id` |
+| --- | --- |
+| Data and `_id` index fit into the WiredTiger cache | As fast as any other read |
+| They fit into the memory of the machine, the cache is smaller | 12,000 to 18,000 documents per second in the test, enough for a full sync. The cache is turned over the whole time, which other clients of the server notice |
+| They do not fit into memory | One read from disk per document: about 200 documents per second in the test, 650 to 970 times slower than reading the files front to back. A full sync of 1,500,000 documents ran at 221 to 712 documents per second this way and at 3,400 to 3,800 with `read_order: natural` |
+
+For the last case the connector has the setting **Full sync read order** (`read_order`):
+
+| `read_order` | Full sync |
+| --- | --- |
+| `_id` (default) | As described above: in chunks along the `_id` index, resumable, and reading the change stream when streaming is in use |
+| `natural` | Reads the collection as it is stored, with one cursor. Nothing marks a place in that order, so the sync saves no progress: an interrupted sync starts again from the first document, also when the cursor is lost to an election, a restart or the 10 minutes a cursor may stay idle. It does not read the change stream and stores the time it started at, so the oplog has to cover the sync for streaming to continue, see [Oplog window](#oplog-window). A scan in natural order returns every document that exists throughout the scan once |
+
+Other ways out of the slow case: give the server memory for the collection and its `_id` index, or read from a secondary (`readPreference=secondary` in the host), which moves the load off the primary and not away.
 
 #### Position
 
@@ -48,11 +94,13 @@ A full sync stores no position, which means streaming can't start, when:
 - the server is not a replica set member or `mongos`,
 - the collection is a view or a time series collection,
 - advanced sync rules are active. The change stream has every change of the collection and can't continue a snapshot of what a rule selects,
-- the start position left the oplog before the sync ended, see [Oplog window](#oplog-window).
+- streaming is not in use and the start position left the oplog before the sync ended, see [Oplog window](#oplog-window).
 
 ### Oplog window
 
-Streaming continues from the start position of the full sync, so the oplog has to keep that position until the full sync, all its attempts and the time between them are over and the stream has started.
+A full sync that reads the change stream itself needs an oplog that covers the time between two saved positions, see [Change stream during a full sync](#change-stream-during-a-full-sync). To start streaming on a large collection, select the stream with the sync mode `streaming` before the first full sync.
+
+The rest of this section is about full syncs of connectors that are not known to stream. A streaming sync that is started after such a full sync continues from its start position, so the oplog has to keep that position until the full sync, all its attempts and the time between them are over and the stream has started.
 
 The full sync checks this when it starts, once a minute and when it ends:
 
@@ -61,16 +109,7 @@ The full sync checks this when it starts, once a minute and when it ends:
 - An oplog that still begins with the initiation of the replica set has not removed anything yet. Its window is unknown and nothing is estimated.
 - When the first entry is newer than the start position, the server is asked whether a change stream can start there (an `aggregate` with `$changeStream` and a time limit of 5 seconds). Without access to the oplog, which is always the case through `mongos`, this question is asked every 5 minutes and when the sync ends, and nothing is estimated.
 
-When the position is gone:
-
-| Streaming | Full sync |
-| --- | --- |
-| In use: the stream is selected with the sync mode `streaming`, or the last stored position was written by a streaming sync | Fails at once with what was lost and how to enlarge the oplog. Nothing is deleted. The unfinished snapshot is dropped, the next full sync starts from the beginning with a new position |
-| Not known to be in use | Logs the warning, reads on, deletes what it did not read and stores no position. Full syncs of connectors that don't stream work as before |
-
-To get a large collection started, make the oplog cover the duration of a full sync with [`replSetResizeOplog`](https://www.mongodb.com/docs/manual/reference/command/replSetResizeOplog/), by size or with `minRetentionHours`.
-
-Not implemented: reading the change stream while the snapshot runs, which would shrink the window that is needed to the time between two reads of the stream. A full sync can only index, the framework has no delete operation in `get_docs`, and both the sweep at the end and the order of stream and snapshot writes on one document would have to be defined for it. It is the way to remove the constraint and belongs in the framework.
+When the position is gone the sync logs a warning, reads on, deletes what it did not read and stores no position. Full syncs of connectors that don't stream work as before. A streaming sync then needs another full sync: select the stream with the sync mode `streaming` first, or make the oplog cover the duration of a full sync with [`replSetResizeOplog`](https://www.mongodb.com/docs/manual/reference/command/replSetResizeOplog/), by size or with `minRetentionHours`.
 
 ### Streaming sync
 
@@ -96,16 +135,17 @@ Delivery is at least once. After a crash the changes since the last saved positi
 
 ### Streaming and full syncs
 
-They take turns on one connector, see [Streaming and full syncs](../STREAMING.md#streaming-and-full-syncs). A streaming job is suspended while a full sync waits or runs and continues from the position the full sync stored. It replays every change made while the full sync ran.
+They take turns on one connector, see [Streaming and full syncs](../STREAMING.md#streaming-and-full-syncs). A streaming job is suspended while a full sync waits or runs and continues from the position the full sync stored. That full sync read the change stream itself, so the streaming job continues where the full sync stopped reading it.
 
 Schedule full syncs next to streaming. A full sync repairs what the stream can't see (see [Limits](#limits)) and is the only way back after a lost position.
 
 ## Server requirements
 
-- A replica set or a sharded cluster. Tested with MongoDB 6.0, 7.0 and 8.0.
-- An oplog that covers the longest time the stream can be away: a full sync with its interruptions plus the replay after it, a service outage, and the 5 minutes a failing change stream is retried. See [Oplog window](#oplog-window).
+- A replica set or a sharded cluster. Tested with MongoDB 6.0, 7.0 and 8.0, each as replica set and as sharded cluster.
+- An oplog that covers the longest time the stream can be away: a service outage, the time between two attempts of an interrupted full sync, and the 5 minutes a failing change stream is retried. See [Oplog window](#oplog-window).
 - For sharded clusters connect to `mongos`. Every shard has to be reachable for full and streaming syncs.
 - TLS: `ssl_enabled` with the certificate authority in `ssl_ca` for a private CA. A `mongodb+srv://` host works, `ssl_enabled` decides about TLS for it too.
+- Client certificates (x.509) have no configuration field. They work through the options of the host, with the key file on the machine of the connector service and user and password left empty: `mongodb://host/?authMechanism=MONGODB-X509&authSource=%24external&tlsCertificateKeyFile=/path/client.pem`.
 
 ### Privileges
 
@@ -132,6 +172,8 @@ db.getSiblingDB("admin").createRole({
 
 ### Document ids
 
+Decided on 16 December 2026. The code on this branch does not do this yet. The id scheme in this section is behind a flag per connector, on for new connectors and off for connectors that already exist. With the flag off the ids are the released ones, `str(_id)`. Turning it on for an existing connector is the upgrade described under Upgrading.
+
 Two documents of a collection never get the same Elasticsearch `_id`. The two exceptions are in [Limits](#limits), both are logged.
 
 | `_id` in MongoDB | Elasticsearch `_id` | Example |
@@ -155,16 +197,32 @@ Numbers that are equal are one `_id` for MongoDB (`1`, `1.0` and `NumberLong(1)`
 
 #### Upgrading
 
-Ids from before this scheme were the text of the value: `1` for the number 1, `2020-01-01T00:00:00` for a date, `{'a': 1}` for an embedded document. `1` and `"1"`, an ObjectId and its hex string, a date and its text shared one Elasticsearch document, and deleting one deleted the other.
+Release note:
+
+> **MongoDB connector: Elasticsearch ids change for documents whose `_id` is not an ObjectId or a plain string (breaking).** The Elasticsearch `_id` of a MongoDB document was the text of its `_id`, so `1` and `"1"`, an ObjectId and its hex string, or a date and its ISO text shared one Elasticsearch document, deleting one deleted the other, and documents with the `_id` `0`, `false`, `null` or `""` were never indexed. The id now carries the BSON type: the number 1 is `int:1`, a date is `date:<milliseconds>`, a UUID is `uuid:<text>`, an embedded document is `object:<Extended JSON>`. ObjectIds and plain strings keep their ids. Run a full sync after the upgrade: it writes the documents with a changed id under the new id and deletes the copies with the old ids when it ends. Until it ends searches return those documents twice. Anything that addresses documents by their Elasticsearch `_id` has to use the new ids.
+
+Ids from before this scheme were the text of the value: `1` for the number 1, `2020-01-01T00:00:00` for a date, `{'a': 1}` for an embedded document.
 
 | `_id` | Id after the upgrade |
 | --- | --- |
 | ObjectId | Unchanged |
-| String | Unchanged, except strings of 24 lowercase hex characters and strings that start with a reserved prefix and a colon, which get `string:` in front |
-| Number, boolean, date, UUID, binary, Decimal128, timestamp, embedded document | Changed to the prefixed form |
+| String | Unchanged, except strings of 24 lowercase hex characters, the empty string and strings that start with a reserved prefix and a colon (`int:`, `date:`, `string:` ...), which get `string:` in front |
+| Number, boolean, date, UUID, binary, Decimal128, timestamp, embedded document | Changed to the prefixed form: `1` becomes `int:1`, `2020-01-01T00:00:00` becomes `date:1577836800000` |
 | `0`, `false`, `null`, `""` | New. They were never indexed |
 
-For a collection with changed ids the first full sync after the upgrade writes every such document under its new id and deletes the documents with the old ids when it ends. While it runs both copies are in the index, so searches return those documents twice. Anything that addresses documents by their Elasticsearch `_id` has to use the new ids. Collections with only ObjectIds and plain strings see no change. Run that full sync before streaming: a stream does not find the documents with the old ids.
+What the first full sync after the upgrade does:
+
+- Collections with only ObjectIds and plain strings as `_id` see no change. Every document is rewritten under the id it had.
+- Every document with a changed id is written under its new id. The documents with the old ids are deleted when the whole collection was read. Until then both copies are in the index and no document is missing.
+- A full sync that fails or whose worker is killed deletes nothing. The next full sync continues it and deletes the old ids when it ends.
+- Every document of the index that the sync did not write is deleted, as before. That includes documents another writer put into the index.
+- One exception to "no document is missing": a string `_id` that reads like the new id of another document of the collection, for example the string `int:1` next to the number 1. The number takes over the Elasticsearch document `int:1` when it is read, and the string is written as `string:int:1` when the read reaches the strings. In between the string document is not in the index.
+
+The connector gets the new setting `read_order` when the service of this version first sees it. A sync job that was created before that runs with the default. A full sync that was interrupted before that starts again from the first document, because the new setting counts as a changed configuration.
+
+Streaming needs a position that only a completed full sync of this version stores. Before it a streaming job fails with "Run a full sync" and writes nothing, so a stream never touches the documents with the old ids. The sync cursor of a connector from before this version has no `checkpoint` key and needs no migration.
+
+The id scheme has no switch. A setting that keeps the old ids would have to turn streaming off, because a stream that deletes `1` would delete the document of `"1"`, and a source can't tell an upgraded connector from a new one: both have no sync cursor, and it does not see the index.
 
 ### Values
 
@@ -206,10 +264,18 @@ With `DATETIME_AUTO` a field holds text in most documents and a number in a few.
 | A shard or `mongos` is down | The stream is opened again with a growing pause for up to 5 minutes, then the job fails. A full sync fails and deletes nothing. |
 | A full sync is requested while the source waits for its server | The streaming job is suspended after 30 seconds without a checkpoint, at its last acknowledged position. |
 | Elasticsearch answers 429, drops answers or is slow | Requests and single documents are retried. The stream waits, memory stays flat. |
+| Elasticsearch answers 5xx for longer than the retries of a bulk request last | The streaming job fails with the answer of Elasticsearch, its position stays before the operations that were not applied, and the scheduler starts it again with its delay. A full sync fails and the next one continues it. In the test with 503 for 136 seconds the index was equal to the collection 7 seconds after the writes ended. |
 | Elasticsearch is unreachable for more than 60 seconds | The job can't report. Another service takes it over like the job of a dead worker and continues from the saved position, and the worker that ran it stops. The service that still runs the job does not take it over itself. |
 | A full sync fails or its worker dies | Nothing is deleted and the stored position stays valid. The suspended streaming job continues. The next full sync continues after the last saved `_id`. |
-| MongoDB restarts or elects a primary during a full sync | The read continues after the last document for up to 5 minutes, then the sync fails. |
-| The start position of a full sync leaves the oplog | The full sync fails at once when streaming is in use, otherwise it completes without a position. See [Oplog window](#oplog-window). |
+| MongoDB restarts or elects a primary during a full sync | The read continues after the last document for up to 5 minutes, then the sync fails. A connection that the driver opened while the server was starting supports no sessions, the read then continues with a new client. |
+| MongoDB is restarting when a full sync starts | The sync fails at its first command, which is not retried. Nothing is deleted, the next full sync runs or continues. |
+| The connection to MongoDB stops carrying data in both directions (a firewall that drops packets) | The driver notices after about a minute. The stream is opened again and the chunk read again for up to 5 minutes, then the job fails. Nothing is deleted, the next job continues. |
+| Only the requests of the connector no longer arrive | A read gives up after 2 minutes, then the same retries. |
+| The server certificate expires, or is replaced by one of another CA | Jobs go on with the connections they have. A job that opens a connection fails with the TLS error: a full sync at its start, a streaming job after its 5 minutes of retries. Nothing is deleted. A new `ssl_ca` is a changed configuration: the streaming job ends and the next one uses it. A certificate of the same CA that is rotated in is picked up without a failed job. |
+| A cursor or a session of the connector is removed by the server (idle timeout, `killCursors`, `killAllSessions`) | A full sync has no cursor open between two chunks and continues. A change stream is opened again after its last change. |
+| The start position of a full sync that does not read the change stream leaves the oplog | The full sync completes without a position. See [Oplog window](#oplog-window). |
+| The saved token of a full sync that reads the change stream leaves the oplog while the sync is interrupted | The full sync fails, nothing is deleted, the next one starts from the beginning. |
+| The collection is dropped or renamed while a full sync reads its change stream | The same. |
 | The user lacks `find` or `changeStream`, or the role is revoked | The sync fails at once and names the action. Nothing is deleted. A streaming job is started again with the delay below and continues when the privilege is back. |
 | Elasticsearch rejects a document (mapping conflict, depth, field limit) | The document is skipped and counted, the previous copy stays. After 10 rejections in a row or 15% of the last 100 the job fails. |
 | Collection dropped or renamed, database dropped | The job fails with "Run a full sync", the position is removed. The next completed full sync stores a new one. |
@@ -228,7 +294,7 @@ Data:
 - With a legacy `uuidRepresentation` in the connection string the driver hands out legacy UUIDs (binary subtype 3) as UUIDs. A legacy UUID and a UUID with the same value then share an id, and a full sync logs a warning about the option. Without the option they differ.
 - A string `_id` that is no UTF-8 is read with U+FFFD in place of the invalid bytes, for its Elasticsearch id and for the position a full sync continues from. Two such ids can collide, and a full sync that is interrupted exactly at such a document can continue at the wrong place. The first 10 such ids of a job are logged as warnings.
 - Without streaming, a document that changes after a full sync read it is corrected by the next full sync, as before. An interrupted full sync makes that time longer: the part it read before the interruption is not read again.
-- A full sync reads with the read concern of the connection string, `local` by default. A write that is rolled back after the sync read it stays in the index until the next full sync. `readConcernLevel=majority` avoids it.
+- A full sync reads with the read concern of the connection string, `local` by default. A write that is rolled back after the sync read it stays in the index until the next full sync: a rolled back insert as a document that does not exist, a rolled back update as a stale document, a rolled back delete as a missing one. The change stream never repairs it, because the write and its undoing are no events, also when the full sync reads the change stream. `readConcernLevel=majority` in the host avoids it: the full sync then waits while the primary has no majority and never reads such a write. Streaming syncs only see majority-committed changes.
 - A collection that is dropped and created again while a full sync is interrupted is continued at the saved `_id`. With streaming the drop ends the stream and the next full sync repairs the index, without streaming the full sync after the next does.
 - The top-level fields `id`, `_timestamp`, `_sync_stream` and `_sync_snapshot` of a document are overwritten by the framework. A `_timestamp` that is not a date makes Elasticsearch reject the document.
 - Elasticsearch rejects documents with an empty field name, with top-level fields named like metadata fields (`_id`, `_index`, `_source`, `_routing`), with more than 20 levels of nesting, with a field that is a value in one document and an object in another, and beyond the field limit of the index. They are counted in `bulk_item_responses.result_errors` and logged. Nothing retries them.
@@ -242,9 +308,11 @@ Streaming:
 - Advanced sync rules can't be combined with streaming.
 - A basic rule change applies to changes from then on. Documents that are already indexed keep their state until the next full sync.
 - `updateLookup` reads the document when the event is processed. Intermediate versions are never indexed.
-- The oplog has to cover a full sync, its interruptions and the replay after it. This is checked, see [Oplog window](#oplog-window), and not removed. Through `mongos` and without access to the oplog there is no estimate, only the check whether the position is still there.
-- A full sync only fails fast on a lost position when it knows that streaming is in use. After a stream lost its position and before the first streaming job, select the stream with the sync mode `streaming` to get the failure, otherwise the full sync completes without a position and logs why.
+- A full sync only reads the change stream when it knows that streaming is in use. The first full sync of a connector whose stream is not selected with the sync mode `streaming` does not, and the oplog then has to cover that full sync, its interruptions and the replay after it. This is checked, see [Oplog window](#oplog-window). Through `mongos` and without access to the oplog there is no estimate, only the check whether the position is still there.
+- A full sync that reads the change stream applies changes at the rate of a streaming sync, about 5,000 per second. On a collection that changes faster the stream falls behind while the sync runs, and falls out of an oplog that is shorter than the full sync.
+- When such a full sync ends because its position was lost, a document that was deleted and inserted again can be missing from the index: the delete was applied and the insert was not read. The next full sync writes it.
 - A full sync with a read preference of secondary waits without a time limit for a secondary that does not catch up.
+- A full sync of a collection with random ids that does not fit into the memory of the server is slow in `_id` order, see [Read order](#read-order). With `read_order: natural` it is fast, not resumable, and needs an oplog that covers it.
 - A bulk request of a worker that lost its job can bring a document back when it arrives more than `index.gc_deletes` after the new worker deleted that document. The job sets that to 30 minutes. Everything else such a worker still holds is not sent or rejected by Elasticsearch, see [operations.md](operations.md#what-remains).
 - A document that Elasticsearch rejects is skipped and recorded on the job. It is missing or stale in the index until it changes again or a full sync runs, see [operations.md](operations.md#rejected-documents).
 - The lag in `sync_health` is an upper bound. The time of the stream is that of the newest oplog entry the server scanned, which on an idle replica set is up to 10 seconds old.
@@ -253,3 +321,11 @@ Operation:
 
 - Takeover after a crash takes `service.streaming_takeover_timeout` (60 seconds). A full sync whose worker was killed is failed after `service.idle_job_timeout` (5 minutes) plus the interval of the job cleanup, then the next full sync continues it. Streaming is paused that long.
 - `scheduling.streaming.enabled` can only be set by writing to `.elastic-connectors`.
+
+## Decided changes
+
+Decided on 16 December 2026. The code on this branch does not do this yet.
+
+- **Document ids.** See the note under [Document ids](#document-ids).
+- **Position.** The resume token moves from `sync_cursor` on the connector to the streaming job document `<connector_id>-streaming`. See [Streaming syncs](../STREAMING.md#decided-changes).
+- **Stopping a stream.** A stopped stream keeps its resume token for 24 hours by default. Nothing is held on the server; the token is lost on its own when the oplog no longer covers it.

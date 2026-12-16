@@ -1,6 +1,6 @@
 # Document ids of the SQL connectors
 
-PostgreSQL, MySQL, Microsoft SQL Server and Oracle build document ids in one of two ways. The configuration field **Deconflicted document ids** (`deconflicted_ids`) of a connector chooses. Connectors that exist keep the ids they have, new connectors get ids that rows of different tables can't share.
+PostgreSQL, MySQL, Microsoft SQL Server and Oracle build document ids in one of two ways. The configuration field **Deconflicted document ids** (`deconflicted_ids`) of a connector chooses. Connectors that exist keep the ids they have, new connectors get ids that rows of different tables can't share. That was decided on 16 December 2026.
 
 ## The problem
 
