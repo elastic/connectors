@@ -434,10 +434,9 @@ class SqlDocumentIds(BaseDataSource):
         if self._deconflicted_ids:
             return
         same_field = same_field_columns(key_columns)
-        if same_field and table not in self.__dict__.setdefault(
-            "_same_field_keys", set()
-        ):
-            self._same_field_keys.add(table)
+        warned = self.__dict__.setdefault("_same_field_keys", set())
+        if same_field and table not in warned:
+            warned.add(table)
             self._logger.warning(same_field_key_warning(table, same_field))
         shape = IdShape(f"table '{table}'", "", tuple(await key_values(table)))
         if ambiguous_key(shape):
