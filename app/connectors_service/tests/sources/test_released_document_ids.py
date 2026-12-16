@@ -10,10 +10,11 @@
 
 import json
 import os
+import sys
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
 import pytest
@@ -24,7 +25,12 @@ from connectors.sources.mssql import MSSQLDataSource
 from connectors.sources.mysql import MySqlDataSource
 from connectors.sources.oracle import OracleDataSource
 from connectors.sources.postgresql import PostgreSQLDataSource
-from tests.sources.fixtures.released_document_ids.cases import QUERIES, TABLES
+from tests.sources.fixtures.released_document_ids.cases import (
+    QUERIES,
+    TABLES,
+    Query,
+    Table,
+)
 
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "released_document_ids")
 with open(os.path.join(FIXTURES, "ids.json")) as ids_file:
@@ -241,3 +247,56 @@ async def test_every_query_row_gets_its_own_deconflicted_id(name):
     deconflicted = await ids(SOURCES[name](True), rules())
 
     assert len(set(deconflicted)) == sum(len(query.rows) for query in QUERIES)
+
+
+TWINS = Table("t", ("Code", "code"), ((1, 7), (2, 7)), ("note",))
+
+
+@pytest.fixture
+def twins(monkeypatch):
+    """A table whose key columns get the same field name, which is in lower case."""
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "TABLES", (TWINS,))
+    monkeypatch.setattr(module, "BY_NAME", {"t": TWINS})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name, released, deconflicted",
+    [
+        (
+            "postgresql",
+            ["xe_sales_eu_t_7_7"] * 2,
+            ["xe_sales%5Feu_t_1_7", "xe_sales%5Feu_t_2_7"],
+        ),
+        (
+            "mssql",
+            ["xe_sales_eu_t_7_7"] * 2,
+            ["xe_sales%5Feu_t_1_7", "xe_sales%5Feu_t_2_7"],
+        ),
+        ("oracle", ["xe_t_7_7_"] * 2, ["xe_t_1_7_", "xe_t_2_7_"]),
+    ],
+)
+async def test_key_columns_with_the_same_field_name(
+    twins, name, released, deconflicted
+):
+    source_ = SOURCES[name](False)
+    source_._logger = Mock()
+
+    assert await ids(source_) == released
+    [warning] = [call.args[0] for call in source_._logger.warning.call_args_list]
+    assert "key columns Code, code" in warning
+    assert "Turn on 'Deconflicted document ids'" in warning
+
+    assert await ids(SOURCES[name](True)) == deconflicted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["postgresql", "mssql"])
+async def test_deconflicted_id_of_a_query_row_has_its_id_columns_by_the_names_of_the_query(
+    monkeypatch, name
+):
+    query = Query(("t",), ("code", "CODE2"), ("Code", "code", "Code2"), ((1, 7, 3),))
+    monkeypatch.setattr(sys.modules[__name__], "QUERY_TEXT", {"query 0": query})
+
+    assert await ids(SOURCES[name](True), rules()) == ["xe_sales%5Feu_t_7_3"]

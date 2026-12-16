@@ -40,6 +40,7 @@ from connectors.sources.shared.database.generic_database import (
     ID_TEMPORAL,
     ID_UUID,
     QueryIdColumnsError,
+    Row,
     SqlDocumentIds,
     document_id_configuration,
     hash_id,
@@ -316,9 +317,9 @@ class PostgreSQLDataSource(SqlDocumentIds):
     def _id_names(self):
         return [self.database, self.schema]
 
-    def _doc_id(self, tables, row, key_names):
+    def _doc_id(self, tables, row, key_names, key_columns=None):
         if self._deconflicted_ids:
-            return self._deconflicted_id(tables, row, key_names)
+            return self._deconflicted_id(tables, row, key_names, key_columns)
         return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
 
     async def _key_id_values(self, table):
@@ -358,7 +359,9 @@ class PostgreSQLDataSource(SqlDocumentIds):
             )
             raise
 
-    async def fetch_documents_from_query(self, tables, query, id_columns):
+    async def fetch_documents_from_query(
+        self, tables, query, id_columns, id_column_names=None
+    ):
         """Fetches all the data from the given query and format them in Elasticsearch documents
 
         Args:
@@ -373,7 +376,10 @@ class PostgreSQLDataSource(SqlDocumentIds):
         )
         try:
             docs_generator = self._yield_docs_custom_query(
-                tables=tables, query=query, id_columns=id_columns
+                tables=tables,
+                query=query,
+                id_columns=id_columns,
+                id_column_names=id_column_names,
             )
             async for doc in docs_generator:
                 yield doc
@@ -383,11 +389,14 @@ class PostgreSQLDataSource(SqlDocumentIds):
             )
             raise
 
-    async def _yield_docs_custom_query(self, tables, query, id_columns):
-        primary_key_columns, _ = await self.get_primary_key(tables=tables)
+    async def _yield_docs_custom_query(
+        self, tables, query, id_columns, id_column_names=None
+    ):
+        """`id_column_names` are the id columns of the rule as it has them, `id_columns` their field names."""
+        primary_key_columns, key_columns = await self.get_primary_key(tables=tables)
 
         if id_columns:
-            primary_key_columns = id_columns
+            primary_key_columns, key_columns = id_columns, id_column_names
 
         if not primary_key_columns:
             raise QueryIdColumnsError.no_key(tables, query)
@@ -395,7 +404,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
         async for row in self.yield_rows_for_query(
             primary_key_columns=primary_key_columns, tables=tables, query=query
         ):
-            doc_id = self._doc_id(tables, row, primary_key_columns)
+            doc_id = self._doc_id(tables, row, primary_key_columns, key_columns)
 
             yield self.serialize(doc=self.row2doc(row=row, doc_id=doc_id, table=tables))
 
@@ -408,13 +417,13 @@ class PostgreSQLDataSource(SqlDocumentIds):
             return
 
         if len(keys) > 1:
-            await self._warn_ambiguous_key(table, self._key_id_values)
+            await self._warn_ambiguous_key(table, self._key_id_values, order_by_columns)
         async for row in self.yield_rows_for_query(
             primary_key_columns=keys,
             tables=[table],
             order_by_columns=order_by_columns,
         ):
-            doc_id = self._doc_id([table], row, keys)
+            doc_id = self._doc_id([table], row, keys, order_by_columns)
             yield self.serialize(doc=self.row2doc(row=row, doc_id=doc_id, table=table))
 
     async def yield_rows_for_query(
@@ -432,9 +441,9 @@ class PostgreSQLDataSource(SqlDocumentIds):
             streamer = self.postgresql_client.data_streamer(query=query)
 
         try:
-            column_names = await anext(streamer)
+            columns = await anext(streamer)
             column_names = map_column_names(
-                column_names=column_names, schema=self.schema, tables=tables
+                column_names=columns, schema=self.schema, tables=tables
             )
 
             missing = set(primary_key_columns) - set(column_names)
@@ -442,7 +451,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
                 raise QueryIdColumnsError.not_returned(tables, query, missing)
 
             async for row in streamer:
-                yield dict(zip(column_names, row, strict=True))
+                yield Row(column_names, columns, row)
         finally:
             await streamer.aclose()
 
@@ -468,7 +477,10 @@ class PostgreSQLDataSource(SqlDocumentIds):
                         column_names=id_columns, schema=self.schema, tables=tables
                     )
                 async for row in self.fetch_documents_from_query(
-                    tables=tables, query=query, id_columns=id_columns
+                    tables=tables,
+                    query=query,
+                    id_columns=id_columns,
+                    id_column_names=rule.get("id_columns"),
                 ):
                     yield row, None
 
