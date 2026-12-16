@@ -38,6 +38,7 @@ from connectors_sdk.source import (
     STREAM_FIELD,
     Checkpoint,
     ConfigurableFieldValueError,
+    DataSourceConfiguration,
 )
 from connectors_sdk.utils import iso_utc
 from freezegun import freeze_time
@@ -1925,6 +1926,41 @@ async def test_advanced_rules_statement_timeout_configuration(configured, expect
         advanced_rules_statement_timeout=configured,
     ) as source:
         assert source.postgresql_client.advanced_rules_statement_timeout == expected
+
+
+@pytest.mark.asyncio
+async def test_advanced_rule_query_runs_for_a_job_configured_before_the_timeout_field():
+    configuration = PostgreSQLDataSource.get_default_configuration()
+    del configuration["advanced_rules_statement_timeout"]
+    for name, value in {
+        "host": "127.0.0.1",
+        "port": 9090,
+        "username": "admin",
+        "password": "changeme",
+        "database": "xe",
+        "tables": "*",
+        "schema": SCHEMA,
+    }.items():
+        configuration[name]["value"] = value
+    source = PostgreSQLDataSource(configuration=DataSourceConfiguration(configuration))
+    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    source.postgresql_client.engine = engine
+
+    try:
+        await source.validate_config()
+        rows = [
+            row async for row in source.postgresql_client.data_streamer(query=QUERY)
+        ]
+    finally:
+        await source.close()
+
+    assert source.postgresql_client.advanced_rules_statement_timeout == 0
+    assert rows == [COLUMNS] + QUERY_ROWS
+    assert engine.executed == [(QUERY, None)]
+
+
+def test_client_reads_a_missing_statement_timeout_as_no_timeout():
+    assert create_client(statement_timeout=None).advanced_rules_statement_timeout == 0
 
 
 @pytest.mark.parametrize("configured, expected", [(None, 300), (0, 0), (60, 60)])
