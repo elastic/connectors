@@ -1071,6 +1071,7 @@ class SyncJobRunner:
             self.checkpoints.acknowledged_operations,
             time.monotonic(),
         )
+        await self._rejected.settle()
         mark = WriteFence.mark()
         doc = {"position": position, "checkpointed_at": iso_utc()}
         rejected_version = self._rejected.version
@@ -1097,6 +1098,8 @@ class SyncJobRunner:
             SYNC_HEALTH: self._sync_health(sync_status),
         } | self._streaming_counters()
         if self._rejected is not None:
+            # The last position is only saved past entries that are written or counted as failed.
+            await self._rejected.close()
             doc.update(self._rejected_record())
         streams = self._changed_stream_counts(
             sync_status, doc["error"] if sync_status == JobStatus.ERROR else None

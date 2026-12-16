@@ -56,6 +56,14 @@ from tests.test_checkpointing import (
     until,
 )
 from tests.test_fencing import new_sink, queue_of
+from tests.test_streaming import (
+    STREAM,
+    FakeStreamingSource,
+    position,
+    start,
+    stop,
+    stored_position,
+)
 
 NAME = "search-c1-dlq"
 TEMPLATE = "connectors-dlq-search-c1-dlq"
@@ -1954,6 +1962,59 @@ async def test_position_is_saved_after_the_entry_was_written(
     assert job_index.source["status"] == JobStatus.COMPLETED.value
     assert job_index.source["dead_letter_document_count"] == 1
     assert connector_index.cursor_writes()
+
+
+@pytest.mark.parametrize("ends", ["running", "suspended"])
+async def test_streaming_position_is_saved_after_the_entry_was_written(
+    es, no_waiting, monkeypatch, ends
+):
+    monkeypatch.setattr(FakeStreamingSource, "started_from", [])
+    monkeypatch.setattr(FakeStreamingSource, "saved", [])
+    monkeypatch.setattr(
+        FakeStreamingSource,
+        "changes",
+        [(1, OP_INDEX, {"title": "one"}), (2, OP_INDEX, {"title": "two"})],
+    )
+    connector_index = FakeIndex(
+        {
+            "index_name": "search-fake",
+            "service_type": FakeStreamingSource.service_type,
+            "status": "connected",
+            "last_sync_status": "completed",
+            "features": {},
+            "sync_cursor": None,
+            "configuration": {DEAD_LETTER_ENABLED: {"type": "bool", "value": True}},
+            "pipeline": {"name": "pipeline"},
+            "scheduling": {"streaming": {"enabled": True}},
+        }
+    )
+    job = stored_position(connector_index, 0)
+    es.rejected = {f"{STREAM}-2"}
+    cluster = FakeCluster()
+    cluster.hold = asyncio.Event()
+
+    with patch.object(dead_letter, "ESClient", return_value=cluster):
+        _, _, task = start(connector_index)
+        await until(lambda: cluster.requests)
+        for _ in range(200):
+            await real_sleep(0)
+        assert position(connector_index) is None
+        if ends == "suspended":
+            stopping = asyncio.create_task(stop(task))
+            for _ in range(200):
+                await real_sleep(0)
+            assert position(connector_index) is None
+            cluster.hold.set()
+            await stopping
+        else:
+            cluster.hold.set()
+            await until(lambda: position(connector_index) == {"offset": 2})
+            await stop(task)
+
+    assert position(connector_index) == {"offset": 2}
+    assert job["rejected_document_count"] == 1
+    assert job["dead_letter_document_count"] == 1
+    assert [doc["document_id"] for doc in cluster.docs] == [f"{STREAM}-2"]
 
 
 async def test_queue_keeps_nothing_per_document():
