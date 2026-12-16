@@ -6,9 +6,27 @@
 from connectors.sources.shared.database.generic_database import Queries
 
 POSITION_COLUMN = "_sync_position"
+# Types with a NaN and an infinity, which sort above every number.
+NAN_TYPES = ("real", "double precision", "numeric")
 # pg_type.typcategory
 DATETIME_CATEGORY = "D"
 NUMERIC_CATEGORY = "N"
+
+
+def _cursor_ceiling(type_):
+    """The highest value of a date or time type that is surely not in the future, `None` for other types.
+
+    A cursor that is saved above it hides every row that changes until then. Without a time zone the
+    values can be the wall clock of any place, and no clock is more than 14 hours ahead of UTC.
+    """
+    wall_clock = "(now() AT TIME ZONE 'UTC') + interval '14 hours'"
+    if type_.startswith("timestamp") and type_.endswith("with time zone"):
+        return "now()"
+    if type_.startswith("timestamp") and type_.endswith("without time zone"):
+        return wall_clock
+    if type_ == "date":
+        return f"CAST({wall_clock} AS date)"
+    return None
 
 
 class PostgreSQLQueries(Queries):
@@ -94,13 +112,28 @@ class PostgreSQLQueries(Queries):
         return f'"{column.name}" IS NOT NULL'
 
     def cursor_high_water(self, **kwargs):
-        """Query to get the highest value of a column as text"""
-        column = kwargs["column"].name
+        """Query to get the highest value of a column as text, at most its ceiling"""
+        column = kwargs["column"]
+        name = f'"{column.name}"'
+        where = f"{name} IS NOT NULL"
+        ceiling = _cursor_ceiling(column.type)
+        if ceiling:
+            where += f" AND {name} <= {ceiling}"
+        if column.type.startswith(NAN_TYPES):
+            # Compared as text, numeric has no infinity before PostgreSQL 14.
+            where += f" AND CAST({name} AS text) NOT IN ('NaN', 'Infinity')"
         return (
             # Unnamed, the text would get the name of the column and ORDER BY would sort by it.
-            f'SELECT CAST("{column}" AS text) AS "{POSITION_COLUMN}" FROM "{kwargs["schema"]}"."{kwargs["table"]}" '
-            f'WHERE "{column}" IS NOT NULL ORDER BY "{column}" DESC LIMIT 1'
+            f'SELECT CAST({name} AS text) AS "{POSITION_COLUMN}" FROM "{kwargs["schema"]}"."{kwargs["table"]}" '
+            f"WHERE {where} ORDER BY {name} DESC LIMIT 1"
         )
+
+    def cursor_ceiling(self, column):
+        """Query to get the cursor value in `key_0`, or the ceiling of the column if that is lower. `None` for a type without one."""
+        ceiling = _cursor_ceiling(column.type)
+        if ceiling is None:
+            return None
+        return f'SELECT CAST(LEAST({self._position_value(column, 0)}, {ceiling}) AS text) AS "{POSITION_COLUMN}"'
 
     def position_parameters(self, position):
         return {f"key_{index}": value for index, value in enumerate(position)}

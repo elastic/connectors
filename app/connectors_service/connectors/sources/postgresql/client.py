@@ -219,6 +219,16 @@ class PostgreSQLClient:
         _, rows = await self._snapshot_page(query, None, snapshot)  # pyright: ignore
         return rows[0][0] if rows else None
 
+    async def cursor_ceiling(self, column, value):
+        """The cursor value `value`, or the ceiling of the column if that is lower."""
+        query = self.queries.cursor_ceiling(column)
+        if query is None:
+            return value
+        _, rows = await self._page(  # pyright: ignore
+            query, self.queries.position_parameters([value])
+        )
+        return rows[0][0]
+
     async def table_pages(
         self, table, order_by, where=None, parameters=None, snapshot=None
     ):

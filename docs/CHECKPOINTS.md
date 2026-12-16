@@ -144,7 +144,7 @@ The setting "Deconflicted document ids" (`deconflicted_ids`) chooses between the
 
 A table is read with `WHERE (cursor, key) > (last cursor, last key) ORDER BY cursor, key LIMIT fetch_size` and checkpoints the cursor value and primary key of the last row. Rows that share a cursor value are neither skipped nor read twice. An index on the cursor column and the primary key avoids scanning the table.
 
-A full sync saves the highest cursor value of a table before it reads the table. The first incremental sync starts at that value, so it sees the rows that changed while the full sync ran.
+A full sync saves the highest cursor value of a table that later rows can pass, before it reads the table. The first incremental sync starts at that value, so it sees the rows that changed while the full sync ran.
 
 Late commits: a transaction can commit a cursor value that is lower than a value an earlier sync already read. With `cursor_overlap` every incremental sync starts that far below the highest value it read. A row is found if it commits while its cursor value is less than `cursor_overlap` below the highest synced value of its table. For a column that is set from the clock this means within `cursor_overlap` seconds after the value was set. Transactions that stay open longer are found by the next full sync. The cost: the rows inside the overlap are read and indexed again by every incremental sync, and with `cursor_overlap: 0` nothing is read twice.
 
@@ -152,8 +152,19 @@ An incremental sync does not see:
 
 - deleted rows, the next full sync deletes their documents
 - rows whose cursor column is `NULL` or did not change with the row
-- changes below a cursor value that lies in the future
+- changes below a `timestamp` or `date` cursor value that is in the future and at most 14 hours ahead of UTC, until the clock of the writers has passed it, see below
 - tables without a primary key or without a cursor column, which are skipped with a log message
 - advanced sync rules, an incremental sync with advanced rules reads nothing
+
+A cursor value that is saved must be one that later rows pass. A value of a `timestamptz` column is saved if it is at most `now()`. A value of a `timestamp` or `date` column is saved if it is at most the wall clock 14 hours ahead of UTC, because without a time zone the values can be the local time of any place. `NaN` and `Infinity` of a `real`, `double precision` or `numeric` column are never saved. The saved value is the highest one below these limits, in full and incremental syncs. Without this, one row from a clock that runs fast, or with `infinity`, hides every later change of its table.
+
+| Cursor value of a row | Saved as cursor | The row |
+| --- | --- | --- |
+| `infinity` or a date above the limit | Never | Indexed by the full sync, read and indexed again by every incremental sync until the limit has passed it |
+| `NaN`, `Infinity` | Never | Read again by every incremental sync |
+| `-infinity`, `-Infinity` | While the table has no higher value | Indexed by the full sync. A row that gets the value later is not seen by incremental syncs, like every row whose cursor value goes down |
+| `NULL` | Never | Indexed by the full sync, not seen by incremental syncs |
+
+Elasticsearch rejects a document with `NaN` or an infinity in a `real`, `double precision` or `numeric` column, so such a row has no document until the value is a number. A date or timestamp before year 1 or after year 9999, in any column, fails the sync that reads its row with `date value out of range`.
 
 A table without a saved position for its cursor column is read completely in cursor order. This applies to a new table and after the cursor column was changed.

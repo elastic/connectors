@@ -67,6 +67,8 @@ QUERY_STREAM_PREFIX = "query:"
 CHECKPOINT_ROWS = 1000
 DEFAULT_CURSOR_OVERLAP = 300
 OVERLAP_CATEGORIES = (DATETIME_CATEGORY, NUMERIC_CATEGORY)
+# Cursor values, as text, that sort above every number. Saved as a position they would hide every row that changes later.
+NOT_A_CURSOR_POSITION = ("NaN", "Infinity")
 INTEGER_TYPES = ("smallint", "integer", "bigint")
 FLOAT_TYPES = ("real", "double precision", "numeric")
 CHARACTER_TYPE = re.compile(r"character(?: varying)?\((\d+)\)")
@@ -686,23 +688,34 @@ class PostgreSQLDataSource(SqlDocumentIds):
             where = queries.after(order_by)
             parameters = queries.position_parameters([last["value"], *last["pk"]])
 
+        high_water = None
+        if queries.cursor_ceiling(cursor) is not None:
+            # Read before the rows, so every row up to it is one this sync reads.
+            high_water = await self._cursor_high_water(table, columns)
+
         unsaved = 0
-        position = None
+        last_position = None
         async for doc, position in self._table_docs(
             table, key, order_by, where, parameters
         ):
             yield doc, None, OP_INDEX
+            if position[0] not in NOT_A_CURSOR_POSITION:
+                last_position = position
             unsaved += 1
-            if unsaved == CHECKPOINT_ROWS:
-                yield self._cursor_checkpoint(stream, cursor, position)
+            if unsaved == CHECKPOINT_ROWS and last_position is not None:
+                yield await self._cursor_checkpoint(
+                    stream, cursor, last_position, high_water
+                )
                 unsaved = 0
-        if unsaved:
-            yield self._cursor_checkpoint(stream, cursor, position)
+        if unsaved and last_position is not None:
+            yield await self._cursor_checkpoint(
+                stream, cursor, last_position, high_water
+            )
 
-    def _cursor_checkpoint(self, stream, cursor, position):
+    async def _cursor_checkpoint(self, stream, cursor, position, high_water):
         value, *pk = position
-        return Checkpoint(
-            stream,
-            {"cursor": {"column": cursor.name, "value": value, "pk": pk}}
-            | self._id_state(),
-        )
+        state = {"column": cursor.name, "value": value, "pk": pk}
+        if await self.postgresql_client.cursor_ceiling(cursor, value) != value:
+            # Rows above the ceiling are read again by every sync until the ceiling has passed them.
+            state = high_water
+        return Checkpoint(stream, {"cursor": state} | self._id_state())
