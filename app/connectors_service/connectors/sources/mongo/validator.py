@@ -6,12 +6,22 @@
 import fastjsonschema
 from connectors_sdk.filtering.validation import (
     AdvancedRulesValidator,
+    InvalidFilteringError,
     SyncRuleValidationResult,
 )
 from fastjsonschema import JsonSchemaValueException
 
 WRITE_STAGES = ("$out", "$merge")
 SUB_PIPELINE_STAGES = ("$lookup", "$unionWith")
+
+
+def check_find_options(find_options):
+    if find_options.get("allow_partial_results"):
+        msg = (
+            "Omit 'allow_partial_results' or set it to false in 'find'. "
+            "Documents on an unavailable shard could otherwise be deleted from the index."
+        )
+        raise InvalidFilteringError(msg)
 
 
 class MongoAdvancedRulesValidator(AdvancedRulesValidator):
@@ -67,32 +77,26 @@ class MongoAdvancedRulesValidator(AdvancedRulesValidator):
     async def validate(self, advanced_rules):
         try:
             MongoAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
-
-            if advanced_rules.get("find", {}).get("allow_partial_results"):
-                return SyncRuleValidationResult(
-                    rule_id=SyncRuleValidationResult.ADVANCED_RULES,
-                    is_valid=False,
-                    validation_message="'allow_partial_results' is not supported in 'find': documents on a shard that is unavailable would be missing from the sync and deleted from the index.",
-                )
-
-            pipeline = advanced_rules.get("aggregate", {}).get("pipeline", [])
-            write_stage = next(self._write_stages(pipeline), None)
-            if write_stage is not None:
-                return SyncRuleValidationResult(
-                    rule_id=SyncRuleValidationResult.ADVANCED_RULES,
-                    is_valid=False,
-                    validation_message=f"'{write_stage}' is not supported in an 'aggregate' pipeline: it writes to the source database.",
-                )
-
-            return SyncRuleValidationResult.valid_result(
-                rule_id=SyncRuleValidationResult.ADVANCED_RULES
-            )
-        except JsonSchemaValueException as e:
+            check_find_options(advanced_rules.get("find", {}))
+        except (JsonSchemaValueException, InvalidFilteringError) as e:
             return SyncRuleValidationResult(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES,
                 is_valid=False,
-                validation_message=e.message,
+                validation_message=str(e),
             )
+
+        pipeline = advanced_rules.get("aggregate", {}).get("pipeline", [])
+        write_stage = next(self._write_stages(pipeline), None)
+        if write_stage is not None:
+            return SyncRuleValidationResult(
+                rule_id=SyncRuleValidationResult.ADVANCED_RULES,
+                is_valid=False,
+                validation_message=f"'{write_stage}' is not supported in an 'aggregate' pipeline: it writes to the source database.",
+            )
+
+        return SyncRuleValidationResult.valid_result(
+            rule_id=SyncRuleValidationResult.ADVANCED_RULES
+        )
 
     def _write_stages(self, pipeline):
         """Yields the stages of a pipeline and of its sub-pipelines that write to a collection."""

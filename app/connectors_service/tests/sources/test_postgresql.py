@@ -41,7 +41,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.ext.asyncio.engine import AsyncEngine
 
 from connectors.es.management_client import ESManagementClient
-from connectors.es.sink import DELETES_QUEUED, OP_DELETE, OP_INDEX, Extractor
+from connectors.es.sink import DELETES_QUEUED, OP_DELETE, Extractor
 from connectors.protocol import JobType
 from connectors.sources.postgresql import (
     PostgreSQLAdvancedRulesValidator,
@@ -52,9 +52,15 @@ from connectors.sources.postgresql import (
 from connectors.sources.postgresql.datasource import id_values
 from connectors.sources.shared.database.generic_database import (
     DocumentIdCollisionError,
+    QueryIdColumnsError,
 )
 from tests.commons import AsyncIterator
-from tests.sources.support import create_source
+from tests.sources.support import create_source as create_source_with_defaults
+
+
+def create_source(klass, **extras):
+    return create_source_with_defaults(klass, **({"deconflicted_ids": False} | extras))
+
 
 ADVANCED_SNIPPET = "advanced_snippet"
 POSTGRESQL_CONNECTION_STRING = (
@@ -647,6 +653,49 @@ async def test_get_docs_with_advanced_rules(filtering, expected_response):
                 actual_response.append(doc[0])
 
             assert actual_response == expected_response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "primary_key, id_columns, query_columns, message",
+    [
+        ([], None, ["ids", "names"], "have no primary key"),
+        (["public_emp_table_ids"], None, ["names"], "does not return its id columns"),
+        (
+            ["public_emp_table_ids"],
+            ["public_emp_table_names"],
+            ["ids"],
+            "does not return its id columns public_emp_table_names",
+        ),
+    ],
+)
+async def test_yield_docs_custom_query_fails_without_id_columns(
+    primary_key, id_columns, query_columns, message
+):
+    async def data_streamer(**kwargs):
+        yield query_columns
+        yield [1]
+
+    async with create_source(
+        PostgreSQLDataSource,
+        database="xe",
+        tables="*",
+        schema="public",
+        port=5432,
+    ) as source:
+        with (
+            patch.object(
+                source, "get_primary_key", AsyncMock(return_value=(primary_key, []))
+            ),
+            patch.object(source.postgresql_client, "data_streamer", data_streamer),
+        ):
+            with pytest.raises(QueryIdColumnsError, match=message):
+                async for _ in source._yield_docs_custom_query(
+                    tables=[TABLE],
+                    query="select names from emp_table",
+                    id_columns=id_columns,
+                ):
+                    pass
 
 
 def test_table_primary_key_query():
@@ -1274,15 +1323,6 @@ async def test_get_docs_with_advanced_rules_raises_when_a_query_fails():
 async def run_full_sync(source, indexed_ids):
     """Runs the source through the Extractor against an index holding `indexed_ids`
     and returns the Extractor and the ids it queued for deletion."""
-    extractor, operations = await full_sync_operations(source, indexed_ids)
-    return extractor, [
-        doc_id for operation, doc_id in operations if operation == OP_DELETE
-    ]
-
-
-async def full_sync_operations(source, indexed_ids):
-    """Runs the source through the Extractor against an index holding `indexed_ids`
-    and returns the Extractor and the (operation, id) pairs it queued."""
     queue = Mock()
     queue.put = AsyncMock()
 
@@ -1308,12 +1348,12 @@ async def full_sync_operations(source, indexed_ids):
         )
         await extractor.run(docs(), JobType.FULL)
 
-    operations = [
-        (operation["_op_type"], operation["_id"])
+    deleted_ids = [
+        operation["_id"]
         for [operation], _ in queue.put.call_args_list
-        if isinstance(operation, dict)
+        if isinstance(operation, dict) and operation["_op_type"] == OP_DELETE
     ]
-    return extractor, operations
+    return extractor, deleted_ids
 
 
 INDEXED_IDS = [
@@ -1667,16 +1707,14 @@ async def test_yield_rows_for_query_closes_the_stream_when_the_id_column_is_miss
     async with create_postgresql_source() as source:
         source.postgresql_client.engine = engine
 
-        rows = [
-            row
-            async for row in source.yield_rows_for_query(
+        with pytest.raises(QueryIdColumnsError, match="does not return"):
+            async for _ in source.yield_rows_for_query(
                 primary_key_columns=["public_emp_table_ids"],
                 tables=[TABLE],
                 query=QUERY,
-            )
-        ]
+            ):
+                pass
 
-    assert rows == []
     assert engine.open_connections == 0
 
 
@@ -1757,48 +1795,6 @@ async def test_advanced_rules_statement_timeout_configuration(configured, expect
         advanced_rules_statement_timeout=configured,
     ) as source:
         assert source.postgresql_client.advanced_rules_statement_timeout == expected
-
-
-@pytest.mark.asyncio
-async def test_full_sync_replaces_the_documents_of_rows_whose_id_changed():
-    rows = [(7, "plain"), (1, "2_3"), ("1_2", 3), ("a_b", "c")]
-    ids_before_escaping = [
-        "xe_public_emp_table_7_plain",
-        # (1, "2_3") and ("1_2", 3) shared this document
-        "xe_public_emp_table_1_2_3",
-        "xe_public_emp_table_a_b_c",
-    ]
-    async with create_postgresql_source() as source:
-        with (
-            mock_tables(source, {TABLE: rows}),
-            patch.object(
-                source.postgresql_client,
-                "get_table_primary_key",
-                AsyncMock(return_value=["ids", "names"]),
-            ),
-        ):
-            extractor, operations = await full_sync_operations(
-                source, ids_before_escaping
-            )
-
-    assert extractor.error is None
-    assert operations == [
-        (OP_INDEX, "xe_public_emp_table_7_plain"),
-        (OP_INDEX, "xe_public_emp_table_1_2%5F3"),
-        (OP_INDEX, "xe_public_emp_table_1%5F2_3"),
-        (OP_INDEX, "xe_public_emp_table_a%5Fb_c"),
-        (OP_DELETE, "xe_public_emp_table_1_2_3"),
-        (OP_DELETE, "xe_public_emp_table_a_b_c"),
-    ]
-
-    ids_after_sync = set(ids_before_escaping)
-    for operation, doc_id in operations:
-        if operation == OP_DELETE:
-            ids_after_sync.remove(doc_id)
-        else:
-            ids_after_sync.add(doc_id)
-    assert len(ids_after_sync) == len(rows)
-    assert extractor.counters.get(DELETES_QUEUED) == 2
 
 
 def mock_keys(client, keys):

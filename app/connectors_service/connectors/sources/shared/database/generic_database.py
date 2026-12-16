@@ -4,11 +4,14 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import asyncio
+import functools
+import hashlib
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from asyncpg.exceptions._base import InternalClientError
+from connectors_sdk.source import BaseDataSource
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.utils import RetryStrategy, retryable
@@ -18,6 +21,24 @@ WILDCARD = "*"
 DEFAULT_FETCH_SIZE = 50
 DEFAULT_RETRY_COUNT = 3
 DEFAULT_WAIT_MULTIPLIER = 2
+DECONFLICTED_IDS = "deconflicted_ids"
+DECONFLICTED_IDS_LABEL = "Deconflicted document ids"
+# The most bytes Elasticsearch takes as a document id.
+ID_SIZE_LIMIT = 512
+
+
+def document_id_configuration(order):
+    return {
+        DECONFLICTED_IDS: {
+            "display": "toggle",
+            "label": DECONFLICTED_IDS_LABEL,
+            "order": order,
+            "tooltip": "Gives every row an id that no other row can have, so tables such as user and user_role can be synced into one index. Changing this setting changes document ids: the next full sync indexes every row under its new id and deletes the documents with the old ids.",
+            "type": "bool",
+            "ui_restrictions": ["advanced"],
+            "value": True,
+        }
+    }
 
 
 def configured_tables(tables):
@@ -49,6 +70,24 @@ def is_wildcard(tables):
     return tables in (WILDCARD, [WILDCARD])
 
 
+class QueryIdColumnsError(Exception):
+    """The rows of an advanced sync rule query cannot get a document id."""
+
+    @classmethod
+    def no_key(cls, tables, query):
+        return cls(
+            f"The advanced sync rule with the query '{query}' has no id columns: the tables {', '.join(tables)} have no primary key and the rule has no 'id_columns'. "
+            "Add 'id_columns' to the rule or a primary key to the tables. No documents were deleted."
+        )
+
+    @classmethod
+    def not_returned(cls, tables, query, missing):
+        return cls(
+            f"The advanced sync rule with the query '{query}' on the tables {', '.join(tables)} does not return its id columns {', '.join(sorted(missing))}. "
+            "Select them in the query or name the columns it returns in 'id_columns'. No documents were deleted."
+        )
+
+
 def map_column_names(column_names, schema=None, tables=None):
     prefix = ""
     if schema and len(schema.strip()) > 0:
@@ -56,14 +95,6 @@ def map_column_names(column_names, schema=None, tables=None):
     if tables and len(tables) > 0:
         prefix += f"{'_'.join(sorted(tables))}_"
     return [f"{prefix}{column}".lower() for column in column_names]
-
-
-def encode_id_value(value):
-    """`_` joins the values of a document id, so `_` and `%` are percent-encoded inside a value.
-    NULL becomes `%null`, which no encoded value equals."""
-    if value is None:
-        return "%null"
-    return str(value).replace("%", "%25").replace("_", "%5F")
 
 
 def hash_id(tables, row, primary_key_columns):
@@ -80,8 +111,42 @@ def hash_id(tables, row, primary_key_columns):
 
     return (
         f"{'_'.join(sorted(tables))}_"
-        f"{'_'.join(encode_id_value(row.get(pk)) for pk in primary_key_columns)}"
+        f"{'_'.join([str(pk_value) for pk in primary_key_columns if (pk_value := row.get(pk)) is not None])}"
     )
+
+
+def encode_id_part(value):
+    """`_` joins the parts of a deconflicted id and `,` the tables of a query, so both and `%` are percent-encoded inside a part."""
+    if value is None:
+        return "%null"
+    return str(value).replace("%", "%25").replace("_", "%5F").replace(",", "%2C")
+
+
+def deconflicted_id(names, tables, key_values, suffix=""):
+    """An id that splits into its parts in one way, so rows of different tables never share one.
+
+    An id over `ID_SIZE_LIMIT` bytes becomes `hash:<SHA-256 of that id>`, which no other id equals: every other id has a `_`.
+
+    Example:
+        names: db, public
+        tables: user_role
+        key values: 5
+        db_public_user%5Frole_5
+    """
+    doc_id = (
+        "_".join(
+            [
+                *(encode_id_part(name) for name in names),
+                ",".join(encode_id_part(table) for table in sorted(tables)),
+                *(encode_id_part(value) for value in key_values),
+            ]
+        )
+        + suffix
+    )
+    encoded = doc_id.encode("utf-8")
+    if len(encoded) > ID_SIZE_LIMIT:
+        return f"hash:{hashlib.sha256(encoded).hexdigest()}"
+    return doc_id
 
 
 class DocumentIdCollisionError(Exception):
@@ -90,16 +155,17 @@ class DocumentIdCollisionError(Exception):
 
 @dataclass(frozen=True)
 class IdValues:
-    """The text the values of a key column can have in a document id, encoded as `encode_id_value` does."""
+    """The text the values of a key column can have in a released document id, which is `str` of the value."""
 
     pattern: re.Pattern
     samples: tuple
     max_length: int | None = None
+    # A value can contain `_`, so it can read as several parts of an id.
+    splits: bool = False
 
     def can_be(self, text):
         return self.pattern.fullmatch(text) is not None and (
-            self.max_length is None
-            or len(text.replace("%25", "%").replace("%5F", "_")) <= self.max_length
+            self.max_length is None or len(text) <= self.max_length
         )
 
     def shared(self, other):
@@ -114,7 +180,7 @@ class IdValues:
         )
 
 
-ID_ANY = IdValues(re.compile(r"%null|(?:[^%_]|%25|%5F)*", re.DOTALL), ("1", "a"))
+ID_ANY = IdValues(re.compile(r"[^_]*", re.DOTALL), ("1", "a"), splits=True)
 ID_INTEGER = IdValues(re.compile(r"-?\d+"), ("1",))
 ID_NUMBER = IdValues(
     re.compile(
@@ -134,12 +200,12 @@ ID_UUID = IdValues(
 
 def id_text(max_length):
     """The values of a character column of at most `max_length` characters."""
-    return IdValues(ID_ANY.pattern, ID_ANY.samples, max_length)
+    return IdValues(ID_ANY.pattern, ID_ANY.samples, max_length, splits=True)
 
 
 @dataclass(frozen=True)
 class IdShape:
-    """How the document ids of one table or query are built: `prefix`, then the values of `key`, joined by `_`."""
+    """How the released document ids of one table or query are built: `prefix`, then the values of `key`, joined by `_`."""
 
     name: str
     prefix: str
@@ -147,7 +213,7 @@ class IdShape:
 
 
 def _shared_id(first, second):
-    """A document id that rows of both shapes can get, `None` if no two rows can."""
+    """A document id that rows of both shapes can get from key values without `_`, `None` if no two rows can."""
     left = [*first.prefix.split("_"), *first.key]
     right = [*second.prefix.split("_"), *second.key]
     if len(left) != len(right):
@@ -166,6 +232,67 @@ def _shared_id(first, second):
             return None
         parts.append(part)
     return "_".join(parts)
+
+
+def _same_part(one, other):
+    if isinstance(one, str) and isinstance(other, str):
+        return one == other
+    if isinstance(one, str):
+        return other.splits or other.can_be(one)
+    if isinstance(other, str):
+        return one.splits or one.can_be(other)
+    return one.splits or other.splits or one.shared(other) is not None
+
+
+def _can_share_id(first, second):
+    """Whether rows of both shapes can get the same id when a key value with `_` reads as several parts."""
+    left = [*first.prefix.split("_"), *first.key]
+    right = [*second.prefix.split("_"), *second.key]
+
+    def splits(item):
+        return not isinstance(item, str) and item.splits
+
+    @functools.cache
+    def reachable(i, j):
+        """Both sides have written the same parts, the last one from item `i - 1` and item `j - 1`."""
+        if i == len(left) and j == len(right):
+            return True
+        steps = []
+        if i < len(left) and j < len(right):
+            steps.append((i + 1, j + 1))
+        if i < len(left) and j > 0 and splits(right[j - 1]):
+            steps.append((i + 1, j))
+        if j < len(right) and i > 0 and splits(left[i - 1]):
+            steps.append((i, j + 1))
+        return any(
+            _same_part(left[a - 1], right[b - 1]) and reachable(a, b) for a, b in steps
+        )
+
+    return reachable(0, 0)
+
+
+def ambiguous_key(shape):
+    """Whether two rows of the shape can get the same id: with two columns that can hold `_`, `a_b` and `c` read as `a` and `b_c`."""
+    return sum(values.splits for values in shape.key) > 1
+
+
+def ambiguous_pairs(shapes):
+    """The names of the shapes whose rows can get the same id only when a key value contains `_`, in pairs."""
+    return [
+        (first.name, second.name)
+        for index, first in enumerate(shapes)
+        for second in shapes[index + 1 :]
+        if _shared_id(first, second) is None and _can_share_id(first, second)
+    ]
+
+
+def ambiguous_ids_warning(names):
+    """What a sync logs for the tables in `names`, whose rows share an id for some key values."""
+    return (
+        f"Rows of {'; '.join(names)} get the same document id for some key values: the id is the table name and the primary key values joined by '_', "
+        "so a value that contains '_' reads like two values or like a part of a table name. One document then replaces the other. "
+        f"Turn on '{DECONFLICTED_IDS_LABEL}' to give every row its own id."
+    )
 
 
 def related_id_prefixes(prefixes):
@@ -200,38 +327,89 @@ def check_document_ids(shapes):
             f"Rows of different tables can get the same document id: {'; '.join(collisions[:5])}"
             f"{f' and {len(collisions) - 5} more pairs' if len(collisions) > 5 else ''}. "
             "The id is the table name and the primary key values joined by '_', and one document would replace the other, "
-            "so nothing is synced. Rename one table of each pair, or sync them with separate connectors into separate indices."
+            "so nothing is synced. Rename one table of each pair, sync them with separate connectors into separate indices, "
+            f"or turn on '{DECONFLICTED_IDS_LABEL}'."
         )
         raise DocumentIdCollisionError(msg)
 
 
-async def check_table_ids(prefixes, key_values):
-    """Raises `DocumentIdCollisionError` if rows of two tables can get the same document id.
+class SqlDocumentIds(BaseDataSource):
+    """Builds the document ids of a SQL source, as released or deconflicted."""
 
-    `prefixes` maps a table to the text of its ids before the key values.
-    `key_values` returns the `IdValues` of the key columns of a table, in the order an id has them.
-    """
-    shapes = []
-    for table in sorted(related_id_prefixes(prefixes)):
-        key = await key_values(table)
-        if key:
-            shapes.append(IdShape(f"table '{table}'", prefixes[table], tuple(key)))
-    check_document_ids(shapes)
+    _id_suffix = ""
 
+    @classmethod
+    def existing_connector_values(cls):
+        return {DECONFLICTED_IDS: False}
 
-def check_query_ids(queries):
-    """Raises `DocumentIdCollisionError` if rows of two advanced rule queries can get the same document id.
-
-    `queries` are triples of the tables of a rule, their id prefix and the number of id columns. Queries on the same tables share ids.
-    """
-    shapes = {}
-    for tables, prefix, id_columns in queries:
-        shapes[tuple(sorted(tables)), id_columns] = IdShape(
-            f"the query on {', '.join(sorted(tables))}",
-            prefix,
-            (ID_ANY,) * id_columns,
+    @property
+    def _deconflicted_ids(self):
+        # A configuration without the field was stored before the field existed, and reading it would return the default of new connectors.
+        return self.configuration.has_field(DECONFLICTED_IDS) and bool(
+            self.configuration[DECONFLICTED_IDS]
         )
-    check_document_ids(list(shapes.values()))
+
+    def _id_names(self):
+        """The names a deconflicted id starts with, the ones the released ids start with."""
+        raise NotImplementedError
+
+    def _deconflicted_id(self, tables, row, key_names):
+        return deconflicted_id(
+            self._id_names(),
+            tables,
+            [row.get(name) for name in key_names],
+            self._id_suffix,
+        )
+
+    def _warn_ambiguous_ids(self, names):
+        """Logs once per sync for the tables in `names`, whose rows share a released id for some key values."""
+        seen = self.__dict__.setdefault("_ambiguous_ids", set())
+        names = [name for name in names if name not in seen]
+        if names:
+            seen.update(names)
+            self._logger.warning(ambiguous_ids_warning(names))
+
+    async def _check_table_ids(self, prefixes, key_values):
+        """Raises `DocumentIdCollisionError` if rows of two tables can get the same document id.
+
+        `prefixes` maps a table to the text of its ids before the key values.
+        `key_values` returns the `IdValues` of the key columns of a table, in the order an id has them.
+        """
+        if self._deconflicted_ids:
+            return
+        shapes = []
+        for table in sorted(related_id_prefixes(prefixes)):
+            key = await key_values(table)
+            if key:
+                shapes.append(IdShape(f"table '{table}'", prefixes[table], tuple(key)))
+        check_document_ids(shapes)
+        self._warn_ambiguous_ids(
+            f"{first} and {second}" for first, second in ambiguous_pairs(shapes)
+        )
+
+    async def _warn_ambiguous_key(self, table, key_values):
+        """Logs if two rows of the table can get the same document id. Only a key of several columns can do that."""
+        if self._deconflicted_ids:
+            return
+        shape = IdShape(f"table '{table}'", "", tuple(await key_values(table)))
+        if ambiguous_key(shape):
+            self._warn_ambiguous_ids([shape.name])
+
+    def _check_query_ids(self, queries):
+        """Raises `DocumentIdCollisionError` if rows of two advanced rule queries can get the same document id.
+
+        `queries` are triples of the tables of a rule, their id prefix and the number of id columns. Queries on the same tables share ids.
+        """
+        if self._deconflicted_ids:
+            return
+        shapes = {}
+        for tables, prefix, id_columns in queries:
+            shapes[tuple(sorted(tables)), id_columns] = IdShape(
+                f"the query on {', '.join(sorted(tables))}",
+                prefix,
+                (ID_ANY,) * id_columns,
+            )
+        check_document_ids(list(shapes.values()))
 
 
 async def fetch(
