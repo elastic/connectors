@@ -25,6 +25,10 @@ class MSSQLQueries(Queries):
         """Query to get the primary key"""
         return f"SELECT C.COLUMN_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS T JOIN INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE C ON C.CONSTRAINT_NAME=T.CONSTRAINT_NAME WHERE C.TABLE_NAME='{kwargs['table']}' and C.TABLE_SCHEMA='{kwargs['schema']}' and T.CONSTRAINT_TYPE='PRIMARY KEY'"
 
+    def table_primary_key_types(self, **kwargs):
+        """Query to get name and type of the primary key columns"""
+        return f"SELECT C.COLUMN_NAME, COL.DATA_TYPE FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS T JOIN INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE C ON C.CONSTRAINT_NAME=T.CONSTRAINT_NAME JOIN INFORMATION_SCHEMA.COLUMNS COL ON COL.TABLE_SCHEMA=C.TABLE_SCHEMA AND COL.TABLE_NAME=C.TABLE_NAME AND COL.COLUMN_NAME=C.COLUMN_NAME WHERE C.TABLE_NAME='{kwargs['table']}' and C.TABLE_SCHEMA='{kwargs['schema']}' and T.CONSTRAINT_TYPE='PRIMARY KEY'"
+
     def table_data(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get the table data"""
         return f'SELECT * FROM {kwargs["schema"]}."{kwargs["table"]}"'

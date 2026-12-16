@@ -14,8 +14,25 @@ from connectors.sources.mssql.validator import MSSQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    ID_ANY,
+    ID_NUMBER,
+    check_query_ids,
+    check_table_ids,
     hash_id,
     map_column_names,
+)
+
+NUMERIC_TYPES = (
+    "tinyint",
+    "smallint",
+    "int",
+    "bigint",
+    "decimal",
+    "numeric",
+    "float",
+    "real",
+    "money",
+    "smallmoney",
 )
 
 # Connector will skip the below tables if it gets from the input
@@ -199,6 +216,26 @@ class MSSQLDataSource(BaseDataSource):
                 f"Skipping query {query} for tables {', '.join(tables)} as primary key column name is not present in query."
             )
 
+    def _id_prefix(self, tables):
+        return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
+
+    async def _key_id_values(self, table):
+        types = await self.mssql_client.get_table_primary_key_types(table)
+        return [
+            ID_NUMBER if types.get(column) in NUMERIC_TYPES else ID_ANY
+            for column in await self.mssql_client.get_table_primary_key(table)
+        ]
+
+    async def _check_query_ids(self, rules):
+        queries = []
+        for rule in rules:
+            tables = rule.get("tables")
+            id_columns = rule.get("id_columns") or await self.get_primary_key(
+                tables=tables
+            )
+            queries.append((tables, self._id_prefix(tables), len(id_columns)))
+        check_query_ids(queries)
+
     async def fetch_documents_from_table(self, table):
         """Fetches all the table entries and format them in Elasticsearch documents
 
@@ -338,6 +375,7 @@ class MSSQLDataSource(BaseDataSource):
             self._logger.info(
                 f"Fetching records from the database using advanced sync rules: {advanced_rules}"
             )
+            await self._check_query_ids(advanced_rules)
             for rule in advanced_rules:
                 query = rule.get("query")
                 tables = rule.get("tables")
@@ -353,7 +391,7 @@ class MSSQLDataSource(BaseDataSource):
                 ):
                     yield row, None
         else:
-            table_count = 0
+            tables = []
             async for table in self.mssql_client.get_tables_to_fetch():
                 if (
                     self.database in TABLES_TO_SKIP.keys()
@@ -363,11 +401,16 @@ class MSSQLDataSource(BaseDataSource):
                         f"Skip table: {table} in database: {self.database}"
                     )
                     continue
+                tables.append(table)
 
-                table_count += 1
+            await check_table_ids(
+                {table: self._id_prefix([table]) for table in tables},
+                self._key_id_values,
+            )
+            for table in tables:
                 async for row in self.fetch_documents_from_table(table=table):
                     yield row, None
-            if table_count < 1:
+            if not tables:
                 self._logger.warning(
                     f"Fetched 0 tables for schema: {self.schema} and database: {self.database}"
                 )

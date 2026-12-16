@@ -145,6 +145,22 @@ class PostgreSQLClient:
 
         return primary_keys
 
+    async def get_table_primary_key_types(self, table):
+        return {
+            name: (type_, category)
+            async for name, type_, category in fetch(
+                cursor_func=partial(
+                    self.get_cursor,
+                    self.queries.table_primary_key_types(
+                        schema=self.schema,
+                        table=table,
+                    ),
+                ),
+                fetch_size=self.fetch_size,
+                retry_count=self.retry_count,
+            )
+        }
+
     def _retryable(self, func):
         return retryable(
             retries=self.retry_count,
