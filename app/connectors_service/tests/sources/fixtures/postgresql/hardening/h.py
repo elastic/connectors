@@ -153,6 +153,7 @@ class Service:
         log_level="INFO",
         env=None,
         service_extra="",
+        args=(),
     ):
         self.name = name
         connector_ids = [cid + SUFFIX for cid in connector_ids]
@@ -160,6 +161,7 @@ class Service:
         self.log_path = os.path.join(LOGS, f"service-{name}.log")
         self.process = None
         self.env = env
+        self.args = list(args)
         connectors = "".join(
             f"  - connector_id: {cid}\n    service_type: postgresql\n"
             for cid in connector_ids
@@ -184,7 +186,7 @@ class Service:
                 os.path.join(HERE, "killpoint.py"),
             ]
         self.process = subprocess.Popen(
-            [*command, "-c", self.config],
+            [*command, "-c", self.config, *self.args],
             stdout=self.log_file,
             stderr=subprocess.STDOUT,
             cwd=SERVICE_DIR,
@@ -538,7 +540,8 @@ class Connector:
         name = await self.slot_name()
         row = await pg.fetchrow(
             "SELECT confirmed_flush_lsn::text AS confirmed, restart_lsn::text AS restart, wal_status, active, active_pid, "
-            "pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint AS retained FROM pg_replication_slots WHERE slot_name = $1",
+            "pg_wal_lsn_diff(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END, restart_lsn)::bigint AS retained "
+            "FROM pg_replication_slots WHERE slot_name = $1",
             name,
         )
         return dict(row) if row else None

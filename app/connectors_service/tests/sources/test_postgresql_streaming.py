@@ -2984,3 +2984,52 @@ async def test_full_sync_that_lost_its_slot_deletes_what_it_wrote_for_rows_that_
 
     assert set(es.docs) == {"xe_public_a_2", "xe_public_a_3", "xe_public_a_4"}
     assert position(connector_index, "a") == "0/2000"
+
+
+async def test_reader_that_does_not_end_is_asked_again(database):
+    replication = LogicalReplication(database, "1", Mock())
+    database.slot = {"active_pid": 4711}
+    asked = []
+
+    async def _rows(query):
+        if query.startswith("SELECT pg_terminate_backend("):
+            asked.append(query)
+            if len(asked) == 2:
+                database.slot["active_pid"] = None
+            return [(True,)]
+        return [(json.dumps(database.slot),)]
+
+    with (
+        patch.object(database, "rows", side_effect=_rows),
+        patch("connectors.sources.postgresql.cdc.SLOT_TERMINATE_AGAIN", 0.05),
+    ):
+        await replication.end_reader(NAME)
+
+    assert len(asked) == 2
+
+
+async def test_client_repeats_a_statement_when_the_table_changed_after_its_columns_were_read():
+    client = sized_client()
+    renamed = Column("text", "text", "S", None)
+    client.table_columns.side_effect = [[PAGE_KEY, BODY], [PAGE_KEY, renamed]]
+    gone = ProgrammingError("SELECT", None, Exception("column body does not exist"))
+    read = AsyncMock(side_effect=[gone, (["id", "text"], [(1, "a")])])
+
+    assert await client._rows_of("orders", [PAGE_KEY], read) == (
+        ["id", "text"],
+        [(1, "a")],
+    )
+    assert read.await_count == 2
+
+
+async def test_client_gives_up_on_a_table_that_keeps_changing():
+    client = sized_client()
+    client.table_columns.side_effect = [
+        [PAGE_KEY, Column(f"c{n}", "text", "S", None)] for n in range(10)
+    ]
+    read = AsyncMock(side_effect=denied("SELECT"))
+
+    with pytest.raises(ProgrammingError):
+        await client._rows_of("orders", [PAGE_KEY], read)
+
+    assert read.await_count == 4

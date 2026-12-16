@@ -23,6 +23,10 @@ stats = {"bulk": 0, "bulk_429": 0, "item_429": 0, "status": 0, "delayed": 0}
 rng = random.Random(1)
 
 
+# The client refuses a server whose answers lack this header, which Elasticsearch sends with every answer.
+PRODUCT = {"X-Elastic-Product": "Elasticsearch"}
+
+
 async def control(request):
     global faults
     if request.method == "POST":
@@ -51,6 +55,7 @@ async def proxy(request):
                     "status": 429,
                 },
                 status=429,
+                headers=PRODUCT,
             )
     if (
         faults.get("status")
@@ -64,6 +69,7 @@ async def proxy(request):
                 "status": faults["status"],
             },
             status=faults["status"],
+            headers=PRODUCT,
         )
     headers = {
         k: v
@@ -106,7 +112,9 @@ async def proxy(request):
                 for op, meta, _ in operations
             ]
             stats["item_429"] += len(items)
-            return web.json_response({"took": 0, "errors": True, "items": items})
+            return web.json_response(
+                {"took": 0, "errors": True, "items": items}, headers=PRODUCT
+            )
     async with request.app["session"].request(
         request.method, UPSTREAM + request.path_qs, data=body, headers=headers
     ) as response:

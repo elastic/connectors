@@ -11,3 +11,5 @@ shared_preload_libraries=pg_stat_statements, and an Elasticsearch with the strea
   ./runx.sh x5 x5.py ramp            write load ramp; other phases: backpressure, unrelated, overrun (the last two were never run)
   ./runx.sh x6 x6.py                 full sync overlapping key moves and deletes, modes full and streaming
   ./runx.sh x7 x7.py 75              soak of 75 minutes
+  ./runx.sh x8 x8.py                 WAL the two slots of a connector retain during a full sync under write load
+PGH_LOGS names the log directory.

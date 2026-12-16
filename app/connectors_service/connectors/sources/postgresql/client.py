@@ -75,6 +75,7 @@ class TableSnapshot:
 
 
 DEFAULT_QUERY_TIMEOUT = 300
+COLUMN_CHANGE_RETRIES = 3
 DEFAULT_MAX_COLUMN_SIZE = 1024 * 1024
 # Rows with a value above the size limit that are logged one by one per table, the rest is counted.
 OVERSIZED_ROWS_LOGGED = 10
@@ -357,7 +358,7 @@ class PostgreSQLClient:
         Values above the size limit are cut or left out. Date and time values outside the range of Python
         are read as NULL once the driver could not decode a row, one such value would otherwise fail every sync of the table.
         """
-        fresh = table not in self._columns
+        attempts = 0
         while True:
             columns = self._columns.get(table)
             if columns is None:
@@ -381,11 +382,14 @@ class PostgreSQLClient:
                 )
                 self._out_of_range.add(table)
             except ProgrammingError:
-                if fresh or select is None:
+                # The statement names the columns of the table, which can have changed since they were read.
+                attempts += 1
+                if select is None or attempts > COLUMN_CHANGE_RETRIES:
                     raise
-                # The columns were read earlier and the table can have changed since.
-                self.forget_columns(table)
-                fresh = True
+                current = await self.table_columns(table)
+                if current == columns:
+                    raise
+                self._columns[table] = current
         if OVERSIZED_COLUMN not in column_names:
             return column_names, rows
         return self._without_oversized(table, keep, list(column_names), rows)

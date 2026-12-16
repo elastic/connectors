@@ -238,7 +238,8 @@ async def main():
             "idle_in_transaction_session_timeout = '1s'",
             "idle_in_transaction_session_timeout 1s",
         )
-        await role_setting("idle_session_timeout = '1s'", "idle_session_timeout 1s")
+        if await rig.admin.fetchval("SHOW server_version_num") >= "140000":
+            await role_setting("idle_session_timeout = '1s'", "idle_session_timeout 1s")
         # A lock held on a streamed table while the connector reads it.
         await rig.admin.execute(f"ALTER ROLE {CONN_USER} SET lock_timeout = '200ms'")
         locker = await rig.admin.acquire()

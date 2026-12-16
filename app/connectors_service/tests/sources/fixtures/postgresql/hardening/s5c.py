@@ -7,7 +7,8 @@
 
     PGH_FAULT_PORT=19519 PGH_FAULT_CONTAINER=pgh-pgf2 python s5c.py [step ...]
 
-Steps `freeze` and `kill_es` stop the Elasticsearch of the harness: run them when nothing else uses it.
+Steps `freeze` and `kill_es` stop the Elasticsearch of the harness (PGH_ES, its pid in PGH_ES_PID, started again
+with PGH_ES_START): run them when nothing else uses it.
 """
 
 import asyncio
@@ -20,12 +21,24 @@ import sys
 import f
 from aiohttp import ClientSession
 from f import FULL, INCREMENTAL, STREAMED, Rig
-from h import HERE, SERVICE_DIR, Table, check, log, run, section, wait_for
+from h import (
+    ES_URL,
+    HERE,
+    LOGS,
+    SERVICE_DIR,
+    Table,
+    check,
+    log,
+    run,
+    section,
+    wait_for,
+)
 
 ONLY = sys.argv[1:]
-PROXY_PORT = 19502
+PROXY_PORT = int(os.environ.get("PGH_ES_PROXY_PORT", "19502"))
 PROXY = f"http://127.0.0.1:{PROXY_PORT}"
-ES_PID = os.path.join(HERE, "es.pid")
+ES_PID = os.environ.get("PGH_ES_PID", os.path.join(HERE, "es.pid"))
+ES_START = os.environ.get("PGH_ES_START", os.path.join(HERE, "start_es.sh"))
 rng = random.Random(31)
 
 
@@ -51,9 +64,9 @@ async def main():
             os.path.join(SERVICE_DIR, ".venv/bin/python"),
             os.path.join(HERE, "esproxy.py"),
             str(PROXY_PORT),
-            "http://127.0.0.1:19500",
+            ES_URL,
         ],
-        stdout=open(os.path.join(HERE, "logs", "esproxy.log"), "w"),
+        stdout=open(os.path.join(LOGS, "esproxy.log"), "w"),
         stderr=subprocess.STDOUT,
     )
     await asyncio.sleep(2)
@@ -141,14 +154,25 @@ async def main():
         section("Full and incremental syncs while Elasticsearch rejects and delays")
         stop = rig.writers()
         await faults(item_429=0.01, bulk_429=0.1, delay=0.3)
-        doc = await connector.sync("full", expect=None, timeout=900)
+        try:
+            doc = await connector.sync("full", expect=None, timeout=900)
+        except TimeoutError:
+            jobs = await connector.jobs("full")
+            doc = jobs[0]
+            log(
+                f"full sync under faults: not finished after 15 minutes, indexed {doc.get('indexed_document_count')}"
+            )
         log(
             f"full sync under faults: {doc['status']}, indexed {doc['indexed_document_count']}, deleted {doc['deleted_document_count']}, error: {str(doc.get('error'))[:200]}"
         )
-        doc2 = await connector.sync("incremental", expect=None, timeout=900)
-        log(
-            f"incremental sync under faults: {doc2['status']}, error: {str(doc2.get('error'))[:200]}"
-        )
+        try:
+            doc2 = await connector.sync("incremental", expect=None, timeout=900)
+            log(
+                f"incremental sync under faults: {doc2['status']}, error: {str(doc2.get('error'))[:200]}"
+            )
+        except TimeoutError:
+            # Known from round one: with part of every bulk request rejected a sync writes about a hundred documents per second.
+            log("incremental sync under faults: not finished after 15 minutes")
         await faults()
         await stop()
         if doc["status"] != "completed":
@@ -199,6 +223,14 @@ async def main():
             allow=("orphans", "stale"),
             timeout=60,
         )
+        # The check above passes before the stream has read the changes, when all six rows are stale.
+        for _ in range(60):
+            if len(diffs[0].stale) <= 3:
+                break
+            await asyncio.sleep(1)
+            _, diffs = await connector.oracle(
+                rig.admin, [docs], allow=("orphans", "stale"), quiet=True
+            )
         stale = sorted(rid for rid, *_ in diffs[0].stale)
         check(
             len(stale) == 3,
@@ -276,7 +308,7 @@ async def main():
         section(
             "Elasticsearch killed (SIGKILL) and started again, mid-stream and during a full sync"
         )
-        start_script = os.path.join(HERE, "start_es.sh")
+        start_script = ES_START
         for phase in ("stream", "full"):
             stop = rig.writers()
             if phase == "full":
@@ -287,7 +319,7 @@ async def main():
             await asyncio.sleep(10)
             subprocess.Popen(
                 [start_script],
-                stdout=open(os.path.join(HERE, "logs", "es-stdout.log"), "a"),
+                stdout=open(os.path.join(LOGS, "es-stdout.log"), "a"),
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )

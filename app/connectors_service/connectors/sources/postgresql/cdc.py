@@ -31,6 +31,7 @@ MINIMUM_VERSION = 130000
 STANDBY_DECODING_VERSION = 160000
 DEFAULT_SLOT_CREATION_TIMEOUT = 300
 SLOT_RELEASE_TIMEOUT = 10
+SLOT_TERMINATE_AGAIN = 1
 # How long a slot waits for open transactions before the log names them, and how often it names them again.
 SLOT_WAIT_NOTICE_SECONDS = 10
 SLOT_WAIT_REPEAT_SECONDS = 60
@@ -614,6 +615,19 @@ class LogicalReplication:
         self._logger.warning(
             f"Replication slot '{name}' is still read by backend {pid}, terminating it"
         )
+        deadline = time.monotonic() + SLOT_RELEASE_TIMEOUT
+        asked = None
+        while time.monotonic() < deadline:
+            # A backend whose client does not read blocks while it sends its last message. Asked again, it ends without it.
+            if asked is None or time.monotonic() - asked >= SLOT_TERMINATE_AGAIN:
+                await self._terminate_reader(name, pid)
+                asked = time.monotonic()
+            slot = await self.slot(name)
+            if slot is None or slot.get("active_pid") != pid:
+                break
+            await asyncio.sleep(0.2)
+
+    async def _terminate_reader(self, name, pid):
         try:
             await self._rows(self._client.queries.terminate_backend(pid=int(pid)))
         except ProgrammingError as e:
@@ -624,12 +638,6 @@ class LogicalReplication:
                 f"End it as an administrator: SELECT pg_terminate_backend({pid})"
             )
             raise StreamingSetupError(msg) from e
-        deadline = time.monotonic() + SLOT_RELEASE_TIMEOUT
-        while time.monotonic() < deadline:
-            slot = await self.slot(name)
-            if slot is None or not slot.get("active_pid"):
-                break
-            await asyncio.sleep(0.2)
 
     async def drop_slot(self, name):
         if await self.slot(name) is None:

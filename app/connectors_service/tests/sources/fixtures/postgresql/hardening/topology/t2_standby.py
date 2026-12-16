@@ -9,6 +9,7 @@ python t2_standby.py <major> <primary port> <standby port>
 """
 
 import asyncio
+import os
 import sys
 import time
 
@@ -28,7 +29,8 @@ from h import (
 from tcommon import TABLES, churn, churn_once, doc_count, owner_pool, psql, setup_tables
 
 VER, PPORT, SPORT = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-A, B = f"pgh-t-pg{VER}a", f"pgh-t-pg{VER}b"
+PREFIX = os.environ.get("PGH_T_PREFIX", "pgh-t-")
+A, B = f"{PREFIX}pg{VER}a", f"{PREFIX}pg{VER}b"
 DB = "t_sb"
 
 

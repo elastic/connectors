@@ -1,10 +1,11 @@
 #!/bin/bash
 # mkpair.sh <major> <primary port> <standby port> [extra args]: a primary and a physical standby. PGH_T_PREFIX (pgh-t-) prefixes the names of containers and network.
+# PGH_T_FEEDBACK= leaves hot_standby_feedback at its default (off), where ALTER SYSTEM can change it.
 V=$1; PP=$2; SP=$3; shift 3
 P=${PGH_T_PREFIX:-pgh-t-}; A=${P}pg${V}a; B=${P}pg${V}b; NET=${P}net
 docker network inspect $NET >/dev/null 2>&1 || docker network create $NET >/dev/null
 docker rm -fv $A $B >/dev/null 2>&1
-CONF="-c wal_level=logical -c max_slot_wal_keep_size=1GB -c wal_sender_timeout=60s -c max_connections=100 -c hot_standby_feedback=on -c max_replication_slots=10 -c max_wal_senders=10 -c log_min_messages=warning"
+CONF="-c wal_level=logical -c max_slot_wal_keep_size=1GB -c wal_sender_timeout=60s -c max_connections=100 ${PGH_T_FEEDBACK--c hot_standby_feedback=on} -c max_replication_slots=10 -c max_wal_senders=10 -c log_min_messages=warning"
 docker run -d --name $A --network $NET -e POSTGRES_PASSWORD=changeme -p 127.0.0.1:$PP:5432 postgres:$V $CONF "$@" >/dev/null
 for i in $(seq 1 60); do docker exec $A psql -U postgres -h 127.0.0.1 -Atc "select 1" >/dev/null 2>&1 && break; sleep 1; done
 sleep 2

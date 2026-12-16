@@ -7,8 +7,8 @@
 
     python t7_conflict.py <major> <primary port> <standby port>
 
-The standby has to run with hot_standby_feedback = off (mkpair.sh <major> <ports> "-c hot_standby_feedback=off"),
-otherwise the primary keeps what the slot needs.
+The standby has to run with hot_standby_feedback = off, set where ALTER SYSTEM can change it
+(PGH_T_FEEDBACK= mkpair.sh <major> <ports>), otherwise the primary keeps what the slot needs.
 """
 
 import asyncio
@@ -56,6 +56,8 @@ async def main():
     admin = await fresh_database(DB, port=PPORT)
     owner = await owner_pool(DB, PPORT)
     await setup_tables(owner)
+    # The standby has the database once it replayed its creation.
+    await asyncio.sleep(5)
     standby = await asyncpg.create_pool(dsn(DB, port=SPORT), min_size=1, max_size=4)
     feedback = await standby.fetchval("SHOW hot_standby_feedback")
     check(feedback == "off", f"the standby runs with hot_standby_feedback = {feedback}")
@@ -139,6 +141,10 @@ async def main():
         await standby.execute("ALTER SYSTEM SET hot_standby_feedback = on")
         await standby.execute("SELECT pg_reload_conf()")
         await asyncio.sleep(15)
+        check(
+            await standby.fetchval("SHOW hot_standby_feedback") == "on",
+            "hot_standby_feedback is on for the repair",
+        )
         doc = await full_sync_on_standby(connector, admin)
         check(
             doc["status"] == "completed",
