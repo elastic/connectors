@@ -112,7 +112,7 @@ ftest= [
     "boto3==1.34.69",
     "faker==18.11.2",
     "flask==2.3.2",
-    "flask_limiter==3.3.1",
+    "flask_limiter==4.1.1",
     "google-auth==2.40.3",
     "google-cloud-storage==2.10.0",
     "mysql-connector-python==9.0.0",
