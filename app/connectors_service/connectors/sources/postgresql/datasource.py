@@ -417,7 +417,9 @@ class PostgreSQLDataSource(BaseDataSource):
         await super().validate_config()
         self._table_cursor_columns()
 
-    async def _table_docs(self, table, key, order_by, where=None, parameters=None):
+    async def _table_docs(
+        self, table, key, order_by, where=None, parameters=None, snapshot=None
+    ):
         """Yields the document and the position of every row of a table, in the order of the columns `order_by`."""
         stream = self._table_stream(table)
         key_names = map_column_names(
@@ -427,7 +429,7 @@ class PostgreSQLDataSource(BaseDataSource):
         )
         try:
             async for column_names, rows in self.postgresql_client.table_pages(
-                table, order_by, where, parameters
+                table, order_by, where, parameters, snapshot=snapshot
             ):
                 column_names = map_column_names(
                     column_names=column_names, schema=self.schema, tables=[table]
@@ -468,34 +470,41 @@ class PostgreSQLDataSource(BaseDataSource):
 
         state = (checkpoint.state if checkpoint is not None else None) or {}
         position = state.get("pk")
-        if "cursor" in state:
-            cursor_state = state["cursor"]
-        else:
-            # Rows that change while the table is read get a cursor value above this one, so the first incremental sync starts here.
-            cursor_state = await self._cursor_high_water(table, columns)
-
         where, parameters = None, None
         if position is not None:
             queries = self.postgresql_client.queries
             where = queries.after(key)
             parameters = queries.position_parameters(position)
 
+        # Read page by page without one, a row whose key moves behind the reader is missed and its document deleted.
+        snapshot = await self.postgresql_client.table_snapshot()
         unsaved = 0
-        async for doc, position in self._table_docs(table, key, key, where, parameters):
-            yield doc, None
-            unsaved += 1
-            if unsaved == CHECKPOINT_ROWS:
-                yield Checkpoint(stream, {"pk": position, "cursor": cursor_state})
-                unsaved = 0
+        try:
+            if "cursor" in state:
+                cursor_state = state["cursor"]
+            else:
+                # Read in the snapshot of the rows, the first incremental sync starts at the changes they don't have.
+                cursor_state = await self._cursor_high_water(table, columns, snapshot)
+            async for doc, position in self._table_docs(
+                table, key, key, where, parameters, snapshot=snapshot
+            ):
+                yield doc, None
+                unsaved += 1
+                if unsaved == CHECKPOINT_ROWS:
+                    yield Checkpoint(stream, {"pk": position, "cursor": cursor_state})
+                    unsaved = 0
+        finally:
+            if snapshot is not None:
+                await snapshot.close()
         yield Checkpoint(
             stream, {"pk": position, "cursor": cursor_state}, complete=True
         )
 
-    async def _cursor_high_water(self, table, columns):
+    async def _cursor_high_water(self, table, columns, snapshot=None):
         cursor = self._cursor_column(table, columns)
         if cursor is None:
             return None
-        value = await self.postgresql_client.cursor_high_water(table, cursor)
+        value = await self.postgresql_client.cursor_high_water(table, cursor, snapshot)
         return {"column": cursor.name, "value": value, "pk": None}
 
     async def _snapshot_query(self, rule):
