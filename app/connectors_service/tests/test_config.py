@@ -169,3 +169,16 @@ def test_service_lifecycle_intervals_are_consistent():
     assert service["preflight_idle"] >= 1
     assert service["max_concurrent_content_syncs"] >= 1
     assert 0 < service["max_file_download_size"] <= 1024**3
+
+
+def test_long_polling_is_on_by_default():
+    service = add_defaults({})["service"]
+
+    assert service["long_poll"] is True
+    assert 0 < service["long_poll_min_interval"] < service["idling"]
+
+
+def test_long_polling_can_be_turned_off():
+    service = add_defaults({"service": {"long_poll": False}})["service"]
+
+    assert service["long_poll"] is False
