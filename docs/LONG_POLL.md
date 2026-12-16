@@ -35,6 +35,7 @@ The streaming job and the content syncs of its connector take turns, so each of 
 - The streaming service wakes up for a `full` or `incremental` job that ended as `completed`, `canceled` or `error`, because the streaming job is not claimed while a content sync is waiting or running.
 - The content service wakes up for a streaming job that is `suspended`, `canceled` or `error`, because a content sync does not start while a worker holds the streaming job.
 - A worker saves the position of the job and renews its lease every few seconds. These writes keep the status `in_progress` and wake no service up. Each one costs the services that watch the index a small search, at most once per `service.long_poll_min_interval` and once per 5 intervals after a burst of 10.
+- While a streaming job runs the sync jobs index is written to all the time. A job that can start is then noticed within 5 seconds, where a quiet index takes about a second.
 
 The scheduler moves the streaming job between the states no worker is in, and wakes up for what a user changes on the connector:
 
