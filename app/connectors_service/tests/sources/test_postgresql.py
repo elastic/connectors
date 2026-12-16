@@ -50,8 +50,8 @@ from connectors.sources.postgresql import (
     PostgreSQLDataSource,
     PostgreSQLQueries,
 )
-from connectors.sources.postgresql.client import Column
-from connectors.sources.postgresql.datasource import primary_key
+from connectors.sources.postgresql.client import Column, TableSnapshot
+from connectors.sources.postgresql.datasource import id_values, primary_key
 from connectors.sources.postgresql.queries import POSITION_COLUMN
 from tests.sources.support import create_source
 
@@ -1650,6 +1650,8 @@ async def test_get_docs_reads_tables_without_counting_or_scanning_them():
     assert connection.queries == [
         queries.all_tables(database="xe", schema=SCHEMA),
         queries.table_columns(schema=SCHEMA, table=TABLE),
+        "SET LOCAL idle_in_transaction_session_timeout = 0",
+        queries.ping(),
         'SELECT *, ARRAY[CAST("ids" AS text)] AS "_sync_position" FROM "public"."emp_table" ORDER BY "ids" LIMIT 50',
     ]
     assert [doc["_timestamp"] for doc in docs] == [TIME, TIME]
@@ -1782,3 +1784,171 @@ async def test_validate_config_rejects_malformed_table_cursor_columns(
     ) as source:
         with pytest.raises(ConfigurableFieldValueError, match="table:column"):
             await source.validate_config()
+
+
+@pytest.mark.parametrize(
+    "type_, category, text, expected",
+    [
+        ("integer", "N", "2024", True),
+        ("integer", "N", "archive", False),
+        ("numeric(10,2)", "N", "1.50", True),
+        ("numeric(10,2)", "N", "archive", False),
+        ("boolean", "B", "True", True),
+        ("timestamp with time zone", "D", "2024-01-01 00:00:00+00:00", True),
+        ("timestamp with time zone", "D", "archive", False),
+        ("character(2)", "S", "abc", False),
+        ("text", "S", "archive", True),
+        ("integer[]", "A", "archive", True),
+        ("some_domain", "N", "archive", True),
+    ],
+)
+def test_id_values_of_a_key_column_type(type_, category, text, expected):
+    assert id_values(Column("key", type_, category, 0)).can_be(text) is expected
+
+
+@pytest.mark.asyncio
+async def test_client_reads_a_table_without_a_snapshot_it_cannot_open():
+    client = create_client()
+    client.engine = Mock(connect=AsyncMock(side_effect=OSError("down")))
+
+    assert await client.table_snapshot() is None
+    assert "reading it without one" in str(client._logger.warning.call_args)
+
+    connection = AsyncMock()
+    connection.execute.side_effect = OSError("reset")
+    client.engine = Mock(connect=AsyncMock(return_value=connection))
+
+    assert await client.table_snapshot() is None
+    connection.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_client_opens_a_snapshot_that_may_stay_idle():
+    client = create_client()
+    connection = AsyncMock()
+    client.engine = Mock(connect=AsyncMock(return_value=connection))
+
+    snapshot = await client.table_snapshot()
+
+    assert snapshot.connection is connection
+    connection.execution_options.assert_awaited_once_with(
+        isolation_level="REPEATABLE READ", postgresql_readonly=True
+    )
+    assert [str(call.args[0]) for call in connection.execute.await_args_list] == [
+        "SET LOCAL idle_in_transaction_session_timeout = 0",
+        "SELECT 1+1",
+    ]
+    await snapshot.close()
+    await snapshot.close()
+    connection.close.assert_awaited_once()
+
+
+def snapshot_connection(*outcomes):
+    connection = AsyncMock()
+    connection.execute = AsyncMock(side_effect=outcomes)
+    return connection
+
+
+def page_result(*rows):
+    return Mock(
+        keys=Mock(return_value=["id", POSITION_COLUMN]),
+        fetchall=Mock(return_value=list(rows)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_reads_every_page_of_a_table_in_its_snapshot():
+    client = create_client(fetch_size=2)
+    client._page = AsyncMock()
+    connection = snapshot_connection(
+        page_result((1, ["1"]), (2, ["2"])), page_result((3, ["3"]))
+    )
+
+    pages = [
+        rows
+        async for _, rows in client.table_pages(
+            TABLE, [ID], snapshot=TableSnapshot(connection)
+        )
+    ]
+
+    assert pages == [[(1, ["1"]), (2, ["2"])], [(3, ["3"])]]
+    assert connection.execute.await_count == 2
+    assert connection.execute.await_args_list[1].args[1] == {"key_0": "2"}
+    client._page.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_client_reads_the_cursor_value_in_the_snapshot():
+    client = create_client()
+    client._page = AsyncMock()
+    result = Mock(keys=Mock(return_value=["max"]), fetchall=Mock(return_value=[("7",)]))
+    snapshot = TableSnapshot(snapshot_connection(result))
+
+    assert await client.cursor_high_water(TABLE, UPDATED_AT, snapshot) == "7"
+    client._page.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_client_reads_on_without_a_table_snapshot_that_is_gone():
+    client = create_client()
+    client._page = AsyncMock(return_value=(["id"], [(2,)]))
+    connection = snapshot_connection(OSError("connection reset"))
+    snapshot = TableSnapshot(connection)
+
+    assert await client._snapshot_page("SELECT 1", None, snapshot) == (["id"], [(2,)])
+    assert await client._snapshot_page("SELECT 1", None, snapshot) == (["id"], [(2,)])
+
+    assert snapshot.connection is None
+    connection.close.assert_awaited_once()
+    assert connection.execute.await_count == 1
+    client._logger.warning.assert_called_once()
+    assert "reading the rest of the table as it is now" in str(
+        client._logger.warning.call_args
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_ends_a_table_snapshot_whose_statement_failed():
+    client = create_client()
+    client._page = AsyncMock()
+    connection = snapshot_connection(
+        ProgrammingError("SELECT", None, Exception("permission denied"))
+    )
+    snapshot = TableSnapshot(connection)
+
+    with pytest.raises(ProgrammingError):
+        await client._snapshot_page("SELECT 1", None, snapshot)
+
+    assert snapshot.connection is None
+    connection.close.assert_awaited_once()
+    client._page.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_client_keeps_a_table_snapshot_after_a_value_it_cannot_decode():
+    client = create_client()
+    connection = snapshot_connection(ValueError("year 10000 is out of range"))
+    snapshot = TableSnapshot(connection)
+
+    with pytest.raises(ValueError):
+        await client._snapshot_page("SELECT 1", None, snapshot)
+
+    assert snapshot.connection is connection
+
+
+@pytest.mark.asyncio
+async def test_client_ends_the_table_snapshots_that_are_open_when_it_closes():
+    client = create_client()
+    connections = [AsyncMock(), AsyncMock()]
+    client.engine = Mock(
+        connect=AsyncMock(side_effect=connections), dispose=AsyncMock()
+    )
+
+    read = await client.table_snapshot()
+    await read.close()
+    await client.table_snapshot()
+    await client.close()
+
+    assert [connection.close.await_count for connection in connections] == [1, 1]
+    assert client._table_snapshots == []
+    client.engine.dispose.assert_awaited_once()

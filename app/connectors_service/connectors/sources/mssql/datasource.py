@@ -212,6 +212,13 @@ class MSSQLDataSource(CheckpointedSqlSource):
     def _table_stream(self, table):
         return f"{TABLE_STREAM_PREFIX}{self.schema}.{table}"
 
+    def _id_prefix(self, tables):
+        return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
+
+    def _id_columns(self, columns):
+        key = [column for column in columns if column.key_position is not None]
+        return sorted(key, key=lambda column: column.name)
+
     async def _doc_factory(self, client, table, columns):
         # Document ids have always been built from the key columns in alphabetical order.
         keys = map_column_names(
@@ -319,6 +326,11 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 continue
             yield table
 
+    async def _tables(self):
+        tables = [table async for table in self._tables_to_fetch()]
+        await self._check_table_ids(self.mssql_client, tables)
+        return tables
+
     async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Reads every table, or every advanced rule query, as one stream.
 
@@ -335,6 +347,18 @@ class MSSQLDataSource(CheckpointedSqlSource):
             advanced_rules = filtering.get_advanced_rules()
             self._logger.info(
                 f"Fetching records from the database using advanced sync rules: {advanced_rules}"
+            )
+            self._check_query_ids(
+                [
+                    (
+                        rule.get("tables"),
+                        len(
+                            rule.get("id_columns")
+                            or await self.get_primary_key(tables=rule.get("tables"))
+                        ),
+                    )
+                    for rule in advanced_rules
+                ]
             )
             for rule in advanced_rules:
                 query = rule.get("query")
@@ -360,7 +384,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
             tables_can_be_hidden = is_wildcard(
                 configured_tables(self.mssql_client.tables)
             )
-            async for table in self._tables_to_fetch():
+            for table in await self._tables():
                 read_streams.add(self._table_stream(table))
                 async for item in self._snapshot_table(self.mssql_client, table):
                     yield item
@@ -386,6 +410,6 @@ class MSSQLDataSource(CheckpointedSqlSource):
             )
             return
 
-        async for table in self._tables_to_fetch():
+        for table in await self._tables():
             async for item in self._incremental_table(self.mssql_client, table):
                 yield item
