@@ -45,6 +45,7 @@ MAX_RETRY_INTERVAL = 30
 PERMANENT = "p"
 
 INSUFFICIENT_PRIVILEGE = "42501"
+READ_ONLY_TRANSACTION = "25006"
 UNDEFINED_OBJECT = "42704"
 OBJECT_IN_USE = "55006"
 TOO_MANY_CONNECTIONS = "53300"
@@ -261,7 +262,10 @@ class LogicalReplication:
     async def _change_publication(self, statement):
         try:
             await self._client.execute(statement)
-        except ProgrammingError as e:
+        except DBAPIError as e:
+            if sqlstate(e) == READ_ONLY_TRANSACTION:
+                msg = f"The server is a standby and can't change a publication for streaming. Run this on the primary: {statement}"
+                raise StreamingSetupError(msg) from e
             if sqlstate(e) != INSUFFICIENT_PRIVILEGE:
                 raise
             msg = (
@@ -370,6 +374,12 @@ class LogicalReplication:
         confirmed = slot.get("confirmed_flush_lsn")
         if confirmed is not None and parse_lsn(confirmed) > lsn:
             return f"replication slot '{name}' is at {confirmed}, after the stored position {format_lsn(lsn)}"
+        ((wal_end,),) = await self._rows(self._client.queries.wal_end())
+        if wal_end is not None and parse_lsn(wal_end) < lsn:
+            return (
+                f"the stored position {format_lsn(lsn)} is after the end of the log of the server ({wal_end}): "
+                "the server was replaced by one that lacks changes the connector already read, for example by a failover"
+            )
         if slot.get("wal_status") == "unreserved":
             self._logger.warning(
                 f"Replication slot '{name}' is more than max_slot_wal_keep_size behind and will be invalidated at the next checkpoint of the server"

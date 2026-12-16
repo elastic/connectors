@@ -300,6 +300,10 @@ class PostgreSQLQueries(Queries):
             f"SELECT CAST(oid AS bigint) FROM tree"
         )
 
+    def wal_end(self):
+        """Query to get how far the log of the server reaches, which on a standby is how far it was replayed"""
+        return "SELECT CAST(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END AS text)"
+
     def replication_slot(self, **kwargs):
         """Query to get the row of a replication slot as JSON, its columns differ between versions"""
         return f"SELECT CAST(to_jsonb(s) AS text) FROM pg_replication_slots s WHERE slot_name = {literal(kwargs['name'])}"

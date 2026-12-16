@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import secrets
 import socket
+import ssl
 import stringprep
 import struct
 import time
@@ -114,6 +115,13 @@ def saslprep(password):
     if not normalized or any(
         check(char) for char in normalized for check in prohibited
     ):
+        return password
+    if any(stringprep.in_table_d1(char) for char in normalized) and (
+        any(stringprep.in_table_d2(char) for char in normalized)
+        or not stringprep.in_table_d1(normalized[0])
+        or not stringprep.in_table_d1(normalized[-1])
+    ):
+        # Right-to-left text mixed with left-to-right text is prohibited as well.
         return password
     return normalized
 
@@ -220,13 +228,20 @@ class ReplicationConnection:
             # The connection is idle while a snapshot is read, a silently dropped one should be noticed.
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
+        self._writer.write(struct.pack("!II", 8, SSL_REQUEST_CODE))
+        await self._writer.drain()
+        offered = await self._reader.readexactly(1) == b"S"
         if ssl_context is not None:
-            self._writer.write(struct.pack("!II", 8, SSL_REQUEST_CODE))
-            await self._writer.drain()
-            if await self._reader.readexactly(1) != b"S":
+            if not offered:
                 msg = "The PostgreSQL server does not accept SSL connections."
                 raise ReplicationProtocolError(msg)
             await self._writer.start_tls(ssl_context, server_hostname=host)
+        elif offered:
+            # Without verification the other connections of the connector still encrypt when the server can, and a server can demand it.
+            unverified = ssl.create_default_context()
+            unverified.check_hostname = False
+            unverified.verify_mode = ssl.CERT_NONE
+            await self._writer.start_tls(unverified, server_hostname=host)
 
         parameters = {
             "user": user,

@@ -248,6 +248,30 @@ async def test_zero_retries_still_reads():
     assert rows == [COLUMNS, *QUERY_ROWS]
 
 
+def test_engine_takes_user_and_password_as_they_are():
+    client = PostgreSQLClient(
+        host="db",
+        port=5432,
+        user="co:nn/ect%or@x",
+        password="p@ss/w:rd%?#",
+        database="shop",
+        schema="public",
+        tables="*",
+        ssl_enabled=False,
+        ssl_ca="",
+        logger_=Mock(),
+    )
+
+    url = client.engine.url
+
+    assert (url.username, url.password, url.host, url.database) == (
+        "co:nn/ect%or@x",
+        "p@ss/w:rd%?#",
+        "db",
+        "shop",
+    )
+
+
 def test_sessions_print_dates_in_one_style_whatever_the_role_is_set_to():
     assert create_client()._get_connect_args() == {
         "server_settings": {"DateStyle": "ISO, MDY"}

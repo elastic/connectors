@@ -164,6 +164,8 @@ class FakeReplicatedDatabase(FakeDatabase):
         self.generated_keys = set()
         self.deferrable_keys = set()
         self.row_filters = []
+        self.wal_end = "FF/0"
+        self.read_only = False
         # Oids of a partitioned table and of what is below it, by the oid of the partitioned table.
         self.partitions = {}
         self.oids = {}
@@ -216,6 +218,8 @@ class FakeReplicatedDatabase(FakeDatabase):
                 )
                 for name in self.data
             ]
+        if query == queries.wal_end():
+            return [(self.wal_end,)]
         if query == queries.publication_row_filters(name=NAME):
             return [("public", name) for name in self.row_filters]
         if query.startswith("WITH RECURSIVE tree"):
@@ -265,6 +269,12 @@ class FakeReplicatedDatabase(FakeDatabase):
             self.slots[self.current] = value
 
     async def execute(self, statement):
+        if self.read_only:
+            raise DBAPIError(
+                statement,
+                None,
+                ServerError("25006", "cannot execute in a read-only transaction"),
+            )
         if statement.startswith(self.denied_statements or "none"):
             raise denied(statement)
         self.executed.append(statement)
@@ -847,6 +857,37 @@ async def test_full_sync_replaces_a_slot_someone_still_reads(
     assert database.terminated == [4711]
     assert database.executed.count("drop slot") == 1
     assert position(connector_index, "a") == "0/1000"
+
+
+async def test_streaming_needs_a_full_sync_when_the_server_lacks_changes_it_read(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    # A standby that was promoted before it had received everything, with the slot synchronized to it.
+    database.slot["confirmed_flush_lsn"] = "0/800"
+    database.wal_end = "0/900"
+
+    error = await failed_streaming(connector_index)
+
+    assert "0/1000 is after the end of the log of the server (0/900)" in error
+    assert position(connector_index, "a") is None
+
+
+async def test_full_sync_on_a_standby_says_where_to_create_the_publication(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    database.read_only = True
+    select(connector_index, streaming=["a"])
+
+    error = await failed_full_sync(connector_index)
+
+    assert (
+        f'Run this on the primary: CREATE PUBLICATION "{NAME}" FOR TABLE "public"."a"'
+        in error
+    )
+    assert database.slot is None
 
 
 async def test_streaming_needs_a_full_sync_when_positions_belong_to_different_slots(

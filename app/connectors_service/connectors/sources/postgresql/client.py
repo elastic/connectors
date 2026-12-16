@@ -7,11 +7,10 @@ import asyncio
 import ssl
 from dataclasses import dataclass
 from functools import cached_property, partial
-from urllib.parse import quote
 
 from asyncpg.exceptions import QueryCanceledError, ReadOnlySQLTransactionError
 from asyncpg.exceptions._base import InternalClientError
-from sqlalchemy import text
+from sqlalchemy import URL, text
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -97,9 +96,16 @@ class PostgreSQLClient:
 
     @cached_property
     def engine(self):
-        connection_string = f"postgresql+asyncpg://{self.user}:{quote(self.password)}@{self.host}:{self.port}/{self.database}"
+        url = URL.create(
+            "postgresql+asyncpg",
+            username=self.user,
+            password=self.password,
+            host=self.host,
+            port=self.port,
+            database=self.database,
+        )
         return create_async_engine(
-            connection_string,
+            url,
             connect_args=self._get_connect_args(),
         )
 
