@@ -7,6 +7,7 @@
 import asyncio
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 
 from asyncpg.exceptions._base import InternalClientError
 from connectors_sdk.catalog import SYNC_MODE_STREAMING, Catalog
@@ -72,6 +73,8 @@ class StreamedTable:
     # What the checkpoint of the stream holds besides the position, incremental syncs continue from it.
     state: dict
     committed_at: str | None = None
+    # The clock of the server when the table last had nothing left to read in its change table.
+    caught_up_at: datetime | None = None
     # The capture instance and source table version `columns` and `make_doc` were made for.
     prepared: tuple | None = None
     columns: list | None = None
@@ -593,9 +596,15 @@ class MSSQLDataSource(CheckpointedSqlSource):
         next_summary = time.monotonic() + CDC_SUMMARY_SECONDS
         changes, lag = 0, None
         while True:
+            captured = None
             if since_poll >= poll_interval:
                 since_poll = 0
                 lsn, committed_at, seconds_ago = await client.cdc_max_lsn()
+                if lsn is not None and committed_at and seconds_ago is not None:
+                    server_time = committed_at.replace(tzinfo=timezone.utc) + timedelta(
+                        seconds=seconds_ago
+                    )
+                    captured = (lsn, server_time)
                 if lsn is not None and any(
                     table.position.next_lsn <= lsn for table in tables
                 ):
@@ -628,6 +637,13 @@ class MSSQLDataSource(CheckpointedSqlSource):
                     changes = 0
 
             for table in tables:
+                # A table that is at the last captured LSN has nothing left to read in its change table.
+                if (
+                    captured is not None
+                    and table.position.row is None
+                    and table.position.next_lsn > captured[0]
+                ):
+                    table.caught_up_at = captured[1]
                 yield self._cdc_checkpoint(table)
             await asyncio.sleep(pause)
             since_poll += pause
@@ -724,7 +740,10 @@ class MSSQLDataSource(CheckpointedSqlSource):
         if table.committed_at is not None:
             position["committed_at"] = table.committed_at
         return Checkpoint(
-            table.stream, {**table.state, CDC_STATE_KEY: position}, complete=True
+            table.stream,
+            {**table.state, CDC_STATE_KEY: position},
+            complete=True,
+            source_time=table.caught_up_at,
         )
 
     def _instance_to_read(self, table):

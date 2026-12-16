@@ -13,6 +13,7 @@ status updates.
 
 import asyncio
 import base64
+import dataclasses
 import hashlib
 import hmac
 import secrets
@@ -70,6 +71,8 @@ class XLogData:
 class Keepalive:
     wal_end: int
     reply_requested: bool
+    # The clock of the server when it sent the message, in seconds since the Unix epoch.
+    server_time: float | None = dataclasses.field(default=None, compare=False)
 
 
 def parse_lsn(text):
@@ -416,8 +419,10 @@ class ReplicationConnection:
                     start_lsn, wal_end = struct.unpack_from("!QQ", payload, 1)
                     return XLogData(start_lsn, wal_end, payload[25:])
                 if payload[:1] == b"k":
-                    wal_end, _, reply = struct.unpack_from("!QQB", payload, 1)
-                    return Keepalive(wal_end, bool(reply))
+                    wal_end, sent, reply = struct.unpack_from("!QqB", payload, 1)
+                    return Keepalive(
+                        wal_end, bool(reply), sent / 1_000_000 + POSTGRES_EPOCH
+                    )
             elif kind == b"c":
                 msg = "PostgreSQL ended the replication stream."
                 raise ConnectionError(msg)

@@ -74,6 +74,7 @@ class FakeReader:
 
     script = []
     opened = []
+    idle_at = None
 
     def __init__(self, **settings):
         self.settings = settings
@@ -874,3 +875,29 @@ async def test_client_compares_gtid_sets_on_the_server():
     assert await client.gtid_subsets("a:1-5") == (True, False)
     assert cursor.execute.await_args.args[1] == ["a:1-5", "a:1-5"]
     assert await client.gtid_intersection("a:1-5", "a:1-3,b:1") == "a:1-3,b:1"
+
+
+async def test_streaming_checkpoints_tell_how_far_the_binary_log_was_read(
+    mysql, monkeypatch
+):
+    data_source = await source(mysql)
+    data_source.set_checkpoints(
+        {"table:orders": Checkpoint("table:orders", {"pk": ["3"], "binlog": START})}
+    )
+    FakeReader.script = [
+        changes("orders", RowChange(INSERT, None, row(4))),
+        Commit(gtid(6)),
+    ]
+    checkpoints = []
+    docs = data_source.get_docs_streaming()
+    async for item in docs:
+        if isinstance(item, Checkpoint):
+            checkpoints.append(item)
+            # From here on the server only says that it has nothing to send.
+            monkeypatch.setattr(FakeReader, "idle_at", 1_700_000_050.0)
+            if len(checkpoints) == 3:
+                break
+    await docs.aclose()
+
+    assert checkpoints[0].source_time == 1_700_000_000
+    assert checkpoints[-1].source_time == 1_700_000_050.0
