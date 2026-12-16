@@ -7,6 +7,7 @@ import re
 from functools import partial
 
 import aiomysql
+from connectors_sdk.source import ConfigurableFieldValueError
 from connectors_sdk.utils import iso_utc
 from pymysql.constants import SERVER_STATUS
 
@@ -17,7 +18,6 @@ from connectors.sources.mysql.common import (
     RETRY_INTERVAL,
 )
 from connectors.sources.mysql.queries import MySQLQueries
-from connectors.sources.shared.database.generic_database import encode_id_value
 from connectors.sources.shared.database.sql_source import keyset_pages
 from connectors.utils import (
     CancellableSleeps,
@@ -78,6 +78,15 @@ def has_top_level_order_by(query, backslash_escapes=True):
     return False
 
 
+def as_derived_table(query):
+    # The newline keeps a trailing `-- comment` from swallowing the closing parenthesis
+    return f"({strip_trailing_semicolons(query)}\n) AS q"
+
+
+class QuerySnapshotLostError(RuntimeError):
+    """A failed page can no longer be read in the original transaction."""
+
+
 class MySQLClient:
     def __init__(
         self,
@@ -98,7 +107,10 @@ class MySQLClient:
         self.password = password
         self.database = database
         self.max_pool_size = max_pool_size
-        self.fetch_size = fetch_size
+        self.fetch_size = DEFAULT_FETCH_SIZE if fetch_size is None else fetch_size
+        if self.fetch_size <= 0:
+            msg = f"'Rows fetched per request' (fetch_size) is {self.fetch_size} and must be greater than 0. Set it to a positive number, or clear it to use the default of {DEFAULT_FETCH_SIZE}."
+            raise ConfigurableFieldValueError(msg)
         self.ssl_enabled = ssl_enabled
         self.ssl_certificate = ssl_certificate
         self.connection_pool = None
@@ -159,10 +171,7 @@ class MySQLClient:
     )
     async def get_column_names_for_query(self, query):
         async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-            # The newline keeps a trailing `-- comment` from swallowing the closing parenthesis
-            await cursor.execute(
-                f"SELECT q.* FROM ({strip_trailing_semicolons(query)}\n) as q LIMIT 0"
-            )
+            await cursor.execute(f"SELECT q.* FROM {as_derived_table(query)} LIMIT 0")
 
             return [f"{column[0]}" for column in cursor.description]
 
@@ -254,6 +263,14 @@ class MySQLClient:
             await cursor.execute(query, parameters or None)
             return [column[0] for column in cursor.description], await cursor.fetchall()
 
+    async def begin_query_snapshot(self):
+        """Start the rule's transaction on a fresh connection before reading its metadata."""
+        async with self.connection.cursor() as cursor:
+            await cursor.execute(
+                "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+            )
+            await cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+
     def _backslash_escapes(self):
         """Whether a backslash escapes a quote in string literals. The server
         reports the NO_BACKSLASH_ESCAPES SQL mode in the status of every reply,
@@ -262,7 +279,7 @@ class MySQLClient:
         return not server_status & SERVER_STATUS.SERVER_STATUS_NO_BACKSLASH_ESCAPES
 
     def _update_query_with_pagination_attributes(
-        self, query, offset, primary_key_columns
+        self, query, offset, primary_key_columns, limit
     ):
         updated_query = ""
         # Paging with LIMIT/OFFSET needs a stable order, so add one unless the
@@ -273,9 +290,9 @@ class MySQLClient:
         query = strip_trailing_semicolons(query)
         # The newline keeps a trailing `-- comment` from swallowing the generated suffix
         if has_orderby:
-            updated_query = f"{query}\nLIMIT {self.fetch_size} OFFSET {offset};"
+            updated_query = f"{query}\nLIMIT {limit} OFFSET {offset};"
         else:
-            updated_query = f"{query}\nORDER BY {', '.join(primary_key_columns)} LIMIT {self.fetch_size} OFFSET {offset};"
+            updated_query = f"{query}\nORDER BY {', '.join(primary_key_columns)} LIMIT {limit} OFFSET {offset};"
 
         return updated_query
 
@@ -283,52 +300,52 @@ class MySQLClient:
         retries=RETRIES,
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
+        skipped_exceptions=[QuerySnapshotLostError],
     )
-    async def yield_rows_for_query(self, query, primary_key_columns):
-        offset = 0
-        while True:
-            page_row_count = 0
-            async for row in self._fetchmany_in_batches(
-                query=self._update_query_with_pagination_attributes(
-                    query=query, offset=offset, primary_key_columns=primary_key_columns
-                )
-            ):
-                yield row
-                page_row_count += 1
-
-            if page_row_count < self.fetch_size:
-                break
-            offset += self.fetch_size
-
-    async def _fetchmany_in_batches(self, query):
-        async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-            await cursor.execute(query)
-
-            fetched_rows = 0
-            successful_batches = 0
-
+    async def _fetch_query_rows(self, query):
+        try:
+            async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
+                await cursor.execute(query)
+                return await cursor.fetchall()
+        except Exception as read_error:
+            # An error can roll back the transaction. PING refreshes its status
+            # without running another SELECT or reconnecting to a new session.
+            msg = "Cannot retry the MySQL query because its transaction snapshot was lost."
             try:
-                rows = await cursor.fetchall()
+                await self.connection.ping(reconnect=False)
+            except Exception as ping_error:
+                raise QuerySnapshotLostError(msg) from ping_error
+            if not self.connection.get_transaction_status():
+                raise QuerySnapshotLostError(msg) from read_error
+            raise
 
-                for row in rows:
-                    yield row  # noqa: ASYNC119
+    async def yield_rows_for_query(self, query, primary_key_columns):
+        # We count through the same derived table as the column lookup, so a query that passed the lookup can be counted.
+        [(row_count,)] = await self._fetch_query_rows(
+            f"SELECT COUNT(*) FROM {as_derived_table(query)}"
+        )
+        for offset in range(0, row_count, self.fetch_size):
+            limit = min(self.fetch_size, row_count - offset)
+            page_query = self._update_query_with_pagination_attributes(
+                query=query,
+                offset=offset,
+                primary_key_columns=primary_key_columns,
+                limit=limit,
+            )
+            rows = await self._fetch_query_rows(page_query)
+            if len(rows) != limit:
+                msg = f"Incomplete MySQL query result at offset {offset} (expected {limit}, received {len(rows)})."
+                raise RuntimeError(msg)
+            for row in rows:
+                yield row
+            await self._sleeps.sleep(0)
 
-                fetched_rows += len(rows)
-                successful_batches += 1
 
-                await self._sleeps.sleep(0)
-            except IndexError as e:
-                self._logger.exception(
-                    f"Fetched {fetched_rows} rows in {successful_batches} batches. Encountered exception {e} in batch {successful_batches + 1}."
-                )
-                raise
-
-
-def row2doc(row, column_names, primary_key_columns, table, timestamp):
+def row2doc(row, column_names, primary_key_columns, table, timestamp, make_id=None):
     row = dict(zip(column_names, row, strict=True))
     row.update(
         {
-            "_id": generate_id(table, row, primary_key_columns),
+            "_id": (make_id or generate_id)(table, row, primary_key_columns),
             "_timestamp": timestamp or iso_utc(),
             "Table": table,
         }
@@ -351,5 +368,5 @@ def generate_id(tables, row, primary_key_columns):
 
     return (
         f"{'_'.join(sorted(tables))}_"
-        f"{'_'.join(encode_id_value(row.get(pk)) for pk in primary_key_columns)}"
+        f"{'_'.join([str(pk_value) for pk in primary_key_columns if (pk_value := row.get(pk)) is not None])}"
     )

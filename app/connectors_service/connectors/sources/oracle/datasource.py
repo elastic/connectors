@@ -10,7 +10,8 @@ from connectors.sources.oracle.client import OracleClient
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
-    encode_id_value,
+    Row,
+    document_id_configuration,
     map_column_names,
 )
 from connectors.sources.shared.database.sql_source import (
@@ -32,6 +33,7 @@ class OracleDataSource(CheckpointedSqlSource):
     service_type = "oracle"
     incremental_sync_enabled = True
     checkpointing_enabled = True
+    _id_suffix = "_"
 
     def __init__(self, configuration):
         """Setup connection to the Oracle database-server configured by user
@@ -171,6 +173,7 @@ class OracleDataSource(CheckpointedSqlSource):
                 "ui_restrictions": ["advanced"],
             },
             **cursor_configuration(order=14),
+            **document_id_configuration(order=17),
         }
 
     async def validate_config(self):
@@ -193,16 +196,25 @@ class OracleDataSource(CheckpointedSqlSource):
     def _id_prefix(self, tables):
         return f"{self.database}_{'_'.join(sorted(tables))}"
 
+    def _id_names(self):
+        return [self.database]
+
+    def _doc_id(self, table, row, key_names, key_columns=None):
+        if self._deconflicted_ids:
+            return self._deconflicted_id([table], row, key_names, key_columns)
+        keys_value = "".join(
+            f"{value}_" for key in key_names if (value := row.get(key)) is not None
+        )
+        return f"{self.database}_{table}_{keys_value}"
+
     async def _tables(self):
         tables = [table async for table in self.oracle_client.get_tables_to_fetch()]
         await self._check_table_ids(self.oracle_client, tables)
         return tables
 
     async def _doc_factory(self, client, table, columns):
-        keys = map_column_names(
-            column_names=[column.name for column in primary_key(columns)],
-            tables=[table],
-        )
+        key_columns = [column.name for column in primary_key(columns)]
+        keys = map_column_names(column_names=key_columns, tables=[table])
         try:
             last_update_time = await client.get_table_last_update_time(table=table)
         except Exception as e:
@@ -213,11 +225,10 @@ class OracleDataSource(CheckpointedSqlSource):
 
         def make_doc(column_names, values):
             names = map_column_names(column_names=column_names, tables=[table])
-            row = dict(zip(names, values, strict=True))
-            keys_value = "".join(f"{encode_id_value(row.get(key))}_" for key in keys)
+            row = Row(names, column_names, values)
             row.update(
                 {
-                    "_id": f"{self.database}_{table}_{keys_value}",
+                    "_id": self._doc_id(table, row, keys, key_columns),
                     "_timestamp": last_update_time or iso_utc(),
                     "Database": self.database,
                     "Table": table,
@@ -233,6 +244,7 @@ class OracleDataSource(CheckpointedSqlSource):
         Yields:
             The document of every row, and checkpoints from which an interrupted sync continues.
         """
+        self._full_sync_writes_ids()
         read_streams = set()
         for table in await self._tables():
             read_streams.add(self._table_stream(table))
@@ -252,6 +264,7 @@ class OracleDataSource(CheckpointedSqlSource):
         Yields:
             The document of every such row, and checkpoints from which the next incremental sync continues.
         """
+        self._incremental_sync_keeps_ids(sync_cursor)
         for table in await self._tables():
             async for item in self._incremental_table(self.oracle_client, table):
                 yield item

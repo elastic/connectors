@@ -422,3 +422,33 @@ class TestESManagementClient:
         index = await es_management_client.get_index_or_alias("nonexistent")
 
         assert index is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "response, uuids",
+        [
+            ({}, {}),
+            (
+                {
+                    "backing-1": {"settings": {"index": {"uuid": "one"}}},
+                    "backing-2": {"settings": {"index": {"uuid": "two"}}},
+                },
+                {"backing-1": "one", "backing-2": "two"},
+            ),
+            (
+                {
+                    "backing-1": {"settings": {"index": {"uuid": "one"}}},
+                    "backing-2": {"settings": {"index": {}}},
+                },
+                None,
+            ),
+        ],
+        ids=["no index", "alias of two indices", "missing uuid"],
+    )
+    async def test_get_index_uuids(self, es_management_client, response, uuids):
+        es_management_client.client.indices.get = AsyncMock(return_value=response)
+
+        assert await es_management_client.get_index_uuids("search-alias") == uuids
+        es_management_client.client.indices.get.assert_awaited_with(
+            index="search-alias", ignore_unavailable=True
+        )
