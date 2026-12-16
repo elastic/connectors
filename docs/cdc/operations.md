@@ -399,7 +399,7 @@ The job document has `dead_letter_data_stream`, `dead_letter_document_count`, `d
 
 #### Measured
 
-PostgreSQL 17 and Elasticsearch 8.19.14 with security, the service with an API key that has the role descriptor above. `s1_main.py`, `s2_burst.py`, `s3_kill.py` and `s4_access.py` in the harness directory, see [Rerun](#rerun).
+PostgreSQL 17 and Elasticsearch 8.19.14 with security, the service with an API key that has the role descriptor above. The scenarios are in the harness directory, see [Rerun](#rerun).
 
 | Run | Result |
 | --- | --- |
@@ -413,7 +413,9 @@ PostgreSQL 17 and Elasticsearch 8.19.14 with security, the service with an API k
 | Feature turned off while streaming | The next job writes no entry and has no `dead_letter` field. The data stream stays |
 | Full sync of 80,000 rows of which every eighth is rejected (10,000), three times with the feature off and on in turn | Job duration 11.08, 11.09, 11.09 seconds off and 11.17, 11.10, 11.21 seconds on. Seen from the client that started the job: median 13.89 and 14.14 seconds. 10,000 entries per run, `dead_letter_failed_count` 0 |
 | Full sync of 10,000 rows that are all rejected, error monitor off, three times each | Job duration 6.08, 6.07, 6.06 seconds off and 6.14, 6.08, 6.08 seconds on. 10,000 entries per run, none failed. 30,000 entries take 10.4 MB in the data stream |
-| KILL |
+| Streaming, 3,000 rejected rows written in 2 seconds, the service killed with `SIGKILL` once 800 entries are in the data stream, then started again. Twice | After the first kill: 3,000 on the job, 4,000 entries, 3,000 different `dedupe_key`, 1,000 of them twice. After the second: 6,000 on the job, 7,000 entries, 1,000 keys twice. No rejected row without an entry. Before positions waited for the queue the same run left 1,050 of 3,000 rows without an entry and without a count |
+| The ingest pipeline of the connector does not exist, full sync over an index with 50 documents of which 10 are gone from the source | The job fails: "Index 'search-dlq-pipe' can't be written ... pipeline with id [dlq-missing] does not exist". Nothing recorded as rejected, nothing deleted, the positions of the last completed sync unchanged. With the pipeline back the next full sync leaves 40 documents |
+| The same while streaming, 10 rows inserted | The streaming job fails with the same error, no document written. With the pipeline back the next job applies the 10 rows |
 | Two API keys, each with what its connector needs: A on the data stream of B | Search, count, `GET _data_stream`, append and delete answer 403. Searches over `search-*-dlq`, `.ds-search-b-dlq-*` and `*` with hidden indices expanded return no entry of B. A can't search or delete its own data stream either |
 | A user with `read` on `search-*`, and one with `read` on `search-a` | The first reads `search-a-dlq` by name, the second gets 403. A search over `search-*` returns no entry |
 | A key that also has `manage_index_templates` | Installs the template (pattern `["search-w-dlq"]`, priority 1000), creates the data stream, sets the retention |
