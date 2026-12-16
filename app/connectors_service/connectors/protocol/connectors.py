@@ -37,6 +37,7 @@ from elasticsearch import (
     NotFoundError as ElasticNotFoundError,
 )
 
+from connectors.dead_letter import framework_configuration
 from connectors.es import ESDocument, ESIndex
 from connectors.es.client import with_concurrency_control
 from connectors.utils import (
@@ -1030,6 +1031,8 @@ class Connector(ESDocument):
 
     def validated_doc(self, source_klass):
         simple_config = source_klass.get_simple_configuration()
+        for name, field in framework_configuration(source_klass).items():
+            simple_config.setdefault(name, DEFAULT_CONFIGURATION | field)
         current_config = self.configuration.to_dict()
 
         if self.configuration.is_empty():

@@ -15,7 +15,14 @@ from connectors_sdk.source import Checkpoint
 from elastic_transport import ConnectionError as TransportConnectionError
 
 from connectors.checkpoints import SyncCheckpoints
-from connectors.es.sink import END_DOCS, OP_DELETE, OP_INDEX, OP_UPDATE, Sink
+from connectors.es.sink import (
+    END_DOCS,
+    OP_DELETE,
+    OP_INDEX,
+    OP_UPDATE,
+    Sink,
+    is_destination_error,
+)
 from connectors.fencing import (
     ELAPSED_BITS,
     MAX_WRITE_EPOCH,
@@ -666,6 +673,146 @@ async def test_index_that_cannot_be_written_fails_the_sync_where_it_is(
     assert "can't be written" in job_index.source["error"]
     assert offset(connector_index) == 0
     assert job_index.source["rejected_document_count"] == 0
+
+
+DESTINATION_ERRORS = [
+    {
+        "status": 400,
+        "error": {
+            "type": "illegal_argument_exception",
+            "reason": "pipeline with id [search-default-ingestion] does not exist",
+        },
+    },
+    {"status": 400, "error": {"type": "index_closed_exception", "reason": "closed"}},
+    {
+        "status": 403,
+        "error": {"type": "security_exception", "reason": "action is unauthorized"},
+    },
+    {
+        "status": 404,
+        "error": {"type": "index_not_found_exception", "reason": "no such index"},
+    },
+]
+
+
+@pytest.mark.parametrize("item_error", DESTINATION_ERRORS)
+async def test_streaming_fails_when_the_destination_refuses_every_document(
+    es, connector_index, source, item_error
+):
+    stored_position(connector_index, 0)
+    es.item_error = item_error
+    source.changes = changes(1, 2)
+
+    runner, job_index, task = start(connector_index)
+    await asyncio.wait_for(task, timeout=10)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "can't be written" in job_index.source["error"]
+    assert item_error["error"]["reason"] in job_index.source["error"]
+    assert offset(connector_index) == 0
+    assert job_index.source["rejected_document_count"] == 0
+
+
+@pytest.mark.parametrize("item_error", DESTINATION_ERRORS)
+async def test_full_sync_fails_when_the_destination_refuses_every_document(
+    es, connector_index, source, item_error
+):
+    source.tables = {STREAM: rows(1, 2, 3)}
+    es.seed(previously_synced(STREAM, 1, 9))
+    es.item_error = item_error
+
+    _, job_index = await run_job(connector_index, source_klass=FakeStreamingSource)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "can't be written" in job_index.source["error"]
+    assert item_error["error"]["reason"] in job_index.source["error"]
+    assert job_index.source["rejected_document_count"] == 0
+    assert set(es.docs) == ids(STREAM, 1, 9)
+    assert not [
+        action
+        for request in es.bulk_requests
+        for action in request
+        if action[0] == OP_DELETE
+    ]
+    assert STREAM not in {
+        stream["stream"]
+        for stream in (connector_index.source["sync_cursor"] or {})
+        .get("checkpoint", {})
+        .get("streams", [])
+        if stream["complete"]
+    }
+    assert connector_index.source.get("last_sync_status") != "completed"
+
+
+@pytest.mark.parametrize(
+    "status, error, expected",
+    [
+        (
+            400,
+            {"type": "document_parsing_exception", "reason": "failed to parse"},
+            False,
+        ),
+        (400, {"type": "mapper_parsing_exception", "reason": "failed to parse"}, False),
+        (
+            400,
+            {"type": "illegal_argument_exception", "reason": "unable to convert [x]"},
+            False,
+        ),
+        (
+            400,
+            {"type": "illegal_argument_exception", "reason": "immense term"},
+            False,
+        ),
+        (
+            400,
+            {
+                "type": "illegal_argument_exception",
+                "reason": "pipeline with id [mine] does not exist",
+            },
+            True,
+        ),
+        (400, {"type": "index_closed_exception", "reason": "closed"}, True),
+        (400, {"type": "security_exception", "reason": "no"}, True),
+        (403, {"type": "cluster_block_exception", "reason": "blocked"}, True),
+        (404, {"type": "index_not_found_exception", "reason": "no such index"}, True),
+        (401, None, True),
+        (400, "not a dictionary", False),
+        (None, {"type": "document_too_large", "reason": "big"}, False),
+    ],
+)
+def test_failures_of_the_destination_are_told_from_those_of_a_document(
+    status, error, expected
+):
+    assert is_destination_error(status, error) is expected
+
+
+async def test_full_sync_that_wrote_nothing_deletes_nothing(
+    es, connector_index, source
+):
+    source.tables = {STREAM: rows(1, 2, 3)}
+    es.seed(previously_synced(STREAM, 1, 8, 9))
+    es.rejected = ids(STREAM, 1, 2, 3)
+
+    _, job_index = await run_job(connector_index, source_klass=FakeStreamingSource)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert job_index.source["rejected_document_count"] == 3
+    assert job_index.source["indexed_document_count"] == 0
+    assert job_index.source["deleted_document_count"] == 0
+    assert set(es.docs) == ids(STREAM, 1, 8, 9)
+    assert es.docs[f"{STREAM}-1"]["title"] == "old"
+
+
+async def test_full_sync_of_an_emptied_source_still_deletes(
+    es, connector_index, source
+):
+    source.tables = {STREAM: {}}
+    es.seed(previously_synced(STREAM, 1, 2))
+
+    _, job_index = await run_job(connector_index, source_klass=FakeStreamingSource)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert es.docs == {}
 
 
 async def test_operations_that_keep_failing_for_a_while_are_not_dropped(
