@@ -97,6 +97,7 @@ POST .elastic-connectors/_update/<connector id>
 
 The intent is on the connector: clear `scheduling.streaming.enabled`. Canceling the job (`PUT _connector/_sync_job/<connector id>-streaming/_cancel`, or the cancel button of Kibana) does the same: the worker clears the flag and ends the job as `canceled`.
 
+- A job that is canceled while its worker is dead stays `canceling` until the lease of that worker ends, `service.streaming_takeover_timeout` seconds after its last report. Then any service takes the job over to end it: it clears the flag, sets the job to `canceled` and sets `release_at`. It does not wait for a running full or incremental sync.
 - The job stays `canceled` through restarts of the services and through changes of configuration, sync rules, pipeline and selection. Such a change only updates the copy under `connector` and the stream entries.
 - It is a pause with a deadline. The position and what the source holds for it, such as a PostgreSQL replication slot, are kept until `release_at`: `service.streaming_pause_retention` seconds after the job stopped, 24 hours by default, or `scheduling.streaming.pause_retention` seconds if the connector document has it.
 - Setting the flag again before the deadline moves the job to `pending` with a new generation, and it continues from `position`. If the source lost the position meanwhile, the job fails as described under [Lost position](#lost-position).
