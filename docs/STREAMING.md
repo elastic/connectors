@@ -85,7 +85,7 @@ Streaming is on while `scheduling.streaming.enabled` is `true` on the connector 
 2. Run a full sync. It reads every stream at a position the source chooses, and when it completes it writes `snapshot: done` and `start_position` for each of them to the streaming job.
 3. The streaming service claims the job and continues from there.
 
-A full sync that runs before the flag is set prepares the selected streams the same way. Without selected streams the flag has to be set before the full sync.
+A full sync that runs before the flag is set prepares the selected streams the same way. The job then waits as `canceled`, and what the full sync prepared is kept until `release_at` like for a stream that was turned off. Without selected streams the flag has to be set before the full sync.
 
 ```
 POST .elastic-connectors/_update/<connector id>
@@ -125,7 +125,7 @@ Every source takes the snapshot of a stream in a full sync, which reads all sele
 
 The reader has one position, because one reader follows one change log. It is saved to `position` on the job at most every `elasticsearch.bulk.checkpoint.interval` seconds and when the job stops. Only a position whose operations all have a final outcome in Elasticsearch is saved, so a restarted job repeats operations and never skips one. Repeating is harmless: operations on one id are applied in order and deleting a missing document is not an error. A position past a rejected document is saved in the same write as the record of that document.
 
-Every write of the job, a save of the position included, is sent with the sequence number the document was read with. A worker that gets a conflict reads the document again. If it no longer names the worker, or the job is no longer running, the worker stops and saves nothing.
+Every write of the job, a save of the position included, is sent with the sequence number the document was read with, and with the id of the worker and the write epoch of its claim. Elasticsearch only applies it to a document that still has all three. A worker that gets a conflict reads the document again. If it no longer names the claim of the worker, or the job is no longer running, the worker stops and saves nothing.
 
 The counters of the job and of its streams count the operations the source emitted, including repeated ones, since the start of the current generation. They stop at 2,147,483,647, which is what their fields hold, and a warning is logged once.
 
@@ -216,7 +216,7 @@ The framework reads and writes the streaming job through one interface with two 
 | Used when | Elasticsearch has `PUT _connector/{connector_id}/_streaming_job` | It has not, as 8.19 and 9.x releases |
 | Create | `PUT _connector/{connector_id}/_streaming_job` | Index with `op_type=create` and the fixed id. A 409 means the job exists |
 | Read | `GET _connector/_sync_job/{id}` with `_seq_no` and `_primary_term` | Get by id |
-| Claim, heartbeat, position, end of a run | `PUT _connector/_sync_job/{id}/_checkpoint` with `if_seq_no` and `if_primary_term` | A scripted update with `if_seq_no` and `if_primary_term`. The script sets fields, merges stream entries, appends an event and sets `last_seen` and `lease_expires_at` from the clock of Elasticsearch |
+| Claim, heartbeat, position, end of a run | `PUT _connector/_sync_job/{id}/_checkpoint`: the fields to set at the top level of the body, `streams`, `event`, `lease_timeout`, `claim`, the `worker_id` and `write_epoch` of the owner, `if_seq_no` and `if_primary_term` | A scripted update with `if_seq_no` and `if_primary_term`. The script refuses a claim while the lease runs and a write of an owner the document does not name. It sets fields, merges stream entries, appends an event and sets `last_seen` and `lease_expires_at` from the clock of Elasticsearch |
 | Back to `pending` | `PUT _connector/_sync_job/{id}/_restart` | The same scripted update |
 
-The service asks once per connection which one applies (`GET _capabilities?method=PUT&path=/_connector/id/_streaming_job`) and uses it for every job. Both have the same semantics, and the unit tests of the job run against both.
+The service asks once per connection which one applies (`GET _capabilities?method=PUT&path=/_connector/id/_streaming_job`) and uses it for every job. Both have the same semantics, and the unit tests of the job run against both. The API store is written against the endpoints as proposed. It was not run against an Elasticsearch that has them.

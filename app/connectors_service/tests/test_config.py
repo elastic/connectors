@@ -5,6 +5,7 @@
 #
 
 import os
+from unittest.mock import Mock
 
 import pytest
 
@@ -13,6 +14,7 @@ from connectors.config import (
     add_defaults,
     idle_job_timeout,
     load_config,
+    streaming_pause_retention,
     streaming_takeover_timeout,
 )
 
@@ -196,4 +198,25 @@ def test_job_timeout_defaults_are_consistent():
     assert (
         service["streaming_lag_warning_threshold"]
         > service["streaming_takeover_timeout"]
+    )
+
+
+def test_pause_retention_of_a_connector_overrides_the_service_setting():
+    def connector(**streaming):
+        return Mock(streaming_sync_scheduling=streaming)
+
+    assert streaming_pause_retention({}) == 86400
+    assert streaming_pause_retention({"streaming_pause_retention": 600}) == 600
+    assert streaming_pause_retention({}, connector(enabled=False)) == 86400
+    assert (
+        streaming_pause_retention(
+            {"streaming_pause_retention": 600}, connector(pause_retention=0)
+        )
+        == 0
+    )
+    assert (
+        streaming_pause_retention(
+            {"streaming_pause_retention": 600}, connector(pause_retention="soon")
+        )
+        == 600
     )
