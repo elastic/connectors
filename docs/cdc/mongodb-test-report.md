@@ -542,7 +542,7 @@ The released code (`main`) synced a collection into an index, with its own servi
 | A job the released service left `suspended` at shutdown | 1 | The new code continued it as a full sync |
 | A string `_id` that equals the new id of another document: `"int:1"` next to `1`, `"null:"` next to null, `"double:1.5"` next to 1.5, in 30,000 documents | 53 polls | Ends equal. The three string documents were missing in 13 to 14 polls, see [Upgrading](mongodb.md#upgrading) |
 
-The id scheme stays the default without a switch. A switch back to the old ids would have to turn streaming off and would keep the collisions and the four ids that are never indexed, see [Upgrading](mongodb.md#upgrading).
+After this round the id scheme became a setting that is off for connectors that exist, see [Fourth round](#fourth-round-typed-ids-as-a-setting). With it off streaming is refused, and the collisions and the four ids that are never indexed stay.
 
 ### A collection that does not fit into the memory of the server
 
@@ -745,4 +745,63 @@ $PY r2_brackets.py <url> --direct --big --chunk 4             # resume at every 
 (cd ../../streaming/hardening && MDBH_STOCK=1 $PY f1_fence.py freeze 8 --takeover 10 && MDBH_STOCK=1 $PY f4_idle.py 6 --idle 60)
 $PY soak3.py --hours 3
 ./final_pass.sh                                               # every scenario once, then final_table.py: results per run
+```
+
+## Fourth round: typed ids as a setting
+
+The typed ids are now selected by the setting `typed_document_ids`: on for new connectors, off for connectors that exist, see [Document ids](mongodb.md#document-ids). This round tests the setting, both directions of changing it, and ids over 512 bytes.
+
+### Setup
+
+MongoDB 7.0 as a single-member replica set and a stock Elasticsearch 8.19.14, both in Docker. Existing connectors were made by the released code (`main`) with its own service and virtual environment, as in the third round. A stock Elasticsearch has no streaming job type in its API, so streaming jobs were started by the scheduler or written to the job index.
+
+### Scenarios
+
+| Scenario | Runs | Result |
+| --- | --- | --- |
+| Released code: full sync of 31 id shapes plus 3,000 ObjectId and plain-string ids, of 3,000 ObjectId and plain-string ids, and two collections of 45,000 documents of which 42,000 have numbers and dates as `_id`. A fifth connector is configured and never synced | 1 | 3,023 of 3,031, 3,000, 45,000 and 45,000 documents indexed. An oracle for the released ids that was written for this test agrees with every id |
+| New code started on these five connectors | 1 | All get `typed_document_ids: false` within a second, the status stays `connected` |
+| A full sync job that was created before the new service started, so its configuration has no such field, on the 31 id shapes | 1 | Completed. The same 3,023 ids before and after, none added, none removed, nothing deleted. No position stored |
+| Second full sync of it, full sync of the plain collection | 1 each | The same ids, nothing deleted, the plain collection with the same content in all 3,000 documents |
+| Streaming with the setting off: a job on demand and `scheduling.streaming.enabled` for 48 s, while documents are inserted, updated and deleted | 2 connectors | Both jobs fail with "streaming needs the setting 'Document ids with the BSON type', which is off". The scheduler creates no job. Both indices are unchanged: ids, versions and sources |
+| Full sync after those changes | 2 connectors | Equal to the collection under the released ids. The string `"7"` keeps its document after the number `7` was deleted |
+| First full sync of the connector that never synced | 1 | 7,000 documents with released ids (`1`, `10`, `100` ...) |
+| New connector, created with `PUT _connector`: 19,600 documents with the numbers 1 to 6,000 next to the strings `"1"` to `"6000"`, 2,000 strings `"int:<n>"`, doubles, ObjectIds and 24 other id shapes | 1 | The service fills in the configuration with `typed_document_ids: true`. The stored field has no property beyond the usual ones |
+| Its full sync with the stream selected for streaming and 2,880 writes while it runs, then streaming | 1 | Index equals the collection, 19,617 documents, the position is a resume token |
+| Streaming on it: delete `1`, delete `"2"`, replace `3`, update `"3"` and `"int:5"`, delete `"int:6"`, insert `1.0` and `"double:1.0"`, delete `0` and `""`, update null | 1 | Converged in 2 s. `1` stays when `int:1` goes, `int:2` stays when `2` goes, `int:6` stays when `string:int:6` goes, `1.0` is `double:1.0` next to `string:double:1.0` |
+| Setting turned on for a connector with 45,000 documents of the released code. Before the full sync: a streaming job on demand and scheduled streaming for 35 s while two documents change | 1 | The job fails with "no full sync stored a change stream position ... Run a full sync". The index is unchanged |
+| The full sync after turning it on, polled every 0.5 s | 21 polls | At every poll every document is in the index under its old or its new id. The old ids only start to go when all 44,999 new ones are there. Ends equal, 42,000 old ids deleted, none left |
+| Streaming after it | 1 | Starts by itself. An insert of `777777` and of `"777777"`, an update and two deletes converge to the typed ids |
+| The same switch with the service killed twice during the read, after 8,000 and 15,000 new ids. The read was slowed down by half a second per chunk for this | 1 | No old id missing at either kill, saved positions at 7,000 and 15,000 documents, 2 resumes, nothing missing in 44 polls. Ends equal, 42,000 old ids deleted |
+| A string `_id` of 513 bytes, the string of its MD5, the string that equals its typed id and a string of 257 two-byte characters, inserted, updated and deleted under streaming | 1 | Four different ids: `hash:<SHA-256>`, the MD5 text, `string:hash:<SHA-256>`. Deleting the long one leaves the document of the MD5 string |
+| Setting turned off on that connector while it streams | 1 | The streaming job is canceled, the next one fails with the message above and the position is removed. The index still has the typed ids, nothing was written |
+| Full sync with the setting off | 1 | 13,612 documents under released ids, equal to the collection for every id, 6,001 ids shared by two documents (among them the long string and its MD5), 9,016 documents deleted, no typed id left, no position |
+| Setting turned on again: 25 s without a full sync, then a full sync, then streaming | 1 | No streaming job before the full sync and the index untouched. After it the index equals the collection, 19,615 documents, 3,013 released ids deleted, and streaming converges |
+
+### Defects
+
+| # | Severity | Component | Defect | Found by | Fix |
+| --- | --- | --- | --- | --- | --- |
+| 31 | High, in the new code | MongoDB source | A string `_id` over 512 bytes and the string of its MD5 got the same Elasticsearch id, because the framework replaces an id that long with its MD5. Deleting one deleted the document of the other, also with typed ids. | Review, confirmed by a unit test | The typed scheme hashes an id over 512 bytes itself to `hash:<SHA-256>` and escapes strings that start with `hash:`. The framework never sees a typed id that is too long. With the setting off the released ids keep this collision and streaming is refused. Tests: `test_typed_id_of_an_overlong_string_differs_from_the_string_of_its_digest`, `test_typed_ids_of_different_values_differ_at_every_length` |
+| 32 | Low, in a test | Unit test | `test_change_stream_that_keeps_failing_fails_the_sync` replaced `time.monotonic` for the whole process, so the event loop used up ticks of the fake clock and the number of retries depended on load. | Known flake | The test replaces the `time` module of the source only |
+
+Not a defect of this change, seen on the way: a boolean configuration value that is stored as the text `"false"` without `"type": "bool"` is read as true by `DataSourceConfiguration`. Kibana and the service store booleans with their type.
+
+### Not tested
+
+- A connector that Kibana creates as a native connector with its own copy of the configuration schema. Such a configuration has no `typed_document_ids` until Kibana knows the field, so the connector gets the setting off.
+- Sharded and authenticated sources, MongoDB 6.0 and 8.0, the prototype Elasticsearch with the streaming job type.
+- The switch in either direction under writes to the documents whose ids change while the full sync runs. Writes ran during the full sync of the new connector only.
+- Turning the setting off and on again with an interrupted full sync in between and no streaming job while it was off, see [Limits](mongodb.md#limits).
+- A kill while the old ids are deleted after turning the setting on. The third round ran it for the same code path.
+- More than two runs per scenario. Every scenario ran once while the change was made and once more on the final code, the numbers above are from the first complete run of each.
+
+### Rerun
+
+The scripts are in `/private/tmp/claude-501/s/770614471971/scratchpad/mongo-id-flag/`: `live.py` with the copied harness, results in `results.jsonl`. The released code and its virtual environment are the ones of the third round.
+
+```sh
+docker run -d --name mid-es -p 127.0.0.1:19960:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e xpack.license.self_generated.type=trial docker.elastic.co/elasticsearch/elasticsearch:8.19.14
+PY=<repository>/app/connectors_service/.venv/bin/python
+$PY live.py old a b c d e
 ```
