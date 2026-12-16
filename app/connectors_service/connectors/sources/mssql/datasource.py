@@ -11,7 +11,12 @@ from datetime import datetime, timedelta, timezone
 
 from asyncpg.exceptions._base import InternalClientError
 from connectors_sdk.catalog import SYNC_MODE_STREAMING, Catalog
-from connectors_sdk.source import STREAM_FIELD, Checkpoint, StreamingResyncRequired
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    Checkpoint,
+    StreamingResyncRequired,
+    StreamPosition,
+)
 from connectors_sdk.utils import iso_utc
 from sqlalchemy.exc import ProgrammingError
 
@@ -92,6 +97,12 @@ class MSSQLDataSource(CheckpointedSqlSource):
     incremental_sync_enabled = True
     checkpointing_enabled = True
     streaming_sync_enabled = True
+    position_safe_fields = (
+        "password",
+        "fetch_size",
+        "retry_count",
+        "cdc_poll_interval",
+    )
 
     def __init__(self, configuration):
         """Setup connection to the Microsoft SQL database-server configured by user
@@ -118,6 +129,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
             logger_=self._logger,
         )
         self._capture_instances = {}
+        self._streamed = []
         self._sees_capture_job = False
 
     def _set_internal_logger(self):
@@ -592,7 +604,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
         """Applies the changes of the change tables of every streamed table, until it is cancelled.
 
         Yields:
-            Index and delete operations in the order the changes were made, and a checkpoint for every table after each read of the change tables.
+            Index and delete operations in the order the changes were made, and the position of every table after each read of the change tables.
         """
         if filtering is not None and filtering.has_advanced_rules():
             msg = "Streaming sync does not support advanced sync rules."
@@ -600,7 +612,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
 
         client = self.mssql_client
         await self._check_table_ids(self.mssql_client, (await self._tables())[0])
-        tables = await self._streamed_tables()
+        tables = self._streamed = await self._streamed_tables()
         self._logger.info(
             f"Streaming the changes of {len(tables)} tables of schema '{self.schema}' from their change tables"
         )
@@ -634,7 +646,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
                     read = 0
                     for table in tables:
                         async for item in self._table_changes(table, lsn):
-                            read += not isinstance(item, Checkpoint)
+                            read += not isinstance(item, StreamPosition)
                             yield item
                     await self._save_read_positions(tables, lsn, committed_at)
                     if read:
@@ -666,7 +678,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
                     and table.position.next_lsn > captured[0]
                 ):
                     table.caught_up_at = captured[1]
-                yield self._cdc_checkpoint(table)
+            yield self._cdc_position()
             await asyncio.sleep(pause)
             since_poll += pause
 
@@ -746,6 +758,9 @@ class MSSQLDataSource(CheckpointedSqlSource):
         checkpoint = self.checkpoint(stream)
         state = dict((checkpoint.state if checkpoint is not None else None) or {})
         position = state.pop(CDC_STATE_KEY, None)
+        if position is not None:
+            # A change table is read on its own, so the position of the sync is the place in each of them.
+            position = (self.streaming_position() or {}).get(stream, position)
         if position is None:
             raise StreamingResyncRequired(
                 stream,
@@ -757,15 +772,23 @@ class MSSQLDataSource(CheckpointedSqlSource):
             raise StreamingResyncRequired(stream, str(e).rstrip(".")) from e
         return StreamedTable(name, stream, position, state)
 
-    def _cdc_checkpoint(self, table):
-        position = table.position.to_state()
-        if table.committed_at is not None:
-            position["committed_at"] = table.committed_at
-        return Checkpoint(
-            table.stream,
-            {**table.state, CDC_STATE_KEY: position},
-            complete=True,
-            source_time=table.caught_up_at,
+    def _cdc_position(self):
+        positions = {}
+        for table in self._streamed:
+            positions[table.stream] = table.position.to_state()
+            if table.committed_at is not None:
+                positions[table.stream]["committed_at"] = table.committed_at
+        caught_up = [
+            table.caught_up_at
+            for table in self._streamed
+            if table.caught_up_at is not None
+        ]
+        return StreamPosition(
+            positions,
+            # The table that is furthest behind decides how far the sync has read.
+            source_time=min(caught_up)
+            if len(caught_up) == len(self._streamed)
+            else None,
         )
 
     def _instance_to_read(self, table):
@@ -843,7 +866,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 )
                 table.position = Position(lsn, row)
                 table.committed_at = None
-                yield self._cdc_checkpoint(table)
+                yield self._cdc_position()
 
     def _delete_operation(self, table, doc_id):
         return {"_id": doc_id, STREAM_FIELD: table.stream}, None, OP_DELETE

@@ -695,7 +695,7 @@ class ChangeStream:
         network_timeout=DEFAULT_NETWORK_TIMEOUT,
     ):
         self._replication = replication
-        self._slot = slot
+        self._slot = self.slot = slot
         self._client = client
         self._tables = {table.oid: table for table in tables}
         self._names = {table.name: table for table in tables}

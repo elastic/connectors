@@ -32,8 +32,19 @@ class JobStreamReporter:
     def continue_counts(self):
         """A job that is resumed keeps counting where its last report ended."""
         self._counts = {
-            stream: {key: reported.get(key, 0) for key in STREAM_COUNTS}
+            stream: {key: reported.get(key) or 0 for key in STREAM_COUNTS}
             for stream, reported in self._sync_job.get("streams", default={}).items()
+        }
+
+    def counts(self, rejected):
+        """The counters of every stream, with the documents `rejected` by stream since the job continued."""
+        return {
+            stream: {key: counts.get(key, 0) for key in STREAM_COUNTS}
+            | {
+                REJECTED_DOCUMENT_COUNT: counts.get(REJECTED_DOCUMENT_COUNT, 0)
+                + rejected.get(stream, 0)
+            }
+            for stream, counts in self._counts.items()
         }
 
     def count(self, item):

@@ -419,8 +419,26 @@ class StreamTruncated:
     stream: str
 
 
+@dataclass(frozen=True)
+class StreamPosition:
+    """Where a streaming sync is in the changes of the backend, yielded by `get_docs_streaming` in order with its operations.
+
+    `state` is JSON-serializable and defined by the source. It is one value for all
+    streams, because one reader follows one change log. A streaming sync that starts
+    gets the last saved one from `streaming_position()`.
+
+    `source_time` is how far the source was read: the commit time of the last change
+    before the position, or the current time of the backend when nothing is left to
+    read. It is a timezone-aware `datetime` or seconds since the epoch. The framework
+    derives the lag of the sync from it and does not store it.
+    """
+
+    state: Any
+    source_time: Any = dataclasses.field(default=None, compare=False)
+
+
 class StreamingResyncRequired(Exception):
-    """Raised by `get_docs_streaming` when the stored position of `stream` can't be continued and a full sync is needed.
+    """Raised by `get_docs_streaming` when `stream` can't continue from the stored position and needs a new snapshot from a full sync.
 
     `stream` is one stream name or a list of them.
     """
@@ -451,6 +469,8 @@ class BaseDataSource:
     checkpointing_enabled = False
     streaming_sync_enabled = False
     native_connector_api_keys_enabled = False
+    # Configuration fields that can change without making the position of a streaming sync invalid. A change of any other field asks for new snapshots.
+    position_safe_fields = ()
 
     def __init__(self, configuration):
         # Initialize to the global logger
@@ -466,6 +486,7 @@ class BaseDataSource:
         self._sync_cursor = None
         self._checkpoints = {}
         self._synced_streams = {}
+        self._streaming_position = None
         self._selected_streams = {}
         self.connector_id = None
 
@@ -760,14 +781,15 @@ class BaseDataSource:
         """Yields the changes of the backend as they happen, until it is cancelled.
 
         Items are `(document, lazy download, operation)` tuples as in `get_docs_incrementally`,
-        and `Checkpoint`s. It continues every stream from `self.checkpoint(stream)`, which a
-        full sync or an earlier streaming sync left behind, and raises `StreamingResyncRequired`
-        when that is not possible.
+        and `StreamPosition`s. It continues from `self.streaming_position()`, the last position
+        that was saved. Without one it starts from the streams' start positions: `self.checkpoint(stream)`
+        is the checkpoint a full sync completed the stream with, for every stream whose snapshot is
+        done. It raises `StreamingResyncRequired` for streams it can't continue.
 
-        A checkpoint must be yielded every few seconds, also when nothing changed:
-        operations are sent to Elasticsearch at the latest when a checkpoint follows them,
-        and the job can only be stopped cleanly at a checkpoint. Set `source_time` on
-        the checkpoints so the lag of the sync can be reported.
+        A position must be yielded every few seconds, also when nothing changed:
+        operations are sent to Elasticsearch at the latest when a position follows them,
+        and the job can only be stopped cleanly at a position. Set `source_time` on
+        the positions so the lag of the sync can be reported.
 
         Requires `streaming_sync_enabled` and `checkpointing_enabled`.
         """
@@ -777,20 +799,28 @@ class BaseDataSource:
         """Receives the id of the connector, for sources that keep state per connector on the backend."""
         self.connector_id = connector_id
 
-    async def checkpoints_saved(self, checkpoints):
-        """Called during a streaming sync whenever the positions of its streams were saved.
+    def set_streaming_position(self, position):
+        """Receives the state of the last saved `StreamPosition` of the connector before a content sync starts, `None` if there is none."""
+        self._streaming_position = position
 
-        `checkpoints` are the saved `Checkpoint`s. Every operation yielded before them has a
-        final outcome in Elasticsearch and the sync never asks for anything before them again,
-        so a source can let the backend discard its history up to these positions.
+    def streaming_position(self):
+        return self._streaming_position
+
+    async def position_saved(self, position):
+        """Called during a streaming sync whenever its position was saved.
+
+        `position` is the saved state. Every operation yielded before it has a final
+        outcome in Elasticsearch and the sync never asks for anything before it again,
+        so a source can let the backend discard its history up to this position.
         """
 
     async def release_streaming_resources(self):
         """Removes what streaming syncs of this connector left on the backend, such as a replication slot.
 
-        Called when streaming was turned off for the connector and when the connector was
-        deleted while one of its jobs ran. It may be called more than once, also when there is
-        nothing to remove.
+        Called when streaming is off for the connector, when a paused streaming sync was not
+        resumed in time, when the state of the streaming sync was lost and when the connector
+        was deleted while one of its jobs ran. It may be called more than once, also when there
+        is nothing to remove.
         """
 
     def sync_cursor(self):

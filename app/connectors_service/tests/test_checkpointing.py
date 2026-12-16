@@ -8,6 +8,7 @@ orchestrator, extractor and sink against an in-memory Elasticsearch."""
 
 import asyncio
 import copy
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -17,6 +18,7 @@ from connectors_sdk.source import (
     Checkpoint,
     SnapshotRestartRequired,
 )
+from elasticsearch import ConflictError, NotFoundError
 
 from connectors.checkpoints import CHECKPOINT_KEY, SNAPSHOT_FIELD, SyncCheckpoints
 from connectors.es.sink import (
@@ -38,6 +40,19 @@ from connectors.protocol.connectors import (
     _REPORT_SCRIPT,
     _RESERVE_EPOCH_SCRIPT,
     ProtocolError,
+    StreamingJob,
+    SyncJobIndex,
+)
+from connectors.protocol.streaming_store import (
+    WRITE_SCRIPT,
+    ApiStreamingJobStore,
+    BridgeStreamingJobStore,
+)
+from connectors.streaming_state import (
+    apply_write,
+    connector_snapshot,
+    parse_time,
+    streaming_job_id,
 )
 from connectors.sync_job_runner import SyncJobRunner
 from tests.fake_sources import FakeCheckpointingSource
@@ -225,18 +240,161 @@ class FakeElasticsearch:
         pass
 
 
+class FakeJobsServer:
+    """The streaming job documents of an Elasticsearch, as the direct writes and the connector API see them.
+
+    `api` decides which of the two the job indices of a test use. `now` replaces the clock of Elasticsearch.
+    """
+
+    def __init__(self, api=False):
+        self.api = api
+        self.docs = {}
+        self.connectors = {}
+        self.now = None
+        self.requests = []
+        self.before_write = None
+        self.writes = []
+
+    def clock(self):
+        return self.now or datetime.now(timezone.utc)
+
+    def put(self, job_id, source):
+        self.docs[job_id] = {"_source": source, "_seq_no": 0, "_primary_term": 1}
+        return source
+
+    def _raw(self, job_id):
+        doc = self.docs[job_id]
+        return {"_id": job_id, "found": True} | copy.deepcopy(doc)
+
+    def _missing(self):
+        return NotFoundError("not found", Mock(status=404), {})
+
+    async def get(self, index, id):  # noqa: A002
+        if id not in self.docs:
+            raise self._missing()
+        return self._raw(id)
+
+    async def mget(self, index, ids):
+        return {
+            "docs": [
+                self._raw(job_id) if job_id in self.docs else {"found": False}
+                for job_id in ids
+            ]
+        }
+
+    async def create(self, index, id, document):  # noqa: A002
+        await real_sleep(0)
+        if id in self.docs:
+            msg = "exists"
+            raise ConflictError(msg, Mock(status=409), {})
+        self.put(id, copy.deepcopy(document))
+        return {"result": "created"}
+
+    async def write(self, job_id, params, seq_no, primary_term):
+        if self.before_write is not None:
+            await self.before_write(job_id, params)
+        if job_id not in self.docs:
+            raise self._missing()
+        doc = self.docs[job_id]
+        if (seq_no, primary_term) != (doc["_seq_no"], doc["_primary_term"]):
+            msg = "version conflict"
+            raise ConflictError(msg, Mock(status=409), {})
+        source = doc["_source"]
+        expires = parse_time(source.get("lease_expires_at"))
+        applied = not (
+            params.get("claim")
+            and source.get("status") in ("in_progress", "canceling")
+            and expires is not None
+            and expires > self.clock()
+        )
+        if applied:
+            apply_write(source, params, self.clock())
+            doc["_seq_no"] += 1
+            self.writes.append(copy.deepcopy(params))
+        return {
+            "result": "updated" if applied else "noop",
+            "_seq_no": doc["_seq_no"],
+            "_primary_term": doc["_primary_term"],
+            "last_seen": source.get("last_seen"),
+            "lease_expires_at": source.get("lease_expires_at"),
+        }
+
+    async def perform_request(self, method, path, headers=None, body=None, params=None):
+        self.requests.append((method, path, copy.deepcopy(body)))
+        parts = path.strip("/").split("/")
+        if path == "/_capabilities":
+            return {"supported": self.api}
+        if method == "PUT" and parts[-1] == "_streaming_job":
+            connector_id = parts[1]
+            job_id = streaming_job_id(connector_id)
+            try:
+                await self.create("jobs", job_id, self.new_job(connector_id))
+            except ConflictError:
+                return {"result": "noop", "id": job_id}
+            return {"result": "created", "id": job_id}
+        if method == "GET" and parts[:2] == ["_connector", "_sync_job"]:
+            raw = await self.get("jobs", parts[2])
+            return raw["_source"] | {
+                "_seq_no": raw["_seq_no"],
+                "_primary_term": raw["_primary_term"],
+            }
+        if method == "PUT" and parts[-1] in ("_checkpoint", "_restart"):
+            body = dict(body)
+            return await self.write(
+                parts[2], body, body.pop("if_seq_no"), body.pop("if_primary_term")
+            )
+        raise NotImplementedError(path)
+
+    def new_job(self, connector_id):
+        connector = Connector(
+            Mock(), {"_id": connector_id, "_source": self.connectors[connector_id]}
+        )
+        return {
+            "connector": connector_snapshot(connector),
+            "job_type": "streaming",
+            "status": "pending",
+            "generation": 1,
+            "position": None,
+            "streams": {},
+            "events": [],
+        }
+
+
+class _NoRetries:
+    async def execute_with_retry(self, func):
+        return await func()
+
+
 class FakeIndex:
-    """One document of a connectors index. Partial updates merge objects and replace everything else, like Elasticsearch does."""
+    """One document of a connectors index. Partial updates merge objects and replace everything else, like Elasticsearch does.
+
+    The index of a job also reaches the streaming job documents in `jobs`.
+    """
 
     feature_use_connectors_api = False
     serverless = True
+    index_name = "jobs"
+    streaming_job = SyncJobIndex.streaming_job
+    streaming_jobs = SyncJobIndex.streaming_jobs
+    create_streaming_job = SyncJobIndex.create_streaming_job
 
-    def __init__(self, source):
+    def __init__(self, source, jobs=None):
         self.source = source
         self.updates = []
         self.reports = []
+        self.jobs = jobs
+        self._retrier = _NoRetries()
         self.client = Mock(count=AsyncMock(return_value={"count": 0}))
+        if jobs is not None:
+            self.client.get = jobs.get
+            self.client.mget = jobs.mget
+            self.client.create = jobs.create
+            self.client.perform_request = jobs.perform_request
         self.streaming_sync_running = AsyncMock(return_value=False)
+
+    async def streaming_store(self):
+        store = ApiStreamingJobStore if self.jobs.api else BridgeStreamingJobStore
+        return store(self)
 
     async def fetch_response_by_id(self, doc_id):
         return {
@@ -261,6 +419,11 @@ class FakeIndex:
     ):
         """Runs the scripts of `connectors.protocol.connectors` the way Elasticsearch does."""
         code, params, source = script["source"], script["params"], self.source
+        if code == WRITE_SCRIPT:
+            response = await self.jobs.write(doc_id, params, if_seq_no, if_primary_term)
+            return response | {
+                "get": {"_source": {k: response[k] for k in source_includes or ()}}
+            }
         applied = True
         if code == _CLAIM_SCRIPT:
             source.update(copy.deepcopy(params["doc"]), last_seen="now")
@@ -276,9 +439,10 @@ class FakeIndex:
             highest = max(
                 source.get("write_epoch_counter") or 0, source.get("write_epoch") or 0
             )
-            source["write_epoch_counter"] = (
-                max(highest, params["floor"]) + params["step"]
-            )
+            counter = max(highest, params["floor"]) + params["step"]
+            if params["step"]:
+                counter += counter % 2
+            source["write_epoch_counter"] = counter
         elif code == _REGISTER_EPOCH_SCRIPT:
             applied = (source.get("write_epoch") or 0) < params["epoch"]
             if applied:
@@ -301,9 +465,6 @@ class FakeIndex:
                 self._merge(target[key], value)
             else:
                 target[key] = value
-
-    async def earlier_streaming_sync_exists(self, sync_job):
-        return False
 
     def cursor_writes(self):
         return [update for update in self.updates if "sync_cursor" in update]
@@ -371,6 +532,39 @@ def connector_settings(connector_index, configuration, filtering):
     )
 
 
+def jobs_of(connector_index):
+    """The streaming job documents that belong to the Elasticsearch of a connector index."""
+    if getattr(connector_index, "jobs", None) is None:
+        connector_index.jobs = FakeJobsServer()
+        connector_index.jobs.connectors["1"] = connector_index.source
+    return connector_index.jobs
+
+
+def streaming_job(connector_index):
+    """The streaming job document of the connector, `None` if it has none."""
+    doc = jobs_of(connector_index).docs.get(streaming_job_id("1"))
+    return None if doc is None else doc["_source"]
+
+
+def job_document(connector_index, job_type, connector):
+    """The index and the job of a new sync, or of the one streaming job the connector has.
+
+    `connector` is the copy of the connector's settings a new job is created with.
+    """
+    jobs = jobs_of(connector_index)
+    if job_type == JobType.STREAMING:
+        job_id = streaming_job_id("1")
+        if job_id not in jobs.docs:
+            jobs.put(job_id, jobs.new_job("1"))
+        job_index = FakeIndex(jobs.docs[job_id]["_source"], jobs)
+        return job_index, StreamingJob(job_index, jobs._raw(job_id))
+    job_index = FakeIndex(
+        {"job_type": job_type.value, "status": "pending", "connector": connector},
+        jobs,
+    )
+    return job_index, SyncJob(job_index, {"_id": "job", "_source": job_index.source})
+
+
 def create_job(
     connector_index,
     job_type=JobType.FULL,
@@ -378,26 +572,25 @@ def create_job(
     filtering=None,
     **bulk_options,
 ):
-    job_index = FakeIndex(
+    connector = Connector(
+        connector_index, {"_id": "1", "_source": connector_index.source}
+    )
+    job_index, sync_job = job_document(
+        connector_index,
+        job_type,
         {
-            "job_type": job_type.value,
-            "status": "pending",
-            "connector": {
-                "id": "1",
-                "index_name": INDEX,
-                "service_type": source_klass.service_type,
-                "configuration": {},
-                "filtering": filtering or {},
-                "pipeline": {"name": "pipeline"},
-            },
-        }
+            "id": "1",
+            "index_name": INDEX,
+            "service_type": source_klass.service_type,
+            "configuration": {},
+            "filtering": filtering or {},
+            "pipeline": {"name": "pipeline"},
+        },
     )
     runner = SyncJobRunner(
         source_klass=source_klass,
-        sync_job=SyncJob(job_index, {"_id": "job", "_source": job_index.source}),
-        connector=Connector(
-            connector_index, {"_id": "1", "_source": connector_index.source}
-        ),
+        sync_job=sync_job,
+        connector=connector,
         es_config={
             "host": "http://nowhere.com:9200",
             "bulk": BULK_OPTIONS | bulk_options,

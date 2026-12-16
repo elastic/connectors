@@ -17,6 +17,7 @@ from connectors_sdk.source import (
     STREAM_FIELD,
     Checkpoint,
     DataSourceConfiguration,
+    StreamPosition,
 )
 from pymysql.constants import ER
 
@@ -46,7 +47,12 @@ from connectors.sources.mysql.streaming import (
     uncommitted_transactions,
 )
 from tests.sources.test_sql_checkpointing import MYSQL, connector, row, table
-from tests.test_checkpointing import FakeElasticsearch, real_sleep, until
+from tests.test_checkpointing import (
+    FakeElasticsearch,
+    real_sleep,
+    streaming_job,
+    until,
+)
 
 SERVER = "3e11fa47-71ca-11e1-9e33-c80aa9429562"
 START = {"gtid": f"{SERVER}:1-5"}
@@ -146,7 +152,8 @@ def mysql_connector(monkeypatch):
 def start(sync, **kwargs):
     runner, job_index = sync.create_job(job_type=JobType.STREAMING, **kwargs)
     job_index.content_sync_waiting_or_running = AsyncMock(return_value=False)
-    job_index.api = Mock(connector_sync_job_checkpoint=AsyncMock())
+    # A failed job is started again by the scheduler.
+    job_index.source["status"] = JobStatus.PENDING.value
     return job_index, asyncio.create_task(runner.execute())
 
 
@@ -336,8 +343,8 @@ async def test_streaming_continues_from_the_saved_position(es, mysql):
 
 async def test_streaming_starts_at_the_earliest_position_of_its_tables(es, mysql):
     await mysql.full()
-    cursor = mysql.connector_index.source["sync_cursor"]
-    cursor["checkpoint"]["streams"][0]["state"]["binlog"] = gtid(8)
+    job = streaming_job(mysql.connector_index)
+    job["streams"]["table:orders"]["start_position"]["binlog"] = gtid(8)
     mysql.database.gtid_intersection = AsyncMock(return_value=START["gtid"])
     _, task = start(mysql)
     await until(lambda: FakeReader.opened)
@@ -369,13 +376,14 @@ async def test_streaming_needs_a_table_that_is_selected_for_it(es, mysql):
     job_index, task = start(mysql)
     await task
 
-    assert job_index.source["status"] == JobStatus.ERROR.value
-    assert "sync mode 'streaming'" in job_index.source["error"]
+    assert job_index.source["status"] == JobStatus.SUSPENDED.value
+    assert job_index.source["streams"] == {}
+    assert FakeReader.opened == []
     assert positions(mysql)["table:orders"] == START
 
 
 async def test_streaming_only_follows_the_configured_tables(es, mysql):
-    await mysql.full()
+    await mysql.full(tables=["orders"])
     _, task = start(mysql, tables=["orders"])
     await until(lambda: FakeReader.opened)
     await stop(task)
@@ -385,10 +393,8 @@ async def test_streaming_only_follows_the_configured_tables(es, mysql):
 
 async def test_streaming_skips_a_table_without_a_position(es, mysql):
     await mysql.full()
-    cursor = mysql.connector_index.source["sync_cursor"]
-    for stream in cursor["checkpoint"]["streams"]:
-        if stream["stream"] == "table:events":
-            stream["state"] = None
+    events = streaming_job(mysql.connector_index)["streams"]["table:events"]
+    events.update(snapshot="pending", start_position=None)
     FakeReader.script = [
         changes("orders", RowChange(INSERT, None, row(4))),
         Commit(gtid(6)),
@@ -419,8 +425,8 @@ async def test_streaming_before_any_full_sync_fails(es, mysql):
     job_index, task = start(mysql)
     await task
 
-    assert job_index.source["status"] == JobStatus.ERROR.value
-    assert "Run a full sync" in job_index.source["error"]
+    assert job_index.source["status"] == JobStatus.SUSPENDED.value
+    assert "a full sync takes them" in job_index.source["events"][-1]["reason"]
     assert FakeReader.opened == []
 
 
@@ -541,14 +547,12 @@ async def test_streaming_checkpoints_at_commits_and_when_idle(mysql):
     await docs.aclose()
 
     kinds = [
-        item.state["binlog"] if isinstance(item, Checkpoint) else item[0]["_id"]
+        item.state if isinstance(item, StreamPosition) else item[0]["_id"]
         for item in items
     ]
-    # A checkpoint waits while the reader has more, and has the position of the last commit.
+    # A position waits while the reader has more, and is the one of the last commit.
     assert kinds == ["orders_4", "orders_5", "orders_6", *[gtid(7)] * 5]
-    assert items[3] == Checkpoint(
-        "table:orders", {"pk": ["3"], "binlog": gtid(7)}, complete=True
-    )
+    assert items[3] == StreamPosition(gtid(7))
     assert FakeReader.opened[0].closed
 
 
@@ -576,7 +580,7 @@ async def test_streaming_checkpoints_inside_a_run_of_transactions(mysql):
 
     # The second checkpoint follows the row of a transaction whose commit was not read yet.
     assert [
-        item.state["binlog"] if isinstance(item, Checkpoint) else item[0]["_id"]
+        item.state if isinstance(item, StreamPosition) else item[0]["_id"]
         for item in items
     ] == ["orders_6", "orders_7", gtid(6), "orders_8", "orders_9", gtid(8)]
 
@@ -601,7 +605,7 @@ async def test_streaming_checkpoints_inside_a_large_transaction(mysql):
 
     # The job can stop and save at these, a restart reads the transaction from its start.
     assert [
-        item.state["binlog"] if isinstance(item, Checkpoint) else item[0]["_id"]
+        item.state if isinstance(item, StreamPosition) else item[0]["_id"]
         for item in items
     ] == ["orders_1", "orders_2", START, "orders_3", "orders_4", START, "orders_5"]
 
@@ -891,7 +895,7 @@ async def test_streaming_checkpoints_tell_how_far_the_binary_log_was_read(
     checkpoints = []
     docs = data_source.get_docs_streaming()
     async for item in docs:
-        if isinstance(item, Checkpoint):
+        if isinstance(item, StreamPosition):
             checkpoints.append(item)
             # From here on the server only says that it has nothing to send.
             monkeypatch.setattr(FakeReader, "idle_at", 1_700_000_050.0)
@@ -901,3 +905,21 @@ async def test_streaming_checkpoints_tell_how_far_the_binary_log_was_read(
 
     assert checkpoints[0].source_time == 1_700_000_000
     assert checkpoints[-1].source_time == 1_700_000_050.0
+
+
+async def test_streaming_reads_from_the_saved_position_of_the_job(mysql):
+    data_source = await source(mysql)
+    data_source.set_checkpoints(
+        {
+            "table:orders": Checkpoint("table:orders", {"binlog": START}),
+            "table:events": Checkpoint("table:events", {"binlog": gtid(3)}),
+        }
+    )
+    data_source.set_streaming_position(gtid(9))
+    mysql.database.gtid_intersection = AsyncMock(return_value=gtid(9)["gtid"])
+    docs = data_source.get_docs_streaming()
+    await anext(docs)
+    await docs.aclose()
+
+    assert FakeReader.opened[0].settings["position"] == gtid(9)
+    assert sorted(FakeReader.opened[0].settings["tables"]) == ["events", "orders"]

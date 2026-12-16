@@ -41,6 +41,7 @@ from connectors_sdk.source import (
     MalformedConfigurationError,
     SnapshotRestartRequired,
     StreamingResyncRequired,
+    StreamPosition,
 )
 from elastic_transport import JsonSerializer
 from pymongo.errors import (
@@ -1037,7 +1038,7 @@ async def test_change_stream_events_become_operations_with_the_ids_of_a_full_syn
         ({"_id": "int:2", "title": "changed", "_sync_stream": STREAM}, None, "index"),
         ({"_id": "three", "title": "replaced", "_sync_stream": STREAM}, None, "index"),
         ({"_id": str(object_id), "_sync_stream": STREAM}, None, "delete"),
-        Checkpoint(STREAM, {"resume_token": {"_data": "idle-0"}}, complete=True),
+        StreamPosition({"resume_token": {"_data": "idle-0"}}),
     ]
     collection.watch.assert_called_once_with(
         CHANGE_STREAM_PIPELINE,
@@ -1079,7 +1080,7 @@ async def test_change_stream_yields_a_checkpoint_when_idle_and_during_a_burst():
             time.monotonic.side_effect = range(0, 100_000, 10)
             checkpoints = []
             async for item in source.get_docs_streaming():
-                if isinstance(item, Checkpoint):
+                if isinstance(item, StreamPosition):
                     checkpoints.append(item.state["resume_token"]["_data"])
 
     # The last one is the poll that finds the fake stream closed.
@@ -1139,7 +1140,9 @@ async def test_change_stream_is_opened_again_where_it_failed():
             async for item in source.get_docs_streaming():
                 items.append(item)
 
-    assert [item[0]["_id"] for item in items if not isinstance(item, Checkpoint)] == [
+    assert [
+        item[0]["_id"] for item in items if not isinstance(item, StreamPosition)
+    ] == [
         "int:1",
         "int:2",
         "int:3",
@@ -1978,7 +1981,7 @@ async def test_every_read_of_a_change_stream_has_a_time_limit(read_timeouts):
         changes.try_next = try_next
         docs = source.get_docs_streaming()
         async for item in docs:
-            if isinstance(item, Checkpoint):
+            if isinstance(item, StreamPosition):
                 break
         await docs.aclose()
 
@@ -2396,6 +2399,35 @@ async def test_full_sync_reads_the_change_stream_when_streaming_is_in_use(
     assert ("resume_token" in items[-1].state) is tailed
 
 
+@pytest.mark.asyncio
+async def test_full_sync_reads_the_change_stream_when_the_streaming_job_has_a_position():
+    synced = {STREAM: Checkpoint(STREAM, {"cluster_time": [1, 1]}, complete=True)}
+    async with full_sync_source([{"_id": 1}], synced=synced) as (source, collection):
+        collection.watch = Mock(return_value=fake_changes([None]))
+        source.client.start_session.return_value.operation_time = None
+        source.set_streaming_position({"resume_token": {"_data": "saved"}})
+        items = [item async for item in source.get_docs()]
+
+    assert collection.watch.called
+    assert "resume_token" in items[-1].state
+
+
+@pytest.mark.asyncio
+async def test_change_stream_continues_from_the_position_of_the_streaming_job():
+    async with streaming_source([None], {"cluster_time": [1600000000, 1]}) as (
+        source,
+        collection,
+        _,
+    ):
+        source.set_streaming_position({"resume_token": {"_data": "saved"}})
+        with pytest.raises(StreamingResyncRequired, match="was closed"):
+            async for _ in source.get_docs_streaming():
+                pass
+
+    assert collection.watch.call_args.kwargs["resume_after"] == {"_data": "saved"}
+    assert collection.watch.call_args.kwargs["start_at_operation_time"] is None
+
+
 def fake_changes(polls, error=None):
     changes = FakeChangeStream(polls, error)
     changes.close = AsyncMock()
@@ -2721,7 +2753,7 @@ async def test_streaming_checkpoints_carry_the_time_of_the_resume_token():
         changes.try_next = try_next
         docs = source.get_docs_streaming()
         async for item in docs:
-            if isinstance(item, Checkpoint):
+            if isinstance(item, StreamPosition):
                 break
         await docs.aclose()
 

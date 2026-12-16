@@ -3,24 +3,35 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
-"""Runs streaming sync jobs through the real job runner, orchestrator, extractor
-and sink against an in-memory Elasticsearch."""
+"""Runs the streaming job of a connector through the real job runner, orchestrator,
+extractor and sink against an in-memory Elasticsearch, with both ways of storing the job."""
 
 import asyncio
-from unittest.mock import AsyncMock, Mock, patch
+import copy
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from connectors_sdk.source import (
     STREAM_FIELD,
-    Checkpoint,
     StreamingResyncRequired,
+    StreamPosition,
     StreamTruncated,
 )
-from elasticsearch import ApiError, ConflictError
 
 from connectors.es.index import DocumentNotFoundError
 from connectors.es.sink import OP_DELETE, OP_INDEX
 from connectors.protocol import JobStatus, JobType
+from connectors.streaming_state import (
+    MAX_COUNTER,
+    MAX_EVENTS,
+    SNAPSHOT_DONE,
+    SNAPSHOT_PENDING,
+    parse_time,
+    pending_stream,
+    stream_definition,
+    streaming_job_id,
+)
 from connectors.sync_job_runner import SyncJobStartError
 from tests.fake_sources import FakeCheckpointingSource
 from tests.test_checkpointing import (
@@ -28,25 +39,29 @@ from tests.test_checkpointing import (
     FakeElasticsearch,
     FakeIndex,
     create_job,
+    jobs_of,
     previously_synced,
     real_sleep,
+    run_job,
     settle,
-    streams,
+    streaming_job,
     until,
 )
 
 STREAM = "t"
 TRUNCATE = "truncate"
+STREAMING = [{"name": STREAM, "sync_mode": "streaming"}]
 
 
 class FakeStreamingSource(FakeCheckpointingSource):
-    """Replays `changes` from the stored offset, then idles with a checkpoint per poll until `fails_with` is raised.
+    """Replays `changes` from the saved offset, then idles with a position per poll until `fails_with` is raised.
 
     The operation `TRUNCATE` in `changes` reports the stream as emptied.
     """
 
     service_type = "fake_streaming"
     streaming_sync_enabled = True
+    position_safe_fields = ("batch_size",)
 
     fails_with = None
     hangs = False
@@ -56,20 +71,21 @@ class FakeStreamingSource(FakeCheckpointingSource):
     released = []
     source_time = None
 
-    async def checkpoints_saved(self, checkpoints):
-        self.saved.append({c.stream: c.state for c in checkpoints})
+    async def position_saved(self, position):
+        self.saved.append(position)
         if self.saving_fails:
             msg = "can't tell the backend"
             raise ConnectionError(msg)
 
     async def release_streaming_resources(self):
-        self.released.append(self.connector_id)
+        self.released.append((self.connector_id, self.configuration.get("collection")))
 
     async def get_docs_streaming(self, filtering=None):
         checkpoint = self.checkpoint(STREAM)
         if checkpoint is None or checkpoint.state is None:
             raise StreamingResyncRequired(STREAM, "no position")
-        offset = checkpoint.state.get("offset", 0)
+        state = self.streaming_position() or checkpoint.state
+        offset = state.get("offset", 0)
         self.started_from.append(offset)
 
         while True:
@@ -79,12 +95,7 @@ class FakeStreamingSource(FakeCheckpointingSource):
                 else:
                     yield self._doc(STREAM, key, row), None, operation
                 offset += 1
-            yield Checkpoint(
-                STREAM,
-                {"offset": offset},
-                complete=True,
-                source_time=self.source_time,
-            )
+            yield StreamPosition({"offset": offset}, source_time=self.source_time)
             if self.fails_with is not None:
                 raise self.fails_with
             while self.hangs:
@@ -108,9 +119,9 @@ def fake_elasticsearch():
         yield fake
 
 
-@pytest.fixture(name="connector_index")
-def fake_connector_index():
-    return FakeIndex(
+@pytest.fixture(name="connector_index", params=["bridge", "api"])
+def fake_connector_index(request):
+    index = FakeIndex(
         {
             "index_name": INDEX,
             "service_type": FakeStreamingSource.service_type,
@@ -120,8 +131,11 @@ def fake_connector_index():
             "sync_cursor": None,
             "configuration": {},
             "pipeline": {"name": "pipeline"},
+            "scheduling": {"streaming": {"enabled": True}},
         }
     )
+    jobs_of(index).api = request.param == "api"
+    return index
 
 
 @pytest.fixture(name="source")
@@ -141,41 +155,89 @@ def fake_source(monkeypatch):
     return FakeStreamingSource
 
 
-def start(connector_index, content_sync_waiting=False, earlier_streaming_sync=False):
+def start(connector_index, content_sync_waiting=False, **service_config):
     runner, job_index = create_job(
         connector_index, job_type=JobType.STREAMING, source_klass=FakeStreamingSource
     )
+    runner.service_config = service_config
     job_index.content_sync_waiting_or_running = AsyncMock(
         return_value=content_sync_waiting
     )
-    job_index.earlier_streaming_sync_exists = AsyncMock(
-        return_value=earlier_streaming_sync
-    )
-    job_index.api = Mock(connector_sync_job_checkpoint=AsyncMock())
     return runner, job_index, asyncio.create_task(runner.execute())
 
 
-def stored_position(connector_index, offset):
-    connector_index.source["sync_cursor"] = {
-        "checkpoint": {
-            "streams": [
-                {"stream": STREAM, "state": {"offset": offset}, "complete": True}
-            ],
-            "snapshot": None,
-        }
+def stored_position(connector_index, offset, streams=(STREAM,), position=None):
+    """Leaves the streaming job as a full sync does that read the streams at `offset`."""
+    jobs = jobs_of(connector_index)
+    job = streaming_job(connector_index)
+    if job is None:
+        job = jobs.put(streaming_job_id("1"), jobs.new_job("1"))
+    selected = {
+        stream["name"]: stream
+        for stream in connector_index.source.get("selected_streams") or []
     }
+    job["streams"] = {
+        name: pending_stream(
+            stream_definition(name, None, selected.get(name, {}).get("cursor_field"))
+        )
+        | {"snapshot": SNAPSHOT_DONE, "start_position": {"offset": offset}}
+        for name in streams
+    }
+    job["position"] = position
+    return job
 
 
-def reported(job_index):
+def position(connector_index):
+    return streaming_job(connector_index)["position"]
+
+
+def offset(connector_index):
+    return (position(connector_index) or {}).get("offset")
+
+
+def events(connector_index):
     return [
-        call.kwargs["checkpoint"]
-        for call in job_index.api.connector_sync_job_checkpoint.call_args_list
+        (event["from"], event["to"], event["reason"])
+        for event in streaming_job(connector_index)["events"]
     ]
+
+
+def changed_by_another_process(connector_index, **fields):
+    doc = jobs_of(connector_index).docs[streaming_job_id("1")]
+    doc["_source"].update(fields)
+    doc["_seq_no"] += 1
+
+
+def lease_runs_out(connector_index):
+    jobs_of(connector_index).now = datetime.now(timezone.utc) + timedelta(hours=1)
 
 
 async def stop(task):
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+
+
+async def kill(task, connector_index):
+    """Ends a worker like a dying process does: the job document stays as it was."""
+    doc = jobs_of(connector_index).docs[streaming_job_id("1")]
+    persisted = copy.deepcopy(doc["_source"])
+    await stop(task)
+    doc["_source"].clear()
+    doc["_source"].update(persisted)
+    doc["_seq_no"] += 1
+
+
+def freeze(runner):
+    """Holds back everything the worker writes to its job until the returned event is set."""
+    thawed = asyncio.Event()
+    write = runner.sync_job.write
+
+    async def frozen(**kwargs):
+        await thawed.wait()
+        return await write(**kwargs)
+
+    runner.sync_job.write = frozen
+    return thawed
 
 
 async def test_streaming_applies_changes_without_sweeping(es, connector_index, source):
@@ -189,45 +251,71 @@ async def test_streaming_applies_changes_without_sweeping(es, connector_index, s
     ]
     runner, job_index, task = start(connector_index)
 
-    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 4})
+    await until(lambda: position(connector_index) == {"offset": 4})
     assert {doc_id: doc["title"] for doc_id, doc in es.docs.items()} == {
         "t-2": "changed",
         "t-3": "old",
         "t-4": "new",
     }
-    assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
+    job = streaming_job(connector_index)
+    assert job["status"] == JobStatus.IN_PROGRESS.value
+    assert job["checkpointed_at"]
     assert connector_index.source["last_sync_status"] == JobStatus.COMPLETED.value
     # Deleting a document that is not there is not an error.
     assert runner.sync_orchestrator.error_monitor.total_error_count == 0
-    assert reported(job_index)[-1] == {
-        "stream": STREAM,
-        "status": "in_progress",
-        "cursor": {"offset": 4},
-        "indexed_document_count": 2,
-        "deleted_document_count": 2,
-        "rejected_document_count": 0,
-    }
+    await until(lambda: job["streams"][STREAM]["indexed_document_count"] == 2)
+    assert job["streams"][STREAM]["deleted_document_count"] == 2
+    assert job["streams"][STREAM]["start_position"] == {"offset": 0}
 
     await stop(task)
-    assert job_index.source["status"] == JobStatus.SUSPENDED.value
-    assert reported(job_index)[-1]["status"] == "suspended"
+    assert job["status"] == JobStatus.SUSPENDED.value
+    assert job["streams"][STREAM]["status"] == "suspended"
     assert set(es.docs) == {"t-2", "t-3", "t-4"}
+    assert events(connector_index)[-1] == (
+        "in_progress",
+        "suspended",
+        "the service is shutting down",
+    )
 
 
-async def test_streaming_resumes_from_the_saved_position(es, connector_index, source):
+async def test_streaming_does_not_write_the_connector_document(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "new"})]
+    _, _, task = start(connector_index)
+
+    await until(lambda: position(connector_index) == {"offset": 1})
+    await stop(task)
+
+    assert connector_index.updates == []
+    assert connector_index.source["sync_cursor"] is None
+    assert "write_epoch" not in connector_index.source
+
+
+async def test_streaming_starts_where_the_full_sync_read_and_resumes_from_its_position(
+    es, connector_index, source
+):
     stored_position(connector_index, 1)
     source.changes = [
-        (1, OP_INDEX, {"title": "before the position"}),
-        (2, OP_INDEX, {"title": "after the position"}),
+        (1, OP_INDEX, {"title": "before the snapshot"}),
+        (2, OP_INDEX, {"title": "after the snapshot"}),
     ]
-    _, job_index, task = start(connector_index)
-    job_index.source["streams"] = {STREAM: {"indexed_document_count": 10}}
-
-    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 2})
+    _, _, task = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 2})
     await stop(task)
 
-    assert source.started_from == [1]
-    assert set(es.docs) == {"t-2"}
+    source.changes.append((3, OP_INDEX, {"title": "while it was down"}))
+    _, _, task = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 3})
+    await stop(task)
+
+    assert source.started_from == [1, 2]
+    assert set(es.docs) == {"t-2", "t-3"}
+    assert streaming_job(connector_index)["streams"][STREAM]["start_position"] == {
+        "offset": 1
+    }
+    assert streaming_job(connector_index)["generation"] == 1
 
 
 async def test_streaming_makes_way_for_a_waiting_content_sync(
@@ -242,7 +330,8 @@ async def test_streaming_makes_way_for_a_waiting_content_sync(
     await task
 
     assert job_index.source["status"] == JobStatus.SUSPENDED.value
-    assert streams(connector_index)[STREAM]["state"] == {"offset": 1}
+    assert position(connector_index) == {"offset": 1}
+    assert events(connector_index)[-1][2] == "a content sync is waiting"
 
 
 async def test_streaming_does_not_start_while_a_content_sync_waits(
@@ -258,62 +347,70 @@ async def test_streaming_does_not_start_while_a_content_sync_waits(
     assert es.docs == {}
 
 
-async def test_streaming_stops_without_saving_when_its_position_was_moved(
+async def test_streaming_does_not_save_its_position_over_new_snapshots(
     es, connector_index, source
 ):
     stored_position(connector_index, 0)
     source.changes = [(1, OP_INDEX, {"title": "new"})]
     _, job_index, task = start(connector_index)
-    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 1})
+    await until(lambda: position(connector_index) == {"offset": 1})
 
-    # A full sync that ran at the same time ends with the position it started at.
-    stored_position(connector_index, 0)
+    # A full sync that ran at the same time ends with new snapshots and no position.
+    changed_by_another_process(connector_index, generation=2, position=None)
     source.changes.append((2, OP_INDEX, {"title": "newer"}))
     await task
 
     assert job_index.source["status"] == JobStatus.SUSPENDED.value
-    assert streams(connector_index)[STREAM]["state"] == {"offset": 0}
+    assert position(connector_index) is None
+    assert source.saved == [{"offset": 1}]
 
 
-async def test_streaming_that_needs_a_resync_fails_and_clears_its_position(
+async def test_streaming_that_needs_a_resync_fails_and_asks_for_a_new_snapshot(
     es, connector_index, source
 ):
-    stored_position(connector_index, 0)
+    stored_position(connector_index, 0, position={"offset": 0})
     source.fails_with = StreamingResyncRequired(STREAM, "history lost")
     _, job_index, task = start(connector_index)
     await task
 
-    assert job_index.source["status"] == JobStatus.ERROR.value
-    assert "history lost" in job_index.source["error"]
-    assert streams(connector_index)[STREAM]["state"] is None
-    assert reported(job_index)[-1]["status"] == "error"
-    assert "cursor" not in reported(job_index)[-1]
+    job = streaming_job(connector_index)
+    assert job["status"] == JobStatus.ERROR.value
+    assert "history lost" in job["error"]
+    assert job["position"] is None
+    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_PENDING
+    assert job["streams"][STREAM]["start_position"] is None
+    assert job["streams"][STREAM]["status"] == "error"
+    assert job["restart"]["count"] == 1
+    assert "history lost" in job["restart"]["last_error"]
+
+
+async def test_resync_of_some_streams_keeps_the_position_for_the_others(
+    es, connector_index, source
+):
+    stored_position(
+        connector_index, 0, streams=(STREAM, "u", "kept"), position={"offset": 0}
+    )
+    source.fails_with = StreamingResyncRequired([STREAM, "u"], "the slot is gone")
+    _, _, task = start(connector_index)
+    await task
+
+    job = streaming_job(connector_index)
+    assert "Streams 't', 'u' can't continue" in job["error"]
+    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_PENDING
+    assert job["streams"]["u"]["snapshot"] == SNAPSHOT_PENDING
+    assert job["streams"]["kept"]["snapshot"] == SNAPSHOT_DONE
+    assert job["streams"]["kept"]["start_position"] == {"offset": 0}
+    assert job["position"] == {"offset": 0}
 
 
 async def test_streaming_needs_a_source_that_supports_it(es, connector_index):
+    stored_position(connector_index, 0)
     runner, job_index = create_job(connector_index, job_type=JobType.STREAMING)
     job_index.content_sync_waiting_or_running = AsyncMock(return_value=False)
     await runner.execute()
 
     assert job_index.source["status"] == JobStatus.ERROR.value
     assert "does not support streaming sync" in job_index.source["error"]
-
-
-async def test_stream_state_stays_on_the_connector_without_the_checkpoint_endpoint(
-    es, connector_index, source
-):
-    stored_position(connector_index, 0)
-    source.changes = [(1, OP_INDEX, {"title": "new"})]
-    runner, job_index, task = start(connector_index)
-    job_index.api.connector_sync_job_checkpoint.side_effect = ApiError(
-        "no handler found for uri", Mock(status=400), {}
-    )
-
-    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 1})
-    await stop(task)
-
-    assert job_index.api.connector_sync_job_checkpoint.call_count == 1
-    assert job_index.source["status"] == JobStatus.SUSPENDED.value
 
 
 async def test_full_sync_waits_for_a_running_streaming_sync(connector_index, source):
@@ -327,7 +424,120 @@ async def test_full_sync_waits_for_a_running_streaming_sync(connector_index, sou
     assert STREAM_FIELD not in connector_index.source
 
 
-async def test_streaming_tells_the_source_which_positions_are_saved(
+def streaming_runs(connector_index):
+    """What a full sync asks Elasticsearch before it starts: whether a worker holds the lease of the streaming job."""
+    job = streaming_job(connector_index)
+    return (
+        job["status"] in ("in_progress", "canceling")
+        and parse_time(job["lease_expires_at"]) > jobs_of(connector_index).clock()
+    )
+
+
+async def test_full_sync_and_streaming_of_two_services_never_write_at_the_same_time(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "streamed"})]
+    source.tables = {STREAM: {1: {"title": "read by the full sync"}}}
+    _, streaming_index, streaming = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 1})
+
+    # Another service picks up a full sync while the first one streams.
+    full, full_index = create_job(connector_index, source_klass=FakeStreamingSource)
+    full_index.streaming_sync_running = AsyncMock(
+        side_effect=lambda *_: streaming_runs(connector_index)
+    )
+    with pytest.raises(SyncJobStartError):
+        await full.execute()
+    assert full_index.source["status"] == JobStatus.PENDING.value
+    assert es.docs["t-1"]["title"] == "streamed"
+
+    # The waiting full sync makes the streaming job stop at its position.
+    streaming_index.content_sync_waiting_or_running.return_value = True
+    await streaming
+    assert streaming_job(connector_index)["status"] == JobStatus.SUSPENDED.value
+
+    full, full_index = create_job(connector_index, source_klass=FakeStreamingSource)
+    full_index.streaming_sync_running = AsyncMock(
+        side_effect=lambda *_: streaming_runs(connector_index)
+    )
+    writes = len(es.bulk_requests)
+
+    async def streaming_tries_to_start():
+        # The other service finds the suspended streaming job while the full sync writes.
+        es.before_bulk = None
+        _, _, task = start(connector_index, content_sync_waiting=True)
+        await task
+
+    es.before_bulk = streaming_tries_to_start
+    await full.execute()
+
+    assert full_index.source["status"] == JobStatus.COMPLETED.value
+    assert len(es.bulk_requests) > writes
+    assert source.started_from == [0]
+    assert streaming_job(connector_index)["status"] == JobStatus.SUSPENDED.value
+    assert es.docs["t-1"]["title"] == "read by the full sync"
+
+    # Streaming replays from where the full sync read, with a higher version than the full sync wrote.
+    _, _, streaming = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 1})
+    await stop(streaming)
+    assert source.started_from == [0, 0]
+    assert es.docs["t-1"]["title"] == "streamed"
+
+
+async def test_full_sync_leaves_its_snapshots_on_the_streaming_job(
+    es, connector_index, source
+):
+    stored_position(connector_index, 5, position={"offset": 9})
+    streaming_job(connector_index).update(indexed_document_count=40)
+    source.tables = {STREAM: {1: {"title": "one"}}, "u": {}}
+
+    await run_job(connector_index, source_klass=FakeStreamingSource)
+
+    job = streaming_job(connector_index)
+    assert job["position"] is None
+    assert job["generation"] == 2
+    assert job["indexed_document_count"] == 0
+    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
+    assert job["streams"][STREAM]["start_position"] == {"key": 1}
+    assert job["streams"]["u"]["start_position"] == {"key": 0}
+    assert "took the snapshots of 2 streams" in events(connector_index)[-1][2]
+    # The full sync keeps its own position on the connector.
+    assert connector_index.source["sync_cursor"]["checkpoint"]["streams"]
+
+
+async def test_full_sync_seeds_only_the_streams_selected_for_streaming(
+    es, connector_index, source
+):
+    connector_index.source["selected_streams"] = [
+        *STREAMING,
+        {"name": "u", "sync_mode": "full"},
+        {"name": "missing", "sync_mode": "streaming"},
+    ]
+    stored_position(connector_index, 5, streams=(STREAM, "gone"))
+    source.tables = {STREAM: {1: {"title": "one"}}, "u": {1: {"title": "one"}}}
+
+    await run_job(connector_index, source_klass=FakeStreamingSource)
+
+    streams = streaming_job(connector_index)["streams"]
+    assert set(streams) == {STREAM, "missing"}
+    assert streams[STREAM]["snapshot"] == SNAPSHOT_DONE
+    assert streams["missing"]["snapshot"] == SNAPSHOT_PENDING
+
+
+async def test_full_sync_of_a_connector_that_does_not_stream_creates_no_streaming_job(
+    es, connector_index, source
+):
+    connector_index.source["scheduling"] = {"streaming": {"enabled": False}}
+    source.tables = {STREAM: {1: {"title": "one"}}}
+
+    await run_job(connector_index, source_klass=FakeStreamingSource)
+
+    assert streaming_job(connector_index) is None
+
+
+async def test_streaming_tells_the_source_which_position_is_saved(
     es, connector_index, source
 ):
     stored_position(connector_index, 0)
@@ -336,12 +546,12 @@ async def test_streaming_tells_the_source_which_positions_are_saved(
 
     await until(lambda: source.saved)
 
-    assert source.saved == [{STREAM: {"offset": 1}}]
-    assert streams(connector_index)[STREAM]["state"] == {"offset": 1}
+    assert source.saved == [{"offset": 1}]
+    assert position(connector_index) == {"offset": 1}
     await stop(task)
 
 
-async def test_streaming_does_not_tell_the_source_about_positions_it_could_not_save(
+async def test_streaming_does_not_tell_the_source_about_a_position_it_could_not_save(
     es, connector_index, source
 ):
     stored_position(connector_index, 0)
@@ -353,11 +563,11 @@ async def test_streaming_does_not_tell_the_source_about_positions_it_could_not_s
     await settle()
 
     assert source.saved == []
-    assert streams(connector_index)[STREAM]["state"] == {"offset": 0}
+    assert position(connector_index) is None
     await stop(task)
 
 
-async def test_streaming_continues_when_the_source_fails_on_saved_positions(
+async def test_streaming_continues_when_the_source_fails_on_a_saved_position(
     es, connector_index, source
 ):
     stored_position(connector_index, 0)
@@ -384,49 +594,109 @@ async def test_streaming_deletes_the_documents_of_a_truncated_stream(
         (0, TRUNCATE, {}),
         (4, OP_INDEX, {"title": "after"}),
     ]
-    runner, job_index, task = start(connector_index)
+    _, _, task = start(connector_index)
 
-    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 3})
+    await until(lambda: position(connector_index) == {"offset": 3})
     await stop(task)
 
     assert set(es.docs) == {"t-4", "other-1"}
-    assert reported(job_index)[-1]["indexed_document_count"] == 2
+    assert (
+        streaming_job(connector_index)["streams"][STREAM]["indexed_document_count"] == 2
+    )
 
 
-async def test_streaming_stops_to_continue_with_a_changed_selection(
+async def test_selected_stream_joins_without_moving_the_position(
     es, connector_index, source
 ):
+    connector_index.source["selected_streams"] = list(STREAMING)
     stored_position(connector_index, 0)
     source.changes = [(1, OP_INDEX, {"title": "new"})]
     _, job_index, task = start(connector_index)
     await until(lambda: "t-1" in es.docs)
 
     connector_index.source["selected_streams"] = [
-        {"name": STREAM, "sync_mode": "streaming"}
+        *STREAMING,
+        {"name": "u", "sync_mode": "streaming"},
     ]
     await task
 
-    assert job_index.source["status"] == JobStatus.SUSPENDED.value
-    assert streams(connector_index)[STREAM]["state"] == {"offset": 1}
+    job = streaming_job(connector_index)
+    assert job["status"] == JobStatus.SUSPENDED.value
+    assert job["position"] == {"offset": 1}
+    assert events(connector_index)[-1][2] == "u selected"
     assert source.released == []
 
+    _, _, task = start(connector_index)
+    await until(lambda: job["status"] == JobStatus.IN_PROGRESS.value)
+    await until(lambda: source.started_from == [0, 1])
+    await stop(task)
 
-async def test_changed_selection_suspends_a_source_that_reaches_no_checkpoint(
+    assert job["generation"] == 2
+    assert job["streams"]["u"]["snapshot"] == SNAPSHOT_PENDING
+    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
+    assert (
+        job["connector"]["selected_streams"]
+        == (connector_index.source["selected_streams"])
+    )
+    assert job["position"] == {"offset": 1}
+
+
+async def test_stream_whose_definition_changed_waits_for_a_new_snapshot(
     es, connector_index, source
 ):
+    connector_index.source["selected_streams"] = [
+        *STREAMING,
+        {"name": "u", "sync_mode": "streaming"},
+    ]
+    stored_position(connector_index, 0, streams=(STREAM, "u"), position={"offset": 3})
+    connector_index.source["catalog"] = {
+        "streams": [{"name": "u", "primary_key": ["id", "tenant"]}]
+    }
+
+    _, _, task = start(connector_index)
+    await until(lambda: source.started_from == [3])
+    await stop(task)
+
+    job = streaming_job(connector_index)
+    assert job["streams"]["u"]["snapshot"] == SNAPSHOT_PENDING
+    assert job["streams"]["u"]["start_position"] is None
+    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
+    assert job["position"] == {"offset": 3}
+    assert "u changed" in events(connector_index)[0][2]
+
+
+async def test_stream_that_is_no_longer_selected_is_removed(
+    es, connector_index, source
+):
+    connector_index.source["selected_streams"] = list(STREAMING)
+    stored_position(connector_index, 0, streams=(STREAM, "u"), position={"offset": 3})
+
+    _, _, task = start(connector_index)
+    await until(lambda: source.started_from == [3])
+    await stop(task)
+
+    assert set(streaming_job(connector_index)["streams"]) == {STREAM}
+    assert position(connector_index) == {"offset": 3}
+
+
+async def test_changed_selection_suspends_a_source_that_reaches_no_position(
+    es, connector_index, source
+):
+    connector_index.source["selected_streams"] = list(STREAMING)
     stored_position(connector_index, 0)
     source.changes = [(1, OP_INDEX, {"title": "new"})]
     source.hangs = True
     _, job_index, task = start(connector_index)
-    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 1})
+    await until(lambda: position(connector_index) == {"offset": 1})
 
     connector_index.source["selected_streams"] = [
-        {"name": STREAM, "sync_mode": "streaming"}
+        *STREAMING,
+        {"name": "u", "sync_mode": "streaming"},
     ]
     await task
 
     assert job_index.source["status"] == JobStatus.SUSPENDED.value
-    assert streams(connector_index)[STREAM]["state"] == {"offset": 1}
+    assert position(connector_index) == {"offset": 1}
 
 
 def remove_document(connector_index):
@@ -451,7 +721,7 @@ async def test_deleted_connector_releases_what_streaming_left_on_the_backend(
 
     assert job_index.source["status"] == JobStatus.ERROR.value
     assert "Connector is not found" in job_index.source["error"]
-    assert source.released == ["1"]
+    assert source.released == [("1", None)]
 
 
 async def test_deleted_connector_is_not_held_up_by_a_failing_release(
@@ -470,55 +740,37 @@ async def test_deleted_connector_is_not_held_up_by_a_failing_release(
     assert job_index.source["status"] == JobStatus.ERROR.value
 
 
-async def test_resync_of_several_streams_clears_all_their_positions(
+async def test_streaming_job_whose_worker_holds_the_lease_is_left_alone(
     es, connector_index, source
 ):
-    connector_index.source["sync_cursor"] = {
-        "checkpoint": {
-            "streams": [
-                {"stream": name, "state": {"offset": 0}, "complete": True}
-                for name in (STREAM, "u", "kept")
-            ],
-            "snapshot": None,
-        }
-    }
-    source.fails_with = StreamingResyncRequired([STREAM, "u"], "the slot is gone")
-    _, job_index, task = start(connector_index)
-    await task
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "one"})]
+    _, _, first = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 1})
+    job = streaming_job(connector_index)
+    owner, epoch = job["worker_id"], job["write_epoch"]
 
-    assert "Streams 't', 'u' can't continue" in job_index.source["error"]
-    assert streams(connector_index)[STREAM]["state"] is None
-    assert streams(connector_index)["u"]["state"] is None
-    assert streams(connector_index)["kept"]["state"] == {"offset": 0}
+    _, _, second = start(connector_index)
+    await second
+
+    assert (job["worker_id"], job["write_epoch"]) == (owner, epoch)
+    assert job["status"] == JobStatus.IN_PROGRESS.value
+    assert source.started_from == [0]
+    await stop(first)
 
 
-async def test_streaming_job_that_another_worker_claimed_is_left_alone(
+async def test_streaming_job_that_changed_since_it_was_read_is_not_claimed(
     es, connector_index, source
 ):
     stored_position(connector_index, 0)
     runner, job_index = create_job(
         connector_index, job_type=JobType.STREAMING, source_klass=FakeStreamingSource
     )
-    conflict = ConflictError("version conflict", Mock(status=409), {})
-    job_index.update_by_script = AsyncMock(side_effect=conflict)
+    changed_by_another_process(connector_index, worker_hostname="another")
 
     await runner.execute()
 
-    job_index.update_by_script.assert_awaited_once()
-    assert job_index.update_by_script.await_args.kwargs["if_seq_no"] is None
     assert job_index.source["status"] == JobStatus.PENDING.value
-    assert source.started_from == []
-
-
-async def test_second_streaming_job_of_a_connector_is_canceled(
-    es, connector_index, source
-):
-    stored_position(connector_index, 0)
-    _, job_index, task = start(connector_index, earlier_streaming_sync=True)
-
-    await task
-
-    assert job_index.source["status"] == JobStatus.CANCELED.value
     assert source.started_from == []
 
 
@@ -528,16 +780,74 @@ async def test_streaming_stops_without_touching_a_job_that_was_taken_over(
     stored_position(connector_index, 0)
     source.changes = [(1, OP_INDEX, {"title": "one"})]
     _, job_index, task = start(connector_index)
-    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 1})
+    await until(lambda: position(connector_index) == {"offset": 1})
 
-    job_index.source["worker_id"] = "the worker that took over"
-    stored_position(connector_index, 7)
-    updates = len(job_index.updates)
+    changed_by_another_process(
+        connector_index, worker_id="the worker that took over", position={"offset": 7}
+    )
+    writes = len(jobs_of(connector_index).writes)
+    source.changes.append((2, OP_INDEX, {"title": "two"}))
     await task
 
     assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
-    assert job_index.updates[updates:] == []
-    assert streams(connector_index)[STREAM]["state"] == {"offset": 7}
+    assert jobs_of(connector_index).writes[writes:] == []
+    assert position(connector_index) == {"offset": 7}
+
+
+async def test_worker_whose_lease_ran_out_is_replaced_and_saves_nothing_more(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "one"})]
+    first_runner, _, first = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 1})
+    job = streaming_job(connector_index)
+    first_worker, first_epoch = job["worker_id"], job["write_epoch"]
+
+    thawed = freeze(first_runner)
+    # The first worker reads on and has a newer position to save when it comes back.
+    source.changes.append((2, OP_INDEX, {"title": "two"}))
+    await until(lambda: first_runner._acknowledged_position() == {"offset": 2})
+    lease_runs_out(connector_index)
+    source.hangs = True
+    _, _, second = start(connector_index)
+    await until(lambda: job["worker_id"] != first_worker)
+    taken_over_at = copy.deepcopy(job["position"])
+    writes = len(jobs_of(connector_index).writes)
+    thawed.set()
+    await first
+
+    assert job["status"] == JobStatus.IN_PROGRESS.value
+    assert job["write_epoch"] > first_epoch
+    assert job["generation"] == 1
+    assert taken_over_at == {"offset": 1}
+    assert first_runner._fence.lost
+    assert events(connector_index)[-1][2].endswith(
+        f"took it over from {first_worker}, which stopped reporting"
+    )
+    assert source.started_from == [0, 1]
+    source.hangs = False
+    await until(lambda: position(connector_index) == {"offset": 2})
+    # Every write since the takeover came from the second worker.
+    assert all(
+        (write.get("doc") or {}).get("worker_id") in (None, job["worker_id"])
+        for write in jobs_of(connector_index).writes[writes:]
+    )
+    await stop(second)
+
+
+async def test_streaming_job_that_was_deleted_stops_its_worker(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "one"})]
+    _, _, task = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 1})
+
+    del jobs_of(connector_index).docs[streaming_job_id("1")]
+    await task
+
+    assert streaming_job(connector_index) is None
 
 
 async def test_streaming_fails_when_a_bulk_request_fails_while_no_changes_arrive(
@@ -549,59 +859,123 @@ async def test_streaming_fails_when_a_bulk_request_fails_while_no_changes_arrive
     _, job_index, task = start(connector_index)
     await until(lambda: es.bulk_requests)
 
-    # Only checkpoints follow the failed request.
+    # Only positions follow the failed request.
     es.fail_held()
     await task
 
-    assert job_index.source["status"] == JobStatus.ERROR.value
-    assert "Elasticsearch is gone" in job_index.source["error"]
-    assert streams(connector_index)[STREAM]["state"] == {"offset": 0}
+    job = streaming_job(connector_index)
+    assert job["status"] == JobStatus.ERROR.value
+    assert "Elasticsearch is gone" in job["error"]
+    assert job["position"] is None
+    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
+    assert job["restart"]["count"] == 1
+    delay = parse_time(job["restart"]["next_attempt_at"]) - datetime.now(timezone.utc)
+    assert 10 < delay.total_seconds() <= 15
+
+
+async def test_failures_in_a_row_wait_longer_until_the_job_ran_for_a_while(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.fails_with = ConnectionError("the source is down")
+    job = streaming_job(connector_index)
+    for failures in (1, 2, 3):
+        job["status"] = "pending"
+        _, _, task = start(connector_index)
+        await task
+        assert job["restart"]["count"] == failures
+    delay = parse_time(job["restart"]["next_attempt_at"]) - datetime.now(timezone.utc)
+    assert 55 < delay.total_seconds() <= 60
+
+    source.fails_with = None
+    job["status"] = "pending"
+    with patch("connectors.sync_job_runner.RESTART_RESET_AFTER", 0):
+        _, _, task = start(connector_index)
+        await until(lambda: job["restart"]["count"] == 0)
+    await stop(task)
+
+    assert job["restart"]["next_attempt_at"] is None
+    assert "the source is down" in job["restart"]["last_error"]
+
+
+PIPELINE_CHANGE = {"pipeline": {"name": "another"}}
+RULES_CHANGE = {
+    "filtering": [
+        {
+            "domain": "DEFAULT",
+            "active": {
+                "rules": [{"id": "new rule"}],
+                "advanced_snippet": {"value": {}},
+            },
+        }
+    ]
+}
 
 
 @pytest.mark.parametrize(
-    "change",
+    "change, reason",
     [
-        {"configuration": {"collection": {"value": "another"}}},
-        {"pipeline": {"name": "another"}},
-        {
-            "filtering": [
-                {
-                    "domain": "DEFAULT",
-                    "active": {
-                        "rules": [{"id": "new rule"}],
-                        "advanced_snippet": {"value": {}},
-                    },
-                }
-            ]
-        },
+        (
+            {"configuration": {"batch_size": {"value": 5}}},
+            "the configuration changed",
+        ),
+        (PIPELINE_CHANGE, "the pipeline changed"),
+        (RULES_CHANGE, "the sync rules changed"),
     ],
 )
-async def test_streaming_ends_when_the_settings_of_the_connector_change(
-    es, connector_index, source, change
+async def test_changed_settings_restart_the_reader_at_its_position(
+    es, connector_index, source, change, reason
 ):
     stored_position(connector_index, 0)
     source.changes = [(1, OP_INDEX, {"title": "one"})]
     _, job_index, task = start(connector_index)
-    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 1})
+    await until(lambda: position(connector_index) == {"offset": 1})
 
     connector_index.source.update(change)
     await task
 
-    assert job_index.source["status"] == JobStatus.CANCELED.value
-    assert streams(connector_index)[STREAM]["state"] == {"offset": 1}
+    job = streaming_job(connector_index)
+    assert job["status"] == JobStatus.SUSPENDED.value
+    assert events(connector_index)[-1] == ("in_progress", "suspended", reason)
+
+    _, _, task = start(connector_index)
+    await until(lambda: source.started_from == [0, 1])
+    await stop(task)
+
+    assert job["generation"] == 2
+    assert job["position"] == {"offset": 1}
+    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
+    assert source.released == []
+    for key, value in change.items():
+        if key != "filtering":
+            assert job["connector"][key] == job["connector"][key] | value
 
 
-async def test_streaming_job_with_outdated_settings_does_not_start(
+async def test_configuration_that_points_at_other_data_asks_for_new_snapshots(
     es, connector_index, source
 ):
+    connector_index.source["configuration"] = {"collection": {"value": "one"}}
     stored_position(connector_index, 0)
-    connector_index.source["configuration"] = {"collection": {"value": "another"}}
+    source.changes = [(1, OP_INDEX, {"title": "one"})]
     _, job_index, task = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 1})
 
+    connector_index.source["configuration"] = {"collection": {"value": "another"}}
+    await task
+    assert position(connector_index) == {"offset": 1}
+
+    _, _, task = start(connector_index)
     await task
 
-    assert job_index.source["status"] == JobStatus.CANCELED.value
-    assert source.started_from == []
+    job = streaming_job(connector_index)
+    assert job["status"] == JobStatus.SUSPENDED.value
+    assert job["position"] is None
+    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_PENDING
+    assert job["connector"]["configuration"] == {"collection": {"value": "another"}}
+    assert job["generation"] == 2
+    # What the source held belongs to the configuration the position was read with.
+    assert source.released == [("1", "one")]
+    assert source.started_from == [0]
 
 
 async def test_streaming_goes_on_when_only_the_dates_of_a_rule_are_formatted_differently(
@@ -619,38 +993,223 @@ async def test_streaming_goes_on_when_only_the_dates_of_a_rule_are_formatted_dif
             "updated_at": date,
         }
 
-    stored_position(connector_index, 0)
     connector_index.source["filtering"] = [
         {"domain": "DEFAULT", "active": {"rules": [rule("2024-01-01T00:00:00Z")]}}
     ]
-    runner, job_index = create_job(
-        connector_index,
-        job_type=JobType.STREAMING,
-        source_klass=FakeStreamingSource,
-        filtering={"rules": [rule("2024-01-01T00:00:00.000Z")]},
-    )
-    job_index.content_sync_waiting_or_running = AsyncMock(return_value=False)
-    job_index.api = Mock(connector_sync_job_checkpoint=AsyncMock())
+    job = stored_position(connector_index, 0)
+    job["connector"]["filtering"] = {"rules": [rule("2024-01-01T00:00:00.000Z")]}
     source.changes = [(1, OP_INDEX, {"title": "one"})]
-    task = asyncio.create_task(runner.execute())
+    _, job_index, task = start(connector_index)
 
-    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 1})
-    assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
+    await until(lambda: position(connector_index) == {"offset": 1})
+    assert job["status"] == JobStatus.IN_PROGRESS.value
+    assert job["generation"] == 1
     await stop(task)
 
 
-async def test_streaming_makes_way_when_its_source_reaches_no_checkpoint(
+async def test_streaming_makes_way_when_its_source_reaches_no_position(
     es, connector_index, source
 ):
     stored_position(connector_index, 0)
     source.changes = [(1, OP_INDEX, {"title": "one"})]
     source.hangs = True
     _, job_index, task = start(connector_index)
-    await until(lambda: streams(connector_index)[STREAM]["state"] == {"offset": 1})
+    await until(lambda: position(connector_index) == {"offset": 1})
 
     with patch("connectors.sync_job_runner.STREAMING_STOP_TIMEOUT", 0):
         job_index.content_sync_waiting_or_running.return_value = True
         await task
 
     assert job_index.source["status"] == JobStatus.SUSPENDED.value
-    assert streams(connector_index)[STREAM]["state"] == {"offset": 1}
+    assert position(connector_index) == {"offset": 1}
+
+
+async def test_canceled_streaming_sync_turns_streaming_off_and_keeps_its_position(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "one"})]
+    _, _, task = start(connector_index, streaming_pause_retention=3600)
+    await until(lambda: position(connector_index) == {"offset": 1})
+
+    changed_by_another_process(connector_index, status="canceling")
+    await task
+
+    job = streaming_job(connector_index)
+    assert job["status"] == JobStatus.CANCELED.value
+    assert job["position"] == {"offset": 1}
+    assert connector_index.source["scheduling"]["streaming"]["enabled"] is False
+    kept_for = parse_time(job["release_at"]) - datetime.now(timezone.utc)
+    assert 3500 < kept_for.total_seconds() <= 3600
+    assert events(connector_index)[-1] == (
+        "canceling",
+        "canceled",
+        "canceled by the user",
+    )
+    assert source.released == []
+
+
+async def test_canceled_streaming_sync_whose_worker_is_gone_is_ended_by_the_next_one(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0, position={"offset": 4})
+    job = streaming_job(connector_index)
+    job.update(
+        status="canceling",
+        worker_id="gone",
+        lease_expires_at="2020-01-01T00:00:00+00:00",
+    )
+
+    _, _, task = start(connector_index)
+    await task
+
+    assert job["status"] == JobStatus.CANCELED.value
+    assert job["position"] == {"offset": 4}
+    assert job["release_at"]
+    assert connector_index.source["scheduling"]["streaming"]["enabled"] is False
+    assert source.started_from == []
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        (
+            {"scheduling": {"streaming": {"enabled": False}}},
+            "streaming was turned off",
+        ),
+        (
+            {"selected_streams": [{"name": STREAM, "sync_mode": "full"}]},
+            "no stream is selected for streaming anymore",
+        ),
+    ],
+)
+async def test_streaming_that_is_turned_off_ends_as_canceled(
+    es, connector_index, source, change, reason
+):
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "one"})]
+    _, _, task = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 1})
+
+    connector_index.source.update(change)
+    await task
+
+    job = streaming_job(connector_index)
+    assert job["status"] == JobStatus.CANCELED.value
+    assert job["position"] == {"offset": 1}
+    assert job["release_at"]
+    assert events(connector_index)[-1] == ("in_progress", "canceled", reason)
+
+
+async def test_counters_continue_in_a_generation_and_start_over_in_the_next(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "one"}), (2, OP_INDEX, {"title": "two"})]
+    _, _, task = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 2})
+    await stop(task)
+    job = streaming_job(connector_index)
+    assert job["indexed_document_count"] == 2
+    assert job["streams"][STREAM]["indexed_document_count"] == 2
+
+    source.changes.append((3, OP_INDEX, {"title": "three"}))
+    _, _, task = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 3})
+    await stop(task)
+    assert job["indexed_document_count"] == 3
+    assert job["streams"][STREAM]["indexed_document_count"] == 3
+
+    connector_index.source.update(PIPELINE_CHANGE)
+    source.changes.append((4, OP_INDEX, {"title": "four"}))
+    _, _, task = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 4})
+    await stop(task)
+    assert job["generation"] == 2
+    assert job["indexed_document_count"] == 1
+    assert job["streams"][STREAM]["indexed_document_count"] == 1
+
+
+async def test_counters_stop_at_the_highest_value_their_fields_hold(
+    es, connector_index, source
+):
+    job = stored_position(connector_index, 0)
+    job.update(
+        indexed_document_count=MAX_COUNTER - 1,
+        indexed_document_volume=MAX_COUNTER,
+        deleted_document_count=5,
+    )
+    job["streams"][STREAM]["indexed_document_count"] = MAX_COUNTER - 1
+    source.changes = [(key, OP_INDEX, {"title": "new"}) for key in range(1, 4)]
+    runner, _, task = start(connector_index)
+    warnings = []
+    runner.sync_job.logger.warning = lambda message, *_, **__: warnings.append(message)
+
+    await until(lambda: position(connector_index) == {"offset": 3})
+    await stop(task)
+
+    assert job["indexed_document_count"] == MAX_COUNTER
+    assert job["indexed_document_volume"] == MAX_COUNTER
+    assert job["deleted_document_count"] == 5
+    assert job["streams"][STREAM]["indexed_document_count"] == MAX_COUNTER
+    assert len([warning for warning in warnings if "passed" in warning]) == 1
+    assert all(
+        not isinstance(value, int) or value <= MAX_COUNTER
+        for value in (*job.values(), *job["streams"][STREAM].values())
+    )
+
+
+async def test_write_epoch_only_goes_up(es, connector_index, source):
+    connector_index.source["write_epoch_counter"] = 10
+    stored_position(connector_index, 0)
+    job = streaming_job(connector_index)
+    epochs = []
+
+    async def run():
+        worker = job.get("worker_id")
+        _, _, task = start(connector_index)
+        await until(lambda: job.get("worker_id") != worker)
+        epochs.append(job["write_epoch"])
+        return task
+
+    await stop(await run())
+    await stop(await run())
+    # A worker that died.
+    await kill(await run(), connector_index)
+    lease_runs_out(connector_index)
+    await stop(await run())
+    # A new generation.
+    connector_index.source.update(PIPELINE_CHANGE)
+    await stop(await run())
+    # A full sync of the connector reserved a higher epoch meanwhile.
+    connector_index.source["write_epoch_counter"] = 40
+    await stop(await run())
+
+    assert epochs == [11, 13, 15, 17, 19, 41]
+    assert job["write_epoch_counter"] == 41
+
+
+async def test_history_keeps_the_last_status_changes(es, connector_index, source):
+    stored_position(connector_index, 0)
+    job = streaming_job(connector_index)
+    for _ in range(MAX_EVENTS):
+        _, _, task = start(connector_index)
+        await until(lambda: job["status"] == JobStatus.IN_PROGRESS.value)
+        await stop(task)
+
+    assert len(job["events"]) == MAX_EVENTS
+    assert {event["to"] for event in job["events"]} == {"in_progress", "suspended"}
+    assert all(event["at"] and event["generation"] == 1 for event in job["events"])
+
+
+async def test_streaming_without_a_snapshot_waits_for_a_full_sync(
+    es, connector_index, source
+):
+    create_job(connector_index, JobType.STREAMING, FakeStreamingSource)
+    _, _, task = start(connector_index)
+    await task
+
+    job = streaming_job(connector_index)
+    assert job["status"] == JobStatus.SUSPENDED.value
+    assert source.started_from == []
+    assert "a full sync takes them" in events(connector_index)[-1][2]

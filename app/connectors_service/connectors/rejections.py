@@ -39,6 +39,8 @@ class RejectedDocuments:
         self._log_minute = None
         self._logged = 0
         self.version = 0
+        # Counted since this run of the job started.
+        self.by_stream = {}
 
     def add(self, doc_id, operation, stream, error, status=None):
         error = error if isinstance(error, dict) else {"reason": str(error)}
@@ -57,6 +59,7 @@ class RejectedDocuments:
         }
         self._recorded.append(entry)
         self.count += 1
+        self.by_stream[stream] = self.by_stream.get(stream, 0) + 1
         self.version += 1
         self._recent.add()
         self._log(entry)

@@ -18,7 +18,7 @@ from connectors_sdk.catalog import Field, Stream
 from connectors_sdk.source import STREAM_FIELD, DataSourceConfiguration
 from sqlalchemy.exc import ProgrammingError
 
-from connectors.protocol import Connector, JobStatus, JobType, SyncJob
+from connectors.protocol import Connector, JobStatus, JobType
 from connectors.sources.mssql import MSSQLDataSource, MSSQLQueries
 from connectors.sources.mysql import MySqlDataSource
 from connectors.sources.mysql.queries import MySQLQueries
@@ -44,8 +44,10 @@ from tests.test_checkpointing import (
     checkpoint_state,
     connector_settings,
     crash,
+    job_document,
     real_sleep,
     snapshot_streams,
+    streaming_job,
     streams,
     until,
 )
@@ -332,27 +334,25 @@ class Sync:
         return config
 
     def create_job(self, job_type=JobType.FULL, filtering=None, **config):
-        job_index = FakeIndex(
-            {
-                "job_type": job_type.value,
-                "status": "pending",
-                "connector": {
-                    "id": "1",
-                    "index_name": INDEX,
-                    "service_type": self.dialect.name,
-                    "configuration": self.configuration(**config),
-                    "filtering": filtering or {},
-                    "pipeline": {"name": "pipeline"},
-                },
-            }
-        )
-        job_index.streaming_sync_running = AsyncMock(return_value=False)
         connector_settings(
             self.connector_index, self.configuration(**config), filtering
         )
+        job_index, sync_job = job_document(
+            self.connector_index,
+            job_type,
+            {
+                "id": "1",
+                "index_name": INDEX,
+                "service_type": self.dialect.name,
+                "configuration": self.configuration(**config),
+                "filtering": filtering or {},
+                "pipeline": {"name": "pipeline"},
+            },
+        )
+        job_index.streaming_sync_running = AsyncMock(return_value=False)
         runner = SyncJobRunner(
             source_klass=self.dialect.source,
-            sync_job=SyncJob(job_index, {"_id": "job", "_source": job_index.source}),
+            sync_job=sync_job,
             connector=Connector(
                 self.connector_index,
                 {"_id": "1", "_source": self.connector_index.source},
@@ -391,7 +391,23 @@ class Sync:
         return self.dialect.field_format.format(table=table_name, column=column)
 
     def streams(self):
-        return streams(self.connector_index)
+        """The state of every stream as the next sync continues it: a streamed one at the position of the streaming job."""
+        stored = streams(self.connector_index)
+        job = streaming_job(self.connector_index) or {}
+        key = "cdc" if self.dialect is MSSQL else "binlog"
+        for name, entry in (job.get("streams") or {}).items():
+            if name not in stored:
+                continue
+            state = None
+            if entry["snapshot"] == "done":
+                state = stored[name]["state"]
+                position = job.get("position")
+                if position is not None and self.dialect is MSSQL:
+                    position = position.get(name)
+                if position is not None:
+                    state = state | {key: position}
+            stored[name] = stored[name] | {"state": state}
+        return stored
 
 
 @pytest.fixture(autouse=True)
@@ -430,6 +446,7 @@ def connector(dialect):
                 "sync_rules": {"basic": {"enabled": True}},
             },
             "sync_cursor": None,
+            "scheduling": {"streaming": {"enabled": True}},
         }
     )
     with (

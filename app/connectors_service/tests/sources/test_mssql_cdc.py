@@ -42,6 +42,7 @@ from connectors.sources.mssql.cdc import (
     parse_lsn,
     table_instances,
 )
+from connectors.streaming_state import pending_stream, stream_definition
 from tests.sources.support import create_source
 from tests.sources.test_sql_checkpointing import (
     MSSQL,
@@ -58,8 +59,10 @@ from tests.test_checkpointing import (
     crash,
     real_sleep,
     snapshot_streams,
+    streaming_job,
     until,
 )
+from tests.test_streaming import kill
 
 DELETE, INSERT, UPDATE_OLD, UPDATE_NEW = 1, 2, 3, 4
 MISSING_CHANGE_TABLE = ProgrammingError(
@@ -334,7 +337,8 @@ class CdcSync(Sync):
         """Starts a streaming job, which runs until it fails or the test stops it."""
         runner, job_index = self.create_job(job_type=JobType.STREAMING, **config)
         job_index.content_sync_waiting_or_running = AsyncMock(return_value=False)
-        job_index.api = Mock(connector_sync_job_checkpoint=AsyncMock())
+        # A failed job is started again by the scheduler.
+        job_index.source["status"] = JobStatus.PENDING.value
         return job_index, asyncio.create_task(runner.execute())
 
     async def failed(self, **config):
@@ -361,12 +365,17 @@ class CdcSync(Sync):
             for table_name in table_names
         )
 
+    def snapshot_taken(self, table_name):
+        """Leaves the streaming job as a full sync does that read the table."""
+        self.create_job(job_type=JobType.STREAMING)
+        name = self.stream(table_name)
+        streaming_job(self.connector_index)["streams"][name] = pending_stream(
+            stream_definition(name)
+        ) | {"snapshot": "done", "start_position": {"cdc": position(1)}}
+
     def store_position(self, table_name, cdc):
-        for stream in self.connector_index.source["sync_cursor"]["checkpoint"][
-            "streams"
-        ]:
-            if stream["stream"] == self.stream(table_name):
-                stream["state"]["cdc"] = cdc
+        job = streaming_job(self.connector_index)
+        job["position"] = (job["position"] or {}) | {self.stream(table_name): cdc}
 
     def select(self, **modes):
         self.connector_index.source["selected_streams"] = [
@@ -449,6 +458,7 @@ def sync(database):
                 "sync_rules": {"basic": {"enabled": True}},
             },
             "sync_cursor": None,
+            "scheduling": {"streaming": {"enabled": True}},
         }
     )
     with patch(MSSQL.client, database.client):
@@ -729,11 +739,12 @@ async def test_streaming_needs_a_stream_selected_for_it(es, sync, database, orde
     sync.select(orders=SYNC_MODE_FULL)
     await sync.full()
 
-    error = await sync.failed()
+    job_index, task = sync.start()
+    await task
 
-    assert (
-        "No table of schema 'dbo' is selected with the sync mode 'streaming'" in error
-    )
+    assert job_index.source["status"] == JobStatus.SUSPENDED.value
+    assert job_index.source["streams"] == {}
+    assert database.read_changes == []
 
 
 async def test_streaming_without_a_selection_needs_every_table_captured(
@@ -897,6 +908,38 @@ async def test_streaming_fails_when_change_data_capture_is_disabled_for_a_table_
     assert sync.position("other") is not None
 
 
+async def test_crash_between_the_tables_of_one_transaction_loses_no_change(
+    es, sync, database, orders
+):
+    """The position of the job has the place of every table, so one that is ahead does not move the others."""
+    database.data["invoices"] = table(1)
+    database.enable_cdc("invoices")
+    await sync.full()
+    with database.transaction():
+        for id_ in (4, 5, 6):
+            database.insert("orders", row(id_))
+        for id_ in (2, 3, 4):
+            database.insert("invoices", row(id_))
+    # Elasticsearch never answers for the first change of the second table.
+    es.hold(sync.id("invoices", 2))
+    _, task = sync.start()
+    await until(lambda: sync.lsn("orders") == database.log_lsn)
+    for _ in range(200):
+        await real_sleep(0)
+
+    saved = dict(streaming_job(sync.connector_index)["position"])
+    assert int(saved[sync.stream("invoices")]["lsn"], 16) < database.log_lsn
+    await kill(task, sync.connector_index)
+    es.fail_held()
+    assert sync.id("invoices", 2) not in es.docs
+
+    _, task = sync.start()
+    await until(lambda: sync.caught_up("orders", "invoices"))
+    await stop(task)
+
+    assert indexed(es) == sync.expected()
+
+
 async def test_streaming_saves_positions_inside_a_large_transaction(
     es, sync, database, orders
 ):
@@ -915,12 +958,10 @@ async def test_streaming_saves_positions_inside_a_large_transaction(
     await stop(task)
 
     inside = [
-        stream["state"]["cdc"]
-        for doc in sync.connector_index.cursor_writes()
-        for stream in (doc.get("sync_cursor") or {})
-        .get("checkpoint", {})
-        .get("streams", [])
-        if "command_id" in stream["state"]["cdc"]
+        place
+        for write in sync.connector_index.jobs.writes
+        for place in ((write.get("doc") or {}).get("position") or {}).values()
+        if "command_id" in place
     ]
     assert (
         position(database.log_lsn, command_id=2, seqval=lsn(2), operation=INSERT)
@@ -1135,6 +1176,7 @@ async def test_streaming_refuses_a_selected_table_without_a_primary_key(
     database.data["keyless"] = table(1, key=())
     database.enable_cdc("keyless")
     sync.select(keyless=SYNC_MODE_STREAMING)
+    sync.snapshot_taken("keyless")
 
     error = await sync.failed()
 
@@ -1144,6 +1186,7 @@ async def test_streaming_refuses_a_selected_table_without_a_primary_key(
 async def test_streaming_needs_a_table_with_a_primary_key(es, sync, database):
     database.data["keyless"] = table(1, key=())
     database.enable_cdc("keyless")
+    sync.snapshot_taken("keyless")
 
     assert "has no table with a primary key to stream" in await sync.failed()
 
@@ -1259,14 +1302,14 @@ async def test_streaming_polls_at_the_configured_interval_and_checkpoints_in_bet
     await sync.full()
     reads = database.max_lsn_reads
     checkpoints = 0
-    make_checkpoint = MSSQLDataSource._cdc_checkpoint
+    make_position = MSSQLDataSource._cdc_position
 
-    def count(self, table_):
+    def count(self):
         nonlocal checkpoints
         checkpoints += 1
-        return make_checkpoint(self, table_)
+        return make_position(self)
 
-    with patch.object(MSSQLDataSource, "_cdc_checkpoint", count):
+    with patch.object(MSSQLDataSource, "_cdc_position", count):
         _, task = sync.start(cdc_poll_interval=10)
         await until(lambda: checkpoints >= 20)
         await stop(task)
@@ -1647,13 +1690,13 @@ async def test_streaming_checkpoints_of_a_table_that_is_caught_up_have_the_serve
     await sync.full()
     database.insert("orders", row(4))
     checkpoints = []
-    make_checkpoint = MSSQLDataSource._cdc_checkpoint
+    make_position = MSSQLDataSource._cdc_position
 
-    def collect(self, table_):
-        checkpoints.append(make_checkpoint(self, table_))
+    def collect(self):
+        checkpoints.append(make_position(self))
         return checkpoints[-1]
 
-    with patch.object(MSSQLDataSource, "_cdc_checkpoint", collect):
+    with patch.object(MSSQLDataSource, "_cdc_position", collect):
         _, task = sync.start()
         await until(lambda: any(c.source_time is not None for c in checkpoints))
         await stop(task)
