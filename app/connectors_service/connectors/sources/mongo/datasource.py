@@ -64,6 +64,7 @@ from connectors.sources.mongo.ids import (
     decode_position,
     document_id,
     encode_position,
+    released_document_id,
 )
 from connectors.sources.mongo.oplog import (
     change_stream_can_start,
@@ -172,7 +173,9 @@ NATURAL_ORDER = [("$natural", 1)]
 READ_ORDER_ID = "_id"
 READ_ORDER_NATURAL = "natural"
 READ_ORDERS = (READ_ORDER_ID, READ_ORDER_NATURAL)
-FIELDS_ADDED_LATER = {"read_order"}
+TYPED_IDS = "typed_document_ids"
+TYPED_IDS_LABEL = "Document ids with the BSON type"
+FIELDS_ADDED_LATER = {"read_order", TYPED_IDS}
 
 
 class StreamNotSelectedError(Exception):
@@ -515,6 +518,10 @@ class MongoDataSource(BaseDataSource):
         self.datetime_conversion = self.configuration["datetime_conversion"]
         self.tls_insecure = self.configuration["tls_insecure"]
         self.read_order = self.configuration.get("read_order", READ_ORDER_ID)
+        # A configuration without the field was stored before the field existed, and reading it would return the default of new connectors.
+        self.typed_ids = self.configuration.has_field(TYPED_IDS) and bool(
+            self.configuration[TYPED_IDS]
+        )
         self.collection = None
         self._out_of_range_dates = 0
         self._out_of_range_documents = 0
@@ -630,7 +637,27 @@ class MongoDataSource(BaseDataSource):
                 "ui_restrictions": ["advanced"],
                 "value": READ_ORDER_ID,
             },
+            TYPED_IDS: {
+                "display": "toggle",
+                "label": TYPED_IDS_LABEL,
+                "order": 12,
+                "tooltip": (
+                    "On: the Elasticsearch _id of a document whose _id is not an ObjectId or a plain string carries its type, "
+                    "such as int:1, and two documents never share an id. Streaming needs this. "
+                    'Off: the ids of earlier versions, where 1 and "1" share one Elasticsearch document. '
+                    "Changing this setting changes the Elasticsearch _id of those documents: the next full sync writes them "
+                    "under their new ids and deletes the old ones when it ends, searches return them twice until then, "
+                    "and streaming stops until that full sync completed."
+                ),
+                "type": "bool",
+                "ui_restrictions": ["advanced"],
+                "value": True,
+            },
         }
+
+    @classmethod
+    def existing_connector_values(cls):
+        return {TYPED_IDS: False}
 
     def validate_config_fields(self):
         # A sync job that was created before the service added a field to its connector runs with the default of that field.
@@ -785,8 +812,16 @@ class MongoDataSource(BaseDataSource):
     def _stream_name(self):
         return f"{self.configuration['database']}.{self.configuration['collection']}"
 
+    def _document_id(self, value):
+        if self.typed_ids:
+            return document_id(value)
+        return released_document_id(
+            value, self.datetime_conversion in EPOCH_MILLISECOND_CONVERSIONS
+        )
+
     def _stream_doc(self, doc):
-        doc_id = document_id(doc["_id"]) if "_id" in doc else None
+        has_id = "_id" in doc
+        doc_id = self._document_id(doc["_id"]) if has_id else None
         if (
             isinstance(doc.get("_id"), str)
             and REPLACEMENT_CHARACTER in doc["_id"]
@@ -798,7 +833,7 @@ class MongoDataSource(BaseDataSource):
                 "Documents whose _id only differs in such bytes share one Elasticsearch document."
             )
         doc = self.serialize(doc)
-        if doc_id is not None:
+        if has_id:
             doc["_id"] = doc_id
         doc[STREAM_FIELD] = self._stream_name()
         if (
@@ -1064,6 +1099,9 @@ class MongoDataSource(BaseDataSource):
             if filtering is not None and filtering.has_advanced_rules():
                 # The change stream has every change of the collection, which can't continue a snapshot of what a rule selects.
                 position = None
+            if not self.typed_ids:
+                # Without a position no stream starts on ids that two documents can share.
+                position = None
 
             guard = None
             # A change stream that is read along with the collection needs someone who continues it.
@@ -1149,7 +1187,9 @@ class MongoDataSource(BaseDataSource):
         """
         stream = self._stream_name()
         position = operation_time
-        if filtering is not None and filtering.has_advanced_rules():
+        if (
+            filtering is not None and filtering.has_advanced_rules()
+        ) or not self.typed_ids:
             position = None
         guard = None
         if position is not None:
@@ -1218,7 +1258,7 @@ class MongoDataSource(BaseDataSource):
 
         modes = [SYNC_MODE_FULL]
         # Change streams need a replica set.
-        if await self._change_stream_start() is not None:
+        if self.typed_ids and await self._change_stream_start() is not None:
             modes.append(SYNC_MODE_STREAMING)
         return Catalog(
             [
@@ -1270,6 +1310,13 @@ class MongoDataSource(BaseDataSource):
 
     async def get_docs_streaming(self, filtering=None):
         stream = self._stream_name()
+        if not self.typed_ids:
+            raise StreamingResyncRequired(
+                stream,
+                f"streaming needs the setting '{TYPED_IDS_LABEL}', which is off. "
+                "With the ids of earlier versions two documents can share one Elasticsearch document, and deleting one would remove the other. "
+                "Turn the setting on",
+            )
         if filtering is not None and filtering.has_advanced_rules():
             raise StreamingResyncRequired(
                 stream,
