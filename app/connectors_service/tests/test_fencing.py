@@ -343,6 +343,35 @@ async def test_sink_records_a_document_that_is_too_large():
     )
 
 
+async def test_rejected_version_of_an_id_that_repeats_in_a_request_is_the_recorded_one():
+    rejected = Mock()
+    sink = new_sink(FakeElasticsearch(), Mock(), checkpoints=Mock(), rejected=rejected)
+    accepted = {"n": 1, "_sync_stream": "t"}
+    refused = {"n": "text", "_sync_stream": "t"}
+    operations = [
+        {OP_INDEX: {"_index": INDEX, "_id": "a"}},
+        accepted,
+        {OP_DELETE: {"_index": INDEX, "_id": "a"}},
+        {OP_INDEX: {"_index": INDEX, "_id": "a"}},
+        refused,
+    ]
+    error = {"type": "document_parsing_exception", "reason": "failed to parse [n]"}
+    response = {
+        "items": [
+            {OP_INDEX: {"_id": "a", "result": "created", "status": 201}},
+            {OP_DELETE: {"_id": "a", "result": "deleted", "status": 200}},
+            {OP_INDEX: {"_id": "a", "status": 400, "error": error}},
+        ]
+    }
+
+    await sink._process_bulk_response(
+        response, {"a": OP_INDEX}, operations=operations
+    )
+
+    rejected.add.assert_called_once()
+    assert rejected.add.call_args.kwargs["document"] == refused
+
+
 def test_rejected_documents_keep_the_last_ones_and_count_all():
     rejected = RejectedDocuments(Mock())
     for number in range(MAX_RECORDED + 20):

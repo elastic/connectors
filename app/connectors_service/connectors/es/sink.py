@@ -428,11 +428,13 @@ class Sink:
                     raise StaleWriteError(result.get("_id"), error.get("reason"))
         return res
 
-    def _document_of(self, operations, doc_id):
-        for i, entry in enumerate(operations or []):
-            action = entry.get(OP_INDEX) if len(entry) == 1 else None
+    def _document_of(self, entries, position, doc_id):
+        """The document an item of a bulk response answers. An id can repeat in a request, so the item is matched by its place."""
+        if position < len(entries):
+            entry = entries[position]
+            action = entry[0].get(OP_INDEX) if len(entry) == 2 else None
             if isinstance(action, dict) and action.get("_id") == doc_id:
-                return operations[i + 1]
+                return entry[1]
         return None
 
     async def _bulk_insert_with_transient_item_retries(self, operations, pipeline_name):
@@ -492,7 +494,8 @@ class Sink:
     async def _process_bulk_response(
         self, res, ids_to_ops, do_log=False, operations=None
     ):
-        for item in res.get("items", []):
+        entries = self._split_operations(operations or [])
+        for position, item in enumerate(res.get("items", [])):
             if OP_INDEX in item:
                 action_item = OP_INDEX
             elif OP_DELETE in item:
@@ -573,7 +576,7 @@ class Sink:
                         if is_destination_error(status, error):
                             msg = f"Index '{item[action_item].get('_index')}' can't be written. {message}"
                             raise IndexNotWritableError(msg)
-                        document = self._document_of(operations, doc_id)
+                        document = self._document_of(entries, position, doc_id)
                         self.rejected.add(
                             doc_id,
                             action_item,
