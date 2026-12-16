@@ -50,6 +50,12 @@ spec:
       branch_configuration: "main gh-readonly-queue/main/* gh-readonly-queue/mq-sandbox/*"
       pipeline_file: ".buildkite/pipeline.yml"
       repository: "elastic/connectors"
+      # merge_group lets Buildkite build GitHub merge queue entries; the other three are the events the webhook already had.
+      webhook_events:
+        - deployment
+        - push
+        - pull_request
+        - merge_group
       schedules:
         Daily main:
           branch: main
