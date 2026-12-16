@@ -238,6 +238,16 @@ def test_get_connect_args():
         client._get_connect_args()
 
 
+@pytest.mark.asyncio
+async def test_zero_retries_still_reads():
+    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    client = create_client(engine, retry_count=0)
+
+    rows = [row async for row in client.data_streamer(query=QUERY)]
+
+    assert rows == [COLUMNS, *QUERY_ROWS]
+
+
 def test_sessions_print_dates_in_one_style_whatever_the_role_is_set_to():
     assert create_client()._get_connect_args() == {
         "server_settings": {"DateStyle": "ISO, MDY"}

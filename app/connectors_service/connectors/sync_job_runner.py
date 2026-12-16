@@ -10,6 +10,7 @@ import time
 
 import elasticsearch
 from connectors_sdk.config import DataSourceFrameworkConfig
+from connectors_sdk.filtering.validation import FilteringValidationState
 from connectors_sdk.logger import logger
 from connectors_sdk.source import (
     BaseDataSource,
@@ -50,6 +51,7 @@ from connectors.protocol.connectors import (
     DELETED_DOCUMENT_COUNT,
     INDEXED_DOCUMENT_COUNT,
     INDEXED_DOCUMENT_VOLUME,
+    InvalidFilteringError,
     ProtocolError,
 )
 from connectors.utils import truncate_id
@@ -145,6 +147,8 @@ class SyncJobRunner:
         # The stream positions of a streaming job as they are stored on the connector.
         self._saved_streams = []
         self._selection = None
+        self._configuration = None
+        self._filtering = None
         self._stopping = False
         self.running = False
         self._enable_bulk_operations_logging = self.bulk_options.get(
@@ -186,9 +190,8 @@ class SyncJobRunner:
                 await self._sync_done(sync_status=JobStatus.SUSPENDED)
                 return
 
-            self.data_provider = self.source_klass(
-                configuration=self.sync_job.configuration
-            )
+            self._configuration, self._filtering = self._job_settings()
+            self.data_provider = self.source_klass(configuration=self._configuration)
             self.data_provider.set_logger(self.sync_job.logger)
             self.data_provider.set_connector_id(self.connector.id)
             self.data_provider.set_framework_config(
@@ -309,6 +312,27 @@ class SyncJobRunner:
             if self.data_provider is not None:
                 await self.data_provider.close()
 
+    def _job_settings(self):
+        """The configuration and the sync rules the job runs with.
+
+        A streaming job never ends, so it runs with those of the connector and is started again when they change.
+        """
+        configuration, filtering = self.sync_job.configuration, self.sync_job.filtering
+        if self.sync_job.job_type == JobType.STREAMING:
+            if self.connector.get("configuration"):
+                configuration = self.connector.configuration
+            if self.connector.get("filtering"):
+                filtering = self.connector.filtering.get_active_filter()
+        return configuration, filtering
+
+    def _settings_changed(self):
+        configuration, filtering = self._job_settings()
+        return (
+            self.connector.selected_streams != self._selection
+            or configuration.to_dict() != self._configuration.to_dict()
+            or dict(filtering) != dict(self._filtering)
+        )
+
     def _load_checkpoints(self):
         if (
             not self.sync_job.is_content_sync()
@@ -412,12 +436,9 @@ class SyncJobRunner:
 
         try:
             await self._save_streaming_checkpoints()
-            if (
-                not self._stopping
-                and self.connector.selected_streams != self._selection
-            ):
+            if not self._stopping and self._settings_changed():
                 self.sync_job.log_info(
-                    "The selected streams changed, stopping at the next checkpoint to continue with the new selection"
+                    "The selected streams, the sync rules or the configuration changed, stopping at the next checkpoint to continue with them"
                 )
                 self._stopping = True
             if not self._stopping and await self._content_sync_waiting_or_running():
@@ -596,7 +617,12 @@ class SyncJobRunner:
             raise UnsupportedJobType(msg)
 
         sync_rules_enabled = self.connector.features.sync_rules_enabled()
-        if sync_rules_enabled:
+        if sync_rules_enabled and job_type == JobType.STREAMING:
+            validation = await self.data_provider.validate_filtering(self._filtering)
+            if validation.state != FilteringValidationState.VALID:
+                msg = f"Filtering in state {validation.state}, errors: {validation.errors}."
+                raise InvalidFilteringError(msg)
+        elif sync_rules_enabled:
             await self.sync_job.validate_filtering(validator=self.data_provider)
 
         logger.debug("Preparing the content index")
@@ -615,10 +641,10 @@ class SyncJobRunner:
             self.prepare_docs(),
             self.sync_job.pipeline,
             job_type,
-            filter_=self.sync_job.filtering,
+            filter_=self._filtering,
             sync_rules_enabled=sync_rules_enabled,
             content_extraction_enabled=self._content_extraction_enabled(
-                self.sync_job.configuration, self.sync_job.pipeline
+                self._configuration, self.sync_job.pipeline
             ),
             options=bulk_options,
             skip_unchanged_documents=self._skip_unchanged_documents_enabled(
@@ -811,7 +837,7 @@ class SyncJobRunner:
             yield doc, lazy_download, operation
 
     async def _streaming_docs(self):
-        docs = self.data_provider.get_docs_streaming(filtering=self.sync_job.filtering)
+        docs = self.data_provider.get_docs_streaming(filtering=self._filtering)
         try:
             async for item in docs:
                 if isinstance(item, Checkpoint):

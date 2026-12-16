@@ -395,6 +395,53 @@ async def test_streaming_stops_to_continue_with_a_changed_selection(
     assert source.released == []
 
 
+ACTIVE_RULES = {
+    "advanced_snippet": {"value": {}},
+    "rules": [{"id": "1", "policy": "exclude", "field": "title", "rule": "equals"}],
+}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"filtering": [{"domain": "DEFAULT", "active": ACTIVE_RULES, "draft": {}}]},
+        {"configuration": {"host": {"type": "str", "value": "other"}}},
+    ],
+)
+async def test_streaming_stops_to_continue_with_changed_rules_or_configuration(
+    es, connector_index, source, change
+):
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "new"})]
+    _, job_index, task = start(connector_index)
+    await until(lambda: "t-1" in es.docs)
+
+    connector_index.source.update(change)
+    await task
+
+    assert job_index.source["status"] == JobStatus.SUSPENDED.value
+    assert streams(connector_index)[STREAM]["state"] == {"offset": 1}
+
+
+async def test_streaming_runs_with_the_rules_and_configuration_of_the_connector(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    connector_index.source.update(
+        filtering=[{"domain": "DEFAULT", "active": ACTIVE_RULES, "draft": {}}],
+        configuration={"host": {"type": "str", "value": "current"}},
+    )
+    runner, job_index, task = start(connector_index)
+    await until(lambda: source.started_from)
+
+    # The job document has what the connector had when the job was created.
+    assert job_index.source["connector"]["configuration"] == {}
+    assert runner.data_provider.configuration["host"] == "current"
+    assert dict(runner._filtering) == ACTIVE_RULES
+    assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
+    await stop(task)
+
+
 def remove_document(connector_index):
     connector_index.fetch_response_by_id = AsyncMock(side_effect=DocumentNotFoundError)
 

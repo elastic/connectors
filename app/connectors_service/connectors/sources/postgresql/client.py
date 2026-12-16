@@ -79,7 +79,8 @@ class PostgreSQLClient:
         self.database = database
         self.schema = schema
         self.tables = tables
-        self.retry_count = retry_count
+        # The retry helper counts attempts, with 0 it would run nothing and every read would come back empty.
+        self.retry_count = max(retry_count or 0, 1)
         self.fetch_size = fetch_size
         self.advanced_rules_statement_timeout = advanced_rules_statement_timeout
         self.ssl_enabled = ssl_enabled
