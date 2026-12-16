@@ -8,7 +8,12 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from elasticsearch import ApiError, ConflictError
 
-from connectors.es.index import DocumentNotFoundError, ESApi, ESIndex
+from connectors.es.index import (
+    UPDATE_RETRIES_ON_CONFLICT,
+    DocumentNotFoundError,
+    ESApi,
+    ESIndex,
+)
 
 headers = {"X-Elastic-Product": "Elasticsearch"}
 config = {
@@ -145,7 +150,7 @@ async def test_update(mock_responses):
     doc_id = "1"
     index = ESIndex(index_name, config)
     mock_responses.post(
-        f"http://nowhere.com:9200/{index_name}/_update/{doc_id}",
+        f"http://nowhere.com:9200/{index_name}/_update/{doc_id}?retry_on_conflict={UPDATE_RETRIES_ON_CONFLICT}",
         headers=headers,
         status=200,
     )
@@ -154,6 +159,32 @@ async def test_update(mock_responses):
     await index.update(doc_id, {})
 
     await index.close()
+
+
+@pytest.mark.asyncio
+async def test_partial_update_is_applied_again_when_another_writer_changed_the_document():
+    index = ESIndex(index_name, config)
+    index.client = Mock()
+    index.client.update = AsyncMock()
+
+    await index.update("1", {"last_sync_status": "error"})
+    index.client.update.assert_awaited_once_with(
+        index=index_name,
+        id="1",
+        doc={"last_sync_status": "error"},
+        retry_on_conflict=UPDATE_RETRIES_ON_CONFLICT,
+    )
+
+    # A caller that names the version it read wants the conflict.
+    index.client.update.reset_mock()
+    await index.update("1", {"status": "in_progress"}, if_seq_no=3, if_primary_term=1)
+    index.client.update.assert_awaited_once_with(
+        index=index_name,
+        id="1",
+        doc={"status": "in_progress"},
+        if_seq_no=3,
+        if_primary_term=1,
+    )
 
 
 @pytest.mark.asyncio

@@ -773,7 +773,7 @@ class Connector(ESDocument):
 
     @property
     def selected_streams(self):
-        return self.get("selected_streams", default=[]) or []
+        return self.get("selected_streams")
 
     async def heartbeat(self, interval, force=False):
         if (
@@ -1055,6 +1055,11 @@ class Connector(ESDocument):
             doc["configuration"] = self.updated_configuration_fields(
                 missing_fields, current_config, simple_config
             )
+            for name, value in source_klass.existing_connector_values().items():
+                if name in missing_fields:
+                    doc["configuration"][name] = doc["configuration"][name] | {
+                        "value": value
+                    }
         if fields_missing_properties:
             updated_config = self.updated_configuration_field_properties(
                 fields_missing_properties, simple_config

@@ -365,3 +365,11 @@ What the review did not find: a service on which the privilege check wrongly ref
 **Keeping the slot across full syncs** and storing `pg_current_wal_lsn()` as the start position, as the MongoDB connector does with its cluster time. Rejected because it gives up the exact snapshot for a replay window, and a lost slot would need its own recovery path.
 
 **Raising a resync error on `TRUNCATE`.** It needs no framework support, but a table that is truncated and reloaded every night would stop streaming every night.
+
+## Decided changes
+
+Decided on 16 December 2026. The code on this branch does not do this yet.
+
+- **Document ids.** Deconflicted ids are behind a flag per connector, on for new connectors and off for existing ones. See [document ids](document-ids.md#decision).
+- **Position.** The streaming position moves from `sync_cursor` on the connector to the streaming job document `<connector_id>-streaming`. See [Streaming syncs](../STREAMING.md#decided-changes).
+- **Stopping a stream.** A stopped stream keeps its position for 24 hours by default, then releases what it holds on the server. Here that is the replication slot and the publication, so a stopped stream retains WAL for at most that period.

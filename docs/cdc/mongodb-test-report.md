@@ -203,11 +203,11 @@ The rows above about a frozen worker and about rejected documents describe the c
 
 ## Rerun
 
-The harness is not part of the repository. It lives in `/private/tmp/claude-501/s/770614471971/scratchpad/mongodb-hardening/`: `harness.py` (topologies, service, connectors, writers, oracle), one script per ladder step and `esproxy.py`. It needs Docker, the `mongo:7` image, an Elasticsearch with the streaming job type on `localhost:19450` (`start_es.sh`) and the virtual environment of this repository. Containers are named `mdbh-*` and use ports 19450 to 19499.
+The harness is in [`app/connectors_service/tests/sources/fixtures/mongodb/hardening`](../../app/connectors_service/tests/sources/fixtures/mongodb/hardening/README.md): `harness.py` (topologies, service, connectors, writers, oracle), one script per ladder step and `esproxy.py`. It needs Docker, the `mongo:7` image, an Elasticsearch with the streaming job type on `localhost:19750` (`MDBH_ES_URL`) and the virtual environment of this repository. Containers are named `mdbh-*` (`MDBH_PREFIX`) and use ports 19750 to 19849 (`MDBH_PORT_BASE`). The README has the setup, every command and what runs on a stock Elasticsearch.
 
 ```sh
-cd /private/tmp/claude-501/s/770614471971/scratchpad/mongodb-hardening
-./start_es.sh &                                   # prototype Elasticsearch on 19450
+cd app/connectors_service/tests/sources/fixtures/mongodb/hardening
+PY=../../../../../.venv/bin/python
 ./run.sh shapes s1_shapes.py                      # 1. data shapes, output in logs/shapes.out
 ./run.sh semantics s2_semantics.py                # 2. change stream semantics
 ./run.sh kill s3_kill.py 16 stream double term handoff snapshot --docs 30000 --payload 2000
@@ -219,10 +219,10 @@ cd /private/tmp/claude-501/s/770614471971/scratchpad/mongodb-hardening
 ./run.sh scale s7_scale.py load --docs 2000000
 ./run.sh soak s7_scale.py soak --minutes 60
 ./run.sh misc s8_misc.py                          # rules, configuration change, failed reads, standalone, oplog
-python summary.py                                 # pass and fail counts from results.jsonl
+$PY summary.py                                    # pass and fail counts from results.jsonl
 ```
 
-`runbase.sh` runs a script against the code of the commit the branch started from, extracted to `base/`.
+`MDBH_BASE=1 MDBH_BASE_DIR=<worktree>/app/connectors_service` runs a script against the code of another commit, such as the one the branch started from.
 
 ## Second round: resumable full sync, oplog window, ids, poison values, security
 
@@ -406,22 +406,402 @@ Streaming: the blockers that belong to the MongoDB source are closed or narrowed
 
 ### Rerun
 
-The scripts are in `/private/tmp/claude-501/s/770614471971/scratchpad/mongodb-resumable/`, with the harness of the first round. Containers are named `mdbr-*` and use ports 19600 to 19649.
+The scripts are in [`app/connectors_service/tests/sources/fixtures/mongodb/hardening`](../../app/connectors_service/tests/sources/fixtures/mongodb/hardening/README.md), with the harness of the first round.
 
 ```sh
-cd /private/tmp/claude-501/s/770614471971/scratchpad/mongodb-resumable
-./start_es.sh &                                            # prototype Elasticsearch on 19600
-python r2_brackets.py "mongodb://localhost:19606/?directConnection=true" --direct [--collation|--clustered]
-MDBR_IDLE=20 ./run.sh ladder r1_resume.py --docs 3000000 --kills 12 --payload 100 --rate 300 --action mix --checkpoint 30 --gap 60
-MDBR_IDLE=20 ./run.sh zoo r1_resume.py --docs 150000 --kills 4 --zoo
-MDBR_IDLE=20 ./run.sh oplog r3_oplog.py
+cd app/connectors_service/tests/sources/fixtures/mongodb/hardening
+PY=../../../../../.venv/bin/python
+$PY -c "import harness as h; h.start_single(f'{h.PREFIX}-r2-mongo', h.port(16))"
+$PY r2_brackets.py "mongodb://localhost:19766/?directConnection=true" --direct [--collation|--clustered]
+MDBH_IDLE=20 ./run.sh ladder r1_resume.py --docs 3000000 --kills 12 --payload 100 --rate 300 --action mix --checkpoint 30 --gap 60
+MDBH_IDLE=20 ./run.sh zoo r1_resume.py --docs 150000 --kills 4 --zoo
+MDBH_IDLE=20 ./run.sh oplog r3_oplog.py
 ./run.sh auth r4_security.py auth
 ./run.sh tls r4_security.py tls
 ./run.sh srv r5_srv.py
-MDBR_IDLE=20 ./run.sh rules r6_rules.py
+MDBH_IDLE=20 ./run.sh rules r6_rules.py
 ./versions.sh 12                                           # failover on 6.0, 8.0 and 7.0
 ./kills.sh 10                                              # service kills on 6.0, 8.0 and 7.0
 ./sharded_all.sh                                           # resume through mongos, sharded ladder
 ```
 
-`MDBR_MONGO_IMAGE` selects the image, `MDBR_IDLE` the idle job threshold in seconds.
+`MDBH_MONGO_IMAGE` selects the image, `MDBH_IDLE` the idle job threshold in seconds.
+
+## Third round: write path, change stream during a full sync, upgrade, large collections, remaining scenarios
+
+This round answers what the second round left open: the slow convergence of repeated writes to one id, the oplog that had to cover a full sync, the upgrade of an index written by the released connector, a collection that does not fit into the cache of the server, and the failures that had only been unit tested. It ends with one pass over every scenario of the three rounds and a soak.
+
+### Setup
+
+| Part | Version |
+| --- | --- |
+| MongoDB | 6.0.28, 7.0.50 and 8.0.40 in Docker: single-member and three-member replica sets, sharded clusters, `--auth`, TLS with a private CA and with client certificates |
+| Elasticsearch | The 9.7.0-SNAPSHOT prototype build, and 8.19.14 for the fencing proof |
+| Connector service | `elastic-ingest` from this branch. `service.idle_job_timeout` is at its minimum of 60 seconds in the kill scenarios |
+| Machine | The one of the first round, shared with another test workload during all of this round: load average 10 to 20 on 14 cores. Throughput numbers of one code state vary by 20% between runs, so runs of different code states were interleaved |
+
+### Repeated writes to one id
+
+The second round measured that 3,000 documents inserted, updated and deleted in one bulk converge after 39 to 51 seconds and 200 ids deleted and inserted again 40 times after 104 to 147 seconds, against 15 and 21 seconds in the first round, and suspected the write path of the merged framework.
+
+**The time is spent in the writer of the test.** The driver sends an ordered bulk as one command per run of the same operation type, so a bulk that alternates deletes and inserts is one command per operation. Each command waits for the journal with the default write concern, and a journal flush in the Docker VM took between 0.3 and 7 milliseconds depending on what else wrote to its disk.
+
+| Measurement | Result |
+| --- | --- |
+| 200 ids deleted and inserted again 40 times, streaming | Writes done after 100.2 s, index equal to the collection after 101.8 s |
+| The same 4,000 writes with no connector and no change stream | 29 s |
+| 1,200 of these writes with the default write concern, with `w: 1` | 9.1 s, 0.58 s |
+| 1,200 inserts in one command, default write concern | 0.02 s |
+| Change stream while the writes run | One `getMore` per write, each returns one event: the stream is waiting for the writer |
+
+With `w: 1` writes the four code states converge alike. "After the last write" is the time from the end of the writes to an index that equals the collection. Two runs each, all on the same MongoDB and Elasticsearch:
+
+| Code | 200 ids flapped 40 times, after the last write | 3,000 insert, update, delete, after the last write | 50,000 inserts while streaming |
+| --- | --- | --- | --- |
+| Before the first round | 1.7 s, 3.5 s | 0.1 s, 3.2 s | 3,368 and 2,729 per second |
+| Before the fencing work | 1.1 s, 3.8 s | 1.2 s, 2.0 s | 2,001 and 3,222 per second |
+| Merged framework, start of this round | 0.8 s, 3.1 s | 1.9 s, 2.1 s | 3,272 and 3,202 per second |
+| This round | 1.9 s, 2.2 s | 1.8 s, 1.6 s | 3,639 and 3,774 per second |
+
+**A stall in the write path was found on the way and fixed (defect 23).** `MemQueue.put` waited for its timeout task after it got a free slot. That task sleeps `queue_refresh_interval` (1 second) between its checks, so every put that found the queue full cost up to a second, also when the sink freed a slot at once. The queue fills when the source is faster than the sink: a backlog after a pause, a full sync of a fast source, and since the ordering fix every burst of changes to the same ids, because the sink holds a batch back while an earlier batch works on one of its ids. The ordering, one version per bulk request, the lease check and the client retries were measured and are not the cause.
+
+`scripts/bench_write_path.py` feeds the extractor, the queue and the sink from memory and writes to a real Elasticsearch with a write fence:
+
+| Scenario | Before the fix | After |
+| --- | --- | --- |
+| 200 ids deleted and indexed again 40 times, streaming | 1,591 operations per second, 9.0 of 10.0 s waiting in `put` | 4,761 |
+| 3,000 ids indexed and deleted, streaming | 1,783, 3.0 of 3.4 s waiting | 4,826 |
+| 50,000 different ids, streaming | 6,804, 4.0 of 7.4 s waiting | 10,902 |
+| 200,000 different ids, full sync with checkpoints | 6,725, 14.0 of 29.7 s waiting | 10,252 |
+
+Operations on one id still go to Elasticsearch one request after the other, which is what keeps their order. That is why the first two rows stay below the others.
+
+With MongoDB as the source the gain is smaller, because the change stream with `updateLookup` and the read of the collection are slower than the sink. Catching up after the service was down, two runs each:
+
+| Code | 60,200 changes to 200 ids | 150,000 inserts |
+| --- | --- | --- |
+| Before the first round | 3,705 and 2,909 per second | 2,475 and 2,895 |
+| Before the fencing work | 3,205 and 3,768 | 2,584 and 2,681 |
+| Merged framework, start of this round | 3,663 and 4,473 | 3,085 and 2,974 |
+| This round | 4,705 and 4,305 | 3,578 and 3,407 |
+
+Full sync of 300,000 documents of 100 bytes, three interleaved runs each:
+
+| Code | Documents per second |
+| --- | --- |
+| Before the first round | 4,036, 4,838, 4,301 |
+| Before the fencing work | 4,645, 5,240, 3,346 |
+| Merged framework, start of this round | 3,893, 4,589, 3,988 |
+| This round, read in chunks | 3,611, 5,008, 4,126 |
+
+No code state is slower than another beyond the spread of the runs. A CPU profile of the service is the same before the first round and now: a quarter of the time measures the size of each document for the queue (`get_size`), a tenth writes the progress line every 100 documents, the read of the collection is 2%.
+
+**The 12% of the ordered read is not inherent.** Reading the 300,000 documents from the server takes 1.1 to 1.4 seconds in natural order, with one cursor along the `_id` index and in chunks along the `_id` index, three rounds each, with no order between them. The 350 and 391 seconds of the second round were one run each and within the spread measured here.
+
+### Full sync without the oplog constraint
+
+When streaming is in use a full sync now reads the change stream between the chunks of its read and stores a resume token, see [Change stream during a full sync](mongodb.md#change-stream-during-a-full-sync). The scenarios run 1,000,000 documents of 100 bytes on a single-member replica set whose oplog a second collection keeps rolling: 60 MB per second for an oplog of 20 to 56 seconds, 5 MB per second for one of 160 to 260 seconds. Writers change the synced collection at 600 operations per second with `w: 1` (on 7.0 with the default write concern, which the journal of the test machine held at 25 per second).
+
+| Scenario | 6.0 | 7.0 | 8.0 |
+| --- | --- | --- | --- |
+| Stream not selected, oplog of 39 to 47 s, full sync of 261 s | not run | The start position leaves the oplog 46 s into the sync, the sync completes and stores no position: the constraint as it was | not run |
+| Stream selected, oplog of 31 to 56 s, two clean stops and restarts | Completed in 319 s with a resume token, 175,600 writes during the sync. Streaming continued from the token, index equal: 1,031,654 documents | Completed in 324 s, 7,900 writes, equal: 1,001,192 | Completed in 369 s, 163,200 writes, equal: 1,029,146 |
+| Stream selected, oplog of 160 to 260 s, four `SIGKILL`s. The oplog has to cover the 60 to 100 s until a killed job is failed and continued | Completed in 723 s, one snapshot, 6 resumes, 410,400 writes, equal: 1,105,871 | Completed in 567 s, one snapshot, 6 resumes, equal: 1,004,814 | Completed in 681 s, one snapshot, 4 resumes, 394,800 writes, equal: 1,071,400. A first run failed, see below |
+| Killed, and down until the saved token left the oplog | The continued sync fails after 10 s: "The oplog no longer has the position up to which this full sync ... read the change stream". Nothing deleted, snapshot dropped. The next full sync starts from the beginning, completes, streaming converges | The same after 13 s | The same after 11 s |
+
+Other scenarios of this mechanism:
+
+| Scenario | Runs | Result |
+| --- | --- | --- |
+| 150,000 documents, 300 writes per second, 3 interruptions (`SIGINT`, 2 `SIGKILL`), 7.0 | 1 | Converged, 153,580 documents, one snapshot, a token in every saved state |
+| Reads from secondaries, one of which stops applying the oplog for two of every three seconds. Elasticsearch slowed down so that chunks wait in the queue. 400 to 800 writes per second, 7.0 | 5 | Converged in 5 of 5, nothing stale. One run with a secondary delayed by 4 s, four with a secondary that stops applying: 1,880 to 2,970 reads per run, half of them answered by the lagging member, 190,000 to 315,000 writes during a full sync of 6 to 10 minutes |
+| The same with the change stream opened outside the session of the read (a change to the code for this test) | 4 | 1 of 4 runs left 13 documents in the index that were deleted in the collection: a chunk from the lagging member wrote an older copy over a delete the stream had already delivered. Whether it happens depends on which member the stream is opened on. This is what the shared session prevents |
+| Resume after every document of a collection with ids of every BSON type, read in chunks: plain, with a case-insensitive collation, clustered, 7.0 | 190 resumes | Every resume gives the documents of the collection once and in its order |
+| The same with six documents of 9 MB among them, chunks of 1, 4 and 1000 documents | 97 resumes | The same. Two of these documents do not fit into one answer of the server, which is what defect 24 hung on |
+
+### Upgrade from the released connector
+
+The released code (`main`) synced a collection into an index, with its own service and virtual environment. Then the service of this branch was started on the same connector documents and indices. MongoDB 7.0, single-member replica set.
+
+| Scenario | Runs | Result |
+| --- | --- | --- |
+| Released code: full sync of 28 id shapes plus 3,000 ObjectId and plain-string ids | 1 | 3,020 of 3,028 indexed. `0`, `false`, `null` and `""` are never indexed. An ObjectId and its hex string, `7` and `"7"`, a date and its ISO text, a UUID and its text share one document each. `sync_cursor` is null, the index has no `_sync_snapshot` and `_sync_stream` |
+| New code started on that connector | 1 | The connector stays `connected`, `sync_cursor: null` is accepted. Only `features` changes, it gains `streaming_sync.enabled` |
+| Streaming before the first full sync of the new code: a job on demand, then `scheduling.streaming.enabled` for 45 s, while documents with changed ids are updated, deleted and inserted | 1 | The job on demand fails at once: "no full sync stored a change stream position ... Run a full sync". The scheduler creates no job. The index is unchanged: ids, versions and sources |
+| Incremental job | 1 | Fails with "does not support incremental sync", index untouched |
+| First full sync of the new code, the id shapes | 1 | Index equals the collection, 3,028 documents. 3,006 ids kept, 13 changed, 8 documents indexed for the first time, 11 documents with old ids deleted, none left. A position is stored |
+| Streaming after it: updates and deletes of documents whose id changed, one insert | 1 | Converged. Writes go to the new ids, no old id comes back. Deleting the number `7` leaves the string `"7"` |
+| Only ObjectIds and plain strings, 3,000 documents | 1 | The same ids before and after, nothing deleted, every document rewritten in place |
+| First full sync polled every 0.5 s: 45,000 documents of which 42,000 change their id, bulk requests slowed down | 39 polls | At every poll every document is in the index under its old or its new id. The old ids only go when all 45,000 new ones are there |
+| `SIGKILL` twice during the first full sync, after 9,600 and 16,900 new ids | 1 | No old id missing at either kill, 2 resumes, nothing missing at any poll. Ends equal, 42,000 old ids deleted |
+| `SIGKILL` while the old ids are deleted, 37,100 left | 1 | Nothing missing. The next full sync reads 1,000 documents again and deletes the remaining 37,100 |
+| First full sync fails on `index.blocks.write` | 1 | Fails with "can't be written", the ids are unchanged. The next full sync ends equal, 7,000 old ids deleted |
+| MongoDB stopped during the read and kept down, 60,000 documents of 1 KB | 1 | The sync fails after 350 s, nothing deleted, no old id missing, 16,050 new ids written. A streaming job then fails without writing. The next full sync continues and ends equal |
+| A document that no sync wrote, put into the index | 1 each | Deleted by the full sync of the released code and by the one of the new code |
+| Scheduled full sync on the upgraded connector | 1 | Completed, equal |
+| A job the released service left `suspended` at shutdown | 1 | The new code continued it as a full sync |
+| A string `_id` that equals the new id of another document: `"int:1"` next to `1`, `"null:"` next to null, `"double:1.5"` next to 1.5, in 30,000 documents | 53 polls | Ends equal. The three string documents were missing in 13 to 14 polls, see [Upgrading](mongodb.md#upgrading) |
+
+After this round the id scheme became a setting that is off for connectors that exist, see [Fourth round](#fourth-round-typed-ids-as-a-setting). With it off streaming is refused, and the collisions and the four ids that are never indexed stay.
+
+### A collection that does not fit into the memory of the server
+
+5,830,000 documents of 183 bytes with random 28 character hex strings as `_id`, inserted in random order: 1,021 MB of data (321 MB on disk) and a 700 MB `_id` index, against a WiredTiger cache of 256 MB, MongoDB 7.0. The container had 640 MB, which leaves no room for the files in the page cache of the operating system, or 2 GB, which holds them. Measured at the server with the reads the connector does, not through Elasticsearch.
+
+| Read of the 5,830,000 documents | Documents per second | Whole collection | Server |
+| --- | --- | --- | --- |
+| Natural order, 640 MB | 198,000 | 29 s | 44 MB per second read into the cache, 410 pages per second evicted |
+| One cursor along `_id`, 640 MB | 302 | 5.4 h, extrapolated from 585 s | 14 MB per second read from disk, 444 pages per second evicted |
+| Chunks along `_id` as the connector reads, 640 MB | 205 | 7.9 h, extrapolated from 303 s | 10 MB per second read from disk, 235 pages per second evicted |
+| Natural order, 2 GB | 104,000 | 56 s | 23 MB per second into the cache |
+| One cursor along `_id`, 2 GB | 6,070, then 17,700 with a warm page cache | 16 min, then 5.5 min | 0.6 to 1.6 GB per second into the cache, 5,400 to 15,000 pages per second evicted |
+| Chunks along `_id`, 2 GB | 12,500 | 7.8 min | 1.15 GB per second into the cache, 10,500 pages per second evicted, application threads evict |
+
+| Control, everything in the cache | Natural | Cursor along `_id` | Chunks along `_id` |
+| --- | --- | --- | --- |
+| 2,000,000 ObjectIds, three alternating rounds | 209,000 to 242,000 | 218,000 to 245,000 | 145,000 to 174,000 |
+| 2,000,000 random ids, three rounds | 193,000 to 239,000 | 108,000 to 121,000 | 84,000 to 86,000 |
+| 5,830,000 ObjectIds, cache 256 MB, 640 MB, one run | 167,000 | 119,000 | 83,000 |
+
+- With random ids the order of the `_id` index is a random order in the files. When the files are not in memory every document costs a read from disk: the read along `_id` is 650 to 970 times slower than natural order, about 200 documents per second on the test machine. A full sync of this collection would take hours where the natural order needs a minute to read it.
+- When the files fit into the memory of the machine and only the WiredTiger cache is too small, the read along `_id` is 6 to 17 times slower than natural order and still faster than the 4,000 to 5,000 documents per second the sync writes. It turns the cache over completely: gigabytes per second read into it, client operations take part in the eviction.
+- ObjectIds and other ids that grow with time are not affected: the order of the index is the order of the files.
+- In the cache, chunks cost 2 to 3 microseconds per document more than one cursor, of the 200 to 250 microseconds a document takes through the sync.
+- The latency of 40 point reads and updates per second next to the read was measured and says nothing: that workload was bound by the disk also without the read.
+- Resume on random ids, at the source: 600,000 documents cut six times in the middle of a chunk and continued from the saved state give the order of the `_id` index, none missing, none twice.
+
+Natural order as the alternative:
+
+| Question | Result |
+| --- | --- |
+| Is a scan in natural order complete while documents change? | 5 scans of 200,000 documents in slow batches on 6.0, 7.0 and 8.0, while a writer updates, grows documents by up to 20 KB, deletes and inserts: no document that existed throughout was missed, none was seen twice |
+| Can it continue after an interruption? | No. `min` can't be combined with `$natural`, and `$recordId` is no query operator, on 6.0, 7.0 and 8.0. The internal `$_resumeAfter` option fails once the record it points to is deleted |
+
+Through the connector, on 1,500,000 documents of 460 bytes that do not compress (689 MB, `_id` index 84 MB), cache 256 MB, container 640 MB:
+
+| Full sync | Result |
+| --- | --- |
+| `read_order: _id` (default), measured for 4 minutes, two runs | 221 and 712 documents per second, depending on what else used the disk. The whole collection would take 0.6 to 1.9 hours |
+| `read_order: natural`, 100 writes per second, streaming afterwards, two runs | 3,839 and 3,432 documents per second. Index equal to the collection, 1,507,020 and 1,507,738 documents |
+| `read_order: natural`, `SIGKILL` after 40 s, two runs | No progress saved, the next full sync starts again: 5,181 and 3,927 documents per second, index equal |
+
+The connector got the setting `read_order` for this case, see [Read order](mongodb.md#read-order). A full sync in natural order is not resumable and does not read the change stream. Not measured: reading from a secondary, and how large the cache has to be for the read along `_id` to stay fast.
+
+### Remaining scenarios of the second round
+
+MongoDB 7.0 unless noted. "Both modes" means a full sync that reads the change stream and one that does not.
+
+| Scenario | Runs | Result |
+| --- | --- | --- |
+| Full sync held up for 300 s, by a hanging Elasticsearch and by `SIGSTOP`, on a server with `cursorTimeoutMillis` 10 s and sessions that expire after 2 minutes. Both modes | 4 | Completed, converged. The server ended the sessions of the connector during the pause. No cursor is open between two chunks, no error, no retry. The change stream of the full sync was gone after the pause and the driver opened it again, nothing was lost |
+| Streaming job, Elasticsearch hanging for 300 s under 150 writes per second | 1 | One job, no error, converged |
+| Streaming job, `killAllSessions` twice and `killCursors` once under writes | 3 | Converged, no failed job |
+| Rollback: a full sync with the default read concern read 50 inserts, 50 updates and 50 deletes that only the old primary had. Both modes | 2 | After the rollback 50 documents too many, 50 stale, 50 missing. Streaming changed none of them. The next full sync corrected all |
+| The same with `readConcernLevel=majority` | 1 | The full sync waits while the primary has no majority, completes after the failover and never read the writes. Equal |
+| Streaming job during the same partition | 1 | None of the 150 writes reached the index. Converged after the failover |
+| x.509 client certificate (`MONGODB-X509`, user in `$external`): full sync in both modes, streaming | 1 | Converged. Through options of the host only, see [Server requirements](mongodb.md#server-requirements) |
+| x.509 certificate whose subject is no user | 1 | The connector goes to `error`, the full sync fails, the index is unchanged |
+| Server certificate rotated to a new one of the same CA while streaming (`rotateCertificates`, restart) | 2 | Converged, no failed job |
+| Server certificate expires while a full sync of 230,000 documents and a streaming job run | 1 | The running full sync completed. Every job that opens a connection afterwards fails with `CERTIFICATE_VERIFY_FAILED ... certificate has expired`. Index unchanged. Converged after a new certificate |
+| Server certificate replaced by one of another CA | 1 | The full sync fails, the connector goes to `error`, index unchanged. After `ssl_ca` was updated: full sync completes, streaming restarts, converged |
+| Sharded cluster on 6.0: streaming, chunk moves while streaming and during full syncs in both modes, a shard frozen for 20 and 90 s and killed for 20 s, full sync with a shard down, `mongos` restarted | 13 | 13 of 13. The full sync with a shard down fails and deletes nothing |
+| The same on 8.0 | 13 | 13 of 13 |
+| TCP connection to MongoDB held in both directions without closing it, while streaming, for 45, 150 and 420 s | 3 | 45 s: nothing happens. 150 s: the stream fails after 60 s, is opened again, same job, converged. 420 s: the job fails after 5 minutes of retries, converged after the restart |
+| The same during a full sync, 45 and 400 s, both modes | 4 | 45 s: completes. 400 s: the read fails after 51 s, is retried 7 times, the job fails after 5 minutes. Nothing deleted, the next full sync continues, converged |
+| Only the direction to the connector held for 100 s. 0.3 s delay per packet for 60 s. Full sync with change stream at 0.05 s per packet | 3 | The stream fails after 53 s and recovers. Slow link: lag 4 s, converged. The slow full sync completes |
+| Only the direction to the server held for 420 s: streaming, full sync in both modes | 3 | **Never noticed** (defect 25): no log line, the job stays `in_progress`, `sync_health` says `stalled` after 300 s. With the fix: noticed after 120 s in 3 of 3 runs, retried, same job, converged |
+| Connection of one service to Elasticsearch held for longer than the takeover timeout, second service running, the held requests delivered after the second one converged | 4 | Nothing stale, nothing resurrected. The first service noticed 0.5 s after its requests went through, Elasticsearch rejected its late operations by version |
+
+### Defects of the third round
+
+Numbers continue the list of the second round.
+
+| # | Severity | Where | Defect | Found by | Fix |
+| --- | --- | --- | --- | --- | --- |
+| 23 | Medium | `connectors/utils.py` | A put on the queue between source and sink that finds the queue full takes up to a second longer than the queue is full. A backlog after a pause, a full sync of a fast source and bursts of changes to the same ids ran at 1,600 to 6,800 operations per second where the sink could take 4,800 to 10,900. | Measurement of the write path, after the slow same-id scenarios of the second round turned out to be slow in their writer | `MemQueue.put` cancels its timeout task once it has its slot. Test: `test_mem_queue_put_continues_when_a_slot_is_free` |
+| 24 | High, in the new code | MongoDB source | A full sync that continues at a document which fills an answer of the server alone (the next one does not fit into 16 MB, or an advanced rule sets `batch_size` 1) read the same chunk again without end. | Unit test for a chunk the server cut short, before any run | The chunk reads answers until one holds a document after the saved one. Test: `test_chunk_is_read_on_when_the_first_answer_only_holds_the_saved_document`. Live: resume at every position with 9 MB documents |
+| 25 | Medium | MongoDB source | A connection on which the requests of the connector no longer arrive is never noticed: a change stream or a full sync waits without end with its job `in_progress`. The driver only watches what the server sends. | TCP proxy that holds one direction for 420 s | Every read of the change stream and of a full sync runs in `pymongo.timeout` with 120 seconds, then the existing retries take over. Tests: `test_every_read_of_a_full_sync_has_a_time_limit`, `test_every_read_of_a_change_stream_has_a_time_limit`. Live: noticed after 120 s in 3 of 3 runs |
+| 26 | Performance | MongoDB source | A full sync of a collection with random ids that does not fit into the memory of the server reads 221 to 712 documents per second along the `_id` index. | Measurement with a 256 MB cache | Setting `read_order: natural`, 3,400 to 3,800 documents per second on the same collection. Not resumable, see [Read order](mongodb.md#read-order). Tests: `test_natural_order_*` |
+| 28 | High | `connectors/es/index.py` | After the job cleanup failed an idle full sync, the connector kept `last_sync_status: in_progress` and no content sync of it started again: every pending job was skipped as "still syncing content". The update of the connector by the cleanup had failed with a 409, because a streaming job wrote the connector document at the same moment, and nothing comes back to a job that is no longer idle. | Final pass, the frozen full sync next to a second service: the second iteration waited in vain for its full sync | Partial updates without a sequence number pass `retry_on_conflict`, so Elasticsearch applies them again. Test: `test_partial_update_is_applied_again_when_another_writer_changed_the_document`. Rerun: 10 of 10 iterations of that scenario, 6 of 6 with a frozen and 6 of 6 with a partitioned streaming worker |
+| 29 | Medium | MongoDB source | A `mongod` that restarts during a full sync could fail the sync with "Sessions are not supported by this MongoDB deployment". With a direct connection the driver connects to the server while it is still starting, decides at that handshake that the connection supports no sessions and keeps the connection, so every read in the session of the full sync fails on it, also after the server is primary again. | Final pass, ladders on 6.0 and 7.0 with `mongod` restarts during a full sync that reads the change stream. Retrying on the same client, the first fix, failed after 5 minutes | The chunk read and the change stream of a full sync continue with a new client and a session that is advanced to the times of the old one. Tests: `test_read_on_a_connection_without_sessions_continues_with_a_new_client`, `test_change_stream_on_a_connection_without_sessions_continues_with_a_new_client`. Rerun: ladders with `mongod` restarts on 6.0, 7.0 and 8.0, in which the service log shows the reconnect and the sync completes |
+| 30 | Medium, in the new code | MongoDB source | After the upgrade a sync job that was created before the service added the new `read_order` field to its connector failed with "Connector has missing configuration fields: read_order": a job carries the configuration its connector had when the job was created. | Final pass, upgrade scenarios, which request a full sync right after the new service starts | The source accepts a configuration without the fields that were added later and uses their defaults. Test: `test_job_from_before_the_read_order_setting_runs_with_the_default`. Rerun: 17 of 17 upgrade scenarios |
+| 27 | Low, documented | MongoDB source | During the first full sync after the upgrade a string `_id` that equals the new id of another document (`"int:1"` next to the number 1) is missing from the index until the read reaches the strings. | Upgrade run polled every 0.5 s | None. The old ids of strings are arbitrary text, see [Upgrading](mongodb.md#upgrading) |
+
+Not defects of the connector:
+
+- The ladder of the second round recorded a failure when a clean stop was followed by a new snapshot. The script created a new full sync where the service was about to continue the suspended one. It now waits for the suspended job.
+- One run of the kill scenario on 8.0 ended with its full sync failed as idle ("The job has not seen any update for some time") and an index that did not match. In those minutes the disk of the test machine was 98% full and the test Elasticsearch refused merges and answered counts with 503. The rerun passed.
+- A `SIGINT` that arrives after a job wrote `completed` makes the released code write `suspended` over it, and the job runs again. Seen once with the service of `main` during the upgrade runs. On this branch a job with a write fence leaves a job alone that is no longer running.
+
+Shared framework files changed in this round: `connectors/utils.py` (defect 23), `connectors/es/index.py` (defect 28), `connectors/sync_job_runner.py` and `connectors/es/sink.py` (a full sync may yield changes with their operation, and a change that stops matching the basic rules deletes its document), `scripts/bench_write_path.py` (new), `docs/CHECKPOINTS.md`, `docs/STREAMING.md`, and the tests `tests/test_utils.py`, `tests/es/test_index.py`, `tests/test_checkpointing.py`, `tests/test_connectors_cli.py`.
+
+### Final pass
+
+Every scenario of the three rounds ran once more. The pass was not clean at first: it found defects 28, 29 and 30, each was fixed with a unit test, and the scenarios it affects ran again. The numbers below are from runs that started after the fix of defect 29, the last change to how a sync runs. The upgrade scenarios ran again after the fix of defect 30, which only touches how the configuration is checked.
+
+| Scenarios | Versions | Result on the final code |
+| --- | --- | --- |
+| Data shapes, 32 collections | 7.0 | The same result per shape as in the first two rounds, with the documented limits. 4 streaming jobs of this run were failed as idle by the cleanup of another test service, see below |
+| Change stream semantics, special collections, invalidations, TTL | 6.0, 7.0, 8.0 | 15 of 19 on each version, the same result per step as in the first two rounds: the four others are the documented limits (documents over the size cap, no streaming for views and time series) |
+| Replica set failover: step-down, primary killed or frozen, secondary frozen, step-down during a full sync | 6.0, 7.0, 8.0 | 36 of 36 converged, no failed streaming job. Full sync from a secondary that is behind: 3 of 3 |
+| Service kills while streaming, twice in a row, clean stop, around and during a full sync | 6.0, 7.0, 8.0 | 30 of 30 |
+| Two service instances | 7.0 | 9 of 10. In one iteration the check ran 4 s after jobs were canceled and saw two streaming jobs in progress for three connectors, of which the later one ends as canceled. The indices were equal, the next iteration saw one job each |
+| Sharded cluster: streaming, chunk moves while streaming and during full syncs in both modes, shard frozen or killed, full sync with a shard down, `mongos` restart. Resume at every position through `mongos` | 6.0, 7.0, 8.0 | 37 of 37 |
+| Elasticsearch faults through the proxy: 502 after applying, item 429, lost answers, slow bulk, 503 for 136 and 143 s, with and without a full sync | 7.0 | 10 of 10 converged. During the long outages streaming jobs fail with the 503 after their retries and the scheduler starts them again, which is the policy of the merged framework, see [operations.md](operations.md#rejected-documents). The check of the second round counted that as a failure and was changed |
+| Rules, configuration change, incremental job, standalone server, failed read, lost resume token, poison date | 7.0 | 10 of 10. Advanced rules with a kill: 3 of 3 after the script waits for a saved position before it kills |
+| Authentication with least privilege, TLS with a private CA, emulated SRV | 6.0, 7.0, 8.0 (TLS), 7.0 | 13 of 13, 15 of 15, 1 of 1 |
+| Resumable full sync ladders of 1,000,000 documents with 8 interruptions, with and without the change stream. 150,000 documents with ids of every type and 4 kills, both modes | 6.0, 7.0, 8.0 | 5 of 5 equal, one snapshot each |
+| `mongod` restarted every 6 to 10 s under a full sync of 400,000 documents, both modes | 6.0, 7.0, 8.0 | 4 of 7 completed and equal. In 3 the restart hit the first commands of the sync, which are not retried: the job failed before it read a document, nothing was deleted. See [Failure modes](mongodb.md#failure-modes) |
+| Resume at every position, ids of every type, 9 MB documents, collation, clustered | 6.0, 7.0, 8.0 | 15 of 15 |
+| Full sync with a rolling oplog: stream not selected, selected with clean stops, with kills, token lost | 6.0, 7.0, 8.0 | 9 of 9. One more run on 7.0 failed as designed: the oplog had shrunk to 18 s and the restart after a clean stop took 20 s |
+| Reads from a lagging secondary with the change stream | 7.0 | 1 of 1 on the final code, 5 of 5 before |
+| Larger than memory: `_id` order, natural order, natural order with a kill | 7.0 | 3 of 3 |
+| Upgrade from the released code: all scenarios of the upgrade table | 7.0 | 17 of 17 after defect 30 |
+| Paused reads, rollback, x.509, certificate expiry and rotation, held TCP connections in both and in one direction, held connection to Elasticsearch | 7.0 | 28 of 28 |
+| Fencing proof and health: frozen and partitioned worker, late requests, frozen full sync, rejected documents, error thresholds, write block, lag | 7.0, Elasticsearch 8.19.14 | 32 of 32 |
+| Scale: full sync of 1,000,000 documents, streaming at four rates | 7.0 | 6 of 6 |
+
+New defects in the final pass: three (28, 29, 30), all fixed. After the last fix no rerun scenario found another one. Not every scenario ran again after the last two fixes: defect 29 changed the read of a full sync and everything listed above ran after it, defect 30 changed the check of the configuration and only the upgrade scenarios, the natural order runs and the soak ran after it.
+
+Seen in the final pass and not fixed, in framework code this work did not change: the job cleanup lists the connectors in pages of 100 without a sort order, and fails every running job whose connector it did not see as orphaned. With 117 connectors in the test Elasticsearch and connectors created and deleted all the time, the cleanup of one test service failed 4 streaming jobs of another one with "The job has not seen any update for some time". The data was not affected.
+
+### Soak
+
+Three connectors on a three-member replica set (7.0), one service that reaches Elasticsearch through the fault proxy, 450 writes per second in total, one connector with its stream selected. It ran next to the last chains of the final pass. Each round: the writers run, one fault is injected, the writers stop, the oracle compares every index with its collection.
+
+| | |
+| --- | --- |
+| Duration | 193 minutes, 110 rounds |
+| Writes | 1,905,716 |
+| Faults | 10 `SIGKILL` and 6 `SIGINT` of the service, 1 `SIGKILL` during a full sync, 7 step-downs and 8 step-downs during a full sync, 9 primaries killed, 6 primaries and 6 secondaries frozen, Elasticsearch hanging 9 times and 7 times during a full sync, answering 503 10 times, 429 5 times, slow 8 times, 9 full syncs next to streaming, 9 rounds without a fault |
+| Oracle | 110 of 110 rounds equal, no failed streaming job left at a check. Half of the rounds converged within 4.2 s of the last write, the slowest took 106 s |
+| Full syncs | 75 requested, 75 completed |
+| Memory of the service | 51 to 140 MB, no growth |
+
+The script failed in its last line, the summary record, after the last round. The numbers are from the round records.
+
+### Open limits, with evidence
+
+| Limit | Evidence |
+| --- | --- |
+| A full sync only reads the change stream when it knows that streaming is in use. The first full sync of a connector whose stream is not selected with the sync mode `streaming` still needs an oplog that covers it | Oplog scenario "stream not selected": the position is lost 46 s into the sync |
+| A full sync that reads the change stream needs an oplog that covers the time it can be interrupted for: 60 to 100 s for a killed worker with `service.idle_job_timeout` at its minimum, more than 5 minutes with the default | Kill scenario with an oplog of 160 to 260 s, and the scenario where the token leaves the oplog |
+| The stream applies 3,000 to 5,000 changes per second. A collection that changes faster falls behind, in a streaming sync and in a full sync that reads the change stream | Catch-up and streaming throughput in [Repeated writes to one id](#repeated-writes-to-one-id) |
+| A full sync writes 4,000 to 5,000 documents per second of 100 bytes whatever the read costs. A quarter of the service's time measures document sizes for the queue, a tenth writes a progress line every 100 documents | Profile of a full sync |
+| Collections with random ids that do not fit into memory need `read_order: natural`, which is not resumable, does not read the change stream and needs an oplog that covers the full sync | Larger-than-memory runs |
+| Writes that are rolled back after a full sync read them stay in the index until the next full sync, with and without the change stream | Rollback scenario |
+| Client certificates only through options of the host, with the key file on the machine of the service | x.509 scenario |
+| A string `_id` that equals the new id of another document is missing during part of the first full sync after the upgrade | Upgrade scenario with 53 polls |
+| Recovery from a killed full sync waits for the idle job cleanup: `service.idle_job_timeout` (minimum 60 s) plus `service.job_cleanup_interval` | Kill scenarios: 60 to 100 s between kill and continuation |
+
+### Not tested
+
+- MongoDB Atlas, real DNS for `mongodb+srv://`, LDAP and Kerberos, MongoDB before 6.0.
+- A network partition between replica set members with both sides alive. All members of a test replica set share one network namespace, so the rollback was produced by killing the secondaries. A start position or resume token taken from a primary that is about to be replaced was therefore not exercised either.
+- Random packet loss. The TCP proxy holds or delays, it does not drop.
+- A collection of 10 million documents or more. The larger-than-memory runs stopped at 5.8 million at the server and 1.5 million through the connector, for disk space. How large the cache has to be for the read along `_id`, reading from a secondary, and the effect of that read on the latency of other clients are not measured.
+- x.509 on 6.0, 8.0 and sharded clusters, certificate rotation through `mongos`, a connection to Elasticsearch that is held in one direction only.
+- The upgrade with sharded or authenticated sources, with an index that holds documents filtered by sync rules, against a stock Elasticsearch, and more than one run per upgrade scenario.
+- `read_order: natural` under an election. A lost cursor fails the sync by design, only the kill was run.
+- The Kibana UI. The new setting is a configuration field and was set through the connector API.
+- Most scenarios of the remaining-scenarios table ran once.
+
+### Verdict after the third round
+
+Full syncs. Resumable, bounded reads, no value or failure of the source that stops them or deletes wrongly in any run of the three rounds, on 6.0, 7.0 and 8.0, replica sets and sharded clusters, with authentication, TLS and client certificates. What is left before a release:
+
+1. The id change is a breaking change and needs a release decision. The release note is in [Upgrading](mongodb.md#upgrading). The upgrade itself was run: nothing is missing during the first full sync except for strings that equal a new typed id, a failed first full sync deletes nothing.
+2. Collections with random ids that do not fit into the memory of the server need `read_order: natural`, which gives up resuming. Nothing detects that case, the operator has to know it.
+3. Every upgrade scenario and most scenarios of this round ran once. Atlas was not tested.
+4. The shared framework changed with it: checkpoints, the write fence, the queue, the partial updates. Those changes need review on their own, also for the other sources.
+
+Streaming. The blockers of the first two rounds that belong to the MongoDB source and to the framework are closed or narrowed: fencing, the record of rejected documents, lag, resumable full syncs, id collisions, and now the oplog, which no longer has to cover a full sync when streaming is in use. It is not ready for production:
+
+1. Streaming is turned on by writing `scheduling.streaming.enabled` and the selection of the stream into `.elastic-connectors`. There is no API and no UI for it, and Kibana shows neither `sync_health` nor the rejected documents. The first full sync only reads the change stream when the stream was selected before it.
+2. The job type and the checkpoint endpoint exist in a prototype of Elasticsearch. On a stock Elasticsearch the jobs are written to the index directly.
+3. One stream applies 3,000 to 5,000 changes per second, one collection per connector. A collection that changes faster than that for longer than the oplog covers loses its position and needs a full sync.
+4. Recovery waits for timeouts: 60 seconds for a streaming job, `idle_job_timeout` plus the cleanup interval for a full sync, during which the oplog has to keep the position.
+5. A streaming job that fails is only started again with `scheduling.streaming.enabled`. A long outage of Elasticsearch fails the job, and the restart delay grows to 15 minutes.
+6. Writes that are rolled back after a full sync read them, and documents Elasticsearch rejects, stay wrong until the next full sync. Full syncs have to stay scheduled next to streaming.
+7. Not tested: Atlas, a partition between replica set members with both sides alive, packet loss, a soak longer than the one below.
+
+### Rerun
+
+The scripts of this round are in [`app/connectors_service/tests/sources/fixtures/mongodb/hardening`](../../app/connectors_service/tests/sources/fixtures/mongodb/hardening/README.md), with the harness and the scenarios of the first two rounds. `upgrade/`, `bigcoll/` and `misc6/` hold the upgrade, large collection and remaining-scenario scripts with their own results files. The fencing scripts are in [`app/connectors_service/tests/sources/fixtures/streaming/hardening`](../../app/connectors_service/tests/sources/fixtures/streaming/hardening/README.md).
+
+```sh
+cd app/connectors_service/tests/sources/fixtures/mongodb/hardening
+PY=$PWD/../../../../../.venv/bin/python
+$PY ../../../../../scripts/bench_write_path.py --host http://localhost:19750
+$PY bench_live.py <label>; $PY bench_backlog.py <label>       # MDBH_BASE=1 MDBH_BASE_DIR=<dir> runs other code
+MDBH_IDLE=60 $PY r7_tail.py legacy tail kills lost            # full sync with a rolling oplog
+MDBH_IDLE=60 $PY r1_resume.py --docs 1000000 --kills 8 --action mix --tail
+MDBH_IDLE=60 $PY r1_resume.py --docs 400000 --kills 8 --action mongo --gap 6 --tail
+$PY r8_secondary.py [--broken]                                # reads from a lagging secondary
+$PY r10_natural.py                                            # larger than memory, read order
+$PY r2_brackets.py <url> --direct --big --chunk 4             # resume at every position, 9 MB documents
+(cd upgrade && $PY u1.py old zoo plain window kill block foreign && $PY u3.py old sweepkill collide)   # MDBH_OLD_DIR=<checkout of main>/app/connectors_service
+(cd misc6 && $PY m6_idle.py && $PY m6_rollback.py && $PY m6_tls.py && $PY m6_blackhole.py --mode c2s --hold 300)
+(cd ../../streaming/hardening && MDBH_STOCK=1 $PY f1_fence.py freeze 8 --takeover 10 && MDBH_STOCK=1 $PY f4_idle.py 6 --idle 60)
+$PY soak3.py --hours 3
+./final_pass.sh                                               # every scenario once, then final_table.py: results per run
+```
+
+## Fourth round: typed ids as a setting
+
+The typed ids are now selected by the setting `typed_document_ids`: on for new connectors, off for connectors that exist, see [Document ids](mongodb.md#document-ids). This round tests the setting, both directions of changing it, and ids over 512 bytes.
+
+### Setup
+
+MongoDB 7.0 as a single-member replica set and a stock Elasticsearch 8.19.14, both in Docker. Existing connectors were made by the released code (`main`) with its own service and virtual environment, as in the third round. A stock Elasticsearch has no streaming job type in its API, so streaming jobs were started by the scheduler or written to the job index.
+
+### Scenarios
+
+| Scenario | Runs | Result |
+| --- | --- | --- |
+| Released code: full sync of 31 id shapes plus 3,000 ObjectId and plain-string ids, of 3,000 ObjectId and plain-string ids, and two collections of 45,000 documents of which 42,000 have numbers and dates as `_id`. A fifth connector is configured and never synced | 1 | 3,023 of 3,031, 3,000, 45,000 and 45,000 documents indexed. An oracle for the released ids that was written for this test agrees with every id |
+| New code started on these five connectors | 1 | All get `typed_document_ids: false` within a second, the status stays `connected` |
+| A full sync job that was created before the new service started, so its configuration has no such field, on the 31 id shapes | 1 | Completed. The same 3,023 ids before and after, none added, none removed, nothing deleted. No position stored |
+| Second full sync of it, full sync of the plain collection | 1 each | The same ids, nothing deleted, the plain collection with the same content in all 3,000 documents |
+| Streaming with the setting off: a job on demand and `scheduling.streaming.enabled` for 48 s, while documents are inserted, updated and deleted | 2 connectors | Both jobs fail with "streaming needs the setting 'Document ids with the BSON type', which is off". The scheduler creates no job. Both indices are unchanged: ids, versions and sources |
+| Full sync after those changes | 2 connectors | Equal to the collection under the released ids. The string `"7"` keeps its document after the number `7` was deleted |
+| First full sync of the connector that never synced | 1 | 7,000 documents with released ids (`1`, `10`, `100` ...) |
+| New connector, created with `PUT _connector`: 19,600 documents with the numbers 1 to 6,000 next to the strings `"1"` to `"6000"`, 2,000 strings `"int:<n>"`, doubles, ObjectIds and 24 other id shapes | 1 | The service fills in the configuration with `typed_document_ids: true`. The stored field has no property beyond the usual ones |
+| Its full sync with the stream selected for streaming and 2,880 writes while it runs, then streaming | 1 | Index equals the collection, 19,617 documents, the position is a resume token |
+| Streaming on it: delete `1`, delete `"2"`, replace `3`, update `"3"` and `"int:5"`, delete `"int:6"`, insert `1.0` and `"double:1.0"`, delete `0` and `""`, update null | 1 | Converged in 2 s. `1` stays when `int:1` goes, `int:2` stays when `2` goes, `int:6` stays when `string:int:6` goes, `1.0` is `double:1.0` next to `string:double:1.0` |
+| Setting turned on for a connector with 45,000 documents of the released code. Before the full sync: a streaming job on demand and scheduled streaming for 35 s while two documents change | 1 | The job fails with "no full sync stored a change stream position ... Run a full sync". The index is unchanged |
+| The full sync after turning it on, polled every 0.5 s | 21 polls | At every poll every document is in the index under its old or its new id. The old ids only start to go when all 44,999 new ones are there. Ends equal, 42,000 old ids deleted, none left |
+| Streaming after it | 1 | Starts by itself. An insert of `777777` and of `"777777"`, an update and two deletes converge to the typed ids |
+| The same switch with the service killed twice during the read, after 8,000 and 15,000 new ids. The read was slowed down by half a second per chunk for this | 1 | No old id missing at either kill, saved positions at 7,000 and 15,000 documents, 2 resumes, nothing missing in 44 polls. Ends equal, 42,000 old ids deleted |
+| A string `_id` of 513 bytes, the string of its MD5, the string that equals its typed id and a string of 257 two-byte characters, inserted, updated and deleted under streaming | 1 | Four different ids: `hash:<SHA-256>`, the MD5 text, `string:hash:<SHA-256>`. Deleting the long one leaves the document of the MD5 string |
+| Setting turned off on that connector while it streams | 1 | The streaming job is canceled, the next one fails with the message above and the position is removed. The index still has the typed ids, nothing was written |
+| Full sync with the setting off | 1 | 13,612 documents under released ids, equal to the collection for every id, 6,001 ids shared by two documents (among them the long string and its MD5), 9,016 documents deleted, no typed id left, no position |
+| Setting turned on again: 25 s without a full sync, then a full sync, then streaming | 1 | No streaming job before the full sync and the index untouched. After it the index equals the collection, 19,615 documents, 3,013 released ids deleted, and streaming converges |
+
+### Defects
+
+| # | Severity | Component | Defect | Found by | Fix |
+| --- | --- | --- | --- | --- | --- |
+| 31 | High, in the new code | MongoDB source | A string `_id` over 512 bytes and the string of its MD5 got the same Elasticsearch id, because the framework replaces an id that long with its MD5. Deleting one deleted the document of the other, also with typed ids. | Review, confirmed by a unit test | The typed scheme hashes an id over 512 bytes itself to `hash:<SHA-256>` and escapes strings that start with `hash:`. The framework never sees a typed id that is too long. With the setting off the released ids keep this collision and streaming is refused. Tests: `test_typed_id_of_an_overlong_string_differs_from_the_string_of_its_digest`, `test_typed_ids_of_different_values_differ_at_every_length` |
+| 32 | Low, in a test | Unit test | `test_change_stream_that_keeps_failing_fails_the_sync` replaced `time.monotonic` for the whole process, so the event loop used up ticks of the fake clock and the number of retries depended on load. | Known flake | The test replaces the `time` module of the source only |
+
+Not a defect of this change, seen on the way: a boolean configuration value that is stored as the text `"false"` without `"type": "bool"` is read as true by `DataSourceConfiguration`. Kibana and the service store booleans with their type.
+
+### Not tested
+
+- A connector that Kibana creates as a native connector with its own copy of the configuration schema. Such a configuration has no `typed_document_ids` until Kibana knows the field, so the connector gets the setting off.
+- Sharded and authenticated sources, MongoDB 6.0 and 8.0, the prototype Elasticsearch with the streaming job type.
+- The switch in either direction under writes to the documents whose ids change while the full sync runs. Writes ran during the full sync of the new connector only.
+- Turning the setting off and on again with an interrupted full sync in between and no streaming job while it was off, see [Limits](mongodb.md#limits).
+- A kill while the old ids are deleted after turning the setting on. The third round ran it for the same code path.
+- More than two runs per scenario. Every scenario ran once while the change was made and once more on the final code, the numbers above are from the first complete run of each.
+
+### Rerun
+
+The scripts are in `/private/tmp/claude-501/s/770614471971/scratchpad/mongo-id-flag/`: `live.py` with the copied harness, results in `results.jsonl`. The released code and its virtual environment are the ones of the third round.
+
+```sh
+docker run -d --name mid-es -p 127.0.0.1:19960:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e xpack.license.self_generated.type=trial docker.elastic.co/elasticsearch/elasticsearch:8.19.14
+PY=<repository>/app/connectors_service/.venv/bin/python
+$PY live.py old a b c d e
+```

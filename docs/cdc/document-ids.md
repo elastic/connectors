@@ -93,6 +93,17 @@ Ids that do not change: those of tables whose database, schema and table name co
 
 Recommendation: **D**. It fixes the cause for everything new, never changes an id without someone asking for it, and gives the schemas that the check refuses a way to sync.
 
+## Decision
+
+Decided on 16 December 2026. The code on this branch does not do this yet.
+
+- Deconflicted ids are behind a flag per connector.
+- The flag is on for new connectors and off for connectors that already exist.
+- With the flag off nothing changes: ids are the released ones, and a sync whose tables can give rows the same id is refused.
+- Turning the flag on for an existing connector changes its ids. The next sync is a full sync that removes the documents with old ids.
+
+This is option D with the flag on by default for new connectors. It answers question 1 below. Question 2 is settled by the implementation, which has to tell a new connector from an existing one without flipping existing ones. Question 3 is still open.
+
 ## What the owner has to decide
 
 1. Whether ids of existing indices may change at all, and if so with which release.

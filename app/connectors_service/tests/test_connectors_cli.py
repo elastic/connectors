@@ -42,6 +42,8 @@ _DEFAULT_MONGODB_CONFIG = {
     "direct_connection": "False",
     "ssl_enabled": "False",
     "datetime_conversion": "",  # blank line -> schema default
+    "read_order": "",
+    "typed_document_ids": "",
 }
 
 
@@ -70,6 +72,8 @@ def _mongodb_config_prompts(**overrides):
         values["direct_connection"],
         values["ssl_enabled"],
         values["datetime_conversion"],
+        values["read_order"],
+        values["typed_document_ids"],
     )
 
 
@@ -92,6 +96,7 @@ def _assert_mongodb_create_doc(doc, *, index_name, connector_name, language="en"
     assert configuration["collection"]["value"] == _DEFAULT_MONGODB_CONFIG["collection"]
     assert configuration["direct_connection"]["value"] is False
     assert configuration["ssl_enabled"]["value"] is False
+    assert configuration["typed_document_ids"]["value"] is True
 
 
 @pytest.fixture(autouse=True)
@@ -433,6 +438,8 @@ def test_connector_create_from_file():
                             "direct_connection": False,
                             "ssl_enabled": False,
                             "datetime_conversion": "DATETIME",
+                            "read_order": "_id",
+                            "typed_document_ids": True,
                         }
                     )
                 )

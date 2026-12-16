@@ -723,6 +723,7 @@ class BinlogTranslator:
         self.position = position
         self._pending_gtid = None
         self._in_transaction = False
+        self._changed_tables = set()
         self._schemas = {}
         self._primary_keys = {}
         # Whether the next connection is one the reader makes, the client also connects again by itself.
@@ -735,6 +736,7 @@ class BinlogTranslator:
         """Forgets the transaction that was being read, the next connection sends it again."""
         self._pending_gtid = None
         self._in_transaction = False
+        self._changed_tables = set()
         self._schemas = {}
         self._connecting = True
 
@@ -791,6 +793,8 @@ class BinlogTranslator:
             return []
         if isinstance(event, WriteRowsEvent | UpdateRowsEvent | DeleteRowsEvent):
             return self._rows(event)
+        if isinstance(event, XAPrepareEvent) and not event.one_phase:
+            self._prepared()
         if isinstance(event, XidEvent | XAPrepareEvent):
             return [self._commit(log_file, log_pos)]
         if isinstance(event, QueryEvent):
@@ -808,8 +812,21 @@ class BinlogTranslator:
         self.position = file_position(self._server_uuid, log_file, log_pos)
         return Commit(self.position)
 
+    def _prepared(self):
+        """The rows of a transaction are handed over while it is read, so those of a prepared one can't wait for its XA COMMIT or XA ROLLBACK."""
+        if not self._changed_tables:
+            return
+        table = min(self._changed_tables)
+        msg = (
+            f"table '{table}' was changed by an XA transaction, which streaming syncs do not support. "
+            "Its changes were applied when it was prepared, whether it is committed or rolled back later. "
+            "Write to the table without XA PREPARE, or select it with another sync mode than 'streaming'"
+        )
+        raise BinlogResyncRequired(msg, table)
+
     def _commit(self, log_file, log_pos):
         self._in_transaction = False
+        self._changed_tables = set()
         if self._gtids is None:
             return self._moved(log_file, log_pos)
 
@@ -996,6 +1013,7 @@ class BinlogTranslator:
             rows.append(change)
         if not rows:
             return []
+        self._changed_tables.add(table)
         return [RowChanges(table, schema.primary_key, rows, event.timestamp)]
 
 

@@ -11,6 +11,7 @@ from elasticsearch import ApiError
 from connectors.es import ESClient
 
 DEFAULT_PAGE_SIZE = 100
+UPDATE_RETRIES_ON_CONFLICT = 5
 
 
 class DocumentNotFoundError(Exception):
@@ -234,14 +235,17 @@ class ESIndex(ESClient):
         )
 
     async def update(self, doc_id, doc, if_seq_no=None, if_primary_term=None):
+        options = {"if_seq_no": if_seq_no, "if_primary_term": if_primary_term}
+        if if_seq_no is None:
+            # Another writer of the document at the same moment fails a partial update with a 409, Elasticsearch applies it again.
+            options = {"retry_on_conflict": UPDATE_RETRIES_ON_CONFLICT}
         return await self._retrier.execute_with_retry(
             partial(
                 self.client.update,
                 index=self.index_name,
                 id=doc_id,
                 doc=doc,
-                if_seq_no=if_seq_no,
-                if_primary_term=if_primary_term,
+                **options,
             )
         )
 

@@ -111,6 +111,20 @@ MongoDB 7, 2,000 documents, 600 inserts, updates, replaces and deletes per secon
 
 Apart from the 3 runs at the default `index.gc_deletes`, which led to the longer setting, the 71 iterations with this change left no stale or resurrected document, over about 330,000 writes to MongoDB. The runs at 10 seconds are also the check that a low takeover timeout is safe.
 
+The proof ran again after the queue between source and sink stopped holding a put back for up to a second (see the [MongoDB test report](mongodb-test-report.md#repeated-writes-to-one-id)), which changes how much a worker holds when it hangs:
+
+| Scenario | Elasticsearch | Takeover timeout | Iterations | Stale or resurrected after A came back |
+| --- | --- | --- | --- | --- |
+| A is frozen with `SIGSTOP` | 8.19.14 | 10 s | 14 | None |
+| The same | 8.19.14 | 60 s | 3 | None |
+| The same | 9.7 prototype | 10 s | 6 | None |
+| Every request of A hangs in the proxy and is delivered after B converged | 8.19.14 | 10 s | 14 | None |
+| The same, delivered 90 seconds after B converged | 8.19.14 | 10 s | 3 | None |
+| The same | 9.7 prototype | 10 s | 6 | None |
+| A runs a full sync and is frozen until the job cleanup failed the job | 8.19.14 | 60 s (`idle_job_timeout`) | 3 | None |
+
+49 iterations, 44 late bulk requests of A rejected by version.
+
 `f1_fence.py` and `f4_idle.py` in the harness directory run these, see [Rerun](#rerun).
 
 Unit tests in `tests/test_fencing.py` cover what the live runs do not reach reliably: a lease that ended on the wall clock only, a worker frozen between reserving and registering its epoch, the retry of one operation of a bulk request, the lost counter, and a job the cleanup failed.
@@ -525,6 +539,16 @@ A lower `streaming_takeover_timeout` recovers sooner after a crash. The fence ma
 - **Log noise.** A streaming job logged its counters every 100 documents, it logs them once a minute. Rejected documents are logged at most 10 times a minute. On an Elasticsearch without the streaming job type every created job logged a warning about the refused API call, now the first one does.
 - **Rejected documents per stream.** `streams.<stream>.rejected_document_count` on the job is still only filled for jobs with one stream. The record has the stream of every document.
 
+## Decided changes
+
+Decided on 16 December 2026. The code on this branch does not do this yet.
+
+- **Counters.** The document counters of a sync job become `long`, on existing indices too, once the upgrade is shown to work without breakage. Until then a streaming job counts per generation and stays within the integer range.
+- **Stopping a stream.** `scheduling.streaming.enabled` on the connector holds the intent. Canceling the streaming job sets it off and the job stays `canceled` until the flag is set on again. Changes to configuration, rules, pipeline or selection do not resume it.
+- **A stop is a pause with a deadline.** The position and what the source holds are kept for 24 hours by default. After that the source's resources are released and the position is cleared, so resuming takes new snapshots.
+- **Where the position lives.** See [Streaming syncs](../STREAMING.md#decided-changes).
+- **Through the connector API.** Health, lag and rejected documents become typed fields that `PUT _connector/_sync_job/{id}/_stats` accepts and `GET _connector/_sync_job/{id}` returns. Reading them from the `.elastic-connectors-sync-jobs` index, as the examples in this document do, is the bridge for an Elasticsearch without those fields.
+
 ## Not covered
 
 - Kibana does not show the dead letter data stream, its counters or `dead_letter_error`. It shows the settings as configuration fields.
@@ -533,22 +557,23 @@ A lower `streaming_takeover_timeout` recovers sooner after a crash. The fence ma
 - An alert. `sync_health` is a field to build one on.
 - `update` operations and sources without checkpoints are not fenced.
 - The document that comes back after 30 minutes, described in [What remains](#what-remains).
-- Kibana does not show the new fields.
 
 ## Rerun
 
-The harness is not part of the repository. It is in `/private/tmp/claude-501/s/770614471971/scratchpad/stream-fencing/`: `harness.py` and `esproxy.py` from the MongoDB hardening, and the scenarios `f1_fence.py`, `f2_health.py`, `f3_sql_lag.py` and `f4_idle.py`. The scenarios of the dead letter data stream are in `/private/tmp/claude-501/s/770614471971/scratchpad/dead-letter/` (`dlh.py`, `s1_main.py`, `s2_burst.py <rounds> mixed|all`, `s3_kill.py <iterations>`, `s4_access.py`): they need an Elasticsearch 8.19.14 with security on `localhost:19900` and a PostgreSQL 17 on port 19901. It needs Docker, the `mongo:7` image, an Elasticsearch on `localhost:19551` and the virtual environment of this repository. Containers are named `sfen-*` and use ports 19550 to 19599.
+The harness is in [`app/connectors_service/tests/sources/fixtures/streaming/hardening`](../../app/connectors_service/tests/sources/fixtures/streaming/hardening/README.md): the scenarios `f1_fence.py`, `f2_health.py`, `f3_sql_lag.py` and `f4_idle.py`, on `harness.py` and `esproxy.py` of the [MongoDB hardening](../../app/connectors_service/tests/sources/fixtures/mongodb/hardening/README.md). It needs Docker, the `mongo:7` image, an Elasticsearch on `localhost:19551` (`MDBH_ES_URL`) and the virtual environment of this repository. Containers are named `sfen-*` (`MDBH_PREFIX`) and use ports 19550 to 19599 (`MDBH_PORT_BASE`).
+
+The scenarios of the dead letter data stream are in [`app/connectors_service/tests/sources/fixtures/dead_letter/hardening`](../../app/connectors_service/tests/sources/fixtures/dead_letter/hardening/README.md). They need an Elasticsearch 8.19.14 with security and a PostgreSQL 17.
 
 ```sh
-cd /private/tmp/claude-501/s/770614471971/scratchpad/stream-fencing
+cd app/connectors_service/tests/sources/fixtures/streaming/hardening
 export MDBH_STOCK=1 ALLOW_ES_VERSION_MISMATCH=true
-PY=<repository>/app/connectors_service/.venv/bin/python
+PY=../../../../../.venv/bin/python
 $PY f1_fence.py freeze 12 --takeover 10            # a frozen worker comes back
 $PY f1_fence.py partition 12 --takeover 10         # requests in flight arrive late
 $PY f1_fence.py partition 3 --takeover 10 --hold 90   # 90 seconds after the new worker caught up
 $PY f4_idle.py 3 --idle 60                         # a frozen full sync comes back
 $PY f3_sql_lag.py postgresql                       # lag, also mysql and mssql
-MDBH_BASE=1 $PY f1_fence.py freeze 4 --takeover 60    # the code before this change
+MDBH_BASE=1 MDBH_BASE_DIR=<worktree>/app/connectors_service $PY f1_fence.py freeze 4 --takeover 60    # the code before this change
 $PY f2_health.py poison                            # rejected documents
 $PY f2_health.py breaker
 $PY f2_health.py blocked

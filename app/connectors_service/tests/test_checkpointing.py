@@ -1045,6 +1045,62 @@ async def test_full_sync_does_not_delete_filtered_documents_one_by_one(
     assert es.bulk_requests == [[(OP_INDEX, "t-1")], [(OP_DELETE, "t-2")]]
 
 
+class SourceThatReadsChangesNextToItsSnapshot(FakeCheckpointingSource):
+    """A full sync that yields `changes` after the rows it read, like a source that follows a change stream while it reads."""
+
+    async def get_docs(self, filtering=None):
+        async for item in super().get_docs(filtering):
+            if isinstance(item, Checkpoint) and item.complete:
+                for table, key, operation, row in self.changes:
+                    yield self._doc(table, key, row), None, operation
+            yield item
+
+
+async def test_full_sync_applies_the_changes_its_source_read_next_to_the_snapshot(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2, 3)}
+    source.changes = [
+        ("t", 1, OP_INDEX, {"title": "changed"}),
+        ("t", 2, OP_DELETE, {}),
+        ("t", 7, OP_INDEX, {"title": "new"}),
+        ("t", 7, OP_DELETE, {}),
+        ("t", 8, OP_INDEX, {"title": "new"}),
+    ]
+    es.seed(previously_synced("t", 9))
+
+    runner, job_index = await run_job(
+        connector_index, source_klass=SourceThatReadsChangesNextToItsSnapshot
+    )
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert set(es.docs) == ids("t", 1, 3, 8)
+    assert es.docs["t-1"]["title"] == "changed"
+    # A document that a change wrote is part of the snapshot, the sweep keeps it.
+    assert es.docs["t-8"][SNAPSHOT_FIELD] == es.docs["t-3"][SNAPSHOT_FIELD]
+    assert runner.sync_orchestrator.error_monitor.total_error_count == 0
+
+
+async def test_full_sync_deletes_a_document_that_a_change_made_stop_matching_the_basic_rules(
+    es, connector_index, source
+):
+    connector_index.source["features"]["sync_rules"] = {"basic": {"enabled": True}}
+    source.tables = {"t": rows(1, 2)}
+    # Document 1 was written by this snapshot before the change, the sweep would keep it.
+    source.changes = [
+        ("t", 1, OP_INDEX, {"title": "secret"}),
+        ("t", 2, OP_DELETE, {}),
+    ]
+
+    await run_job(
+        connector_index,
+        source_klass=SourceThatReadsChangesNextToItsSnapshot,
+        filtering=EXCLUDE_SECRETS,
+    )
+
+    assert set(es.docs) == set()
+
+
 async def test_full_sync_fails_when_its_last_bulk_request_fails(
     es, connector_index, source
 ):

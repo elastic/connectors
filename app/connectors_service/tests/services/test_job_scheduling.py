@@ -626,7 +626,7 @@ def streaming_connector(
 ):
     connector = mock_connector(service_type="fake_streaming")
     connector.id = "1"
-    connector.selected_streams = selected_streams or []
+    connector.selected_streams = selected_streams
     connector.streaming_sync_scheduling = {"enabled": True}
     connector.last_sync_status = last_sync_status
     connector.sync_cursor = {
@@ -670,6 +670,8 @@ async def test_streaming_sync_is_created_after_a_full_sync_stored_a_position(
 @pytest.mark.parametrize(
     "selected_streams, created",
     [
+        (None, True),
+        ([], False),
         ([{"name": "t", "sync_mode": "streaming"}], True),
         ([{"name": "t", "sync_mode": "full"}], False),
         # The position of a stream that is not streamed starts nothing.
@@ -727,7 +729,7 @@ async def release_streaming(
 
 def streaming_off(connector, selected_streams=None):
     connector.streaming_sync_scheduling = {"enabled": False}
-    connector.selected_streams = selected_streams or []
+    connector.selected_streams = selected_streams
     return connector
 
 
@@ -763,8 +765,9 @@ async def test_streaming_resources_are_released_when_streaming_is_off(
 @pytest.mark.parametrize(
     "enabled, selected_streams, streaming_job_exists, released",
     [
-        (True, [], False, False),
-        (False, [], True, False),
+        (True, None, False, False),
+        (False, None, True, False),
+        (True, [], False, True),
         (False, [{"name": "t", "sync_mode": "streaming"}], False, False),
         (True, [{"name": "t", "sync_mode": "full"}], False, True),
         (True, [{"name": "t", "sync_mode": "full"}], True, False),

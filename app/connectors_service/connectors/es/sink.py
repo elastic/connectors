@@ -1121,7 +1121,9 @@ class Extractor:
                     continue
 
                 self.counters.increment(DOCS_EXTRACTED)
-                doc, lazy_download, operation = doc
+                # A snapshot marks the changes it read next to its rows.
+                change = len(doc) > 3 and doc[3]
+                doc, lazy_download, operation = doc[:3]
                 if self._progress_due(count):
                     self._log_progress()
 
@@ -1132,11 +1134,10 @@ class Extractor:
                     doc
                 ):
                     self.counters.increment(DOCS_FILTERED)
-                    if (
-                        self.checkpoints is not None
-                        and not self.checkpoints.is_snapshot
+                    if self.checkpoints is not None and (
+                        not self.checkpoints.is_snapshot or change
                     ):
-                        # No sweep follows an incremental sync, so the copy from before the document stopped matching the rules is deleted here.
+                        # No sweep deletes the copy from before the document stopped matching the rules: a snapshot wrote it itself, an incremental sync has none.
                         await self.put_doc(
                             {"_op_type": OP_DELETE, "_index": self.index, "_id": doc_id}
                         )
