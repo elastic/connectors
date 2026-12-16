@@ -8,10 +8,15 @@
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from connectors_sdk.source import BaseDataSource, DataSourceConfiguration
+from connectors_sdk.source import (
+    DEFAULT_CONFIGURATION,
+    BaseDataSource,
+    DataSourceConfiguration,
+)
 
 from connectors.cli.connector import Connector as CLIConnector
 from connectors.config import _default_config
+from connectors.dead_letter import framework_configuration
 from connectors.protocol import Connector
 from connectors.utils import get_source_klass
 
@@ -28,7 +33,11 @@ SYNCED = {
 
 
 def defaults(service_type):
-    return get_source_klass(SOURCES[service_type]).get_simple_configuration()
+    source_klass = get_source_klass(SOURCES[service_type])
+    configuration = source_klass.get_simple_configuration()
+    for name, field in framework_configuration(source_klass).items():
+        configuration.setdefault(name, DEFAULT_CONFIGURATION | field)
+    return configuration
 
 
 def configuration_before_the_field(service_type):
