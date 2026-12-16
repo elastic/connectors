@@ -25,7 +25,6 @@ from asyncpg.types import (
     Point,
     Polygon,
 )
-from connectors_sdk.source import BaseDataSource
 from connectors_sdk.utils import iso_utc
 from sqlalchemy.exc import ProgrammingError
 
@@ -41,8 +40,8 @@ from connectors.sources.shared.database.generic_database import (
     ID_TEMPORAL,
     ID_UUID,
     QueryIdColumnsError,
-    check_query_ids,
-    check_table_ids,
+    SqlDocumentIds,
+    document_id_configuration,
     hash_id,
     id_text,
     map_column_names,
@@ -74,7 +73,7 @@ def id_values(type_, category):
     return ID_ANY
 
 
-class PostgreSQLDataSource(BaseDataSource):
+class PostgreSQLDataSource(SqlDocumentIds):
     """PostgreSQL"""
 
     name = "PostgreSQL"
@@ -196,6 +195,7 @@ class PostgreSQLDataSource(BaseDataSource):
                 "type": "int",
                 "ui_restrictions": ["advanced"],
             },
+            **document_id_configuration(order=13),
         }
 
     def advanced_rules_validators(self):
@@ -313,6 +313,14 @@ class PostgreSQLDataSource(BaseDataSource):
     def _id_prefix(self, tables):
         return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
 
+    def _id_names(self):
+        return [self.database, self.schema]
+
+    def _doc_id(self, tables, row, key_names):
+        if self._deconflicted_ids:
+            return self._deconflicted_id(tables, row, key_names)
+        return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
+
     async def _key_id_values(self, table):
         types = await self.postgresql_client.get_table_primary_key_types(table)
         return [
@@ -320,7 +328,7 @@ class PostgreSQLDataSource(BaseDataSource):
             for column in await self.postgresql_client.get_table_primary_key(table)
         ]
 
-    async def _check_query_ids(self, rules):
+    async def _check_rule_ids(self, rules):
         queries = []
         for rule in rules:
             tables = rule.get("tables")
@@ -328,7 +336,7 @@ class PostgreSQLDataSource(BaseDataSource):
                 rule.get("id_columns") or (await self.get_primary_key(tables=tables))[0]
             )
             queries.append((tables, self._id_prefix(tables), len(id_columns)))
-        check_query_ids(queries)
+        self._check_query_ids(queries)
 
     async def fetch_documents_from_table(self, table):
         """Fetches all the table entries and format them in Elasticsearch documents
@@ -387,7 +395,7 @@ class PostgreSQLDataSource(BaseDataSource):
         async for row in self.yield_rows_for_query(
             primary_key_columns=primary_key_columns, tables=tables, query=query
         ):
-            doc_id = f"{self.database}_{self.schema}_{hash_id(list(tables), row, primary_key_columns)}"
+            doc_id = self._doc_id(tables, row, primary_key_columns)
 
             yield self.serialize(doc=self.row2doc(row=row, doc_id=doc_id, table=tables))
 
@@ -399,12 +407,14 @@ class PostgreSQLDataSource(BaseDataSource):
             )
             return
 
+        if len(keys) > 1:
+            await self._warn_ambiguous_key(table, self._key_id_values)
         async for row in self.yield_rows_for_query(
             primary_key_columns=keys,
             tables=[table],
             order_by_columns=order_by_columns,
         ):
-            doc_id = f"{self.database}_{self.schema}_{hash_id([table], row, keys)}"
+            doc_id = self._doc_id([table], row, keys)
             yield self.serialize(doc=self.row2doc(row=row, doc_id=doc_id, table=table))
 
     async def yield_rows_for_query(
@@ -448,7 +458,7 @@ class PostgreSQLDataSource(BaseDataSource):
             self._logger.info(
                 f"Fetching records from the database using advanced sync rules: {advanced_rules}"
             )
-            await self._check_query_ids(advanced_rules)
+            await self._check_rule_ids(advanced_rules)
             for rule in advanced_rules:
                 query = rule.get("query")
                 tables = rule.get("tables")
@@ -466,7 +476,7 @@ class PostgreSQLDataSource(BaseDataSource):
             tables = [
                 table async for table in self.postgresql_client.get_tables_to_fetch()
             ]
-            await check_table_ids(
+            await self._check_table_ids(
                 {table: self._id_prefix([table]) for table in tables},
                 self._key_id_values,
             )

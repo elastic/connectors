@@ -30,7 +30,11 @@ from connectors.sources.shared.database.generic_database import (
 )
 from connectors.utils import iso_utc
 from tests.commons import AsyncIterator
-from tests.sources.support import create_source
+from tests.sources.support import create_source as create_source_with_defaults
+
+
+def create_source(klass, **extras):
+    return create_source_with_defaults(klass, **({"deconflicted_ids": False} | extras))
 
 
 def immutable_doc(**kwargs):
@@ -112,6 +116,7 @@ def mocked_mysql_client(
     client = MagicMock()
 
     client.get_primary_key_column_names = AsyncMock(side_effect=pk_cols)
+    client.get_primary_key_column_types = AsyncMock(return_value={})
     client.get_last_update_time = AsyncMock(side_effect=last_update_times)
 
     if custom_query:
@@ -772,7 +777,7 @@ async def test_fetch_documents(patch_connection_pool):
         await setup_mysql_source(source, DATABASE)
         source.mysql_client = as_async_context_manager_mock(
             mocked_mysql_client(
-                pk_cols=[primary_key_col],
+                pk_cols=[[primary_key_col]],
                 table_cols=[column],
                 last_update_times=[TIME],
                 documents=[document],
@@ -1528,25 +1533,13 @@ async def test_validate_tables_accessible_when_not_accessible_then_error_raised(
             [TABLE_THREE, TABLE_ONE, TABLE_TWO],
             {"key_1": 1, "key_2": 2},
             ["key_1", "key_3"],
-            f"{TABLE_ONE}_{TABLE_TWO}_{TABLE_THREE}_1_%null",
+            f"{TABLE_ONE}_{TABLE_TWO}_{TABLE_THREE}_1",
         ),
         (
             [TABLE_ONE, TABLE_TWO, TABLE_THREE],
             {"key_1": 1, "key_2": 2},
             ["key_1", "key_3"],
-            f"{TABLE_ONE}_{TABLE_TWO}_{TABLE_THREE}_1_%null",
-        ),
-        (
-            TABLE_ONE,
-            {"key_1": 1, "key_2": "2_3"},
-            ["key_1", "key_2"],
-            f"{TABLE_ONE}_1_2%5F3",
-        ),
-        (
-            TABLE_ONE,
-            {"key_1": "1_2", "key_2": 3},
-            ["key_1", "key_2"],
-            f"{TABLE_ONE}_1%5F2_3",
+            f"{TABLE_ONE}_{TABLE_TWO}_{TABLE_THREE}_1",
         ),
     ],
 )

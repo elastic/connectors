@@ -17,8 +17,13 @@ from connectors.sources.shared.database.generic_database import (
     DocumentIdCollisionError,
 )
 from tests.commons import AsyncIterator
-from tests.sources.support import create_source
+from tests.sources.support import create_source as create_source_with_defaults
 from tests.sources.test_generic_database import mock_sync_db_engine
+
+
+def create_source(klass, **extras):
+    return create_source_with_defaults(klass, **({"deconflicted_ids": False} | extras))
+
 
 DSN_SID = "oracle+oracledb://admin:Password_123@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=9090))(CONNECT_DATA=(SID=xe)))"
 DSN_SERVICE_NAME = "oracle+oracledb://admin:Password_123@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=9090))(CONNECT_DATA=(service_name=xe)))"
@@ -143,7 +148,21 @@ async def test_get_docs():
             assert actual_response == expected_response
 
 
-async def fetch_document_ids(keys, rows):
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "keys, rows, expected_ids",
+    [
+        (["ids"], [(0, "zero")], ["xe_emp_table_0_"]),
+        (
+            ["ids", "names"],
+            [(0, 1), (1, 0)],
+            ["xe_emp_table_0_1_", "xe_emp_table_1_0_"],
+        ),
+    ],
+)
+async def test_fetch_documents_keeps_zero_primary_key_values_in_id(
+    keys, rows, expected_ids
+):
     async with create_source(OracleDataSource, sid="xe") as source:
 
         async def data_streamer(table):
@@ -160,6 +179,11 @@ async def fetch_document_ids(keys, rows):
             ),
             patch.object(
                 source.oracle_client,
+                "get_table_primary_key_types",
+                return_value=dict.fromkeys(keys, "NUMBER"),
+            ),
+            patch.object(
+                source.oracle_client,
                 "get_table_last_update_time",
                 return_value="2023-02-21T08:37:15+00:00",
             ),
@@ -169,38 +193,7 @@ async def fetch_document_ids(keys, rows):
         ):
             docs = [doc async for doc in source.fetch_documents(table="emp_table")]
 
-    return [doc["_id"] for doc in docs]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "keys, rows, expected_ids",
-    [
-        (["ids"], [(0, "zero")], ["xe_emp_table_0_"]),
-        (
-            ["ids", "names"],
-            [(0, 1), (1, 0)],
-            ["xe_emp_table_0_1_", "xe_emp_table_1_0_"],
-        ),
-    ],
-)
-async def test_fetch_documents_keeps_zero_primary_key_values_in_id(
-    keys, rows, expected_ids
-):
-    assert await fetch_document_ids(keys, rows) == expected_ids
-
-
-@pytest.mark.asyncio
-async def test_fetch_documents_gives_rows_with_underscores_in_keys_their_own_id():
-    ids = await fetch_document_ids(
-        ["ids", "names"], [(1, "2_3"), ("1_2", 3), ("50%", "a")]
-    )
-
-    assert ids == [
-        "xe_emp_table_1_2%5F3_",
-        "xe_emp_table_1%5F2_3_",
-        "xe_emp_table_50%25_a_",
-    ]
+    assert [doc["_id"] for doc in docs] == expected_ids
 
 
 @pytest.mark.parametrize(
