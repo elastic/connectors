@@ -42,6 +42,7 @@ _DEFAULT_MONGODB_CONFIG = {
     "direct_connection": "False",
     "ssl_enabled": "False",
     "datetime_conversion": "",  # blank line -> schema default
+    "read_order": "",
 }
 
 
@@ -70,6 +71,7 @@ def _mongodb_config_prompts(**overrides):
         values["direct_connection"],
         values["ssl_enabled"],
         values["datetime_conversion"],
+        values["read_order"],
     )
 
 
@@ -433,6 +435,7 @@ def test_connector_create_from_file():
                             "direct_connection": False,
                             "ssl_enabled": False,
                             "datetime_conversion": "DATETIME",
+                            "read_order": "_id",
                         }
                     )
                 )

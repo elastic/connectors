@@ -46,7 +46,7 @@ If Elasticsearch has `PUT _connector/_sync_job/{id}/_checkpoint`, each saved pos
 
 They never write at the same time:
 
-1. A full sync stores the position it started at when it completes. Streaming continues from there, so it repeats every change made during the full sync.
+1. A full sync stores a position when it completes. A source that only notes where it started (the SQL sources, MongoDB when streaming is not in use) stores that, and streaming repeats every change made during the full sync. A source can also read its changes while it reads the snapshot and yield them from `get_docs` with their operation, see below. MongoDB does when streaming is in use, and streaming continues where the full sync stopped reading.
 2. A streaming job stops at its next checkpoint when a full or incremental job is waiting, and is not started while one is waiting or running. All its writes have an outcome before it is suspended. A source that yields no checkpoint within 30 seconds, for example because it waits in a read or is inside a long transaction, is interrupted: the job is suspended at its last acknowledged position and repeats what came after it.
 3. A full or incremental sync does not start while a streaming job of the connector is running.
 4. A streaming job that finds other positions on the connector than the ones it saved stops without saving.
@@ -82,6 +82,7 @@ class MyDataSource(BaseDataSource):
 ```
 
 - Read the position before the first row of a full sync.
+- A full sync may yield changes it read next to the snapshot as `(doc, None, operation)`, like a streaming sync. Yield a change only when every row that was read before the change happened is already yielded, and store the position after the last change you yielded. A document that such a change makes stop matching the basic rules is deleted.
 - Use the same `_id` as the full sync.
 - Yield a checkpoint every few seconds, also when nothing changed. Operations are sent to Elasticsearch when a checkpoint follows them, and a job that makes way for a content sync stops at a checkpoint.
 - Set `source_time` on the checkpoints: the commit time of the last change before it, or the time of the backend when nothing is left to read. The lag of the job is computed from it, see [the contract](cdc/operations.md#the-contract-for-a-source).
@@ -92,8 +93,8 @@ class MyDataSource(BaseDataSource):
 ## MongoDB
 
 - Needs a replica set or sharded cluster. On a standalone server full syncs work as before and store no position.
-- The stream is `<database>.<collection>`. A full sync stores `{"cluster_time": [seconds, increment]}`, a streaming sync `{"resume_token": {...}}`.
-- A full sync is read in `_id` order and resumable. It keeps the position of its first attempt, and fails or stores no position when that position leaves the oplog before it ends.
+- The stream is `<database>.<collection>`. A streaming sync stores `{"resume_token": {...}}`. So does a full sync when streaming is in use: it reads the change stream between the chunks of its read. Otherwise a full sync stores `{"cluster_time": [seconds, increment]}`, the time it started at.
+- A full sync is read in `_id` order and resumable. One that reads the change stream needs an oplog that covers the time between two saved positions. One that does not keeps the position of its first attempt and stores none when that position leaves the oplog before it ends.
 - Inserts, updates and replaces index the current document (`updateLookup`), deletes delete it.
 - Dropping or renaming the collection, and a resume token that is no longer in the oplog, need a full sync.
 - Advanced sync rules are not supported by streaming syncs. A full sync with advanced rules stores no position.

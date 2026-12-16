@@ -9,6 +9,7 @@ import math
 import os
 import time
 import urllib.parse
+from collections.abc import AsyncIterator
 from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -16,6 +17,7 @@ from tempfile import NamedTemporaryFile
 from uuid import UUID
 
 import bson
+import pymongo
 from bson import (
     OLD_UUID_SUBTYPE,
     Binary,
@@ -44,13 +46,16 @@ from connectors_sdk.source import (
     BaseDataSource,
     Checkpoint,
     ConfigurableFieldValueError,
+    MalformedConfigurationError,
     SnapshotRestartRequired,
     StreamingResyncRequired,
 )
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.errors import (
+    ConfigurationError,
     ConnectionFailure,
     CursorNotFound,
+    ExecutionTimeout,
     OperationFailure,
     PyMongoError,
 )
@@ -81,6 +86,7 @@ AMBIGUOUS_ID_WARNINGS = 10
 # What the driver puts in place of bytes that are no UTF-8.
 REPLACEMENT_CHARACTER = "\ufffd"
 
+# A full sync reads the collection in chunks of this many documents and yields a checkpoint after each.
 FULL_SYNC_CHECKPOINT_DOCUMENTS = 1000
 # How long a full sync that reads in `_id` order tries to continue a read that lost its server.
 FULL_SYNC_RETRY_SECONDS = 300
@@ -106,6 +112,17 @@ OPLOG_WINDOW_SHARE = 0.8
 OPLOG_RATE_SECONDS = 30
 
 CHANGE_STREAM_MAX_AWAIT_MS = 500
+# How long the server may take to answer one read of the change stream or of a full sync.
+# The driver only watches what the server sends, so it never notices a connection whose requests no longer arrive.
+READ_TIMEOUT_SECONDS = 120
+# A full sync reads its change stream between two chunks and does not wait there for changes.
+TAIL_MAX_AWAIT_MS = 1
+# How long the change stream is read after a chunk: this many times the time the chunk took, and at least the minimum.
+TAIL_SHARE = 3
+TAIL_MIN_SECONDS = 0.5
+# How long a full sync that read the collection waits for the change stream to reach the time the read ended.
+TAIL_END_SECONDS = 60
+TAIL_END_POLL_SECONDS = 0.05
 # A checkpoint follows this many changes at the latest, and an idle stream yields one this often.
 CHANGE_STREAM_CHECKPOINT_CHANGES = 500
 CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS = 2
@@ -142,8 +159,20 @@ BSON_TYPE_NAMES = (
 )
 
 
+# A connection to a server that is starting supports no sessions, which the driver reports as a configuration error.
+CHUNK_RETRY_ERRORS = (
+    ConnectionFailure,
+    CursorNotFound,
+    ExecutionTimeout,
+    ConfigurationError,
+)
 NO_ID = object()
 ID_ORDER = [("_id", 1)]
+NATURAL_ORDER = [("$natural", 1)]
+READ_ORDER_ID = "_id"
+READ_ORDER_NATURAL = "natural"
+READ_ORDERS = (READ_ORDER_ID, READ_ORDER_NATURAL)
+FIELDS_ADDED_LATER = {"read_order"}
 
 
 class StreamNotSelectedError(Exception):
@@ -161,14 +190,13 @@ def _iso(cluster_time):
 class OplogGuard:
     """Watches whether a change stream can still start at the position a full sync took before its first read.
 
-    `required` says that streaming is in use: a lost position then ends the sync. Otherwise the sync goes on and stores no position.
+    For full syncs that do not read the change stream themselves. When the position is lost the sync goes on and stores none.
     """
 
-    def __init__(self, collection, stream, position, required, total, logger):
+    def __init__(self, collection, stream, position, total, logger):
         self.collection = collection
         self.stream = stream
         self.position = Timestamp(*position)
-        self.required = required
         self.total = total
         self.lost = False
         self._logger = logger
@@ -251,18 +279,12 @@ class OplogGuard:
             if window
             else ""
         )
-        message = (
-            f"The oplog no longer has the position this full sync of '{self.stream}' started at "
-            f"({_iso(self.position)}, {duration(age)} ago), so a change stream can't continue from it.{covers} "
-            "Make the oplog cover the duration of a full sync and the changes replayed after it "
-            "(replSetResizeOplog with a larger size or with minRetentionHours), then run a full sync."
-        )
-        if self.required:
-            msg = f"{message} This sync stops, the next full sync starts from the beginning."
-            raise SnapshotRestartRequired(msg)
         self.lost = True
         self._logger.warning(
-            f"{message} This sync goes on and stores no position, streaming can't start after it."
+            f"The oplog no longer has the position this full sync of '{self.stream}' started at "
+            f"({_iso(self.position)}, {duration(age)} ago), so a change stream can't continue from it.{covers} "
+            "This sync goes on and stores no position. To start streaming, select the stream with the sync mode 'streaming' and run a full sync: "
+            "it then reads the change stream while it runs and does not depend on the size of the oplog."
         )
 
     def _remaining_seconds(self, read):
@@ -306,7 +328,8 @@ class OplogGuard:
             f"This full sync of '{self.stream}' started {duration(age)} ago, {progress}. "
             "Its start position is likely to leave the oplog before streaming can continue from it, "
             "which then needs another full sync. "
-            f"Make the oplog cover at least {duration(needed / OPLOG_WINDOW_SHARE)}: "
+            "Select the stream with the sync mode 'streaming' before the full sync, "
+            f"or make the oplog cover at least {duration(needed / OPLOG_WINDOW_SHARE)}: "
             "replSetResizeOplog with a larger size or with minRetentionHours."
         )
 
@@ -318,19 +341,157 @@ def bson_type_name(value):
     )
 
 
-def _token_time(token):
-    """The cluster time a resume token stands for, in seconds since the epoch.
+def _token_timestamp(token):
+    """The cluster time a resume token stands for.
 
-    A version 1 or 2 token starts with the type byte of a timestamp and its seconds.
+    A version 1 or 2 token starts with the type byte of a timestamp, its seconds and its increment.
     Without changes the server returns the token of the newest oplog entry it scanned.
     """
     data = token.get("_data") if isinstance(token, dict) else None
-    if not isinstance(data, str) or not data.startswith("82") or len(data) < 10:
+    if not isinstance(data, str) or not data.startswith("82") or len(data) < 18:
         return None
     try:
-        return int(data[2:10], 16)
+        return Timestamp(int(data[2:10], 16), int(data[10:18], 16))
     except ValueError:
         return None
+
+
+def _token_time(token):
+    """The cluster time of a resume token in seconds since the epoch."""
+    timestamp = _token_timestamp(token)
+    return None if timestamp is None else timestamp.time
+
+
+class SessionRead:
+    """The collection and the causally consistent session a full sync reads with."""
+
+    def __init__(self, source):
+        self._source = source
+        self.collection = None
+        self.session = None
+
+    async def open(self):
+        client = self._source.get_client()
+        configuration = self._source.configuration
+        self.collection = client[configuration["database"]][configuration["collection"]]
+        self.session = await client.start_session(causal_consistency=True)
+
+    async def reopen(self):
+        """Replaces the client and its connections, and continues the session at the time the old one had reached.
+
+        The driver keeps a connection that it opened while the server was starting, and such a connection never supports sessions.
+        """
+        operation_time = self.session.operation_time
+        cluster_time = self.session.cluster_time
+        await self._source.close()
+        await self.open()
+        if cluster_time is not None:
+            self.session.advance_cluster_time(cluster_time)
+        if operation_time is not None:
+            self.session.advance_operation_time(operation_time)
+
+
+class ChangeTail:
+    """The change stream a full sync reads between the chunks of its read.
+
+    Its position moves with the sync, so the oplog only has to cover the time between two saved positions.
+    """
+
+    def __init__(self, source, read, start):
+        self._source = source
+        self._read = read
+        self._start = start
+        self._changes = None
+        self._failing_since = None
+        self.token = start.get("resume_after")
+
+    @property
+    def time(self):
+        return _token_timestamp(self.token)
+
+    def reached(self, cluster_time):
+        return cluster_time is None or (
+            self.time is not None and self.time >= cluster_time
+        )
+
+    async def close(self):
+        if self._changes is not None:
+            changes, self._changes = self._changes, None
+            await changes.close()
+
+    async def changes(self, seconds, until=None) -> AsyncIterator[tuple]:
+        """Yields the operations of the changes the stream has now, for at most `seconds`.
+
+        With `until` it reads on, also through an idle stream, until the stream is at that cluster time.
+        """
+        stream = self._source._stream_name()
+        deadline = time.monotonic() + seconds
+        try:
+            if self._changes is None:
+                start = (
+                    {"resume_after": self.token}
+                    if self.token is not None
+                    else self._start
+                )
+                self._changes = self._read.collection.watch(
+                    CHANGE_STREAM_PIPELINE,
+                    full_document="updateLookup",
+                    max_await_time_ms=TAIL_MAX_AWAIT_MS,
+                    session=self._read.session,
+                    **start,
+                )
+            while True:
+                with pymongo.timeout(READ_TIMEOUT_SECONDS):
+                    change = await self._changes.try_next()
+                self._failing_since = None
+                token = self._changes.resume_token
+                if change is not None:
+                    operation_type = change["operationType"]
+                    if operation_type in CHANGE_STREAM_INVALIDATIONS:
+                        msg = (
+                            f"The collection of '{stream}' was changed by '{operation_type}' while its full sync ran. "
+                            "This sync stops, the next full sync starts from the beginning."
+                        )
+                        raise SnapshotRestartRequired(msg)
+                    operation = self._source._change_operation(change)
+                    if operation is not None:
+                        yield operation
+                if token is not None:
+                    self.token = token
+                if until is None:
+                    if change is None:
+                        return
+                elif self.reached(until):
+                    return
+                if time.monotonic() >= deadline:
+                    return
+                if change is None:
+                    await asyncio.sleep(TAIL_END_POLL_SECONDS)
+        except PyMongoError as e:
+            await self.close()
+            if isinstance(e, OperationFailure):
+                if e.code in CHANGE_STREAM_UNRESUMABLE_CODES:
+                    msg = (
+                        f"The oplog no longer has the position up to which this full sync of '{stream}' read the change stream ({e}). "
+                        "Make the oplog cover the time a sync can be interrupted for (replSetResizeOplog with a larger size or with minRetentionHours). "
+                        "This sync stops, the next full sync starts from the beginning."
+                    )
+                    raise SnapshotRestartRequired(msg) from e
+                if e.code == UNAUTHORIZED_CODE:
+                    raise MissingPrivilegeError(
+                        self._source._change_stream_privilege_message(e)
+                    ) from e
+                if e.code == AUTHENTICATION_FAILED_CODE:
+                    raise
+            now = time.monotonic()
+            self._failing_since = self._failing_since or now
+            if now - self._failing_since >= FULL_SYNC_RETRY_SECONDS:
+                raise
+            self._source._logger.warning(
+                f"The change stream of '{stream}' failed during the full sync, opening it again: {e}"
+            )
+            if isinstance(e, ConfigurationError):
+                await self._read.reopen()
 
 
 class MongoDataSource(BaseDataSource):
@@ -353,6 +514,7 @@ class MongoDataSource(BaseDataSource):
         self.password = self.configuration["password"]
         self.datetime_conversion = self.configuration["datetime_conversion"]
         self.tls_insecure = self.configuration["tls_insecure"]
+        self.read_order = self.configuration.get("read_order", READ_ORDER_ID)
         self.collection = None
         self._out_of_range_dates = 0
         self._out_of_range_documents = 0
@@ -447,7 +609,39 @@ class MongoDataSource(BaseDataSource):
                 "ui_restrictions": ["advanced"],
                 "value": DEFAULT_DATETIME_CONVERSION,
             },
+            "read_order": {
+                "display": "dropdown",
+                "label": "Full sync read order",
+                "options": [
+                    {"label": "By _id, resumable", "value": READ_ORDER_ID},
+                    {
+                        "label": "As stored, starts again when interrupted",
+                        "value": READ_ORDER_NATURAL,
+                    },
+                ],
+                "order": 11,
+                "required": False,
+                "tooltip": (
+                    "A full sync that reads by _id continues where it stopped when it is interrupted. "
+                    "For a collection with random _id values that does not fit into the memory of the server, "
+                    "that read is very slow. Reading the documents as they are stored is not."
+                ),
+                "type": "str",
+                "ui_restrictions": ["advanced"],
+                "value": READ_ORDER_ID,
+            },
         }
+
+    def validate_config_fields(self):
+        # A sync job that was created before the service added a field to its connector runs with the default of that field.
+        missing = (
+            set(self.get_simple_configuration())
+            - set(self.configuration.to_dict())
+            - FIELDS_ADDED_LATER
+        )
+        if missing:
+            msg = f"Connector has missing configuration fields: {', '.join(sorted(missing))}"
+            raise MalformedConfigurationError(msg)
 
     def get_client(self):
         if self.client is None:
@@ -704,63 +898,71 @@ class MongoDataSource(BaseDataSource):
             async for doc in collection.find(session=session):
                 yield doc
 
-    async def _docs_after(self, collection, session, find_options, after):
-        """Yields the documents in `_id` order, the ones after the `_id` `after` if it is not `NO_ID`."""
-        if after is NO_ID:
-            cursor = collection.find(
-                **find_options, sort=ID_ORDER, hint=ID_ORDER, session=session
-            )
-            async for doc in cursor:
-                yield doc
-            return
-        if isinstance(after, MaxKey):
-            return
+    async def _chunk_after(self, collection, session, find_options, after, size):
+        """Reads up to `size` documents in `_id` order, the ones after the `_id` `after` if it is not `NO_ID`.
 
-        # The bounds of an index scan follow the order of the index over all BSON types, `$gt` only compares within a type.
-        cursor = collection.find(
-            **find_options,
-            sort=ID_ORDER,
-            hint=ID_ORDER,
-            min={"_id": after},
-            session=session,
+        Returns them and whether the collection may have more. It stops at the first answer of the server that holds such a document, so a chunk never holds more than 16 MB.
+        """
+        if isinstance(after, MaxKey):
+            return [], False
+
+        bounded = after is not NO_ID
+        # The scan starts at the bound, which is there unless the document was deleted since.
+        limit = size + 1 if bounded else size
+        options = {"batch_size": limit} | find_options
+        if bounded:
+            # The bounds of an index scan follow the order of the index over all BSON types, `$gt` only compares within a type.
+            options["min"] = {"_id": after}
+        cursor = collection.find_raw_batches(
+            **options, sort=ID_ORDER, hint=ID_ORDER, limit=limit, session=session
         )
-        bound = bson.encode({"_id": after})
-        first = True
-        last_is_max_key = False
-        async for doc in cursor:
-            if first:
-                first = False
-                # The scan starts at the bound, which is there unless the document was deleted since.
-                if bson.encode({"_id": doc["_id"]}) == bound:
-                    continue
-            last_is_max_key = isinstance(doc["_id"], MaxKey)
-            yield doc
-        if last_is_max_key:
-            return
+        bound = bson.encode({"_id": after}) if bounded else None
+        docs = []
+        fetched = 0
+        try:
+            with pymongo.timeout(READ_TIMEOUT_SECONDS):
+                # An answer can hold the bound alone, when that document is large.
+                async for raw in cursor:
+                    batch = bson.decode_all(raw, collection.codec_options)
+                    if (
+                        fetched == 0
+                        and batch
+                        and bson.encode({"_id": batch[0]["_id"]}) == bound
+                    ):
+                        docs = batch[1:]
+                    else:
+                        docs.extend(batch)
+                    fetched += len(batch)
+                    if docs:
+                        break
+                more = cursor.alive or fetched >= limit
+        finally:
+            await cursor.close()
+
+        if more or not bounded or (docs and isinstance(docs[-1]["_id"], MaxKey)):
+            return docs, more
         # A scan of the `_id` index from a lower bound ends before MaxKey, one of a clustered collection includes it.
         async for doc in collection.find(
             {"_id": MaxKey()}, **find_options, session=session
         ):
-            yield doc
+            docs.append(doc)
+        return docs, False
 
-    async def _ordered_docs(self, collection, session, find_options, after):
-        """Yields every document of `_docs_after` with its `_id`, and continues after the last one when the read loses its server."""
+    async def _chunks(self, read, find_options, after):
+        """Yields the collection in `_id` order as chunks of documents with the `_id` of their last one, and reads a chunk again when the read loses its server."""
         failing_since = None
         attempt = 0
-        while True:
+        more = True
+        while more:
             try:
-                async for doc in self._docs_after(
-                    collection, session, find_options, after
-                ):
-                    after = doc["_id"]
-                    if isinstance(after, (dict, list)):
-                        # `serialize` changes the values of an embedded document in place.
-                        after = deepcopy(after)
-                    failing_since = None
-                    attempt = 0
-                    yield doc, after
-                return
-            except (ConnectionFailure, CursorNotFound) as e:
+                docs, more = await self._chunk_after(
+                    read.collection,
+                    read.session,
+                    find_options,
+                    after,
+                    FULL_SYNC_CHECKPOINT_DOCUMENTS,
+                )
+            except CHUNK_RETRY_ERRORS as e:
                 now = time.monotonic()
                 failing_since = failing_since or now
                 if now - failing_since >= FULL_SYNC_RETRY_SECONDS:
@@ -772,6 +974,15 @@ class MongoDataSource(BaseDataSource):
                     min(2**attempt, FULL_SYNC_RETRY_MAX_INTERVAL_SECONDS)
                 )
                 attempt += 1
+                if isinstance(e, ConfigurationError):
+                    await read.reopen()
+                continue
+            failing_since = None
+            attempt = 0
+            if docs:
+                # `serialize` changes the values of an embedded document in place.
+                after = deepcopy(docs[-1]["_id"])
+                yield docs, after
 
     async def get_docs(self, filtering=None):  # type: ignore
         try:
@@ -786,10 +997,7 @@ class MongoDataSource(BaseDataSource):
             )
             raise MissingPrivilegeError(msg) from e
 
-    async def _full_sync(self, filtering):
-        client = self.get_client()
-        db = client[self.configuration["database"]]
-        collection = db[self.configuration["collection"]]
+    async def _full_sync(self, filtering) -> AsyncIterator:
         stream = self._stream_name()
 
         checkpoint = self.checkpoint(stream)
@@ -801,21 +1009,36 @@ class MongoDataSource(BaseDataSource):
             return
 
         # In a causally consistent session a secondary that is behind waits until it has caught up with the start position.
-        session = await client.start_session(causal_consistency=True)
+        read = SessionRead(self)
+        await read.open()
+        tail = None
         try:
-            operation_time = await self._operation_time(session)
+            operation_time = await self._operation_time(read.session)
             is_collection = await self._is_collection()
             find_options = self._ordered_find_options(filtering)
 
             # A view has no `_id` index to read along, and a query or pipeline of an advanced rule decides its own order.
             if not is_collection or find_options is None:
-                async for doc in self._unordered_docs(collection, filtering, session):
+                async for doc in self._unordered_docs(
+                    read.collection, filtering, read.session
+                ):
                     yield self._stream_doc(doc), None
                 yield Checkpoint(stream, None, complete=True)
                 return
 
+            if self.read_order == READ_ORDER_NATURAL:
+                async for item in self._natural_order_sync(
+                    read.collection,
+                    read.session,
+                    find_options,
+                    filtering,
+                    operation_time,
+                ):
+                    yield item
+                return
+
             state = checkpoint.state if checkpoint is not None else None
-            uuid_representation = collection.codec_options.uuid_representation
+            uuid_representation = read.collection.codec_options.uuid_representation
             if uuid_representation not in (
                 UuidRepresentation.UNSPECIFIED,
                 UuidRepresentation.STANDARD,
@@ -824,73 +1047,156 @@ class MongoDataSource(BaseDataSource):
                     "With a legacy 'uuidRepresentation' in the connection string, a legacy UUID (binary subtype 3) and a UUID (subtype 4) "
                     "with the same value as _id share one Elasticsearch document."
                 )
+            token = None
             if isinstance(state, dict) and "after" in state:
                 # The position stays the one from before the first read, a change stream from there has what every attempt missed.
                 position = state["cluster_time"]
+                token = state.get("resume_token")
                 after = decode_position(state["after"], uuid_representation)
-                read = state["read"]
+                count = state["read"]
                 self._logger.info(
-                    f"Continuing the full sync of '{stream}' after {read} documents, after the _id {state['after']}"
+                    f"Continuing the full sync of '{stream}' after {count} documents, after the _id {state['after']}"
                 )
             else:
                 position = operation_time
                 after = NO_ID
-                read = 0
+                count = 0
             if filtering is not None and filtering.has_advanced_rules():
                 # The change stream has every change of the collection, which can't continue a snapshot of what a rule selects.
                 position = None
 
             guard = None
-            if position is not None:
+            # A change stream that is read along with the collection needs someone who continues it.
+            if position is not None and (token is not None or self._streaming_in_use()):
+                tail = ChangeTail(
+                    self,
+                    read,
+                    {"resume_after": token}
+                    if token is not None
+                    else {"start_at_operation_time": Timestamp(*position)},
+                )
+            elif position is not None:
                 try:
-                    total = await collection.estimated_document_count()
+                    total = await read.collection.estimated_document_count()
                 except PyMongoError:
                     total = None
                 guard = OplogGuard(
-                    collection,
-                    stream,
-                    position,
-                    self._streaming_in_use(),
-                    total,
-                    self._logger,
+                    read.collection, stream, position, total, self._logger
                 )
-                await guard.check(read)
+                await guard.check(count)
                 if guard.lost:
                     position = guard = None
 
-            unsaved = 0
-            async for doc, last_id in self._ordered_docs(
-                collection, session, find_options, after
-            ):
-                yield self._stream_doc(doc), None
-                read += 1
-                unsaved += 1
-                if unsaved >= FULL_SYNC_CHECKPOINT_DOCUMENTS:
-                    unsaved = 0
-                    yield Checkpoint(
-                        stream,
-                        {
-                            "cluster_time": position,
-                            "after": encode_position(last_id, uuid_representation),
-                            "read": read,
-                        },
+            chunk_started = time.monotonic()
+            async for docs, last_id in self._chunks(read, find_options, after):
+                for doc in docs:
+                    yield self._stream_doc(doc), None
+                count += len(docs)
+                state = {
+                    "cluster_time": position,
+                    "after": encode_position(last_id, uuid_representation),
+                    "read": count,
+                }
+                if tail is not None:
+                    # Every chunk that was read before one of these changes is already yielded, so a change never precedes an older copy of its document.
+                    seconds = max(
+                        TAIL_MIN_SECONDS,
+                        TAIL_SHARE * (time.monotonic() - chunk_started),
                     )
-                    if guard is not None:
-                        await guard.check(read)
-                        if guard.lost:
-                            position = guard = None
+                    async for operation in tail.changes(seconds):
+                        yield operation
+                    self._advance_session(read.session, tail.time)
+                    state["resume_token"] = tail.token
+                yield Checkpoint(stream, state)
+                if guard is not None:
+                    guard.collection = read.collection
+                    await guard.check(count)
+                    if guard.lost:
+                        position = guard = None
+                chunk_started = time.monotonic()
 
-            if guard is not None:
-                await guard.check(read, force=True)
+            final_state = {"cluster_time": position} if position is not None else None
+            if tail is not None:
+                # The read saw writes up to here, the index has all of them once the stream is past it.
+                read_until = read.session.operation_time
+                async for operation in tail.changes(TAIL_END_SECONDS, read_until):
+                    yield operation
+                if not tail.reached(read_until):
+                    self._logger.warning(
+                        f"The change stream of '{stream}' did not reach the end of this full sync within {duration(TAIL_END_SECONDS)}. "
+                        "A streaming sync applies the changes that are left."
+                    )
+                if tail.token is not None:
+                    final_state = {"resume_token": tail.token}
+            elif guard is not None:
+                guard.collection = read.collection
+                await guard.check(count, force=True)
                 if guard.lost:
-                    position = None
+                    final_state = None
         finally:
-            await session.end_session()
+            if tail is not None:
+                await tail.close()
+            await read.session.end_session()
 
+        yield Checkpoint(stream, final_state, complete=True)
+
+    async def _natural_order_sync(
+        self, collection, session, find_options, filtering, operation_time
+    ):
+        """Reads the collection as it is stored, with one cursor.
+
+        Nothing marks a place in that order, so the sync saves no progress and does not read the change stream: the oplog has to cover it.
+        """
+        stream = self._stream_name()
+        position = operation_time
+        if filtering is not None and filtering.has_advanced_rules():
+            position = None
+        guard = None
+        if position is not None:
+            try:
+                total = await collection.estimated_document_count()
+            except PyMongoError:
+                total = None
+            guard = OplogGuard(collection, stream, position, total, self._logger)
+            await guard.check(0)
+        read = 0
+        cursor = collection.find_raw_batches(
+            **find_options, hint=NATURAL_ORDER, session=session
+        )
+        try:
+            answers = aiter(cursor)
+            while True:
+                with pymongo.timeout(READ_TIMEOUT_SECONDS):
+                    raw = await anext(answers, None)
+                if raw is None:
+                    break
+                for doc in bson.decode_all(raw, collection.codec_options):
+                    yield self._stream_doc(doc), None
+                    read += 1
+                if guard is not None:
+                    await guard.check(read)
+        finally:
+            await cursor.close()
+        if guard is not None:
+            await guard.check(read, force=True)
+            if guard.lost:
+                position = None
         yield Checkpoint(
             stream,
             {"cluster_time": position} if position is not None else None,
             complete=True,
+        )
+
+    @staticmethod
+    def _advance_session(session, cluster_time):
+        """Makes the next read of a causally consistent session wait for a secondary that does not have the changes yet that the stream returned."""
+        if cluster_time is not None:
+            session.advance_operation_time(cluster_time)
+
+    def _change_stream_privilege_message(self, error):
+        return (
+            f"The user '{self.user}' is not allowed to open a change stream on '{self._stream_name()}'. Streaming needs the 'find' and 'changeStream' "
+            f"actions on the collection, which the built-in role 'read' on its database grants. ({error})"
         )
 
     async def discover(self):
@@ -1002,7 +1308,8 @@ class MongoDataSource(BaseDataSource):
             )
             try:
                 while changes.alive:
-                    change = await changes.try_next()
+                    with pymongo.timeout(READ_TIMEOUT_SECONDS):
+                        change = await changes.try_next()
                     failing_since = None
                     attempt = 0
                     if change is not None:
@@ -1041,11 +1348,9 @@ class MongoDataSource(BaseDataSource):
                         stream, f"the change stream can't be resumed ({e})"
                     ) from e
                 if isinstance(e, OperationFailure) and e.code == UNAUTHORIZED_CODE:
-                    msg = (
-                        f"The user '{self.user}' is not allowed to open a change stream on '{stream}'. Streaming needs the 'find' and 'changeStream' "
-                        f"actions on the collection, which the built-in role 'read' on its database grants. ({e})"
-                    )
-                    raise MissingPrivilegeError(msg) from e
+                    raise MissingPrivilegeError(
+                        self._change_stream_privilege_message(e)
+                    ) from e
                 if (
                     isinstance(e, OperationFailure)
                     and e.code == AUTHENTICATION_FAILED_CODE
@@ -1088,6 +1393,10 @@ class MongoDataSource(BaseDataSource):
                 f"Invalid 'Out-of-range date handling' value '{self.datetime_conversion}'. "
                 f"Must be one of: {', '.join(DATETIME_CONVERSION_OPTIONS)}."
             )
+            raise ConfigurableFieldValueError(msg)
+
+        if self.read_order not in READ_ORDERS:
+            msg = f"Invalid 'Full sync read order' value '{self.read_order}'. Must be one of: {', '.join(READ_ORDERS)}."
             raise ConfigurableFieldValueError(msg)
 
         parsed_url = urllib.parse.urlparse(self.host)
