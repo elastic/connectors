@@ -351,11 +351,6 @@ async def test_scheduler_wakes_up_when_streaming_is_turned_on_or_off(indices, se
     def seen(enabled, selected=None):
         service._streaming_settings["1"] = (enabled, selected)
 
-    assert await polls_while(service, indices, es, [connector_document()]) == 0
-
-    service = make_service(JobSchedulingService)
-    service.idling = 30
-    service.service_config["long_poll_min_interval"] = 0.01
     with (
         patch("connectors.es.index_watcher.ESClient", return_value=fake_client(es)),
         patch("connectors.es.index_watcher.VISIBILITY_DELAYS", (0,)),
@@ -367,10 +362,11 @@ async def test_scheduler_wakes_up_when_streaming_is_turned_on_or_off(indices, se
         async def write(document, wakes_up):
             nonlocal polls
             es.write(*document[:1], source=document[1])
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.05)
             assert indices.supported_connectors.call_count - polls == wakes_up
             polls = indices.supported_connectors.call_count
 
+        await write(connector_document(), 0)
         await write(connector_document(**streaming(True)), 1)
         seen(True)
         # Heartbeats and sync bookkeeping of a connector that streams.
