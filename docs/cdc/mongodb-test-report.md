@@ -178,6 +178,8 @@ Shared framework files changed: `connectors/es/sink.py`, `connectors/sync_job_ru
 
 ## Verdict
 
+This is the verdict of the first round. [Status of the blockers of the first round](#status-of-the-blockers-of-the-first-round) says what the second round changed.
+
 Full syncs of the MongoDB connector are in better shape than before this work: the hang, the skipped ids and the failing BSON types are fixed and a failed read never deleted a document in any run.
 
 Streaming is not ready for production:
@@ -212,3 +214,182 @@ python summary.py                                 # pass and fail counts from re
 ```
 
 `runbase.sh` runs a script against the code of the commit the branch started from, extracted to `base/`.
+
+## Second round: resumable full sync, oplog window, ids, poison values, security
+
+This round closes the blockers of the first round that belong to the MongoDB source: full syncs that start again from zero, an oplog nobody checks, ids that collide, values that stop a sync, and the untested authentication, TLS and server versions. Fencing, the rejected-document policy and the lag metric are framework work on another branch and are not part of it.
+
+### Setup
+
+| Part | Version |
+| --- | --- |
+| MongoDB | 6.0.28, 7.0.50 and 8.0.40 in Docker: single-member and three-member replica sets, a sharded cluster (7.0), a replica set with `--auth` and a key file, a `mongod` with `--tlsMode requireTLS` and a private CA. The order of mixed-type ids was also checked on 8.3.18 |
+| Elasticsearch | The same 9.7.0-SNAPSHOT prototype build |
+| Connector service | `elastic-ingest` from this branch. Kill scenarios run with the idle job threshold at 20 seconds, where the product waits 5 minutes before it fails the job of a dead worker. The oplog scenarios check the oplog every 5 seconds, where the product checks once a minute |
+
+The oracle is the one of the first round. Its expected ids are written independently of the connector.
+
+### Scenarios
+
+#### Resumable full sync
+
+| Scenario | Runs | Result |
+| --- | --- | --- |
+| A collection with 64 ids of every BSON type an `_id` can have (MinKey, null, NaN and infinities, int, long, double, decimal, strings, embedded documents, binary subtypes 0, 3, 4, 5 and 128, ObjectIds, booleans, dates inside and outside the years 1 to 9999, timestamps, JavaScript, MaxKey). The source is driven directly, with a checkpoint after every document: a sync is cut after every checkpoint and continued from it | 636 resumes: 64 positions on 6.0, 7.0 and 8.3, each also on a collection with a case-insensitive default collation (62 ids) and on a clustered collection, and through `mongos` on a collection sharded by hashed `_id` | Every resume gives the documents of the collection once and in its order. Before the fixes of defects 16 and 18: 6 of 16 runs failed |
+| 150,000 ObjectIds and 3,050 ids of other types (numbers, strings, embedded documents and the colliding groups), writes at 150 operations per second, 4 `SIGKILL`s of the service, streaming afterwards | 1 | Converged, 157,139 documents, no id twice. Position of the first attempt kept |
+| Ladder: 3,000,000 documents on 7.0, writes at 300 operations per second all over the `_id` range, 12 interruptions at random moments: 6 times the service (`SIGKILL` or `SIGINT`), 6 times `mongod` restarted without notice | 1 | Equal: 3,014,725 documents, none missing, resurrected or stale. One snapshot, one position, 6 resumes. `mongod` restarts did not fail the job. 219,152 documents read twice (7.3%), 49,267 at most per interruption. 747 s, an uninterrupted sync of this collection takes about 500 s |
+| Ladder: 3,000,000 documents on 8.0, 12 `SIGKILL`s | 1 | Equal: 3,018,023 documents. 11 resumes, one position. 410,090 documents read twice (13.7%), 55,021 at most per kill |
+| Ladder: 2,000,000 documents on 6.0, 8 interruptions (5 `SIGKILL`, 2 `SIGINT`, 1 `mongod` restart) | 1 | Equal: 2,031,192 documents. A clean stop saves the position (752 and 827 documents read twice) and the job is resumed as `suspended`. The script started a new full sync after each clean stop, so this run holds three snapshots, each with one position. 69,253 documents at most read twice per kill |
+| Advanced rules, 150,000 documents, `SIGKILL` in the middle of a full sync after 15,000 documents were deleted: `find` with a projection, `find` with a filter, `aggregate` | 3 | The projection is continued after the saved `_id` (37,000 documents in). The filter and the pipeline start again. All three end equal to what the rule selects, the deleted documents are gone, no position is stored |
+
+What is read twice after a kill is bounded by the checkpoint settings: the position is saved every `elasticsearch.bulk.checkpoint.interval` seconds (30) or `max_docs` documents (50,000), checked every 5 seconds. At 6,000 to 8,000 documents per second that is 50,000 to 90,000 documents, whatever the size of the collection.
+
+#### Oplog window
+
+500,000 documents, a second collection is written and deleted at 60 MB per second, which leaves an oplog of 17 to 33 seconds. An uninterrupted full sync takes about 70 seconds.
+
+| Scenario | Runs | Result |
+| --- | --- | --- |
+| Nobody streams | 2 on 7.0, 1 each on 6.0 and 8.0 | 25 seconds into the sync the warning: "The oplog covers 33 s ... This full sync of 'r3.big' started 25 s ago, has read 186000 of about 500000 documents and needs about 43 s more. Its start position is likely to leave the oplog ... Make the oplog cover at least ...". Then "The oplog no longer has the position ... This sync goes on and stores no position". The sync completes, the index equals the collection, no position, a streaming job fails with "Run a full sync" |
+| Stream selected for streaming | 2 on 7.0, 1 each on 6.0 and 8.0 | The sync fails after 35 to 44 seconds with the message and `replSetResizeOplog`. 100 documents deleted before it stay in the index, the snapshot is dropped. With the oplog left alone the next full sync starts from the beginning, completes, streaming starts and converges |
+| Position lost while the worker is down | 2 on 7.0, 1 each on 6.0 and 8.0 | The resumed sync fails 9 seconds after it started. The next one starts over, completes and converges |
+| Stream lost its resume token (first round scenario) | 1 | Unchanged: the job fails once, the next full sync stores a position, streaming restarts |
+
+No other scenario of this round logged a lost position or a warning about the oplog.
+
+#### Ids and values
+
+| Shape | Result |
+| --- | --- |
+| The colliding ids of the first round: 1 and "1", an ObjectId and its hex string, an embedded document, the same fields in another order and the text of its representation, `true` and "True", a date and its ISO text | 14 documents are 14 documents, in the full sync and in the stream. Before: 11 became 6 |
+| 29 more: null, "None" and "null:", `false`, "False" and "bool:false", 0, "0" and "int:0", "" and "string:", a UUID and its text, binary and its base64 text, a date outside the supported range, its milliseconds as number and as text, an embedded document and the text of its new id, decimals and doubles with their text, a timestamp and its text | 32 documents are 32 documents. In the stream 3, "3" and "int:3" are three documents and deleting one leaves the others |
+| `_id` 0, `false`, `null`, `""` | Indexed. `""` was skipped before |
+| `_id` of every type, 600 character strings | Converged |
+| Dates outside the years 1 to 9999, default `datetime_conversion` | Full sync completes, the stream goes on. Indexed as the nearest date, one warning per document. Before: every full sync failed and the stream stalled |
+| The same with `DATETIME_AUTO` | The two documents with the number are indexed, the one with a date in range is rejected: the number came first in `_id` order and Elasticsearch mapped the field as `long`. In the first round the order was the other way around. A limit of this setting, see [Values](mongodb.md#values) |
+| A string that is no UTF-8 | Indexed with U+FFFD, in the full sync and in the stream. Unit test for the driver option, since the failing read could not be shown through the service before the change |
+| The other shapes of the first round | Same results as in the first round |
+
+#### Authentication and TLS
+
+A single-member replica set with `--auth` and a key file, run on 6.0, 7.0 (twice) and 8.0. Roles are custom roles with exactly the actions named.
+
+| User | Result |
+| --- | --- |
+| `find` on the collection | Full sync completes and stores a position. The oplog can't be read and no change stream can be opened, both are logged once at `INFO`. A streaming job fails after 9 seconds, once: "The user 'full_only' is not allowed to open a change stream on 'r4.docs'. Streaming needs the 'find' and 'changeStream' actions on the collection ...". The index keeps its 5,000 documents |
+| `find` and `changeStream` on the collection | Full sync and streaming converge under writes |
+| The same and `find` on `local.oplog.rs` | The same, and the full sync logs the oplog window |
+| Built-in `read` on the database | Full sync and streaming converge |
+| `changeStream` and `find` revoked while streaming | The job fails with the message above. The index keeps its documents. After the grant the scheduler starts a job and the index converges |
+| `find` revoked between two full syncs, after 50 documents were deleted | The full sync fails: "Database 'r4' does not exist or user 'revoked_full' has no privilege on it: a sync needs the 'find' action on the collection". Nothing is deleted |
+| No privilege on the database | The connector goes to `error` with the same message, a full sync fails, the index stays empty |
+| Wrong password | The connector goes to `error`: "... is not accessible by user 'streamer' ... (Authentication failed. ...)" |
+
+A `mongod` with `--tlsMode requireTLS` and a certificate of a private CA, on 6.0, 7.0 and 8.0:
+
+| Configuration | Result |
+| --- | --- |
+| `ssl_enabled` with the CA in `ssl_ca`, as PEM and as one line | Full sync and streaming converge |
+| `ssl_enabled` without the CA | The sync fails with `CERTIFICATE_VERIFY_FAILED`, nothing is deleted |
+| `ssl_enabled` off | The sync fails with "connection closed", nothing is deleted |
+| `tls_insecure` | Full sync completes |
+
+`mongodb+srv://`, emulated: a DNS server in the test answers the SRV and TXT records of `cluster.mdbr.test` for a three-member replica set, and the service resolves through it. Full sync, streaming under writes and a step-down converge. This shows that the connector hands an SRV string to the driver and that `ssl_enabled` decides about TLS for it. It is not a test of Atlas.
+
+#### Failure injection on 6.0, 7.0 and 8.0
+
+| Scenario | Iterations | Result |
+| --- | --- | --- |
+| Three-member replica set: step-down, primary killed, primary frozen, secondary frozen, step-down during a full sync | 12 each on 6.0, 7.0 and 8.0 | 36 of 36 converged, no failed streaming job |
+| Full sync reads from a secondary that is behind | 1 each on 6.0, 7.0 and 8.0 | 3 of 3: the full sync waits for the secondary |
+| Service: `SIGKILL` while streaming, twice in a row, `SIGINT`, `SIGKILL` around the end of a full sync, `SIGKILL` during a full sync with streaming resumed in between | 10 each on 6.0, 7.0 and 8.0 | 30 of 30 converged. The 10 kills during a full sync converged about 35 s after the restart, with the idle job threshold at 20 s |
+| Change stream semantics of the first round | 1 each on 6.0, 7.0 and 8.0 | Same results as in the first round |
+| `mongod` restarted under a full sync of 150,000 documents | 5 | 5 full syncs completed, converged. In the first round they failed and the next one started again |
+| Sharded cluster (7.0): streaming, chunk moves while streaming and during 3 full syncs, a shard frozen or killed, full sync with a shard down, `mongos` restarted | 11 | 11 of 11. The full sync reads in `_id` order through `mongos`. A full sync with a shard down fails and deletes nothing |
+| Elasticsearch faults behind the proxy: 502 after applying, item 429, lost answers, slow bulk, down for 136 s, with and without a full sync | 8 | 8 of 8 |
+| Sync rules, configuration change, incremental job, standalone server | 7 | 7 of 7, as in the first round |
+
+### Defects
+
+Numbers continue the list of the first round. Each fix has a unit test in `tests/sources/test_mongo.py` or `tests/test_checkpointing.py`.
+
+| # | Severity | Where | Defect | Found by | Fix |
+| --- | --- | --- | --- | --- | --- |
+| 16 | Critical, in the new code | MongoDB source | The saved position of an embedded document used as `_id` held the serialized values: a date as text. The next attempt continued at another place of the order and read documents twice or not at all. | Resume after every document | `serialize` changes embedded documents in place, the position is copied first. |
+| 17 | High, in the new code | MongoDB source | The first resume failed with "Expected field min to be of type object". | Kill during a full sync | The bound is a document. |
+| 18 | Low, in the new code | MongoDB source | On a clustered collection a resumed sync read the MaxKey document twice. | Resume after every document | The scan of a clustered collection includes it, the scan of the `_id` index ends before it and is followed by one lookup. |
+| 19 | High | MongoDB source | A streaming job of a user without `changeStream` was retried for 5 minutes and failed with the answer of the server. | Review while writing the authentication scenario | It fails at once and names the actions. A full sync without `find` does the same. |
+| 20 | Medium | MongoDB source | For a user without privileges the validation said "Database 'r4' does not exist. Existing databases: ". A wrong password was reported as "not accessible" without the answer of the server. | Authentication scenario | The messages name the missing privilege and pass the answer on. |
+| 21 | Medium | MongoDB source | An election during a check of the oplog switched the check off for the rest of the full sync. | Review | Only an answer of the server that the oplog can't be read does that. |
+| 22 | Design | MongoDB source | A scan of the `_id` index from a lower bound ends before a document with the `_id` MaxKey, and `$gt` only compares within one BSON type. A resume built on either would skip documents. | Experiment before the implementation | `min` on the hinted index and one lookup of the MaxKey document. |
+
+Not a defect of the connector but a change in behaviour: `DATETIME_AUTO` now rejects other documents than before, because the read order changed (see the shapes table).
+
+One framework change was needed: `SnapshotRestartRequired` in `connectors_sdk/source.py`, `SyncCheckpoints.discard_snapshot` in `connectors/checkpoints.py` and three lines in `connectors/sync_job_runner.py`. Without it a full sync that lost its position could only read on under the same snapshot, and the documents its first attempt wrote and that were deleted since would stay until the full sync after the next.
+
+### Open limits, with evidence
+
+| Limit | Evidence |
+| --- | --- |
+| The oplog still has to cover a full sync, its interruptions and the replay | Oplog scenarios. The constraint is detected early and stated with numbers, it is not removed |
+| No estimate of the oplog window through `mongos` or without `find` on `local.oplog.rs` | Sharded and authentication scenarios: the check whether the position is still there runs, the estimate does not |
+| A full sync only fails fast when it knows that streaming is in use | Oplog scenario "nobody streams": completes without a position and logs a warning |
+| Numbers, dates, UUIDs, binary and embedded documents as `_id` get new Elasticsearch ids on upgrade | By design, see [Upgrading](mongodb.md#upgrading). Not run as an upgrade test against an index of the released version |
+| A collection with random ids that is much larger than the cache of the server is read slower along the `_id` index | Not measured. All collections of this round fit into the cache |
+| `DATETIME_AUTO` and `DATETIME_MS` can make Elasticsearch reject documents with dates in range | Shapes table |
+| Recovery from a killed full sync waits for the idle job cleanup, 5 minutes | Unchanged, framework. The scenarios shortened it to 20 seconds |
+
+### Not tested
+
+- MongoDB Atlas, real DNS for `mongodb+srv://`, x.509 client certificates, LDAP and Kerberos, key rotation, a certificate that expires while a job runs.
+- MongoDB before 6.0. The sharded cluster only on 7.0.
+- A cursor that the server removes after its idle time (unit test only), and a session that expires because Elasticsearch stalls for 30 minutes.
+- A rollback of writes a full sync already read.
+- A network partition with packet loss.
+- Collections over 3 million documents, documents larger than a few hundred bytes in the ladders, a collection that does not fit into the cache.
+- An upgrade of an index written by the released connector.
+- Legacy `uuidRepresentation` options, `_id` strings that are no UTF-8 (documented limits, warnings covered by unit tests).
+
+### Status of the blockers of the first round
+
+| # | Blocker | Status |
+| --- | --- | --- |
+| 1 | Fencing stops at the job document | Open, framework |
+| 2 | Recovery times are constants | Open, framework. A killed full sync now continues where it was once the job is failed |
+| 3 | Full syncs are not resumable and depend on the oplog window | Resumable: closed. Oplog window: narrowed, it is checked before and during the sync and a lost position fails fast, the window itself is still required |
+| 4 | One poison event stalls a stream | Closed for values of the source (dates, strings that are no UTF-8, missing privileges fail at once). Documents that Elasticsearch rejects are framework work |
+| 5 | Lag is not measured | Open, framework |
+| 6 | Failures only tested on 7.0 without authentication | Closed for 6.0, 7.0, 8.0, SCRAM users with least privilege and TLS with a private CA. Atlas is not tested |
+| 7 | Id collisions | Closed |
+
+### Verdict after the second round
+
+Full syncs are resumable, no value of the source stops them, and no failure of this round deleted a document. Before a release:
+
+1. The new ids need a decision and a release note. Collections whose `_id` is a number, a date, a UUID or an embedded document get new Elasticsearch ids, and the first full sync after the upgrade shows their documents twice until it ends.
+2. An upgrade against an index written by the released connector has to be run.
+3. A collection with random ids that is larger than the cache of the server has to be measured.
+
+Streaming: the blockers that belong to the MongoDB source are closed or narrowed. It is not ready for production while blockers 1, 2 and 5 and the policy for documents that Elasticsearch rejects are open, and the oplog still has to cover a full sync.
+
+### Rerun
+
+The scripts are in `/private/tmp/claude-501/s/770614471971/scratchpad/mongodb-resumable/`, with the harness of the first round. Containers are named `mdbr-*` and use ports 19600 to 19649.
+
+```sh
+cd /private/tmp/claude-501/s/770614471971/scratchpad/mongodb-resumable
+./start_es.sh &                                            # prototype Elasticsearch on 19600
+python r2_brackets.py "mongodb://localhost:19606/?directConnection=true" --direct [--collation|--clustered]
+MDBR_IDLE=20 ./run.sh ladder r1_resume.py --docs 3000000 --kills 12 --payload 100 --rate 300 --action mix --checkpoint 30 --gap 60
+MDBR_IDLE=20 ./run.sh zoo r1_resume.py --docs 150000 --kills 4 --zoo
+MDBR_IDLE=20 ./run.sh oplog r3_oplog.py
+./run.sh auth r4_security.py auth
+./run.sh tls r4_security.py tls
+./run.sh srv r5_srv.py
+MDBR_IDLE=20 ./run.sh rules r6_rules.py
+./versions.sh 12                                           # failover on 6.0, 8.0 and 7.0
+./kills.sh 10                                              # service kills on 6.0, 8.0 and 7.0
+./sharded_all.sh                                           # resume through mongos, sharded ladder
+```
+
+`MDBR_MONGO_IMAGE` selects the image, `MDBR_IDLE` the idle job threshold in seconds.

@@ -20,7 +20,7 @@ The position is taken before the read, so every change the read can have missed 
 
 A full sync that was interrupted is continued by the next full sync, if the configuration, sync rules and pipeline did not change:
 
-- It reads on after the saved `_id`. The checkpoint is saved every `elasticsearch.bulk.checkpoint.interval` seconds (30) or 50,000 documents, so at most that much is read twice.
+- It reads on after the saved `_id`. The position is saved every `elasticsearch.bulk.checkpoint.interval` seconds (30) or 50,000 documents, checked every 5 seconds. What was written after the last save is read twice: up to 69,000 documents in the tests, whatever the size of the collection. A clean stop saves the position first.
 - The start position stays the one of the first attempt. A change stream from there has every change that any of the attempts missed, also in the part an earlier attempt read.
 - Documents are deleted once, when the read reached the end. Until then nothing is deleted, whatever interrupted the sync.
 - A sync that was interrupted after its read ended only deletes.
