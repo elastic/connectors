@@ -33,7 +33,7 @@ class MyDataSource(BaseDataSource):
 - `self.checkpoint(stream)` returns the last acknowledged checkpoint of a stream or `None`. A full sync gets the checkpoints of the interrupted full sync it resumes, so it gets none when it starts from scratch. An incremental sync gets the checkpoints of the last sync, full or incremental.
 - Set `STREAM_FIELD` on every document to the stream it belongs to, in full and incremental syncs. Documents without it are only deleted when every stream is complete.
 - An incremental sync must implement `get_docs_incrementally` and yields checkpoints the same way.
-- `self.synced_streams()` returns the checkpoints of the last sync by stream. A full sync uses it to decide about a stream it no longer reads: a complete checkpoint has its documents deleted, an incomplete one keeps them.
+- `self.synced_streams()` returns the checkpoints of the last sync by stream. A full sync uses it to decide about a stream it no longer reads: a complete checkpoint has its documents deleted, an incomplete one keeps them. This also holds when the sync reads no stream at all, for example with an [empty stream selection](DISCOVERY.md#connector-document): PostgreSQL then deletes the documents of every stream.
 - `self._sync_cursor` still works and is written when a sync completes.
 
 A checkpoint covers everything yielded before it, in all streams. Yield one per page, not per document.

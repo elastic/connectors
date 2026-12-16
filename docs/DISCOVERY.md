@@ -24,12 +24,15 @@ class MyDataSource(BaseDataSource):
         )
 
     async def get_docs(self, filtering=None):
-        for name, selected in self.selected_streams().items():
+        selected_streams = self.selected_streams()
+        if selected_streams is None:
+            ...  # no selection, sync what the configuration says
+        for name, selected in (selected_streams or {}).items():
             ...
 ```
 
 - `discover()` is called on a configured source after `ping()` succeeded. A stream `name` must be the name the source uses in its `Checkpoint`s and in `STREAM_FIELD`.
-- `self.selected_streams()` returns the selection by stream name, `self.selected_stream(name)` one `SelectedStream(name, sync_mode, cursor_field)` or `None`. The framework sets it before a content sync, next to the checkpoints. It is empty when the user selected nothing, and the source then decides from its configuration what to sync.
+- `self.selected_streams()` returns the selection by stream name, `self.selected_stream(name)` one `SelectedStream(name, sync_mode, cursor_field)` or `None`. The framework sets it before a content sync, next to the checkpoints. `self.selected_streams()` is `None` when the connector has no selection, and the source then decides from its configuration what to sync. It is an empty dictionary when the selection is empty, and the source then syncs no stream.
 - `stream_mappings()` can return Elasticsearch field mappings for the documents of the selected streams. They are added before a content sync for fields the index doesn't map yet.
 
 ## Connector document
@@ -58,6 +61,14 @@ The scheduler discovers after it validated the configuration and pinged the sour
 
 The catalog is written with `PUT _connector/{id}/_catalog`. If Elasticsearch doesn't have that endpoint it is written to the connector document directly. `selected_streams` is written by Kibana and read when a job starts.
 
+| `selected_streams` | Meaning |
+| --- | --- |
+| Absent or `null` | No selection. The configuration of the source decides what to sync, as before stream selection existed |
+| `[]` | A selection of no stream. PostgreSQL reads nothing, and the next full sync deletes the documents of every stream that was synced before, exactly as for one deselected stream |
+| A list of streams | Only these streams are synced |
+
+To go back to the configuration, remove the field or set it to `null`.
+
 A full sync resumes an unfinished snapshot only if the selection is the same as when the snapshot started.
 
 While a content sync of a checkpointing source runs, the checkpoint and the number of documents of every stream are copied to `streams.<name>` of the sync job with `PUT _connector/_sync_job/{id}/_checkpoint`, if Elasticsearch has that endpoint.
@@ -81,5 +92,5 @@ With a selection:
 
 - The selection replaces the `tables` field, and `cursor_field` replaces `cursor_column` and `table_cursor_columns`. `cursor_overlap` still applies.
 - Advanced sync rules ignore the selection.
-- An empty selection means no selection: the `tables` field decides again.
+- An empty selection (`[]`) selects no table. A full sync reads nothing and deletes the documents of every table that was synced before, and an incremental sync reads nothing and deletes nothing. Without a selection (the field is absent or `null`) the `tables` field decides.
 - Columns of selected tables are mapped before the sync: `smallint`, `integer`, `bigint` as `long`, `real`, `double precision`, `numeric` as `double`, `boolean` as `boolean`, `date` and `timestamp` as `date`, `uuid` as `keyword`. Other types are mapped dynamically.
