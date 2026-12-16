@@ -4,7 +4,9 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import asyncio
+import re
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 from asyncpg.exceptions._base import InternalClientError
 from sqlalchemy.exc import ProgrammingError
@@ -80,6 +82,156 @@ def hash_id(tables, row, primary_key_columns):
         f"{'_'.join(sorted(tables))}_"
         f"{'_'.join(encode_id_value(row.get(pk)) for pk in primary_key_columns)}"
     )
+
+
+class DocumentIdCollisionError(Exception):
+    """Rows of two tables of one sync can get the same document id. The message names the tables."""
+
+
+@dataclass(frozen=True)
+class IdValues:
+    """The text the values of a key column can have in a document id, encoded as `encode_id_value` does."""
+
+    pattern: re.Pattern
+    samples: tuple
+    max_length: int | None = None
+
+    def can_be(self, text):
+        return self.pattern.fullmatch(text) is not None and (
+            self.max_length is None
+            or len(text.replace("%25", "%").replace("%5F", "_")) <= self.max_length
+        )
+
+    def shared(self, other):
+        """A text that a value of both columns can have, `None` if there is none among the samples."""
+        return next(
+            (
+                sample
+                for sample in (*self.samples, *other.samples)
+                if self.can_be(sample) and other.can_be(sample)
+            ),
+            None,
+        )
+
+
+ID_ANY = IdValues(re.compile(r"%null|(?:[^%_]|%25|%5F)*", re.DOTALL), ("1", "a"))
+ID_INTEGER = IdValues(re.compile(r"-?\d+"), ("1",))
+ID_NUMBER = IdValues(
+    re.compile(
+        r"-?(?:\d[\d.]*(?:[eE][+-]?\d+)?|\.\d+|Infinity|inf|s?NaN|nan)|True|False"
+    ),
+    ("1", "1.5", "True"),
+)
+ID_BOOLEAN = IdValues(re.compile(r"True|False"), ("True",))
+ID_TEMPORAL = IdValues(
+    re.compile(r"-?\d[\d\-:. ,+a-zA-Z]*"), ("2000-01-01", "2000-01-01 00:00:00", "1")
+)
+ID_UUID = IdValues(
+    re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"),
+    ("00000000-0000-0000-0000-000000000000",),
+)
+
+
+def id_text(max_length):
+    """The values of a character column of at most `max_length` characters."""
+    return IdValues(ID_ANY.pattern, ID_ANY.samples, max_length)
+
+
+@dataclass(frozen=True)
+class IdShape:
+    """How the document ids of one table or query are built: `prefix`, then the values of `key`, joined by `_`."""
+
+    name: str
+    prefix: str
+    key: tuple
+
+
+def _shared_id(first, second):
+    """A document id that rows of both shapes can get, `None` if no two rows can."""
+    left = [*first.prefix.split("_"), *first.key]
+    right = [*second.prefix.split("_"), *second.key]
+    if len(left) != len(right):
+        return None
+    parts = []
+    for one, other in zip(left, right, strict=True):
+        if isinstance(one, str) and isinstance(other, str):
+            part = one if one == other else None
+        elif isinstance(one, str):
+            part = one if other.can_be(one) else None
+        elif isinstance(other, str):
+            part = other if one.can_be(other) else None
+        else:
+            part = one.shared(other)
+        if part is None:
+            return None
+        parts.append(part)
+    return "_".join(parts)
+
+
+def related_id_prefixes(prefixes):
+    """The names in `prefixes`, a mapping of name to id prefix, whose ids can only collide with those of another name:
+    `_` separates the parts of an id, and one prefix continues where the other one ends."""
+    parts = {name: prefix.split("_") for name, prefix in prefixes.items()}
+    by_length = sorted(parts, key=lambda name: len(parts[name]))
+    related = set()
+    for index, shorter in enumerate(by_length):
+        short = parts[shorter]
+        for longer in by_length[index + 1 :]:
+            if parts[longer][: len(short)] == short:
+                related.update((shorter, longer))
+    return related
+
+
+def check_document_ids(shapes):
+    """Raises `DocumentIdCollisionError` if rows of two of the `IdShape`s can get the same document id.
+
+    One document would replace the other without an error, in every sync mode.
+    """
+    collisions = []
+    for index, first in enumerate(shapes):
+        for second in shapes[index + 1 :]:
+            shared = _shared_id(first, second)
+            if shared is not None:
+                collisions.append(
+                    f"{first.name} and {second.name} (both can produce '{shared}')"
+                )
+    if collisions:
+        msg = (
+            f"Rows of different tables can get the same document id: {'; '.join(collisions[:5])}"
+            f"{f' and {len(collisions) - 5} more pairs' if len(collisions) > 5 else ''}. "
+            "The id is the table name and the primary key values joined by '_', and one document would replace the other, "
+            "so nothing is synced. Rename one table of each pair, or sync them with separate connectors into separate indices."
+        )
+        raise DocumentIdCollisionError(msg)
+
+
+async def check_table_ids(prefixes, key_values):
+    """Raises `DocumentIdCollisionError` if rows of two tables can get the same document id.
+
+    `prefixes` maps a table to the text of its ids before the key values.
+    `key_values` returns the `IdValues` of the key columns of a table, in the order an id has them.
+    """
+    shapes = []
+    for table in sorted(related_id_prefixes(prefixes)):
+        key = await key_values(table)
+        if key:
+            shapes.append(IdShape(f"table '{table}'", prefixes[table], tuple(key)))
+    check_document_ids(shapes)
+
+
+def check_query_ids(queries):
+    """Raises `DocumentIdCollisionError` if rows of two advanced rule queries can get the same document id.
+
+    `queries` are triples of the tables of a rule, their id prefix and the number of id columns. Queries on the same tables share ids.
+    """
+    shapes = {}
+    for tables, prefix, id_columns in queries:
+        shapes[tuple(sorted(tables)), id_columns] = IdShape(
+            f"the query on {', '.join(sorted(tables))}",
+            prefix,
+            (ID_ANY,) * id_columns,
+        )
+    check_document_ids(list(shapes.values()))
 
 
 async def fetch(
