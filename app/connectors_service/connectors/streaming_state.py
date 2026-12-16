@@ -222,6 +222,15 @@ class Refresh:
             stream.get("snapshot") == SNAPSHOT_DONE for stream in self.result.values()
         )
 
+    def reading(self, status):
+        """The status of every stream that is read from here on."""
+        for name, stream in self.result.items():
+            if stream.get("snapshot") == SNAPSHOT_DONE:
+                self.streams[name] = (self.streams.get(name) or {}) | {
+                    "status": status,
+                    "error": None,
+                }
+
     def new_generation(self, generation):
         """A new generation counts from zero."""
         self.doc.update(

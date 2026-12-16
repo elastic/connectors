@@ -228,7 +228,9 @@ class JobSchedulingService(BaseService):
                     # A job that is new has no position, so nothing continues from what the backend holds.
                     await self._release(connector, source_klass)
 
-        if job.status.value in RUNNING_STATUSES:
+        running = job.status.value in RUNNING_STATUSES
+        if running and (wanted or not job.lease_expired()):
+            # A worker holds the job, or the next one takes it over.
             return
 
         refresh = plan_refresh(job, connector, source_klass)
@@ -283,7 +285,7 @@ class JobSchedulingService(BaseService):
             generation = refresh.new_generation(generation + 1)
             doc.update(refresh.doc)
         if doc or refresh.streams:
-            await job.write(
+            written = await job.write(
                 doc=doc,
                 streams=refresh.streams or None,
                 event=event(
@@ -291,7 +293,11 @@ class JobSchedulingService(BaseService):
                 )
                 if reasons
                 else None,
+                # Elasticsearch decides whether the lease of a worker that stopped reporting ran out.
+                claim=running,
             )
+            if not written:
+                return
             if reasons:
                 connector.log_info(
                     f"Streaming sync is {to_status.value}: {'; '.join(reasons)}"

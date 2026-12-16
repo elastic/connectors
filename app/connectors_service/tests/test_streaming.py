@@ -526,6 +526,20 @@ async def test_full_sync_seeds_only_the_streams_selected_for_streaming(
     assert streams["missing"]["snapshot"] == SNAPSHOT_PENDING
 
 
+async def test_full_sync_prepares_selected_streams_before_streaming_is_turned_on(
+    es, connector_index, source
+):
+    connector_index.source["scheduling"] = {"streaming": {"enabled": False}}
+    connector_index.source["selected_streams"] = list(STREAMING)
+    source.tables = {STREAM: {1: {"title": "one"}}}
+
+    await run_job(connector_index, source_klass=FakeStreamingSource)
+
+    job = streaming_job(connector_index)
+    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
+    assert job["status"] == JobStatus.PENDING.value
+
+
 async def test_full_sync_of_a_connector_that_does_not_stream_creates_no_streaming_job(
     es, connector_index, source
 ):
@@ -639,6 +653,27 @@ async def test_selected_stream_joins_without_moving_the_position(
         == (connector_index.source["selected_streams"])
     )
     assert job["position"] == {"offset": 1}
+
+
+async def test_source_is_only_given_the_streams_whose_snapshot_is_done(
+    es, connector_index, source
+):
+    connector_index.source["selected_streams"] = [
+        *STREAMING,
+        {"name": "u", "sync_mode": "streaming"},
+        {"name": "f", "sync_mode": "full"},
+    ]
+    stored_position(connector_index, 0)
+    runner, _, task = start(connector_index)
+    job = streaming_job(connector_index)
+    await until(lambda: source.started_from == [0])
+
+    assert set(runner.data_provider.selected_streams()) == {STREAM, "f"}
+    assert job["streams"]["u"]["snapshot"] == SNAPSHOT_PENDING
+    assert job["streams"]["u"]["status"] == "pending"
+    assert job["streams"][STREAM]["status"] == "in_progress"
+    await stop(task)
+    assert job["streams"][STREAM]["status"] == "suspended"
 
 
 async def test_stream_whose_definition_changed_waits_for_a_new_snapshot(

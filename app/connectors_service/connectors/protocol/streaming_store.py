@@ -23,6 +23,8 @@ fails with `elasticsearch.ConflictError` if the document changed since. Its para
 - `lease` -- milliseconds from now, on the clock of Elasticsearch, until another
   worker may claim the job. Also sets `last_seen`
 - `claim` -- refuse the write while the lease of the job runs
+- `owner` -- the `worker_id` and `write_epoch` of the worker that sends the write,
+  which is refused unless the document has both
 
 It returns `applied`, the new `_seq_no` and `_primary_term`, and the `last_seen` and
 `lease_expires_at` Elasticsearch set.
@@ -47,6 +49,10 @@ WRITE_SCRIPT = (
     " def status = ctx._source.status; def expires = ctx._source.lease_expires_at;"
     " if ((status == 'in_progress' || status == 'canceling') && expires != null"
     " && Instant.parse(expires).toEpochMilli() > ctx._now) { apply = false } }"
+    " if (params.owner != null) {"
+    " def epoch = ctx._source.write_epoch;"
+    " if (ctx._source.worker_id != params.owner.worker_id || epoch == null"
+    " || ((Number) epoch).longValue() != ((Number) params.owner.write_epoch).longValue()) { apply = false } }"
     " if (apply == false) { ctx.op = 'none' } else {"
     " if (params.doc != null) { ctx._source.putAll(params.doc) }"
     " if (params.streams != null) {"
@@ -153,9 +159,12 @@ class ApiStreamingJobStore:
     """Uses the streaming job endpoints of the `_connector` API.
 
     - `PUT _connector/{connector_id}/_streaming_job` creates the job unless it exists
+      and says so with `created`
     - `GET _connector/_sync_job/{id}` returns it with `_seq_no` and `_primary_term`
-    - `PUT _connector/_sync_job/{id}/_checkpoint` takes the write parameters with
-      `if_seq_no` and `if_primary_term`, answers 409 when the document changed and
+    - `PUT _connector/_sync_job/{id}/_checkpoint` takes the fields to set at the top
+      level of its body, with `streams`, `event`, `lease_timeout` in seconds, `claim`,
+      the `worker_id` and `write_epoch` of the owner, `if_seq_no` and `if_primary_term`.
+      It answers 409 when the document changed or names another owner, and
       `"result": "noop"` for a refused claim
     - `PUT _connector/_sync_job/{id}/_restart` takes the same body for a write that
       moves a job that ended back to `pending`
@@ -198,16 +207,23 @@ class ApiStreamingJobStore:
         response = await self._request(
             "PUT", STREAMING_JOB_PATH.format(connector_id=connector.id)
         )
-        return response.get("result") == "created"
+        return response.get("created") is True
 
     async def write(self, job_id, seq_no, primary_term, params):
-        restart = (params.get("doc") or {}).get("status") == "pending"
-        endpoint = "_restart" if restart else "_checkpoint"
+        doc = params.get("doc") or {}
+        endpoint = "_restart" if doc.get("status") == "pending" else "_checkpoint"
+        body = dict(doc) | (params.get("owner") or {})
+        for name in ("streams", "event"):
+            if params.get(name) is not None:
+                body[name] = params[name]
+        if params.get("lease") is not None:
+            body["lease_timeout"] = params["lease"] / 1000
+        if params.get("claim"):
+            body["claim"] = True
+        body |= {"if_seq_no": seq_no, "if_primary_term": primary_term}
         try:
             response = await self._request(
-                "PUT",
-                f"/_connector/_sync_job/{job_id}/{endpoint}",
-                body=params | {"if_seq_no": seq_no, "if_primary_term": primary_term},
+                "PUT", f"/_connector/_sync_job/{job_id}/{endpoint}", body=body
             )
         except ElasticNotFoundError as e:
             raise StreamingJobMissingError(job_id) from e

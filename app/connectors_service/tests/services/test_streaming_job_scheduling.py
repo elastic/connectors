@@ -199,8 +199,39 @@ async def test_failed_streaming_job_without_a_snapshot_waits_for_a_full_sync(
 
 async def test_running_streaming_job_is_left_to_its_worker(connector_index, source):
     job = stored_position(connector_index, 0)
-    job.update(status="in_progress", worker_id="w")
+    job.update(status="in_progress", worker_id="w", lease_expires_at=ago(-30))
     turn_off(connector_index)
+    writes = len(jobs_of(connector_index).writes)
+
+    await schedule(connector_index)
+
+    assert job["status"] == JobStatus.IN_PROGRESS.value
+    assert len(jobs_of(connector_index).writes) == writes
+
+
+async def test_job_whose_worker_died_is_ended_when_streaming_is_off(
+    connector_index, source
+):
+    job = stored_position(connector_index, 0, position={"offset": 7})
+    job.update(status="in_progress", worker_id="w", lease_expires_at=ago(-30))
+    turn_off(connector_index)
+
+    # The lease still runs on the clock of Elasticsearch.
+    await schedule(connector_index)
+    assert job["status"] == JobStatus.IN_PROGRESS.value
+
+    job["lease_expires_at"] = ago(5)
+    await schedule(connector_index)
+    assert job["status"] == JobStatus.CANCELED.value
+    assert job["position"] == {"offset": 7}
+    assert job["release_at"]
+
+
+async def test_job_whose_worker_died_is_left_to_the_next_worker_while_streaming_is_on(
+    connector_index, source
+):
+    job = stored_position(connector_index, 0, position={"offset": 7})
+    job.update(status="in_progress", worker_id="w", lease_expires_at=ago(5))
     writes = len(jobs_of(connector_index).writes)
 
     await schedule(connector_index)

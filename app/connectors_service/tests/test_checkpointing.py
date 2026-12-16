@@ -307,6 +307,12 @@ class FakeJobsServer:
             and expires is not None
             and expires > self.clock()
         )
+        owner = params.get("owner")
+        if owner is not None and (
+            source.get("worker_id"),
+            source.get("write_epoch"),
+        ) != (owner["worker_id"], owner["write_epoch"]):
+            applied = False
         if applied:
             apply_write(source, params, self.clock())
             doc["_seq_no"] += 1
@@ -330,8 +336,8 @@ class FakeJobsServer:
             try:
                 await self.create("jobs", job_id, self.new_job(connector_id))
             except ConflictError:
-                return {"result": "noop", "id": job_id}
-            return {"result": "created", "id": job_id}
+                return {"created": False, "id": job_id}
+            return {"created": True, "id": job_id}
         if method == "GET" and parts[:2] == ["_connector", "_sync_job"]:
             raw = await self.get("jobs", parts[2])
             return raw["_source"] | {
@@ -339,11 +345,31 @@ class FakeJobsServer:
                 "_primary_term": raw["_primary_term"],
             }
         if method == "PUT" and parts[-1] in ("_checkpoint", "_restart"):
-            body = dict(body)
-            return await self.write(
-                parts[2], body, body.pop("if_seq_no"), body.pop("if_primary_term")
-            )
+            return await self._api_write(parts[2], dict(body))
         raise NotImplementedError(path)
+
+    async def _api_write(self, job_id, body):
+        """The checkpoint endpoint: fields at the top level, and the identity of the owner on every write that is no claim."""
+        seq_no, primary_term = body.pop("if_seq_no"), body.pop("if_primary_term")
+        lease = body.pop("lease_timeout", None)
+        params = {
+            "streams": body.pop("streams", None),
+            "event": body.pop("event", None),
+            "max_events": 20,
+            "lease": None if lease is None else int(lease * 1000),
+            "claim": body.pop("claim", False),
+        }
+        if not params["claim"] and "worker_id" in body:
+            params["owner"] = {
+                "worker_id": body.pop("worker_id"),
+                "write_epoch": body.pop("write_epoch"),
+            }
+        params["doc"] = body
+        response = await self.write(job_id, params, seq_no, primary_term)
+        if "owner" in params and response["result"] == "noop":
+            msg = "another owner"
+            raise ConflictError(msg, Mock(status=409), {})
+        return response
 
     def new_job(self, connector_id):
         connector = Connector(

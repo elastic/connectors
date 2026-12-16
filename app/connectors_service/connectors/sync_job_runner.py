@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime, timezone
 
 import elasticsearch
+from connectors_sdk.catalog import SYNC_MODE_STREAMING
 from connectors_sdk.config import DataSourceFrameworkConfig
 from connectors_sdk.logger import logger
 from connectors_sdk.source import (
@@ -95,6 +96,7 @@ from connectors.streaming_state import (
     saturate,
     seed_streams,
     streaming_enabled,
+    wanted_definitions,
 )
 from connectors.utils import truncate_id
 
@@ -267,7 +269,7 @@ class SyncJobRunner:
             self.sync_job.log_debug("Instantiated data provider for the sync job.")
 
             if self.sync_job.is_content_sync():
-                self.data_provider.set_selected_streams(self.connector.selected_streams)
+                self.data_provider.set_selected_streams(self._streams_to_read())
 
             await self._prepare_checkpoints()
 
@@ -381,6 +383,24 @@ class SyncJobRunner:
             if self.data_provider is not None:
                 await self.data_provider.close()
 
+    def _streams_to_read(self):
+        """The selection of the connector. A streaming job leaves out the streams that wait for their snapshot."""
+        selected = self.connector.selected_streams
+        if self.sync_job.job_type != JobType.STREAMING:
+            return selected
+        started = self.sync_job.started_streams()
+        waiting = [
+            stream.get("name")
+            for stream in selected
+            if stream.get("sync_mode") == SYNC_MODE_STREAMING
+            and stream.get("name") not in started
+        ]
+        if waiting:
+            self.sync_job.log_info(
+                f"Not streaming {', '.join(waiting)} yet: streaming starts after the next full sync, which takes the snapshot"
+            )
+        return [stream for stream in selected if stream.get("name") not in waiting]
+
     async def _prepare_checkpoints(self):
         self.checkpoints = self._load_checkpoints()
         streaming = self.sync_job.job_type == JobType.STREAMING
@@ -478,6 +498,10 @@ class SyncJobRunner:
 
     def _write_epoch(self):
         return None if self._fence is None else self._fence.write_epoch
+
+    def _owner(self):
+        """The claim of this worker, which every write to the streaming job names."""
+        return self._worker_id, self._write_epoch()
 
     async def _start_fence(self, write_epoch, mark):
         """The job document names this worker by now. Everything read from the connector before this is outdated."""
@@ -581,7 +605,7 @@ class SyncJobRunner:
             doc["restart"] = restart | {"count": 0, "next_attempt_at": None}
         streams = self._changed_stream_counts()
         await self.sync_job.owner_write(
-            self._worker_id,
+            self._owner(),
             doc=doc,
             streams=streams or None,
             lease_timeout=self._lease_timeout(),
@@ -859,6 +883,7 @@ class SyncJobRunner:
         generation = job.generation
         if refresh.changed:
             generation = refresh.new_generation(generation + 1)
+        refresh.reading(JobStatus.IN_PROGRESS.value)
         reason = (
             f"claimed by worker {self._worker_id}"
             if taken_from is None
@@ -989,7 +1014,7 @@ class SyncJobRunner:
             # The position only moves past a rejected document together with its record.
             doc.update(self._rejected_record())
         await self.sync_job.owner_write(
-            self._worker_id,
+            self._owner(),
             self._generation,
             doc=doc,
             lease_timeout=self._lease_timeout(),
@@ -1073,7 +1098,7 @@ class SyncJobRunner:
         try:
             try:
                 await job.owner_write(
-                    self._worker_id,
+                    self._owner(),
                     self._generation if position is not None else None,
                     doc=doc,
                     streams=streams or None,
@@ -1084,7 +1109,7 @@ class SyncJobRunner:
                 doc.pop("checkpointed_at", None)
                 position = None
                 await job.owner_write(
-                    self._worker_id, doc=doc, streams=streams or None, event=change
+                    self._owner(), doc=doc, streams=streams or None, event=change
                 )
         except StaleWorkerError as e:
             self.sync_job.log_warning(
@@ -1119,9 +1144,13 @@ class SyncJobRunner:
         index = self.sync_job.index
         job = await index.streaming_job(self.connector.id)
         if job is None:
+            # A stream that is selected for streaming was read for it, whether streaming is on yet or not.
             if not (
-                streaming_enabled(self.connector)
-                and has_streaming_streams(self.connector)
+                wanted_definitions(self.connector)
+                or (
+                    streaming_enabled(self.connector)
+                    and has_streaming_streams(self.connector)
+                )
             ):
                 return
             job, _ = await index.create_streaming_job(self.connector)

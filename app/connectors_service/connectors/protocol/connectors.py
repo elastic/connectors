@@ -685,8 +685,13 @@ class StreamingJob(SyncJob):
             if stream.get("snapshot") == SNAPSHOT_DONE
         }
 
-    def held_by(self, worker_id):
-        return self.worker_id == worker_id and self.status.value in RUNNING_STATUSES
+    def held_by(self, worker_id, write_epoch):
+        """Whether the claim a worker made with `write_epoch` is the one that runs the job."""
+        return (
+            self.worker_id == worker_id
+            and self.write_epoch == write_epoch
+            and self.status.value in RUNNING_STATUSES
+        )
 
     def lease_expired(self):
         """By the clock of this host, which is only a hint: a claim is decided by the clock of Elasticsearch."""
@@ -712,12 +717,14 @@ class StreamingJob(SyncJob):
         lease_timeout=None,
         claim=False,
         check=None,
+        owner=None,
     ):
         """Updates the document if it is still the one in memory, raises `elasticsearch.ConflictError` otherwise.
 
         Returns `False` for a claim while the lease of another worker runs.
         `lease_timeout` are the seconds after which another worker may claim the job.
         `check` is called with the copy in memory right before the write is sent.
+        `owner` is the id of the worker and the write epoch of its claim, which the document has to name.
         """
         params = {
             "doc": doc,
@@ -732,6 +739,10 @@ class StreamingJob(SyncJob):
             if check is not None:
                 # Another task can have read the document again while this one waited for the lock.
                 check()
+            if owner is not None:
+                params["owner"] = dict(
+                    zip(("worker_id", "write_epoch"), owner, strict=True)
+                )
             try:
                 result = await store.write(
                     self.id, self._seq_no, self._primary_term, params
@@ -740,6 +751,9 @@ class StreamingJob(SyncJob):
                 msg = f"The streaming job document {self.id} does not exist anymore"
                 raise StreamingJobLostError(msg) from e
             if not result["applied"]:
+                if owner is not None:
+                    msg = "The streaming job names another worker or another claim."
+                    raise StaleWorkerError(msg)
                 return False
             apply_write(self._source, params, datetime.now(timezone.utc))
             for key in ("last_seen", "lease_expires_at"):
@@ -749,24 +763,26 @@ class StreamingJob(SyncJob):
             self._primary_term = result["_primary_term"]
         return True
 
-    def _check_owner(self, worker_id, generation):
-        if not self.held_by(worker_id):
+    def _check_owner(self, owner, generation):
+        if not self.held_by(*owner):
             msg = "Another worker took the streaming job over or another process ended it."
             raise StaleWorkerError(msg)
         if generation is not None and generation != self.generation:
             raise StreamingGenerationChangedError
 
-    async def owner_write(self, worker_id, generation=None, **changes):
+    async def owner_write(self, owner, generation=None, **changes):
         """A write of the worker that holds the lease, which is checked on the document the write applies to.
 
-        Raises `StaleWorkerError` when `worker_id` no longer runs the job, and
-        `StreamingGenerationChangedError` when `generation` is given and no longer current.
+        `owner` is the id of the worker and the write epoch of its claim. Raises `StaleWorkerError`
+        when that claim no longer runs the job, and `StreamingGenerationChangedError` when
+        `generation` is given and no longer current.
         """
         for attempt in range(OWNER_WRITE_ATTEMPTS):
             try:
                 await self.write(
                     **changes,
-                    check=partial(self._check_owner, worker_id, generation),
+                    check=partial(self._check_owner, owner, generation),
+                    owner=owner,
                 )
                 return
             except ConflictError:
