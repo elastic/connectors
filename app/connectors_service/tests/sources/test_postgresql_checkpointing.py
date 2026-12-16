@@ -104,6 +104,7 @@ class FakeDatabase:
         self.fetch_size = None
         self.network_timeout = 60
         self.table_snapshots = []
+        self.high_water_snapshots = []
 
     def client(self, **kwargs):
         self.tables = kwargs["tables"]
@@ -154,7 +155,12 @@ class FakeDatabase:
             if column.key_position is not None
         ]
 
-    async def cursor_high_water(self, table, column):
+    async def cursor_high_water(self, table, column, snapshot=None):
+        self.high_water_snapshots.append(
+            TABLE_SNAPSHOT
+            if isinstance(snapshot, TableSnapshot)
+            else getattr(snapshot, "name", None)
+        )
         values = [
             row[column.name]
             for row in self.data[table].rows
@@ -1174,6 +1180,16 @@ async def test_incremental_sync_deletes_a_row_that_stopped_matching_the_basic_ru
     assert es.docs == {}
     assert job_index.source["deleted_document_count"] == 1
     assert runner.sync_orchestrator.error_monitor.total_error_count == 0
+
+
+async def test_full_sync_reads_the_cursor_in_the_snapshot_of_the_table(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2)}
+
+    await full_sync(connector_index)
+
+    assert database.high_water_snapshots == [TABLE_SNAPSHOT]
 
 
 def colliding_tables():

@@ -1635,6 +1635,17 @@ async def test_cursor_high_water(rows, expected):
 
 
 @pytest.mark.asyncio
+async def test_cursor_high_water_is_read_in_the_snapshot_of_the_rows():
+    client = create_client(FakeEngine([POSITION_COLUMN], []))
+    snapshot = object()
+    client._snapshot_page = AsyncMock(return_value=([POSITION_COLUMN], [("7",)]))
+
+    assert await client.cursor_high_water(TABLE, UPDATED_AT, snapshot) == "7"
+
+    assert client._snapshot_page.await_args.args[1:] == (None, snapshot)
+
+
+@pytest.mark.asyncio
 async def test_table_columns():
     connection = ConnectionAsync()
     async with create_postgresql_source() as source:

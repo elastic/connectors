@@ -837,12 +837,6 @@ class PostgreSQLDataSource(BaseDataSource):
 
         state = (checkpoint.state if checkpoint is not None else None) or {}
         position = state.get("pk")
-        if "cursor" in state:
-            cursor_state = state["cursor"]
-        else:
-            # Rows that change while the table is read get a cursor value above this one, so the first incremental sync starts here.
-            cursor_state = await self._cursor_high_water(table, columns)
-
         where, parameters = None, None
         if position is not None:
             queries = self.postgresql_client.queries
@@ -857,6 +851,11 @@ class PostgreSQLDataSource(BaseDataSource):
             snapshot = own_snapshot = await self.postgresql_client.table_snapshot()
         unsaved = 0
         try:
+            if "cursor" in state:
+                cursor_state = state["cursor"]
+            else:
+                # Read in the snapshot of the rows, the first incremental sync starts at the changes they don't have.
+                cursor_state = await self._cursor_high_water(table, columns, snapshot)
             async for doc, position in self._table_docs(
                 table, key, key, where, parameters, snapshot=snapshot
             ):
@@ -877,11 +876,11 @@ class PostgreSQLDataSource(BaseDataSource):
             complete=True,
         )
 
-    async def _cursor_high_water(self, table, columns):
+    async def _cursor_high_water(self, table, columns, snapshot=None):
         cursor = self._cursor_column(table, columns)
         if cursor is None:
             return None
-        value = await self.postgresql_client.cursor_high_water(table, cursor)
+        value = await self.postgresql_client.cursor_high_water(table, cursor, snapshot)
         return {"column": cursor.name, "value": value, "pk": None}
 
     async def _snapshot_query(self, rule):

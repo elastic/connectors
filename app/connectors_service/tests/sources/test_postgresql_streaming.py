@@ -536,6 +536,21 @@ async def test_full_sync_reads_in_the_snapshot_of_a_new_slot(
     assert [connection.closed for connection in database.connections] == [True]
 
 
+async def test_full_sync_reads_the_cursor_of_an_incremental_table_in_the_snapshot(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1, 2)}
+    select(connector_index, streaming=["a"])
+    connector_index.source["selected_streams"].append(
+        {"name": stream("b"), "sync_mode": "incremental", "cursor_field": "updated_at"}
+    )
+
+    await full_sync(connector_index)
+
+    assert database.high_water_snapshots == ["snapshot-1"]
+    assert streams(connector_index)[stream("b")]["state"]["cursor"]["value"]
+
+
 async def test_full_sync_without_streaming_tables_creates_no_slot(
     es, connector_index, database
 ):

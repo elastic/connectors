@@ -290,11 +290,11 @@ class PostgreSQLClient:
             tables.setdefault(table, []).append(Column(*column))
         return tables
 
-    async def cursor_high_water(self, table, column):
+    async def cursor_high_water(self, table, column, snapshot=None):
         query = self.queries.cursor_high_water(
             schema=self.schema, table=table, column=column
         )
-        _, rows = await self._page(query)  # pyright: ignore
+        _, rows = await self._snapshot_page(query, None, snapshot)  # pyright: ignore
         return rows[0][0] if rows else None
 
     async def cursor_ceiling(self, column, value):
