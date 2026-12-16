@@ -316,9 +316,9 @@ class MongoDataSource(BaseDataSource):
         doc[STREAM_FIELD] = self._stream_name()
         return doc
 
-    async def _change_stream_start(self):
+    async def _change_stream_start(self, session=None):
         """The position a change stream has to start from to see every write that a read started now can miss."""
-        response = await self.get_client().admin.command("ping")
+        response = await self.get_client().admin.command("ping", session=session)
         operation_time = response.get("operationTime")
         # Only replica set members report an operation time.
         if operation_time is None:
@@ -329,28 +329,34 @@ class MongoDataSource(BaseDataSource):
         client = self.get_client()
         db = client[self.configuration["database"]]
         collection = db[self.configuration["collection"]]
-        change_stream_start = await self._change_stream_start()
 
-        if filtering and filtering.has_advanced_rules():
-            advanced_rules = filtering.get_advanced_rules()
+        # In a causally consistent session a secondary that is behind waits until it has caught up with the start position.
+        session = await client.start_session(causal_consistency=True)
+        try:
+            change_stream_start = await self._change_stream_start(session)
 
-            if "find" in advanced_rules:
-                find_kwargs = advanced_rules.get("find", {})
+            if filtering and filtering.has_advanced_rules():
+                advanced_rules = filtering.get_advanced_rules()
 
-                async for doc in collection.find(**find_kwargs):
+                if "find" in advanced_rules:
+                    find_kwargs = advanced_rules.get("find", {})
+
+                    async for doc in collection.find(**find_kwargs, session=session):
+                        yield self._stream_doc(doc), None
+
+                elif "aggregate" in advanced_rules:
+                    aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
+                    pipeline = aggregate_kwargs.pop("pipeline", [])
+
+                    async for doc in collection.aggregate(
+                        pipeline=pipeline, **aggregate_kwargs, session=session
+                    ):
+                        yield self._stream_doc(doc), None
+            else:
+                async for doc in collection.find(session=session):
                     yield self._stream_doc(doc), None
-
-            elif "aggregate" in advanced_rules:
-                aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
-                pipeline = aggregate_kwargs.pop("pipeline", [])
-
-                async for doc in collection.aggregate(
-                    pipeline=pipeline, **aggregate_kwargs
-                ):
-                    yield self._stream_doc(doc), None
-        else:
-            async for doc in collection.find():
-                yield self._stream_doc(doc), None
+        finally:
+            await session.end_session()
 
         yield Checkpoint(self._stream_name(), change_stream_start, complete=True)
 
