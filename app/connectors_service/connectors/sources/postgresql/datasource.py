@@ -33,6 +33,7 @@ from connectors.sources.postgresql.validator import PostgreSQLAdvancedRulesValid
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    QueryIdColumnsError,
     hash_id,
     map_column_names,
 )
@@ -326,10 +327,7 @@ class PostgreSQLDataSource(BaseDataSource):
             primary_key_columns = id_columns
 
         if not primary_key_columns:
-            self._logger.warning(
-                f"Skipping tables {', '.join(tables)} from database {self.database} since no primary key is associated with them. Assign primary key to the tables to index it in the next sync interval."
-            )
-            return
+            raise QueryIdColumnsError.no_key(tables, query)
 
         async for row in self.yield_rows_for_query(
             primary_key_columns=primary_key_columns, tables=tables, query=query
@@ -374,11 +372,9 @@ class PostgreSQLDataSource(BaseDataSource):
                 column_names=column_names, schema=self.schema, tables=tables
             )
 
-            if set(primary_key_columns) - set(column_names):
-                self._logger.warning(
-                    f"Skipping query {query} for tables {', '.join(tables)} as primary key column or unique ID column name is not present in query."
-                )
-                return
+            missing = set(primary_key_columns) - set(column_names)
+            if missing:
+                raise QueryIdColumnsError.not_returned(tables, query, missing)
 
             async for row in streamer:
                 yield dict(zip(column_names, row, strict=True))
