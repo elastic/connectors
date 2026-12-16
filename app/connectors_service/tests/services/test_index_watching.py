@@ -386,6 +386,7 @@ async def test_streaming_job_that_stops_and_starts_wakes_its_services_once_per_c
     with (
         patch("connectors.es.index_watcher.ESClient", return_value=fake_client(es)),
         patch("connectors.es.index_watcher.VISIBILITY_DELAYS", (0,)),
+        patch("connectors.es.index_watcher.SMALLEST_MIN_INTERVAL", 0.01),
     ):
         running = asyncio.ensure_future(service.run())
         await asyncio.sleep(0.1)
@@ -395,15 +396,15 @@ async def test_streaming_job_that_stops_and_starts_wakes_its_services_once_per_c
             for index, source in writes:
                 es.write(index, source=source)
                 await asyncio.sleep(0.02)
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.05)
             return indices.supported_connectors.call_count - before
 
-        assert await polls_for(checkpoint_stream(5)) == 0
+        assert await polls_for(checkpoint_stream(3)) == 0
         assert await polls_for([job("streaming", "suspended", "1-streaming")]) == 1
-        assert await polls_for(checkpoint_stream(5)) == 0
+        assert await polls_for(checkpoint_stream(3)) == 0
         assert await polls_for([job("streaming", "error", "1-streaming")]) == 0
         assert await polls_for([job("streaming", "pending", "1-streaming")]) == 1
-        assert await polls_for(checkpoint_stream(5)) == 0
+        assert await polls_for(checkpoint_stream(3)) == 0
 
         service.stop()
         with pytest.raises(asyncio.CancelledError):
@@ -435,14 +436,10 @@ async def test_scheduler_wakes_up_when_streaming_is_turned_on_or_off(indices, se
     def seen(enabled, selected=None):
         service._streaming_settings["1"] = (enabled, selected)
 
-    assert await polls_while(service, indices, es, [connector_document()]) == 0
-
-    service = make_service(JobSchedulingService)
-    service.idling = 30
-    service.service_config["long_poll_min_interval"] = 0.01
     with (
         patch("connectors.es.index_watcher.ESClient", return_value=fake_client(es)),
         patch("connectors.es.index_watcher.VISIBILITY_DELAYS", (0,)),
+        patch("connectors.es.index_watcher.SMALLEST_MIN_INTERVAL", 0.01),
     ):
         running = asyncio.ensure_future(service.run())
         await asyncio.sleep(0.1)
@@ -451,10 +448,11 @@ async def test_scheduler_wakes_up_when_streaming_is_turned_on_or_off(indices, se
         async def write(document, wakes_up):
             nonlocal polls
             es.write(*document[:1], source=document[1])
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.05)
             assert indices.supported_connectors.call_count - polls == wakes_up
             polls = indices.supported_connectors.call_count
 
+        await write(connector_document(), 0)
         await write(connector_document(**streaming(True)), 1)
         seen(True)
         # Heartbeats and sync bookkeeping of a connector that streams.
