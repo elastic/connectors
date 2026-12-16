@@ -46,6 +46,7 @@ from connectors_sdk.source import (
     BaseDataSource,
     Checkpoint,
     ConfigurableFieldValueError,
+    MalformedConfigurationError,
     SnapshotRestartRequired,
     StreamingResyncRequired,
 )
@@ -171,6 +172,7 @@ NATURAL_ORDER = [("$natural", 1)]
 READ_ORDER_ID = "_id"
 READ_ORDER_NATURAL = "natural"
 READ_ORDERS = (READ_ORDER_ID, READ_ORDER_NATURAL)
+FIELDS_ADDED_LATER = {"read_order"}
 
 
 class StreamNotSelectedError(Exception):
@@ -512,7 +514,7 @@ class MongoDataSource(BaseDataSource):
         self.password = self.configuration["password"]
         self.datetime_conversion = self.configuration["datetime_conversion"]
         self.tls_insecure = self.configuration["tls_insecure"]
-        self.read_order = self.configuration["read_order"]
+        self.read_order = self.configuration.get("read_order", READ_ORDER_ID)
         self.collection = None
         self._out_of_range_dates = 0
         self._out_of_range_documents = 0
@@ -629,6 +631,17 @@ class MongoDataSource(BaseDataSource):
                 "value": READ_ORDER_ID,
             },
         }
+
+    def validate_config_fields(self):
+        # A sync job that was created before the service added a field to its connector runs with the default of that field.
+        missing = (
+            set(self.get_simple_configuration())
+            - set(self.configuration.to_dict())
+            - FIELDS_ADDED_LATER
+        )
+        if missing:
+            msg = f"Connector has missing configuration fields: {', '.join(sorted(missing))}"
+            raise MalformedConfigurationError(msg)
 
     def get_client(self):
         if self.client is None:

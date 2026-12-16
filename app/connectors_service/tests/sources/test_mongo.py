@@ -37,6 +37,8 @@ from connectors_sdk.source import (
     STREAM_FIELD,
     Checkpoint,
     ConfigurableFieldValueError,
+    DataSourceConfiguration,
+    MalformedConfigurationError,
     SnapshotRestartRequired,
     StreamingResyncRequired,
 )
@@ -1904,6 +1906,20 @@ async def test_natural_order_keeps_the_options_of_an_advanced_rule():
     assert c.find_calls[0]["projection"] == ["title"]
     assert c.find_calls[0]["hint"] == [("$natural", 1)]
     assert items[-1] == Checkpoint(STREAM, None, complete=True)
+
+
+def test_job_from_before_the_read_order_setting_runs_with_the_default():
+    configuration = MongoDataSource.get_default_configuration()
+    del configuration["read_order"]
+
+    source = MongoDataSource(DataSourceConfiguration(configuration))
+    source.validate_config_fields()
+
+    assert source.read_order == "_id"
+
+    del configuration["collection"]
+    with pytest.raises(MalformedConfigurationError, match="collection"):
+        MongoDataSource(DataSourceConfiguration(configuration)).validate_config_fields()
 
 
 @pytest.mark.asyncio
