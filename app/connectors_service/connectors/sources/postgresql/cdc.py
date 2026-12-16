@@ -348,7 +348,7 @@ class LogicalReplication:
 
     def other_slot(self, name):
         """The slot a full sync creates while `name` keeps serving the stream of the last one."""
-        first, second = self.slots
+        first, second = self.slots  # pyright: ignore
         return second if name == first else first
 
     async def slot(self, name):

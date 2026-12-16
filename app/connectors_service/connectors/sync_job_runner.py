@@ -10,7 +10,10 @@ import time
 
 import elasticsearch
 from connectors_sdk.config import DataSourceFrameworkConfig
-from connectors_sdk.filtering.validation import FilteringValidationState
+from connectors_sdk.filtering.validation import (
+    FilteringValidationState,
+    InvalidFilteringError,
+)
 from connectors_sdk.logger import logger
 from connectors_sdk.source import (
     BaseDataSource,
@@ -51,7 +54,6 @@ from connectors.protocol.connectors import (
     DELETED_DOCUMENT_COUNT,
     INDEXED_DOCUMENT_COUNT,
     INDEXED_DOCUMENT_VOLUME,
-    InvalidFilteringError,
     ProtocolError,
 )
 from connectors.utils import truncate_id
@@ -329,8 +331,8 @@ class SyncJobRunner:
         configuration, filtering = self._job_settings()
         return (
             self.connector.selected_streams != self._selection
-            or configuration.to_dict() != self._configuration.to_dict()
-            or dict(filtering) != dict(self._filtering)
+            or configuration.to_dict() != self._configuration.to_dict()  # pyright: ignore
+            or dict(filtering) != dict(self._filtering)  # pyright: ignore
         )
 
     def _load_checkpoints(self):

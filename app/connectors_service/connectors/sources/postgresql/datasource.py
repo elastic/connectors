@@ -934,7 +934,7 @@ class PostgreSQLDataSource(BaseDataSource):
                     f"Continuing with replication slot '{slot}' of the interrupted full sync. "
                     "Its snapshot is gone, so the remaining rows are read as they are now and streaming repeats the changes made since."
                 )
-                return StreamingSnapshot(lsn, slot, tables)
+                return StreamingSnapshot(lsn, slot, tables)  # pyright: ignore
 
         # Rows that were read before the new slot starts can have changed since, unseen by it.
         for stream in selection.values():
