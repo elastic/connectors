@@ -298,18 +298,18 @@ Decided on 16 December 2026. The code on this branch does not do this yet.
 
 ## Rerun
 
-The harness is not part of the repository. It is in `/private/tmp/claude-501/s/770614471971/scratchpad/stream-fencing/`: `harness.py` and `esproxy.py` from the MongoDB hardening, and the scenarios `f1_fence.py`, `f2_health.py`, `f3_sql_lag.py` and `f4_idle.py`. It needs Docker, the `mongo:7` image, an Elasticsearch on `localhost:19551` and the virtual environment of this repository. Containers are named `sfen-*` and use ports 19550 to 19599.
+The harness is in [`app/connectors_service/tests/sources/fixtures/streaming/hardening`](../../app/connectors_service/tests/sources/fixtures/streaming/hardening/README.md): the scenarios `f1_fence.py`, `f2_health.py`, `f3_sql_lag.py` and `f4_idle.py`, on `harness.py` and `esproxy.py` of the [MongoDB hardening](../../app/connectors_service/tests/sources/fixtures/mongodb/hardening/README.md). It needs Docker, the `mongo:7` image, an Elasticsearch on `localhost:19551` (`MDBH_ES_URL`) and the virtual environment of this repository. Containers are named `sfen-*` (`MDBH_PREFIX`) and use ports 19550 to 19599 (`MDBH_PORT_BASE`).
 
 ```sh
-cd /private/tmp/claude-501/s/770614471971/scratchpad/stream-fencing
+cd app/connectors_service/tests/sources/fixtures/streaming/hardening
 export MDBH_STOCK=1 ALLOW_ES_VERSION_MISMATCH=true
-PY=<repository>/app/connectors_service/.venv/bin/python
+PY=../../../../../.venv/bin/python
 $PY f1_fence.py freeze 12 --takeover 10            # a frozen worker comes back
 $PY f1_fence.py partition 12 --takeover 10         # requests in flight arrive late
 $PY f1_fence.py partition 3 --takeover 10 --hold 90   # 90 seconds after the new worker caught up
 $PY f4_idle.py 3 --idle 60                         # a frozen full sync comes back
 $PY f3_sql_lag.py postgresql                       # lag, also mysql and mssql
-MDBH_BASE=1 $PY f1_fence.py freeze 4 --takeover 60    # the code before this change
+MDBH_BASE=1 MDBH_BASE_DIR=<worktree>/app/connectors_service $PY f1_fence.py freeze 4 --takeover 60    # the code before this change
 $PY f2_health.py poison                            # rejected documents
 $PY f2_health.py breaker
 $PY f2_health.py blocked

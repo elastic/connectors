@@ -466,7 +466,7 @@ class BaseDataSource:
         self._sync_cursor = None
         self._checkpoints = {}
         self._synced_streams = {}
-        self._selected_streams = {}
+        self._selected_streams = None
         self.connector_id = None
 
         if self.configuration.get("use_text_extraction_service"):
@@ -845,11 +845,16 @@ class BaseDataSource:
     def set_selected_streams(self, selected_streams):
         """Receives the streams the user selected before a content sync starts.
 
-        `selected_streams` are `SelectedStream`s or their dictionaries. Without a
-        selection the source decides from its configuration what to sync.
+        `selected_streams` are `SelectedStream`s or their dictionaries. `None` is no
+        selection, the source then decides from its configuration what to sync. An
+        empty list selects no stream.
         """
+        if selected_streams is None:
+            self._selected_streams = None
+            return
+
         selected = {}
-        for stream in selected_streams or []:
+        for stream in selected_streams:
             if not isinstance(stream, SelectedStream):
                 if not stream.get("name"):
                     self._logger.warning(
@@ -861,11 +866,11 @@ class BaseDataSource:
         self._selected_streams = selected
 
     def selected_streams(self):
-        """The selected streams by name, empty when the user selected none."""
+        """The selected streams by name, `None` when the user made no selection."""
         return self._selected_streams
 
     def selected_stream(self, name):
-        return self._selected_streams.get(name)
+        return (self._selected_streams or {}).get(name)
 
     async def stream_mappings(self):
         """Returns Elasticsearch field mappings for the documents of the selected streams, by document field.

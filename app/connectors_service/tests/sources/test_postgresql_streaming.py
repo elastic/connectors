@@ -1837,6 +1837,19 @@ async def test_streaming_needs_a_selected_table(es, connector_index, database):
     assert position(connector_index, "a") == "0/1000"
 
 
+async def test_streaming_with_an_empty_selection_opens_no_replication_stream(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    select(connector_index)
+
+    assert "is selected with the sync mode 'streaming'" in await failed_streaming(
+        connector_index
+    )
+    assert position(connector_index, "a") == "0/1000"
+
+
 async def test_streaming_needs_a_full_sync_first(es, connector_index, database):
     database.data = {"a": table(1)}
     select(connector_index, full=["a"])

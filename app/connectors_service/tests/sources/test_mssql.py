@@ -21,6 +21,7 @@ from connectors.sources.mssql import (
     MSSQLDataSource,
     MSSQLQueries,
 )
+from connectors.sources.shared.database.generic_database import QueryIdColumnsError
 from connectors.sources.shared.database.sql_source import NUMERIC, OTHER, Column
 from tests.sources.support import create_source as create_source_with_defaults
 from tests.sources.test_generic_database import ConnectionSync, mock_sync_db_engine
@@ -596,10 +597,11 @@ async def test_get_tables_to_fetch():
 async def test_yield_docs_custom_query():
     async with create_source(MSSQLDataSource) as source:
         source.mssql_client.get_table_primary_key = AsyncMock(return_value=[])
-        async for _ in source._yield_docs_custom_query(
-            ["tables"], "select * form tables"
-        ):
-            pass
+        with pytest.raises(QueryIdColumnsError, match="have no primary key"):
+            async for _ in source._yield_docs_custom_query(
+                ["tables"], "select * form tables"
+            ):
+                pass
 
 
 def mock_data_streamer(column_names, rows):
@@ -617,12 +619,12 @@ def mock_data_streamer(column_names, rows):
     [
         # the query selects the primary key: one document per row
         (["ids", "names"], None, ["xe_dbo_emp_table_1", "xe_dbo_emp_table_2"]),
-        # the query does not select the primary key: the query is skipped
-        (["names"], None, []),
+        # the query does not select the primary key: the sync fails
+        (["names"], None, None),
         # the query selects the configured id column: one document per row
         (["names"], ["names"], ["xe_dbo_emp_table_abcd", "xe_dbo_emp_table_xyz"]),
-        # the query does not select the configured id column: the query is skipped
-        (["ids"], ["names"], []),
+        # the query does not select the configured id column: the sync fails
+        (["ids"], ["names"], None),
     ],
 )
 async def test_yield_docs_custom_query_requires_id_columns_in_query(
@@ -642,14 +644,15 @@ async def test_yield_docs_custom_query_requires_id_columns_in_query(
         if id_columns:
             id_columns = [f"dbo_emp_table_{column}" for column in id_columns]
 
-        docs = [
-            doc
-            async for doc in source._yield_docs_custom_query(
-                ["emp_table"], "select ... from emp_table", id_columns=id_columns
-            )
-        ]
+        docs = source._yield_docs_custom_query(
+            ["emp_table"], "select ... from emp_table", id_columns=id_columns
+        )
 
-        assert [doc["_id"] for doc in docs] == expected_ids
+        if expected_ids is None:
+            with pytest.raises(QueryIdColumnsError, match="does not return"):
+                await anext(docs)
+        else:
+            assert [doc["_id"] async for doc in docs] == expected_ids
 
 
 def test_table_last_update_time_query_reads_the_current_database_only():
