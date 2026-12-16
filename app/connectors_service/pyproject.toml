@@ -90,7 +90,7 @@ dependencies = [
 [project.optional-dependencies]
 tests = [
     "aioresponses==0.7.6",
-    "faker==18.11.2",
+    "faker==40.63.0",
     "freezegun==1.2.2",
     "ruff==0.17.7",
     "perf8@git+https://github.com/elastic/perf8#egg=perf8",
@@ -107,7 +107,7 @@ tests = [
 ftest= [
     "asyncpg==0.29.0",
     "boto3==1.34.69",
-    "faker==18.11.2",
+    "faker==40.63.0",
     "flask==2.3.2",
     "flask_limiter==3.3.1",
     "google-auth==2.40.3",
