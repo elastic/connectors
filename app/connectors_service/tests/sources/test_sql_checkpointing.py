@@ -719,6 +719,100 @@ async def test_full_sync_with_advanced_rules_reads_every_query_as_a_stream(
     assert set(es.docs) == sync.ids("a", 2, 3)
 
 
+QUERY_A = "select * from a"
+QUERY_B = "select * from b"
+TWO_ROWS = (["id", "name"], [(1, "one"), (2, "two")])
+
+
+def query_rules(*rules):
+    return {"advanced_snippet": {"value": list(rules)}}
+
+
+@pytest.mark.parametrize(
+    "rule, lose_id",
+    [
+        (
+            {"tables": ["a"], "query": QUERY_A, "id_columns": ["id"]},
+            lambda database: database.query_results.update(
+                {QUERY_A: (["name"], [("one",)])}
+            ),
+        ),
+        (
+            {"tables": ["a"], "query": QUERY_A},
+            lambda database: database.query_results.update(
+                {QUERY_A: (["name"], [("one",)])}
+            ),
+        ),
+        (
+            {"tables": ["a"], "query": QUERY_A},
+            lambda database: database.data.update({"a": table(1, key=())}),
+        ),
+    ],
+    ids=["id_column_not_in_query", "primary_key_not_in_query", "tables_without_key"],
+)
+async def test_query_without_its_id_columns_fails_the_sync_and_deletes_nothing(
+    es, sync, database, rule, lose_id
+):
+    if not sync.dialect.advanced_rules:
+        pytest.skip("no advanced sync rules")
+    database.data = {"a": table(1, 2), "b": table(1, 2)}
+    database.query_results = {QUERY_A: TWO_ROWS, QUERY_B: TWO_ROWS}
+    rules = query_rules({"tables": ["b"], "query": QUERY_B}, rule)
+    await sync.full(filtering=rules)
+    assert set(es.docs) == sync.ids("a", 1, 2) | sync.ids("b", 1, 2)
+
+    lose_id(database)
+    database.query_results[QUERY_B] = (["id", "name"], [(1, "one")])
+    job_index = await sync.run_job(filtering=rules)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert QUERY_A in job_index.source["error"]
+    assert "id columns" in job_index.source["error"]
+    assert job_index.source["deleted_document_count"] == 0
+    assert set(es.docs) == sync.ids("a", 1, 2) | sync.ids("b", 1, 2)
+
+    database.data["a"] = table(1, 2)
+    database.query_results[QUERY_A] = (["id", "name"], [(2, "two")])
+    await sync.full(filtering=rules)
+
+    assert set(es.docs) == sync.ids("a", 2) | sync.ids("b", 1)
+
+
+async def test_query_that_returns_no_rows_deletes_the_documents_it_wrote_before(
+    es, sync, database
+):
+    if not sync.dialect.advanced_rules:
+        pytest.skip("no advanced sync rules")
+    database.data = {"a": table(1, 2), "b": table(1, 2)}
+    database.query_results = {QUERY_A: TWO_ROWS, QUERY_B: TWO_ROWS}
+    rules = query_rules(
+        {"tables": ["a"], "query": QUERY_A, "id_columns": ["id"]},
+        {"tables": ["b"], "query": QUERY_B},
+    )
+    await sync.full(filtering=rules)
+
+    database.query_results[QUERY_A] = (["id", "name"], [])
+    await sync.full(filtering=rules)
+
+    assert set(es.docs) == sync.ids("b", 1, 2)
+
+
+async def test_incremental_sync_keeps_the_documents_of_a_query_without_its_id_columns(
+    es, sync, database
+):
+    if not sync.dialect.advanced_rules:
+        pytest.skip("no advanced sync rules")
+    database.data = {"a": table(1, 2)}
+    database.query_results = {QUERY_A: TWO_ROWS}
+    rules = query_rules({"tables": ["a"], "query": QUERY_A, "id_columns": ["id"]})
+    await sync.full(filtering=rules)
+
+    database.query_results[QUERY_A] = (["name"], [("one",)])
+    await sync.incremental(filtering=rules)
+
+    assert set(es.docs) == sync.ids("a", 1, 2)
+
+
 async def test_incremental_sync_reads_the_rows_above_the_cursor(es, sync, database):
     database.data = {
         "a": FakeTable(row(1, 10), row(2, 20), row(3, 30)),
@@ -1084,6 +1178,90 @@ async def test_mysql_deletes_the_documents_of_a_deselected_stream(es, mysql):
 
     assert set(es.docs) == mysql.ids("a", 1)
     assert mysql.streams()[mysql.stream("b")]["state"] == {"retired": True}
+
+
+@pytest.fixture(params=[MYSQL, MSSQL], ids=lambda dialect: dialect.name)
+def selecting(request):
+    with connector(request.param) as sync:
+        yield sync
+
+
+@pytest.mark.parametrize("stored", ["absent", None])
+async def test_missing_selection_syncs_the_configured_tables(es, selecting, stored):
+    database = selecting.database
+    database.data = {"a": table(1), "b": table(1), "c": table(1)}
+    if stored is None:
+        selecting.connector_index.source["selected_streams"] = None
+
+    await selecting.full(tables=["a", "b"])
+
+    assert set(es.docs) == selecting.ids("a", 1) | selecting.ids("b", 1)
+
+    database.data["a"].rows.append(row(2, updated_at=5))
+    await selecting.incremental(tables=["a", "b"])
+
+    assert set(es.docs) == selecting.ids("a", 1, 2) | selecting.ids("b", 1)
+
+
+async def test_empty_selection_selects_no_stream(es, selecting):
+    database = selecting.database
+    database.data = {"a": table(1), "b": table(1)}
+    select(selecting)
+
+    await selecting.full()
+
+    assert database.read_ids == []
+    assert es.docs == {}
+
+    await selecting.incremental()
+
+    assert database.read_ids == []
+    assert es.docs == {}
+
+
+async def test_deselecting_every_stream_deletes_their_documents_like_deselecting_one(
+    es, selecting
+):
+    database = selecting.database
+    database.data = {"a": table(1), "b": table(1)}
+    # A user who cannot see every table can still deselect all of them.
+    database.sees_every_table = False
+    await selecting.full()
+
+    select(selecting)
+    database.data["a"].rows.append(row(2, updated_at=5))
+    database.read_ids.clear()
+    await selecting.incremental()
+
+    assert database.read_ids == []
+    assert set(es.docs) == selecting.ids("a", 1) | selecting.ids("b", 1)
+
+    await selecting.full()
+
+    assert database.read_ids == []
+    assert es.docs == {}
+    assert {stream["state"]["retired"] for stream in selecting.streams().values()} == {
+        True
+    }
+
+
+async def test_empty_selection_does_not_resume_a_full_sync_without_a_selection(
+    es, mysql
+):
+    database = mysql.database
+    database.data = {"a": table(1, 2, 3, 4, 5, 6)}
+    es.hold(mysql.id("a", 5))
+    runner, _ = mysql.create_job()
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: mysql.stream("a") in snapshot_streams(mysql.connector_index))
+    await crash(job, mysql.connector_index, es)
+
+    select(mysql)
+    database.read_ids.clear()
+    await mysql.full()
+
+    assert database.read_ids == []
+    assert es.docs == {}
 
 
 async def test_mysql_keeps_the_documents_of_a_selected_table_it_can_no_longer_see(

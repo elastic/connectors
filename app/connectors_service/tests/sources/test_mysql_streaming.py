@@ -374,6 +374,19 @@ async def test_streaming_needs_a_table_that_is_selected_for_it(es, mysql):
     assert positions(mysql)["table:orders"] == START
 
 
+async def test_streaming_with_an_empty_selection_starts_no_reader(es, mysql):
+    await mysql.full()
+    mysql.connector_index.source["selected_streams"] = []
+    job_index, task = start(mysql)
+    await until(lambda: task.done() or FakeReader.opened)
+    await stop(task)
+
+    assert FakeReader.opened == []
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "sync mode 'streaming'" in job_index.source["error"]
+    assert positions(mysql)["table:orders"] == START
+
+
 async def test_streaming_only_follows_the_configured_tables(es, mysql):
     await mysql.full()
     _, task = start(mysql, tables=["orders"])

@@ -729,7 +729,7 @@ async def test_interrupted_full_sync_does_not_run_a_finished_query_again(
     assert set(es.docs) == ids("a", 1, 2, 3, 4) | ids("b", 1, 2, 3, 4)
 
 
-async def test_skipped_query_keeps_the_documents_it_wrote_before(
+async def test_query_that_does_not_return_its_id_columns_fails_the_sync_and_deletes_nothing(
     es, connector_index, database
 ):
     database.data = {"a": table(1, 2), "b": table(1, 2)}
@@ -744,12 +744,20 @@ async def test_skipped_query_keeps_the_documents_it_wrote_before(
         QUERY_A: (QUERY_COLUMNS, [(1, "one")]),
         QUERY_B: (["name"], [("one",)]),
     }
+    _, job_index = await run_job(connector_index, filtering=filtering)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "does not return its id columns public_b_id" in job_index.source["error"]
+    assert job_index.source["deleted_document_count"] == 0
+    assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2)
+
+    database.query_results[QUERY_B] = (QUERY_COLUMNS, [(2, "two")])
     await full_sync(connector_index, filtering=filtering)
 
-    assert set(es.docs) == ids("a", 1) | ids("b", 1, 2)
+    assert set(es.docs) == ids("a", 1) | ids("b", 2)
 
 
-async def test_query_on_tables_without_a_key_keeps_the_documents_it_wrote_before(
+async def test_query_on_tables_without_a_key_fails_the_sync_and_deletes_nothing(
     es, connector_index, database
 ):
     database.data = {"a": table(1, 2)}
@@ -759,6 +767,25 @@ async def test_query_on_tables_without_a_key_keeps_the_documents_it_wrote_before
 
     database.data = {"a": table(1, 2, key=())}
     database.query_results = {QUERY_A: (QUERY_COLUMNS, [(1, "one")])}
+    _, job_index = await run_job(connector_index, filtering=filtering)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "have no primary key" in job_index.source["error"]
+    assert set(es.docs) == ids("a", 1, 2)
+
+
+async def test_query_that_returns_no_rows_deletes_the_documents_it_wrote_before(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2), "b": table(1, 2)}
+    database.query_results = {
+        QUERY_A: (QUERY_COLUMNS, [(1, "one"), (2, "two")]),
+        QUERY_B: (QUERY_COLUMNS, [(1, "one"), (2, "two")]),
+    }
+    filtering = advanced_rules(RULE_A, RULE_B)
+    await full_sync(connector_index, filtering=filtering)
+
+    database.query_results[QUERY_B] = (QUERY_COLUMNS, [])
     await full_sync(connector_index, filtering=filtering)
 
     assert set(es.docs) == ids("a", 1, 2)

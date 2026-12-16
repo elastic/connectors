@@ -648,7 +648,7 @@ class SyncJobRunner:
             dict(self.sync_job.pipeline),
         ]
         selected_streams = self.data_provider.selected_streams()
-        if selected_streams:
+        if selected_streams is not None:
             settings.append(selection_fingerprint(selected_streams))
         return hashlib.sha256(
             json.dumps(settings, sort_keys=True, default=str).encode(UTF_8)

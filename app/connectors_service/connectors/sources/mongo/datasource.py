@@ -1277,7 +1277,7 @@ class MongoDataSource(BaseDataSource):
     def _streaming_selected(self):
         """Full syncs read the collection whatever is selected, a selection only decides whether it is streamed."""
         selected = self.selected_streams()
-        if not selected:
+        if selected is None:
             return True
         stream = selected.get(self._stream_name())
         return stream is not None and stream.sync_mode == SYNC_MODE_STREAMING

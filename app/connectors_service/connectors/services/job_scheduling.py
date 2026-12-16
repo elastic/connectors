@@ -175,7 +175,7 @@ class JobSchedulingService(BaseService):
 
     def _streaming_wanted(self, connector):
         selected = connector.selected_streams
-        if selected:
+        if selected is not None:
             return any(
                 stream.get("sync_mode") == SYNC_MODE_STREAMING for stream in selected
             )
@@ -214,10 +214,10 @@ class JobSchedulingService(BaseService):
         selected = connector.selected_streams
         streaming = {
             stream.get("name")
-            for stream in selected
+            for stream in selected or []
             if stream.get("sync_mode") == SYNC_MODE_STREAMING
         }
-        if selected and not streaming:
+        if selected is not None and not streaming:
             connector.log_debug(
                 "Streaming sync waits for a stream that is selected with the sync mode 'streaming'"
             )
@@ -229,7 +229,7 @@ class JobSchedulingService(BaseService):
             stream
             for stream in checkpoint.get("streams") or []
             if stream.get("state") is not None
-            and (not selected or stream.get("stream") in streaming)
+            and (selected is None or stream.get("stream") in streaming)
         ]
         # A position is only stored by a completed full sync, and a later one that fails leaves it valid.
         if not positions:

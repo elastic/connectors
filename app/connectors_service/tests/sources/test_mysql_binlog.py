@@ -19,6 +19,7 @@ from pymysqlreplication.event import (
     NotImplementedEvent,
     QueryEvent,
     RotateEvent,
+    XAPrepareEvent,
     XidEvent,
 )
 from pymysqlreplication.row_event import (
@@ -836,6 +837,66 @@ def test_translator_does_not_commit_statements_inside_a_transaction():
     assert t.handle(query("CREATE TEMPORARY TABLE tmp (id int)")) == []
     assert len(t.handle(query("COMMIT"))) == 1
     assert len(t.handle(query("XA COMMIT 'x'"))) == 1
+
+
+def xa_transaction(number, one_phase, table="orders"):
+    return [
+        gtid(number),
+        query("XA START X'78',X'',1"),
+        table_map(table=table),
+        write({"id": 1, "note": "a"}),
+        query("XA END X'78',X'',1"),
+        event(XAPrepareEvent, one_phase=one_phase),
+    ]
+
+
+def test_translator_needs_a_resync_when_a_prepared_xa_transaction_changed_a_followed_table():
+    t = translator()
+    *transaction, prepare = xa_transaction(6, one_phase=False)
+    for binlog_event in transaction:
+        t.handle(binlog_event)
+
+    with pytest.raises(BinlogResyncRequired, match="XA transaction") as e:
+        t.handle(prepare)
+    assert e.value.table == "orders"
+    assert t.position == {"gtid": f"{SERVER}:1-5"}
+
+
+def test_translator_commits_an_xa_transaction_that_is_committed_in_one_phase():
+    t = translator()
+    items = []
+    for binlog_event in xa_transaction(6, one_phase=True):
+        items += t.handle(binlog_event)
+
+    assert items[0].rows[0].after == {"id": 1, "note": "a"}
+    assert items[1:] == [Commit({"gtid": f"{SERVER}:1-6"})]
+
+
+def test_translator_moves_past_a_prepared_xa_transaction_of_other_tables():
+    t = translator()
+    items = []
+    for binlog_event in [
+        *xa_transaction(6, one_phase=False, table="unrelated"),
+        gtid(7),
+        query("XA ROLLBACK X'78',X'',1"),
+        # The changes of an earlier transaction do not count for the next one.
+        gtid(8),
+        query("BEGIN"),
+        table_map(),
+        write({"id": 2, "note": "b"}),
+        event(XidEvent),
+        *xa_transaction(9, one_phase=False, table="unrelated"),
+    ]:
+        items += t.handle(binlog_event)
+
+    assert [type(item) for item in items] == [
+        Commit,
+        Commit,
+        RowChanges,
+        Commit,
+        Commit,
+    ]
+    assert t.position == {"gtid": f"{SERVER}:1-9"}
 
 
 def test_translator_needs_a_resync_when_the_primary_key_changes():

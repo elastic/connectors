@@ -125,6 +125,7 @@ When the job is suspended, canceled or fails, the reader is closed: the socket o
 | `binlog_row_image` | `FULL` | when it starts, and per change: a row without all columns fails the job |
 | `binlog_row_value_options` | empty (no `PARTIAL_JSON`) | when it starts, and per change |
 | `binlog_transaction_compression` | `OFF` | when it starts, and per transaction |
+| No two-phase XA transactions on streamed tables | yes | per transaction: `XA PREPARE` after a change of a followed table fails the job |
 | `binlog_row_metadata` | `FULL` recommended | logged when it is not |
 | `gtid_mode` | `ON` recommended | |
 | `binlog_expire_logs_seconds` | longer than the longest time streaming is stopped, including the duration of a full sync | when a streaming sync starts, by comparing the position with what the server still has |
@@ -132,6 +133,18 @@ When the job is suspended, canceled or fails, the reader is closed: the socket o
 The checks at the start read global variables. A session can override `binlog_format`, `binlog_row_image`, `binlog_row_value_options` and `binlog_transaction_compression`, which is why they are also checked on what arrives.
 
 The start checks fail the job with one error that lists every problem, for example `Streaming syncs can't read the binary log of this server: binlog_format is MIXED, set it to ROW; binlog_row_image is MINIMAL, set it to FULL.`
+
+### XA transactions are not supported
+
+A table that is written with two-phase XA transactions (`XA PREPARE`, then `XA COMMIT` or `XA ROLLBACK`) can't be streamed. Select it with the sync mode `full` or `incremental`.
+
+The server logs the rows of an XA transaction at `XA PREPARE`, before it is known whether the transaction commits, and the connector sends rows to Elasticsearch while it reads them. What happens:
+
+- A streaming sync stops at the `XA PREPARE` of a transaction that changed a followed table. The job fails with `StreamingResyncRequired` and an error that names the table, the position of that table is removed, and it needs a full sync. A job that is started again follows the other tables.
+- Until that full sync ran, the index can hold the changes of the prepared transaction, also when it is rolled back afterwards. The full sync removes them.
+- An XA transaction that is prepared when a full sync starts and committed later is in neither the full sync nor the stream. Its changes are missing until the next full sync, and nothing reports it.
+- `XA COMMIT ... ONE PHASE` is committed when it is logged and is streamed like any other transaction.
+- XA transactions that only change tables that are not streamed do not stop the stream.
 
 Reading from a replica works when the replica writes its own binary log (`log_replica_updates`, on by default) with the settings above.
 
@@ -174,6 +187,7 @@ The connector registers with the host name `elastic-connectors`, so `SHOW REPLIC
 | `TRUNCATE`, `DROP TABLE` or `RENAME TABLE` of a followed table, or the table is gone after a DDL statement | Full sync of that table. A restarted job follows the other tables | Run a full sync |
 | The primary key of a followed table changed | Full sync of that table | Run a full sync |
 | `DROP DATABASE` of the configured database | Full sync of every followed table | |
+| A followed table was changed by an XA transaction that was prepared (`XA PREPARE`) | Full sync of that table | Run a full sync. Select the table as `full` or `incremental`, or write to it without two-phase XA transactions, see [XA transactions are not supported](#xa-transactions-are-not-supported) |
 | A followed table was changed by a statement that is not in row format, by a row without all columns, or by a partial JSON update | Full sync of that table | Fix the session setting, run a full sync |
 | A compressed transaction, or a transaction with a tagged GTID while the position is a GTID set | Full sync of every followed table | Turn compression off. Tagged GTIDs: the full sync then stores a file position |
 | With `binlog_row_metadata=MINIMAL`: the column types of a change don't match the table anymore | Full sync of that table | Set `binlog_row_metadata=FULL`, run a full sync |
@@ -220,11 +234,9 @@ The reader converts the values of a row image to what `aiomysql` returns for a `
 
 - **Old fields after `ALTER TABLE`.** See [Column changes](#column-changes). Only a full sync rewrites documents of rows that did not change.
 - **File positions: changes that can't be read shortly before a full sync.** In the range the stream reads again (see [From full sync to stream](#from-full-sync-to-stream)), the changes of a table before a statement-format change or a compressed transaction are left to the full sync, because reading them without the change that follows would bring back old rows. If one of them was not visible to the full sync it is lost until the next full sync. A partial JSON update or a row without all columns in that range fails the job, and keeps failing after every full sync until 2 * (`max_connections` + `replica_parallel_workers`) + 64 transactions or a `FLUSH BINARY LOGS` have passed.
-- **XA transactions and full syncs.** An XA transaction that is prepared when a full sync starts and committed later is in neither.
 - **Primary key changes are only noticed while the job runs.** A key that changes while streaming is stopped is not noticed, and documents with ids of the old key stay until a full sync.
 - **Dates with zero parts** (`2026-00-15`, allowed without `NO_ZERO_IN_DATE`) are written as `0000-00-00`.
 - **`FLOAT(M,D)`**, the deprecated form with a fixed number of decimals, is written with 6 significant digits where a full sync writes `D` decimals (`123.457` and `123.4568` for a `FLOAT(7,4)`). `DOUBLE(M,D)` is equal.
-- **XA transactions** are applied at `XA PREPARE`. An `XA ROLLBACK` afterwards is not undone.
 - **Statement detection is textual.** `TRUNCATE`, `DROP`, `RENAME` and statement-format changes are recognised by the names in the statement. A statement-format change that names a followed table as a column name asks for a full sync it does not need. Changes through stored routines or triggers in statement format are not recognised.
 - **Table names are compared exactly**, also on servers with `lower_case_table_names` 1 or 2.
 - **Tagged GTIDs** (MySQL 8.3 and later, `gtid_next='AUTOMATIC:<tag>'`): the client library does not read them. A full sync of a server whose `gtid_executed` has tags stores a file position, and streaming from it follows tagged and untagged transactions. The first tagged transaction on a server that had none fails the job once and needs a full sync.
