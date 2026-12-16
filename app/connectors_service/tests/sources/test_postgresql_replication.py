@@ -9,6 +9,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import socket
 import ssl
 import struct
 from unittest.mock import Mock, patch
@@ -17,6 +18,9 @@ import pytest
 
 from connectors.sources.postgresql import pgoutput
 from connectors.sources.postgresql.replication import (
+    LARGE_MESSAGE,
+    LARGE_VALUE,
+    READ_SIZE,
     Keepalive,
     ReplicationConnection,
     ReplicationProtocolError,
@@ -28,6 +32,7 @@ from connectors.sources.postgresql.replication import (
     quote_identifier,
     quote_literal,
     saslprep,
+    set_keepalive,
 )
 
 
@@ -516,3 +521,159 @@ async def test_keepalive_has_the_clock_of_the_server():
 
     assert keepalive_message == Keepalive(100, False)
     assert keepalive_message.server_time == pgoutput.POSTGRES_EPOCH + 2.5
+
+
+BIG = "x" * (LARGE_MESSAGE + 1000)
+
+
+async def streaming_connection(network_timeout=60):
+    reader = asyncio.StreamReader()
+    reader.feed_data(COPY_BOTH)
+    connected = ReplicationConnection(reader, FakeWriter(), network_timeout)
+    await connected.start_replication("slot", 0, "pub")
+    return connected, reader
+
+
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        (
+            insert(5, "17", BIG, "small"),
+            pgoutput.Insert(5, (b"17", pgoutput.UNCHANGED, b"small")),
+        ),
+        (
+            update(5, ("18", BIG, None), old=("17", BIG, "old"), old_kind=b"O"),
+            pgoutput.Update(
+                5,
+                (b"17", pgoutput.UNCHANGED, b"old"),
+                (b"18", pgoutput.UNCHANGED, None),
+            ),
+        ),
+        (
+            update(5, ("18", BIG, pgoutput.UNCHANGED)),
+            pgoutput.Update(5, None, (b"18", pgoutput.UNCHANGED, pgoutput.UNCHANGED)),
+        ),
+        (
+            delete(5, "17", BIG, kind=b"O"),
+            pgoutput.Delete(5, (b"17", pgoutput.UNCHANGED)),
+        ),
+    ],
+)
+async def test_large_row_change_arrives_without_its_large_values(change, expected):
+    connected, reader = await streaming_connection()
+    largest = 0
+    fill = connected._fill
+
+    async def _fill():
+        nonlocal largest
+        await fill()
+        largest = max(largest, len(connected._buffer))
+
+    connected._fill = _fill
+    reader.feed_data(xlog_data(change, start=3, end=4))
+    reader.feed_data(xlog_data(insert(5, "19"), start=5, end=6))
+
+    first = await connected.receive(1)
+    second = await connected.receive(1)
+
+    assert (first.start_lsn, first.wal_end) == (3, 4)
+    assert len(first.data) < 100
+    assert pgoutput.decode(first.data) == expected
+    assert second == XLogData(5, 6, insert(5, "19"))
+    assert largest <= 2 * READ_SIZE
+
+
+async def test_values_up_to_the_size_of_a_key_are_kept_in_a_large_change():
+    connected, reader = await streaming_connection()
+    key = "k" * LARGE_VALUE
+    reader.feed_data(xlog_data(insert(5, key, BIG)))
+
+    change = pgoutput.decode((await connected.receive(1)).data)
+
+    assert change.new == (key.encode(), pgoutput.UNCHANGED)
+
+
+async def test_large_change_that_stops_arriving_ends_the_connection():
+    connected, reader = await streaming_connection(network_timeout=0.05)
+    reader.feed_data(xlog_data(insert(5, "17", BIG))[:5000])
+
+    with pytest.raises(ConnectionError, match="middle of a message"):
+        await connected.receive(1)
+
+
+async def test_large_messages_that_are_no_row_change_are_read_whole():
+    connected, reader = await streaming_connection()
+    names = [f"column_{index}_{'n' * 60}" for index in range(20000)]
+    described = relation(5, "wide", names)
+    assert len(described) > LARGE_MESSAGE
+    reader.feed_data(xlog_data(described))
+
+    assert pgoutput.decode((await connected.receive(1)).data).columns == tuple(names)
+
+
+async def test_startup_remembers_the_pid_of_the_backend():
+    connected, _ = await connect(
+        authentication(0), message(b"K", struct.pack("!II", 4711, 99)), READY
+    )
+
+    assert connected.backend_pid == 4711
+
+
+async def test_identify_system():
+    connected, _, writer = connection(
+        row_description("systemid", "timeline", "xlogpos", "dbname"),
+        data_row("7719732891114029100", "3", "0/16B3748", "shop"),
+        COMPLETE,
+        READY,
+    )
+
+    assert await connected.identify_system() == ("7719732891114029100", 3)
+    assert writer.messages() == [(b"Q", b"IDENTIFY_SYSTEM\x00")]
+
+
+async def test_timeline_history_tells_where_the_server_left_each_timeline():
+    content = (
+        "1\t0/3000148\tno recovery target specified\n\n"
+        "# a comment\n"
+        "2\t0/5000000\tbefore 2024-01-01\n"
+    )
+    connected, _, writer = connection(
+        row_description("filename", "content"),
+        data_row("00000003.history", content),
+        COMPLETE,
+        READY,
+    )
+
+    assert await connected.timeline_history(3) == {1: 0x3000148, 2: 0x5000000}
+    assert writer.messages() == [(b"Q", b"TIMELINE_HISTORY 3\x00")]
+
+
+async def test_first_timeline_has_no_history():
+    connected, _, writer = connection()
+
+    assert await connected.timeline_history(1) == {}
+    assert writer.messages() == []
+
+
+def test_keepalive_gives_up_after_about_the_network_timeout():
+    sock = Mock()
+
+    set_keepalive(sock, 60)
+
+    options = {call.args[:2]: call.args[2] for call in sock.setsockopt.call_args_list}
+    assert options[socket.SOL_SOCKET, socket.SO_KEEPALIVE] == 1
+    idle = getattr(socket, "TCP_KEEPIDLE", None) or socket.TCP_KEEPALIVE
+    assert options[socket.IPPROTO_TCP, idle] == 30
+    assert options[socket.IPPROTO_TCP, socket.TCP_KEEPINTVL] == 10
+    assert options[socket.IPPROTO_TCP, socket.TCP_KEEPCNT] == 3
+
+
+def test_keepalive_without_a_timeout_and_on_a_system_that_lacks_an_option():
+    sock = Mock()
+    set_keepalive(sock, 0)
+    sock.setsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
+    sock = Mock()
+    sock.setsockopt.side_effect = [None, OSError("unsupported"), None, None, None]
+    set_keepalive(sock, 60)
+    assert sock.setsockopt.call_count >= 3

@@ -53,7 +53,7 @@ from connectors.sources.postgresql import (
 )
 from connectors.sources.postgresql.client import Column
 from connectors.sources.postgresql.datasource import primary_key
-from connectors.sources.postgresql.queries import POSITION_COLUMN
+from connectors.sources.postgresql.queries import OVERSIZED_COLUMN, POSITION_COLUMN
 from tests.sources.support import create_source
 
 ADVANCED_SNIPPET = "advanced_snippet"
@@ -147,8 +147,8 @@ class CursorAsync:
         Returns:
             list: List of columns
         """
-        if str(self.query).startswith("SELECT *, ARRAY"):
-            return ["ids", "names", POSITION_COLUMN]
+        if OVERSIZED_COLUMN in str(self.query):
+            return ["ids", "names", OVERSIZED_COLUMN, POSITION_COLUMN]
         return ["ids", "names"]
 
     def fetchmany(self, size):
@@ -187,8 +187,10 @@ class CursorAsync:
                     (TABLE, "names", "text", "S", None),
                     (CUSTOMER_TABLE, "ids", "integer", "N", 0),
                 ]
-            elif self.query.startswith("SELECT *, ARRAY"):
-                return [(1, "abcd", ["1"]), (2, "xyz", ["2"])]
+            elif OVERSIZED_COLUMN in self.query:
+                return [(1, "abcd", [], ["1"]), (2, "xyz", [], ["2"])]
+            elif self.query.startswith("SET LOCAL"):
+                return []
             elif self.query.lower() == "select * from customer":
                 return [(1, "customer_1"), (2, "customer_2")]
             elif self.query == query_object.ping():
@@ -273,8 +275,8 @@ def test_engine_takes_user_and_password_as_they_are():
 
 
 def test_sessions_print_dates_in_one_style_whatever_the_role_is_set_to():
-    assert create_client()._get_connect_args() == {
-        "server_settings": {"DateStyle": "ISO, MDY"}
+    assert create_client()._get_connect_args()["server_settings"] == {
+        "DateStyle": "ISO, MDY"
     }
 
 
@@ -1379,7 +1381,15 @@ class FakeEngine:
         return FakeConnection(self)
 
 
-def create_client(engine=None, fetch_size=2, retry_count=1, statement_timeout=0):
+def create_client(
+    engine=None,
+    fetch_size=2,
+    retry_count=1,
+    statement_timeout=0,
+    max_column_size=0,
+    columns=(),
+    **kwargs,
+):
     client = PostgreSQLClient(
         host="127.0.0.1",
         port=5432,
@@ -1394,9 +1404,12 @@ def create_client(engine=None, fetch_size=2, retry_count=1, statement_timeout=0)
         retry_count=retry_count,
         fetch_size=fetch_size,
         advanced_rules_statement_timeout=statement_timeout,
+        max_column_size=max_column_size,
+        **kwargs,
     )
     if engine is not None:
         client.engine = engine
+        client.table_columns = AsyncMock(return_value=list(columns))
     return client
 
 
@@ -1788,11 +1801,22 @@ async def test_get_docs_reads_tables_without_counting_or_scanning_them():
             docs = documents([item async for item in source.get_docs()])
 
     queries = PostgreSQLQueries()
+    columns = [Column("ids", "integer", "N", 0), Column("names", "text", "S", None)]
     assert connection.queries == [
         queries.unreadable_tables(schema=SCHEMA),
         queries.all_tables(database="xe", schema=SCHEMA),
+        queries.schema_columns(schema=SCHEMA),
         queries.table_columns(schema=SCHEMA, table=TABLE),
-        'SELECT *, ARRAY[CAST("ids" AS text)] AS "_sync_position" FROM ONLY "public"."emp_table" ORDER BY "ids" LIMIT 50',
+        "SET LOCAL idle_in_transaction_session_timeout = 0",
+        queries.ping(),
+        queries.table_columns(schema=SCHEMA, table=TABLE),
+        queries.table_data(
+            schema=SCHEMA,
+            table=TABLE,
+            order_by=columns[:1],
+            limit=50,
+            select=queries.row_values(columns, columns[:1], limit=1024 * 1024),
+        ),
     ]
     assert [doc["_timestamp"] for doc in docs] == [TIME, TIME]
 

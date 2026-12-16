@@ -39,6 +39,14 @@ AUTH_SASL = 10
 AUTH_SASL_CONTINUE = 11
 AUTH_SASL_FINAL = 12
 
+DEFAULT_NETWORK_TIMEOUT = 60
+# A message with a row change above this size is reduced while it arrives, so memory does not depend on the size of a row.
+LARGE_MESSAGE = 1 << 20
+# No value of a primary key or replica identity column is longer, an index entry has to fit in a third of a page.
+LARGE_VALUE = 1 << 16
+XLOG_HEADER = 25
+ROW_CHANGES = b"IUD"
+
 
 class ReplicationProtocolError(Exception):
     """The server sent something this client does not understand or support."""
@@ -91,6 +99,35 @@ def quote_identifier(name):
 
 def quote_literal(value):
     return "'" + value.replace("'", "''") + "'"
+
+
+def set_keepalive(sock, seconds):
+    """Lets the kernel end a connection whose other side has not answered for about `seconds`.
+
+    The defaults of an operating system notice a silently dropped connection after hours.
+    """
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    if not seconds:
+        return
+    options = (
+        # macOS names the idle time TCP_KEEPALIVE.
+        ("TCP_KEEPIDLE", max(seconds // 2, 1)),
+        ("TCP_KEEPALIVE", max(seconds // 2, 1)),
+        ("TCP_KEEPINTVL", max(seconds // 6, 1)),
+        ("TCP_KEEPCNT", 3),
+        # Linux only: data that is sent and not acknowledged, which keepalive probes do not cover.
+        ("TCP_USER_TIMEOUT", seconds * 1000),
+    )
+    for name, value in options:
+        option = getattr(socket, name, None)
+        if option is None or (
+            name == "TCP_KEEPALIVE" and hasattr(socket, "TCP_KEEPIDLE")
+        ):
+            continue
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, option, value)
+        except OSError:
+            pass
 
 
 def saslprep(password):
@@ -201,21 +238,31 @@ class ReplicationConnection:
     the messages of the stream and `send_status` reports how far they were processed.
     """
 
-    def __init__(self, reader, writer):
+    def __init__(self, reader, writer, network_timeout=DEFAULT_NETWORK_TIMEOUT):
         self._reader = reader
         self._writer = writer
         self._buffer = bytearray()
         self._offset = 0
+        self._network_timeout = network_timeout or None
         self.parameters = {}
         self.streaming = False
+        self.backend_pid = None
 
     @classmethod
     async def connect(
-        cls, host, port, user, password, database, ssl_context=None, wait_seconds=30
+        cls,
+        host,
+        port,
+        user,
+        password,
+        database,
+        ssl_context=None,
+        wait_seconds=30,
+        network_timeout=DEFAULT_NETWORK_TIMEOUT,
     ):
         async def _connect():
             reader, writer = await asyncio.open_connection(host, port)
-            connection = cls(reader, writer)
+            connection = cls(reader, writer, network_timeout)
             try:
                 await connection._startup(user, password, database, ssl_context, host)
             except BaseException:
@@ -228,8 +275,7 @@ class ReplicationConnection:
     async def _startup(self, user, password, database, ssl_context, host):
         sock = self._writer.get_extra_info("socket")
         if sock is not None:
-            # The connection is idle while a snapshot is read, a silently dropped one should be noticed.
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            set_keepalive(sock, self._network_timeout)
 
         self._writer.write(struct.pack("!II", 8, SSL_REQUEST_CODE))
         await self._writer.drain()
@@ -321,6 +367,8 @@ class ReplicationConnection:
         if kind == b"S":
             name, value, _ = payload.split(b"\x00", 2)
             self.parameters[name.decode()] = value.decode()
+        if kind == b"K":
+            (self.backend_pid,) = struct.unpack_from("!I", payload)
 
     def _buffered(self):
         buffer, offset = self._buffer, self._offset
@@ -347,20 +395,116 @@ class ReplicationConnection:
             raise ConnectionError(msg)
         self._buffer += data
 
+    async def _fill_soon(self):
+        """Reads the next part of a message that has started to arrive."""
+        try:
+            await asyncio.wait_for(self._fill(), self._network_timeout)
+        except asyncio.TimeoutError as e:
+            msg = f"PostgreSQL stopped in the middle of a message for {self._network_timeout} seconds."
+            raise ConnectionError(msg) from e
+
+    async def _take(self, count):
+        while len(self._buffer) - self._offset < count:
+            await self._fill_soon()
+        data = bytes(self._buffer[self._offset : self._offset + count])
+        self._offset += count
+        return data
+
+    async def _skip(self, count):
+        while count:
+            available = len(self._buffer) - self._offset
+            if not available:
+                await self._fill_soon()
+                continue
+            step = min(available, count)
+            count -= step
+            del self._buffer[: self._offset + step]
+            self._offset = 0
+
+    def _large_change(self):
+        """Whether a row change of more than `LARGE_MESSAGE` bytes has started to arrive."""
+        buffer, offset = self._buffer, self._offset
+        if len(buffer) - offset < 5 + XLOG_HEADER + 1:
+            return False
+        return (
+            buffer[offset : offset + 1] == b"d"
+            and int.from_bytes(buffer[offset + 1 : offset + 5], "big") > LARGE_MESSAGE
+            and buffer[offset + 5 : offset + 6] == b"w"
+            and buffer[offset + 5 + XLOG_HEADER] in ROW_CHANGES
+        )
+
+    async def _reduced_change(self):
+        """Reads a row change without its large values: they arrive as values the change does not contain.
+
+        Only the key of a changed row is used, and the message of a row with a large value would otherwise be held in memory several times over.
+        """
+        header = await self._take(5)
+        remaining = int.from_bytes(header[1:], "big") - 4
+
+        async def take(count):
+            nonlocal remaining
+            remaining -= count
+            return await self._take(count)
+
+        # The stream header, the kind of change and the oid of the table.
+        payload = bytearray(await take(XLOG_HEADER + 5))
+        while remaining > 0:
+            # The old key, the old row or the new row follows.
+            payload += await take(3)
+            for _ in range(int.from_bytes(payload[-2:], "big")):
+                kind = await take(1)
+                if kind not in b"tb":
+                    payload += kind
+                    continue
+                size = await take(4)
+                length = int.from_bytes(size, "big")
+                if length > LARGE_VALUE:
+                    remaining -= length
+                    await self._skip(length)
+                    payload += b"u"
+                else:
+                    payload += kind + size + await take(length)
+        return b"d", bytes(payload)
+
     async def _read(self):
         while (message := self._buffered()) is None:
+            if self._large_change():
+                return await self._reduced_change()
             await self._fill()
         return message
 
     async def _read_within(self, wait_seconds):
         """Returns the next message, or `None` if none arrived within `wait_seconds`."""
         while (message := self._buffered()) is None:
+            if self._large_change():
+                return await self._reduced_change()
             try:
                 # A cancelled read leaves what arrived in the stream, so nothing is lost.
                 await asyncio.wait_for(self._fill(), wait_seconds)
             except asyncio.TimeoutError:
                 return None
         return message
+
+    async def identify_system(self):
+        """The identifier of the database cluster and the timeline the server is on."""
+        rows = await asyncio.wait_for(
+            self.query("IDENTIFY_SYSTEM"), self._network_timeout
+        )
+        return rows[0]["systemid"], int(rows[0]["timeline"])
+
+    async def timeline_history(self, timeline):
+        """The timelines the server was on before `timeline`, each with the position at which the server left it."""
+        if timeline == 1:
+            return {}
+        rows = await asyncio.wait_for(
+            self.query(f"TIMELINE_HISTORY {int(timeline)}"), self._network_timeout
+        )
+        history = {}
+        for line in rows[0]["content"].splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[0].isdigit():
+                history[int(fields[0])] = parse_lsn(fields[1])
+        return history
 
     async def query(self, sql):
         """Runs a simple query and returns the rows of its last result as dictionaries of text values."""
