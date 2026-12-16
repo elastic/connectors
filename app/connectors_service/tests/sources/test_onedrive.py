@@ -1612,6 +1612,42 @@ async def test_get_docs_with_advanced_rules_and_dls_enabled(
 
 
 @pytest.mark.asyncio
+async def test_get_docs_with_advanced_rules_matches_owners_regardless_of_case():
+    # Graph returns "AdeleV@w076v.onmicrosoft.com"; the rule spells it in lowercase
+    filtering = Filter(
+        {
+            ADVANCED_SNIPPET: {
+                "value": [
+                    {
+                        "owners": [
+                            "adelev@w076v.onmicrosoft.com",
+                            "unknown@w076v.onmicrosoft.com",
+                        ]
+                    },
+                ],
+            }
+        }
+    )
+    async with create_onedrive_source() as source:
+        with patch.object(
+            OneDriveClient,
+            "list_users",
+            return_value=AsyncIterator(EXPECTED_USERS),
+        ):
+            with patch.object(
+                OneDriveClient,
+                "get_owned_files",
+                return_value=AsyncIterator([]),
+            ) as get_owned_files:
+                async for _ in source.get_docs(filtering):
+                    pass
+
+        get_owned_files.assert_called_once_with(
+            "3fada5d6-125c-4aaa-bc23-09b5d301b2a7", None, ""
+        )
+
+
+@pytest.mark.asyncio
 async def test_get_access_control_dls_disabled():
     async with create_onedrive_source() as source:
         source._dls_enabled = MagicMock(return_value=False)
