@@ -38,6 +38,8 @@ DEFAULT_CATALOG_DISCOVERY_INTERVAL = 300
 DEFAULT_CHECKPOINT_INTERVAL = 30
 DEFAULT_CHECKPOINT_MAX_DOCS = 50000
 DEFAULT_ERROR_WINDOW_SECONDS = 300
+# Longer than a bulk request stays on its way: TCP gives up on a segment after about 15 minutes.
+DEFAULT_FENCE_GC_DELETES = 1800
 
 # --- Job liveness defaults -----------------------------------------------------------
 DEFAULT_STREAMING_TAKEOVER_TIMEOUT = 60
@@ -99,6 +101,7 @@ def _default_config():
                     "error_queue_size": 10,
                     "error_window_seconds": DEFAULT_ERROR_WINDOW_SECONDS,
                 },
+                "fence_gc_deletes": DEFAULT_FENCE_GC_DELETES,
                 "checkpoint": {
                     "interval": DEFAULT_CHECKPOINT_INTERVAL,
                     "max_docs": DEFAULT_CHECKPOINT_MAX_DOCS,

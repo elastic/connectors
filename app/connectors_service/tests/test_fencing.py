@@ -792,3 +792,32 @@ async def test_streaming_started_on_demand_continues_after_a_settings_change(
             job_index.create.await_args.kwargs["trigger_method"]
             == JobTriggerMethod.ON_DEMAND
         )
+
+
+async def test_fenced_job_makes_the_index_keep_the_versions_of_deletes(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    _, _, task = start(connector_index)
+
+    await until(lambda: es.gc_deletes == 1800)
+    await stop(task)
+
+
+async def test_index_setting_is_left_alone_when_asked_or_when_it_can_not_be_changed(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.changes = changes(1)
+    with patch.dict("tests.test_checkpointing.BULK_OPTIONS", {"fence_gc_deletes": 0}):
+        _, _, task = start(connector_index)
+        await until(lambda: offset(connector_index) == 1)
+        await stop(task)
+    assert es.gc_deletes == 60
+
+    source.changes = changes(1, 2)
+    es.ensure_gc_deletes = AsyncMock(side_effect=ConnectionError("not allowed"))
+    _, job_index, task = start(connector_index)
+    await until(lambda: offset(connector_index) == 2)
+    await stop(task)
+    es.ensure_gc_deletes.assert_awaited_once_with(INDEX, 1800)

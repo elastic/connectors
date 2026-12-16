@@ -215,6 +215,14 @@
 #elasticsearch.bulk.error_monitor.error_window_seconds: 300
 #
 #
+##  Seconds that the content index of a connector that emits checkpoints keeps the version of
+##  a deleted document (`index.gc_deletes`, 60 seconds in Elasticsearch). For that long
+##  Elasticsearch rejects a late write of a worker that lost its sync job on a document that
+##  was deleted since. The setting is only raised, and each delete costs about 100 bytes of
+##  heap until it is forgotten. 0 leaves the index alone. See docs/cdc/operations.md.
+#elasticsearch.bulk.fence_gc_deletes: 1800
+#
+#
 ##  Connectors that emit checkpoints save their sync progress during a sync,
 ##  so that the next sync can continue an interrupted one.
 #

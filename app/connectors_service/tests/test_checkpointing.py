@@ -98,6 +98,7 @@ class FakeElasticsearch:
         self.versions = {}
         self.before_bulk = None
         self.item_error = None
+        self.gc_deletes = 60
         self._held = {}
         self._failed = []
 
@@ -204,6 +205,11 @@ class FakeElasticsearch:
 
     async def ensure_checkpoint_fields_mapping(self, index):
         pass
+
+    async def ensure_gc_deletes(self, index, minimum):
+        raised = self.gc_deletes < minimum
+        self.gc_deletes = max(self.gc_deletes, minimum)
+        return [index] if raised else []
 
     async def ensure_field_mappings(self, index, properties):
         missing = {k: v for k, v in properties.items() if k not in self.mappings}

@@ -1394,6 +1394,22 @@ class SyncOrchestrator:
     async def prepare_checkpoint_fields(self, index_name):
         await self.es_management_client.ensure_checkpoint_fields_mapping(index_name)
 
+    async def keep_delete_versions(self, index_name, seconds):
+        """A write of a worker that lost its job is rejected on a deleted document for as long as the index keeps the version of the delete."""
+        try:
+            raised = await self.es_management_client.ensure_gc_deletes(
+                index_name, seconds
+            )
+        except Exception as e:
+            self._logger.warning(
+                f"Could not raise index.gc_deletes of '{index_name}' to {seconds} seconds: {e}"
+            )
+            return
+        if raised:
+            self._logger.info(
+                f"Raised index.gc_deletes of {', '.join(raised)} to {seconds} seconds"
+            )
+
     def done(self):
         """
         An async task (which this mimics) should be "done" if:

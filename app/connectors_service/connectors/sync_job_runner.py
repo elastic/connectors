@@ -34,6 +34,7 @@ from connectors.config import (
     DEFAULT_CHECKPOINT_INTERVAL,
     DEFAULT_CHECKPOINT_MAX_DOCS,
     DEFAULT_ERROR_WINDOW_SECONDS,
+    DEFAULT_FENCE_GC_DELETES,
     DEFAULT_STREAMING_LAG_WARNING_THRESHOLD,
     idle_job_timeout,
     streaming_takeover_timeout,
@@ -991,6 +992,11 @@ class SyncJobRunner:
         if self.checkpoints is not None:
             await self.sync_orchestrator.prepare_checkpoint_fields(
                 self.sync_job.index_name
+            )
+        gc_deletes = bulk_options.get("fence_gc_deletes", DEFAULT_FENCE_GC_DELETES)
+        if self._fence is not None and gc_deletes:
+            await self.sync_orchestrator.keep_delete_versions(
+                self.sync_job.index_name, gc_deletes
             )
         await self._prepare_stream_mappings()
 
