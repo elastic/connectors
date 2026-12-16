@@ -712,7 +712,7 @@ class MySqlDataSource(CheckpointedSqlSource):
         if missing:
             raise QueryIdColumnsError.not_returned(tables, query, missing)
 
-        async for row in client.yield_rows_for_query(query, primary_key_columns):
+        async for row in client.yield_rows_for_query(query):
             yield row2doc(
                 row=row,
                 column_names=column_names,
