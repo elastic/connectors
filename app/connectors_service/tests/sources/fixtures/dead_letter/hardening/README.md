@@ -28,5 +28,8 @@ Environment: `DLQ_ES_URL`, `DLQ_ES_USER`, `DLQ_ES_PASSWORD`, `DLQ_PG_HOST`, `DLQ
 | `$PY s3_kill.py 2` | The service is killed while a streaming job writes entries, twice: job counter against entries and `dedupe_key` |
 | `$PY s4_access.py` | In process, with real API keys: what the stock key has on `<index>-dlq`, two keys that can't read each other's data stream, who else reads it, a key that installs the template, a deleted data stream, a template of a user that wins, names that are taken, a shared data stream, document level security |
 | `$PY s5_pipeline.py` | A connector whose ingest pipeline does not exist, full sync and streaming |
+| `$PY s6_kill_blocked.py 3 block` | The service is killed while the data stream has a write block: every rejected row has an entry or is in the failure count on the job. `pause` instead of `block` pauses the Elasticsearch container (`DLQ_ES_CONTAINER`, `dlq-es`) around the kill |
+| `$PY s7_hold.py hang` | In process, against a server of its own on port 19905: how long a position waits for a data stream that does not answer. Also `503` and `refuse` |
+| `$PY s8_access_control.py` | In process, with real API keys: which restricted identity sees which entry, identities that can't be stored whole, an entry without a document |
 
 A scenario prints `ok` or `FAIL` per check and ends with `ALL CHECKS PASSED` or the list of failed checks. `harness.py` has the role descriptors (`connector_role`) and what an administrator installs (`install_template`).
