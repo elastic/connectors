@@ -152,6 +152,17 @@ async def test_failed_discovery_is_logged_and_waits_for_the_interval(data_source
     assert data_source.discover.await_count == 1
 
 
+async def test_failed_first_discovery_waits_for_the_interval(data_source):
+    publisher = CatalogPublisher(interval=300)
+    data_source.discover.side_effect = Exception("permission denied")
+    connector_ = connector(catalog=None)
+
+    assert not await publisher.publish(connector_, data_source)
+    assert not await publisher.publish(connector_, data_source)
+
+    assert data_source.discover.await_count == 1
+
+
 async def test_failed_catalog_write_does_not_raise(data_source):
     connector_ = connector()
     connector_.index.api.connector_update_catalog.side_effect = api_error(

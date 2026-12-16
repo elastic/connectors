@@ -214,6 +214,9 @@ class FakeIndex:
             else:
                 target[key] = value
 
+    async def earlier_streaming_sync_exists(self, sync_job):
+        return False
+
     def cursor_writes(self):
         return [update for update in self.updates if "sync_cursor" in update]
 
@@ -268,6 +271,15 @@ def connector_index():
             "features": {"incremental_sync": {"enabled": True}},
             "sync_cursor": None,
         }
+    )
+
+
+def connector_settings(connector_index, configuration, filtering):
+    """A job is created with a copy of these settings of its connector."""
+    connector_index.source.update(
+        configuration=configuration,
+        pipeline={"name": "pipeline"},
+        filtering=[{"domain": "DEFAULT", "active": filtering}] if filtering else [],
     )
 
 
@@ -907,3 +919,18 @@ async def test_full_sync_does_not_delete_filtered_documents_one_by_one(
 
     assert set(es.docs) == ids("t", 1)
     assert es.bulk_requests == [[(OP_INDEX, "t-1")], [(OP_DELETE, "t-2")]]
+
+
+async def test_full_sync_fails_when_its_last_bulk_request_fails(
+    es, connector_index, source
+):
+    """The sweep waits for every write to settle, which a failed request never does."""
+    source.tables = {"t": rows(*range(1, 16))}
+    es.seed(previously_synced("t", 99))
+    es.rejected = ids("t", *range(1, 16))
+
+    _, job_index = await asyncio.wait_for(run_job(connector_index), timeout=10)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "maximum consecutive errors" in job_index.source["error"]
+    assert set(es.docs) == ids("t", 99)
