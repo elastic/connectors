@@ -197,6 +197,7 @@ def es():
     fake = FakeElasticsearch()
     with (
         patch("connectors.es.sink.ESManagementClient", return_value=fake),
+        patch("connectors.sync_job_runner.ESManagementClient", return_value=fake),
         patch.object(asyncio, "sleep", _yield),
     ):
         yield fake

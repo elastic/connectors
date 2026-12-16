@@ -8,6 +8,7 @@
 The state is stored under `CHECKPOINT_KEY` of the connector's `sync_cursor`:
 
     {
+        "destination": "...",
         "streams": [{"stream": "...", "state": ..., "complete": true}],
         "snapshot": {
             "id": "...",
@@ -22,6 +23,7 @@ The state is stored under `CHECKPOINT_KEY` of the connector's `sync_cursor`:
 `streams` is where the next incremental sync starts. `snapshot` is the progress
 of an unfinished full sync and is `null` otherwise. Streams are lists because
 Elasticsearch merges objects on a partial update and replaces lists.
+`destination` identifies the index that `streams` and `snapshot` were saved for.
 """
 
 import uuid
@@ -70,12 +72,20 @@ class SyncCheckpoints:
     - `cursor` -- the connector's `sync_cursor` when the job starts
     - `job_type` -- a full sync is a snapshot, which resumes the unfinished snapshot in `cursor`
     - `fingerprint` -- identifies the job settings, a snapshot started with other settings is not resumed
+    - `destination` -- identifies the index the job writes to, `None` if it does not exist yet or cannot be identified.
+      Checkpoints saved for another destination are dropped, because the index does not hold what they say was synced.
     - `resume` -- when `False` a full sync always starts a new snapshot
     """
 
-    def __init__(self, cursor, job_type, fingerprint, resume=True):
+    def __init__(self, cursor, job_type, fingerprint, destination, resume=True):
         cursor = dict(cursor or {})
         stored = cursor.pop(CHECKPOINT_KEY, None) or {}
+        self.destination = destination
+        self.invalidated = bool(stored.get("streams") or stored.get("snapshot")) and (
+            destination is None or stored.get("destination") != destination
+        )
+        if self.invalidated:
+            stored = {}
         self._source_cursor = cursor
         self._full = job_type == JobType.FULL
         self._committed = _load_streams(stored.get("streams"))
@@ -190,5 +200,9 @@ class SyncCheckpoints:
                 "written": snapshot.written,
             }
         return (source_cursor or {}) | {
-            CHECKPOINT_KEY: {"streams": _dump_streams(streams), "snapshot": snapshot}
+            CHECKPOINT_KEY: {
+                "destination": self.destination,
+                "streams": _dump_streams(streams),
+                "snapshot": snapshot,
+            }
         }
