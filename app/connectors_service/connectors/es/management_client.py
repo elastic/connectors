@@ -247,14 +247,24 @@ class ESManagementClient(ESClient):
             )
         )
 
-    async def bulk_insert(self, operations, pipeline):
-        return await self._retrier.execute_with_retry(
-            partial(
-                self.client.bulk,
-                operations=operations,
-                pipeline=pipeline,
+    async def bulk_insert(self, operations, pipeline, before_send=None):
+        """`before_send` is awaited before every attempt, and the client does not retry on its own then."""
+        if before_send is None:
+            return await self._retrier.execute_with_retry(
+                partial(
+                    self.client.bulk,
+                    operations=operations,
+                    pipeline=pipeline,
+                )
             )
-        )
+
+        client = self.client.options(max_retries=0, retry_on_timeout=False)
+
+        async def send():
+            await before_send()
+            return await client.bulk(operations=operations, pipeline=pipeline)
+
+        return await self._retrier.execute_with_retry(send)
 
     async def yield_existing_documents_metadata(self, index):
         """Returns an iterator on the `_id` and `_timestamp` fields of all documents in an index.

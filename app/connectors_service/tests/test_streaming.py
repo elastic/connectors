@@ -54,6 +54,7 @@ class FakeStreamingSource(FakeCheckpointingSource):
     saved = []
     saving_fails = False
     released = []
+    source_time = None
 
     async def checkpoints_saved(self, checkpoints):
         self.saved.append({c.stream: c.state for c in checkpoints})
@@ -78,7 +79,12 @@ class FakeStreamingSource(FakeCheckpointingSource):
                 else:
                     yield self._doc(STREAM, key, row), None, operation
                 offset += 1
-            yield Checkpoint(STREAM, {"offset": offset}, complete=True)
+            yield Checkpoint(
+                STREAM,
+                {"offset": offset},
+                complete=True,
+                source_time=self.source_time,
+            )
             if self.fails_with is not None:
                 raise self.fails_with
             while self.hangs:
@@ -129,6 +135,7 @@ def fake_source(monkeypatch):
         ("saved", []),
         ("saving_fails", False),
         ("released", []),
+        ("source_time", None),
     ):
         monkeypatch.setattr(FakeStreamingSource, attribute, value)
     return FakeStreamingSource
@@ -493,12 +500,12 @@ async def test_streaming_job_that_another_worker_claimed_is_left_alone(
         connector_index, job_type=JobType.STREAMING, source_klass=FakeStreamingSource
     )
     conflict = ConflictError("version conflict", Mock(status=409), {})
-    job_index.update = AsyncMock(side_effect=conflict)
+    job_index.update_by_script = AsyncMock(side_effect=conflict)
 
     await runner.execute()
 
-    job_index.update.assert_awaited_once()
-    assert job_index.update.await_args.kwargs["if_seq_no"] is None
+    job_index.update_by_script.assert_awaited_once()
+    assert job_index.update_by_script.await_args.kwargs["if_seq_no"] is None
     assert job_index.source["status"] == JobStatus.PENDING.value
     assert source.started_from == []
 

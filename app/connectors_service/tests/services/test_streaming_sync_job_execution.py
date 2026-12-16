@@ -73,3 +73,14 @@ async def test_does_not_start_while_a_content_sync_waits(service, content_sync_w
         await service._sync(sync_job)
 
     assert start.await_count == (0 if content_sync_waiting else 1)
+
+
+@pytest.mark.asyncio
+async def test_takes_jobs_over_after_the_configured_timeout(service):
+    service.service_config["streaming_takeover_timeout"] = 15
+    service.sync_job_index.pending_jobs = AsyncIterator([])
+    service.sync_job_index.stale_streaming_jobs = AsyncIterator([])
+
+    assert [job async for job in service._jobs_to_run(["1"])] == []
+
+    assert service.sync_job_index.stale_streaming_jobs.call_args == [(["1"], 15)]

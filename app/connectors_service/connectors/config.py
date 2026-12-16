@@ -37,6 +37,14 @@ DEFAULT_CONCURRENT_DOWNLOADS = 10
 DEFAULT_CATALOG_DISCOVERY_INTERVAL = 300
 DEFAULT_CHECKPOINT_INTERVAL = 30
 DEFAULT_CHECKPOINT_MAX_DOCS = 50000
+DEFAULT_ERROR_WINDOW_SECONDS = 300
+
+# --- Job liveness defaults -----------------------------------------------------------
+DEFAULT_STREAMING_TAKEOVER_TIMEOUT = 60
+DEFAULT_IDLE_JOB_TIMEOUT = 300
+MIN_STREAMING_TAKEOVER_TIMEOUT = 5
+MIN_IDLE_JOB_TIMEOUT = 60
+DEFAULT_STREAMING_LAG_WARNING_THRESHOLD = 300
 
 # --- File handling defaults ----------------------------------------------------------
 DEFAULT_MAX_FILE_SIZE = 10485760  # 10MiB
@@ -89,6 +97,7 @@ def _default_config():
                     "max_error_rate": 0.15,
                     "error_window_size": 100,
                     "error_queue_size": 10,
+                    "error_window_seconds": DEFAULT_ERROR_WINDOW_SECONDS,
                 },
                 "checkpoint": {
                     "interval": DEFAULT_CHECKPOINT_INTERVAL,
@@ -122,6 +131,9 @@ def _default_config():
             "max_concurrent_scheduling_tasks": 4,
             "max_file_download_size": DEFAULT_MAX_FILE_SIZE,
             "job_cleanup_interval": 300,
+            "idle_job_timeout": DEFAULT_IDLE_JOB_TIMEOUT,
+            "streaming_takeover_timeout": DEFAULT_STREAMING_TAKEOVER_TIMEOUT,
+            "streaming_lag_warning_threshold": DEFAULT_STREAMING_LAG_WARNING_THRESHOLD,
             "log_level": "INFO",
             "fips_mode": False,
         },
@@ -205,3 +217,35 @@ def _merge_dicts(hsh1, hsh2):
             yield (k, hsh1[k])
         else:
             yield (k, hsh2[k])
+
+
+def streaming_takeover_timeout(service_config):
+    """Seconds without a report after which another service takes a streaming job over."""
+    return _at_least(
+        service_config,
+        "streaming_takeover_timeout",
+        DEFAULT_STREAMING_TAKEOVER_TIMEOUT,
+        MIN_STREAMING_TAKEOVER_TIMEOUT,
+    )
+
+
+def idle_job_timeout(service_config):
+    """Seconds without a report after which the cleanup fails a job that is no streaming job."""
+    return _at_least(
+        service_config,
+        "idle_job_timeout",
+        DEFAULT_IDLE_JOB_TIMEOUT,
+        MIN_IDLE_JOB_TIMEOUT,
+    )
+
+
+def _at_least(service_config, key, default, minimum):
+    value = service_config.get(key)
+    if value is None:
+        return default
+    if value < minimum:
+        logger.warning(
+            f"service.{key} is {value}, using the minimum of {minimum} seconds"
+        )
+        return minimum
+    return value

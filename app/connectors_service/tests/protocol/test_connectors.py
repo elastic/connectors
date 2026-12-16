@@ -2255,7 +2255,7 @@ async def test_orphaned_idle_jobs(get_all_docs, set_env):
 @pytest.mark.asyncio
 @patch("connectors.protocol.SyncJobIndex.get_all_docs")
 async def test_idle_jobs(get_all_docs, set_env):
-    job = Mock()
+    job = streaming_job("idle", last_seen="2020-01-01T00:00:00Z")
     get_all_docs.return_value = AsyncIterator([job])
     config = load_config(CONFIG)
     connector_ids = [1, 2]
@@ -2603,42 +2603,196 @@ async def test_streaming_job_queries(get_all_docs, set_env):
 
     get_all_docs.return_value = AsyncIterator([])
     assert not await sync_job_index.streaming_sync_running("1")
-    filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
+    filters = get_all_docs.call_args_list[-2].kwargs["query"]["bool"]["filter"]
     assert {"range": {"last_seen": {"gt": "now-60s"}}} in filters
 
     get_all_docs.return_value = AsyncIterator([])
     assert not await sync_job_index.streaming_sync_exists("1")
 
-    stale = Mock()
+    stale = streaming_job("stale", last_seen="2020-01-01T00:00:00Z")
     get_all_docs.return_value = AsyncIterator([stale])
     assert [job async for job in sync_job_index.stale_streaming_jobs(["1"])] == [stale]
     filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
     assert {"range": {"last_seen": {"lte": "now-60s"}}} in filters
 
+    get_all_docs.return_value = AsyncIterator([stale])
+    assert [
+        job async for job in sync_job_index.stale_streaming_jobs(["1"], threshold=7.5)
+    ] == [stale]
+    filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
+    assert {"range": {"last_seen": {"lte": "now-8s"}}} in filters
+
+    get_all_docs.return_value = AsyncIterator([])
+    assert not await sync_job_index.streaming_sync_running("1", threshold=10)
+    filters = get_all_docs.call_args_list[-2].kwargs["query"]["bool"]["filter"]
+    assert {"range": {"last_seen": {"gt": "now-10s"}}} in filters
+
+
+def seconds_ago(seconds):
+    return iso_utc(datetime.now(timezone.utc) - timedelta(seconds=seconds))
+
+
+@pytest.mark.asyncio
+@patch("connectors.protocol.SyncJobIndex.get_all_docs")
+async def test_job_is_left_to_a_worker_that_declared_a_longer_timeout(
+    get_all_docs, set_env
+):
+    """Services with different timeouts must not take a job from a worker that still holds its lease."""
+    sync_job_index = SyncJobIndex(elastic_config=load_config(CONFIG)["elasticsearch"])
+    sync_job_index.client = Mock()
+    sync_job_index.client.indices.refresh = AsyncMock()
+    patient = streaming_job("a", last_seen=seconds_ago(30), lease_timeout=120)
+    gone = streaming_job("b", last_seen=seconds_ago(300), lease_timeout=120)
+    undeclared = streaming_job("c", last_seen=seconds_ago(30))
+
+    get_all_docs.return_value = AsyncIterator([patient, gone, undeclared])
+    assert [
+        job async for job in sync_job_index.stale_streaming_jobs(["1"], threshold=10)
+    ] == [gone, undeclared]
+
+    get_all_docs.return_value = AsyncIterator([patient, gone, undeclared])
+    assert [job async for job in sync_job_index.idle_jobs(["1"], threshold=10)] == [
+        gone,
+        undeclared,
+    ]
+
+    get_all_docs.side_effect = [AsyncIterator([]), AsyncIterator([patient])]
+    assert await sync_job_index.streaming_sync_running("1", threshold=10)
+    get_all_docs.side_effect = [AsyncIterator([]), AsyncIterator([gone, undeclared])]
+    assert not await sync_job_index.streaming_sync_running("1", threshold=10)
+
+
+def test_job_without_a_report_is_abandoned():
+    assert streaming_job("a").abandoned(60)
+    assert streaming_job("a", last_seen=seconds_ago(61)).abandoned(60)
+    assert not streaming_job("a", last_seen=seconds_ago(30)).abandoned(60)
+
 
 @pytest.mark.asyncio
 async def test_sync_job_claim_exclusively_is_conditional_on_what_was_read():
     index = Mock()
-    index.update = AsyncMock(return_value=1)
+    index.update_by_script = AsyncMock(return_value=1)
     sync_job = SyncJob(
         elastic_index=index,
         doc_source={"_id": "1", "_seq_no": 7, "_primary_term": 2},
     )
 
-    await sync_job.claim_exclusively("worker-a")
+    await sync_job.claim_exclusively("worker-a", write_epoch=4, lease_timeout=60)
 
-    index.update.assert_awaited_once_with(
+    index.update_by_script.assert_awaited_once_with(
         doc_id="1",
-        doc={
-            "status": JobStatus.IN_PROGRESS.value,
-            "started_at": ANY,
-            "last_seen": ANY,
-            "worker_hostname": ANY,
-            "worker_id": "worker-a",
-        },
+        script=ANY,
         if_seq_no=7,
         if_primary_term=2,
     )
+    script = index.update_by_script.await_args.kwargs["script"]
+    # The time of the claim is the clock of Elasticsearch, like the times a takeover compares it with.
+    assert "ctx._source.last_seen = Instant.ofEpochMilli(ctx._now)" in script["source"]
+    assert script["params"]["doc"] == {
+        "status": JobStatus.IN_PROGRESS.value,
+        "started_at": ANY,
+        "worker_hostname": ANY,
+        "worker_id": "worker-a",
+        "write_epoch": 4,
+        "lease_timeout": 60,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result, reported", [("updated", True), ("noop", False)])
+async def test_sync_job_report_tells_whether_the_worker_still_runs_the_job(
+    result, reported
+):
+    index = Mock()
+    index.update_by_script = AsyncMock(return_value={"result": result})
+    sync_job = SyncJob(elastic_index=index, doc_source={"_id": "1"})
+
+    assert await sync_job.report("worker-a", {"indexed_document_count": 3}) is reported
+
+    script = index.update_by_script.await_args.kwargs["script"]
+    assert "ctx._source.worker_id == params.worker_id" in script["source"]
+    assert "ctx.op = 'none'" in script["source"]
+    assert script["params"] == {
+        "worker_id": "worker-a",
+        "statuses": ["in_progress", "canceling"],
+        "doc": {"indexed_document_count": 3},
+    }
+
+
+@pytest.mark.asyncio
+async def test_sync_job_adopt_names_the_worker_of_a_claimed_job():
+    index = Mock()
+    index.update_by_script = AsyncMock()
+    sync_job = SyncJob(elastic_index=index, doc_source={"_id": "1"})
+
+    await sync_job.adopt("worker-a", write_epoch=4, lease_timeout=300)
+
+    assert index.update_by_script.await_args.kwargs["script"]["params"]["doc"] == {
+        "worker_id": "worker-a",
+        "write_epoch": 4,
+        "lease_timeout": 300,
+    }
+
+
+@pytest.mark.asyncio
+async def test_connector_write_epochs():
+    index = Mock()
+    index.update_by_script = AsyncMock(
+        return_value={
+            "result": "updated",
+            "get": {"_source": {"write_epoch_counter": 9}},
+        }
+    )
+    connector = Connector(elastic_index=index, doc_source={"_id": "1"})
+
+    assert await connector.reserve_write_epoch() == 9
+    kwargs = index.update_by_script.await_args.kwargs
+    assert kwargs["source_includes"] == ["write_epoch_counter"]
+    assert kwargs["script"]["params"] == {"floor": 0, "step": 1}
+
+    assert await connector.register_write_epoch(9)
+    assert index.update_by_script.await_args.kwargs["script"]["params"] == {"epoch": 9}
+
+    index.update_by_script.return_value = {"result": "noop"}
+    assert not await connector.register_write_epoch(8)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result, saved", [("updated", True), ("noop", False)])
+async def test_update_sync_cursor_of_a_write_epoch(result, saved):
+    index = Mock()
+    index.update_by_script = AsyncMock(return_value={"result": result})
+    connector = Connector(elastic_index=index, doc_source={"_id": "1"})
+
+    assert await connector.update_sync_cursor(SYNC_CURSOR, write_epoch=3) is saved
+
+    script = index.update_by_script.await_args.kwargs["script"]
+    assert "write_epoch" in script["source"]
+    assert script["params"] == {"epoch": 3, "cursor": SYNC_CURSOR}
+
+
+@pytest.mark.asyncio
+async def test_update_sync_health():
+    index = Mock()
+    index.update = AsyncMock()
+    connector = Connector(elastic_index=index, doc_source={"_id": "1"})
+
+    await connector.update_sync_health({"status": "healthy"})
+
+    index.update.assert_awaited_once_with(
+        doc_id="1", doc={"sync_health": {"status": "healthy"}}
+    )
+
+
+@pytest.mark.asyncio
+async def test_job_ends_with_extra_fields():
+    index = Mock()
+    index.update = AsyncMock()
+    sync_job = SyncJob(elastic_index=index, doc_source={"_id": "1"})
+
+    await sync_job.suspend(fields={"rejected_document_count": 2})
+
+    assert index.update.await_args.kwargs["doc"]["rejected_document_count"] == 2
 
 
 def streaming_job(job_id, **source):
