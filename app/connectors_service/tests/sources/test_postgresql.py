@@ -7,7 +7,7 @@
 
 import ssl
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from ipaddress import (
     IPv4Address,
@@ -31,6 +31,7 @@ from asyncpg.types import (
     Path,
     Point,
     Polygon,
+    Range,
 )
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
 from connectors_sdk.source import (
@@ -174,6 +175,8 @@ class CursorAsync:
                 schema=SCHEMA, table=CUSTOMER_TABLE
             ):
                 return [("ids",)]
+            elif self.query == query_object.unreadable_tables(schema=SCHEMA):
+                return []
             elif self.query == query_object.existing_tables(schema=SCHEMA):
                 return [(TABLE,), (CUSTOMER_TABLE,)]
             elif self.query == query_object.table_columns(schema=SCHEMA, table=TABLE):
@@ -233,6 +236,46 @@ def test_get_connect_args():
     # Execute
     with patch.object(ssl, "create_default_context", return_value=MockSsl()):
         client._get_connect_args()
+
+
+@pytest.mark.asyncio
+async def test_zero_retries_still_reads():
+    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    client = create_client(engine, retry_count=0)
+
+    rows = [row async for row in client.data_streamer(query=QUERY)]
+
+    assert rows == [COLUMNS, *QUERY_ROWS]
+
+
+def test_engine_takes_user_and_password_as_they_are():
+    client = PostgreSQLClient(
+        host="db",
+        port=5432,
+        user="co:nn/ect%or@x",
+        password="p@ss/w:rd%?#",
+        database="shop",
+        schema="public",
+        tables="*",
+        ssl_enabled=False,
+        ssl_ca="",
+        logger_=Mock(),
+    )
+
+    url = client.engine.url
+
+    assert (url.username, url.password, url.host, url.database) == (
+        "co:nn/ect%or@x",
+        "p@ss/w:rd%?#",
+        "db",
+        "shop",
+    )
+
+
+def test_sessions_print_dates_in_one_style_whatever_the_role_is_set_to():
+    assert create_client()._get_connect_args() == {
+        "server_settings": {"DateStyle": "ISO, MDY"}
+    }
 
 
 @pytest.mark.asyncio
@@ -699,7 +742,7 @@ def test_table_primary_key_query():
         "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
         "JOIN pg_class t ON t.oid = i.indrelid "
         "JOIN pg_constraint c ON c.conindid = i.indexrelid "
-        'WHERE i.indrelid = \'"test_schema"."test_table"\'::regclass '
+        'WHERE i.indrelid = CAST(\'"test_schema"."test_table"\' AS regclass) '
         "AND t.relkind = 'r' "
         "AND c.contype = 'p' "
         "ORDER BY array_position(i.indkey, a.attnum)"
@@ -724,7 +767,7 @@ def test_table_primary_key_query_with_special_characters():
         "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
         "JOIN pg_class t ON t.oid = i.indrelid "
         "JOIN pg_constraint c ON c.conindid = i.indexrelid "
-        'WHERE i.indrelid = \'"test-schema"."test_table-with.special"chars"\'::regclass '
+        'WHERE i.indrelid = CAST(\'"test-schema"."test_table-with.special""chars"\' AS regclass) '
         "AND t.relkind = 'r' "
         "AND c.contype = 'p' "
         "ORDER BY array_position(i.indkey, a.attnum)"
@@ -1151,6 +1194,65 @@ async def test_serialize_bitstring():
 
 
 @pytest.mark.asyncio
+async def test_serialize_types_json_has_no_form_for():
+    async with create_postgresql_source() as source:
+        doc = {
+            "interval": timedelta(days=1, hours=2, minutes=3, seconds=4),
+            "negative": -timedelta(seconds=1, microseconds=500000),
+            "intervals": [timedelta(0)],
+            "range": Range(1, 5),
+            "open": Range(None, Decimal("10.5"), upper_inc=True),
+            "empty": Range(empty=True),
+            "nan": float("nan"),
+            "infinity": Decimal("Infinity"),
+            "finite": [float("-inf"), 1.5],
+        }
+
+        assert source.serialize(doc) == {
+            "interval": "P1DT2H3M4S",
+            "negative": "-P0DT0H0M1.5S",
+            "intervals": ["P0DT0H0M0S"],
+            "range": {"gte": 1, "lt": 5},
+            "open": {"lte": 10.5},
+            "empty": {"empty": True},
+            "nan": None,
+            "infinity": None,
+            "finite": [None, 1.5],
+        }
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        PostgreSQLQueries().table_columns(schema='s"x', table="t'y:z"),
+        PostgreSQLQueries().table_primary_key(schema='s"x', table="t'y:z"),
+    ],
+)
+def test_queries_quote_the_names_of_a_relation(query):
+    assert """CAST('"s""x"."t''y\\:z"' AS regclass)""" in query
+
+
+def test_queries_quote_names_and_escape_colons():
+    queries = PostgreSQLQueries()
+    key = [Column('k"1', 'my"ty:pe', "U", 0)]
+
+    assert queries.table_data(schema="s", table='t"a:b', order_by=key, limit=5) == (
+        'SELECT *, ARRAY[CAST("k""1" AS text)] AS "_sync_position" '
+        'FROM ONLY "s"."t""a\\:b" ORDER BY "k""1" LIMIT 5'
+    )
+    assert queries.after(key) == (
+        '("k""1") > (CAST(CAST(:key_0 AS text) AS my"ty\\:pe))'
+    )
+    assert queries.rows_by_key(schema="s", table="t", key=key) == (
+        'SELECT k.*, t.* FROM (SELECT CAST(text_0 AS my"ty\\:pe) AS "_sync_key_0" '
+        "FROM unnest(CAST(:key_0 AS text[])) AS u(text_0)) AS k "
+        'LEFT JOIN ONLY "s"."t" AS t ON t."k""1" = k."_sync_key_0"'
+    )
+    assert "nspname = 'o''b\\:c'" in queries.schema_columns(schema="o'b:c")
+    assert "table_schema = 'o''b'" in queries.all_tables(database="d", schema="o'b")
+
+
+@pytest.mark.asyncio
 async def test_serialize_all_special_types():
     """Test serialization of all PostgreSQL special types together"""
     # Setup
@@ -1311,13 +1413,13 @@ LABEL = Column("label", "text", "S", None)
         (
             [ID],
             None,
-            'SELECT *, ARRAY[CAST("id" AS text)] AS "_sync_position" FROM "public"."emp_table" ORDER BY "id" LIMIT 50',
+            'SELECT *, ARRAY[CAST("id" AS text)] AS "_sync_position" FROM ONLY "public"."emp_table" ORDER BY "id" LIMIT 50',
         ),
         (
             [TENANT, SEQ],
             PostgreSQLQueries().after([TENANT, SEQ]),
             (
-                'SELECT *, ARRAY[CAST("tenant" AS text), CAST("Seq No" AS text)] AS "_sync_position" FROM "public"."emp_table" '
+                'SELECT *, ARRAY[CAST("tenant" AS text), CAST("Seq No" AS text)] AS "_sync_position" FROM ONLY "public"."emp_table" '
                 'WHERE ("tenant", "Seq No") > (CAST(CAST(:key_0 AS text) AS character varying(20)), CAST(CAST(:key_1 AS text) AS bigint)) '
                 'ORDER BY "tenant", "Seq No" LIMIT 50'
             ),
@@ -1355,9 +1457,48 @@ def test_cursor_high_water_query():
     )
 
     assert query == (
-        'SELECT CAST("updated_at" AS text) AS "_sync_position" FROM "public"."emp_table" '
+        'SELECT CAST(LEAST("updated_at", now()) AS text) AS "_sync_position" FROM ONLY "public"."emp_table" '
         'WHERE "updated_at" IS NOT NULL ORDER BY "updated_at" DESC LIMIT 1'
     )
+
+
+@pytest.mark.parametrize(
+    "type_, value, where",
+    [
+        ("bigint", '"c"', '"c" IS NOT NULL'),
+        ("double precision", '"c"', '"c" IS NOT NULL AND "c" <> \'NaN\''),
+        ("numeric(10,2)", '"c"', '"c" IS NOT NULL AND "c" <> \'NaN\''),
+        (
+            "timestamp(3) without time zone",
+            "LEAST(\"c\", (now() AT TIME ZONE 'UTC') + interval '14 hours')",
+            '"c" IS NOT NULL',
+        ),
+        (
+            "date",
+            "LEAST(\"c\", CAST((now() AT TIME ZONE 'UTC') + interval '14 hours' AS date))",
+            '"c" IS NOT NULL',
+        ),
+    ],
+)
+def test_cursor_high_water_is_a_value_later_rows_can_pass(type_, value, where):
+    query = PostgreSQLQueries().cursor_high_water(
+        schema=SCHEMA, table=TABLE, column=Column("c", type_, "X", None)
+    )
+
+    assert query == (
+        f'SELECT CAST({value} AS text) AS "_sync_position" FROM ONLY "public"."emp_table" '
+        f'WHERE {where} ORDER BY "c" DESC LIMIT 1'
+    )
+
+
+def test_cursor_ceiling_query():
+    queries = PostgreSQLQueries()
+
+    assert queries.cursor_ceiling(UPDATED_AT) == (
+        "SELECT CAST(LEAST(CAST(CAST(:key_0 AS text) AS timestamp with time zone), now()) AS text) "
+        'AS "_sync_position"'
+    )
+    assert queries.cursor_ceiling(Column("version", "bigint", "N", None)) is None
 
 
 KEY = [Column("tenant", "text", "S", 0), Column("seq", "integer", "N", 1)]
@@ -1503,7 +1644,7 @@ def test_table_columns_query():
         "JOIN pg_type t ON t.oid = a.atttypid "
         "JOIN pg_class c ON c.oid = a.attrelid "
         "LEFT JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY(i.indkey) AND c.relkind = 'r' "
-        """WHERE a.attrelid = '"public"."emp_table"'::regclass """
+        """WHERE a.attrelid = CAST('"public"."emp_table"' AS regclass) """
         "AND a.attnum > 0 AND NOT a.attisdropped "
         "ORDER BY a.attnum"
     )
@@ -1648,9 +1789,10 @@ async def test_get_docs_reads_tables_without_counting_or_scanning_them():
 
     queries = PostgreSQLQueries()
     assert connection.queries == [
+        queries.unreadable_tables(schema=SCHEMA),
         queries.all_tables(database="xe", schema=SCHEMA),
         queries.table_columns(schema=SCHEMA, table=TABLE),
-        'SELECT *, ARRAY[CAST("ids" AS text)] AS "_sync_position" FROM "public"."emp_table" ORDER BY "ids" LIMIT 50',
+        'SELECT *, ARRAY[CAST("ids" AS text)] AS "_sync_position" FROM ONLY "public"."emp_table" ORDER BY "ids" LIMIT 50',
     ]
     assert [doc["_timestamp"] for doc in docs] == [TIME, TIME]
 

@@ -5,6 +5,7 @@
 #
 from functools import cached_property
 
+from connectors.config import streaming_takeover_timeout
 from connectors.protocol import JobType
 from connectors.services.job_execution import JobExecutionService
 
@@ -42,7 +43,9 @@ class StreamingSyncJobExecutionService(JobExecutionService):
         async for sync_job in super()._jobs_to_run(connector_ids):
             yield sync_job
         # These jobs were in progress when their worker died.
-        async for sync_job in self.sync_job_index.stale_streaming_jobs(connector_ids):
+        async for sync_job in self.sync_job_index.stale_streaming_jobs(
+            connector_ids, streaming_takeover_timeout(self.service_config)
+        ):
             task = self._job_tasks.get(sync_job.id)
             if task is not None and not task.done():
                 # A job this service runs could not report, for example while Elasticsearch was down.

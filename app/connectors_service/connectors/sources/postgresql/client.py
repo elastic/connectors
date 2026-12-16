@@ -7,11 +7,10 @@ import asyncio
 import ssl
 from dataclasses import dataclass
 from functools import cached_property, partial
-from urllib.parse import quote
 
 from asyncpg.exceptions import QueryCanceledError, ReadOnlySQLTransactionError
 from asyncpg.exceptions._base import InternalClientError
-from sqlalchemy import text
+from sqlalchemy import URL, text
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -79,7 +78,8 @@ class PostgreSQLClient:
         self.database = database
         self.schema = schema
         self.tables = tables
-        self.retry_count = retry_count
+        # The retry helper counts attempts, with 0 it would run nothing and every read would come back empty.
+        self.retry_count = max(retry_count or 0, 1)
         self.fetch_size = fetch_size
         self.advanced_rules_statement_timeout = advanced_rules_statement_timeout
         self.ssl_enabled = ssl_enabled
@@ -88,15 +88,24 @@ class PostgreSQLClient:
         self.connection_pool = None
         self.connection = None
         self._logger = logger_
+        # Tables with date or time values the driver can't decode, which are read as NULL.
+        self._out_of_range = set()
 
     def set_logger(self, logger_):
         self._logger = logger_
 
     @cached_property
     def engine(self):
-        connection_string = f"postgresql+asyncpg://{self.user}:{quote(self.password)}@{self.host}:{self.port}/{self.database}"
+        url = URL.create(
+            "postgresql+asyncpg",
+            username=self.user,
+            password=self.password,
+            host=self.host,
+            port=self.port,
+            database=self.database,
+        )
         return create_async_engine(
-            connection_string,
+            url,
             connect_args=self._get_connect_args(),
         )
 
@@ -185,6 +194,8 @@ class PostgreSQLClient:
                 QueryCanceledError,
                 ReadOnlySQLTransactionError,
                 SnapshotLostError,
+                ValueError,
+                OverflowError,
             ],
         )(func)
 
@@ -199,6 +210,10 @@ class PostgreSQLClient:
                 retry_count=self.retry_count,
             )
         }
+
+    async def unreadable_tables(self):
+        rows = await self.rows(self.queries.unreadable_tables(schema=self.schema))
+        return {table for [table] in rows}
 
     async def table_columns(self, table):
         return [
@@ -233,6 +248,16 @@ class PostgreSQLClient:
         _, rows = await self._page(query)  # pyright: ignore
         return rows[0][0] if rows else None
 
+    async def cursor_ceiling(self, column, value):
+        """The cursor value `value`, or the ceiling of the column if that is lower."""
+        query = self.queries.cursor_ceiling(column)
+        if query is None:
+            return value
+        _, rows = await self._page(  # pyright: ignore
+            query, self.queries.position_parameters([value])
+        )
+        return rows[0][0]
+
     async def table_pages(
         self, table, order_by, where=None, parameters=None, snapshot=None
     ):
@@ -251,16 +276,19 @@ class PostgreSQLClient:
         self._logger.debug(f"Streaming records from database for table '{table}'")
         record_count = 0
         while True:
-            query = self.queries.table_data(
-                schema=self.schema,
-                table=table,
-                order_by=order_by,
-                limit=self.fetch_size,
-                where=where,
-            )
-            column_names, rows = await self._snapshot_page(  # pyright: ignore
-                query, parameters, snapshot
-            )
+
+            async def _read(select, where=where, parameters=parameters):
+                query = self.queries.table_data(
+                    schema=self.schema,
+                    table=table,
+                    order_by=order_by,
+                    limit=self.fetch_size,
+                    where=where,
+                    select=select,
+                )
+                return await self._snapshot_page(query, parameters, snapshot)
+
+            column_names, rows = await self._representable(table, order_by, _read)
             record_count += len(rows)
             yield column_names[:-1], rows
 
@@ -270,6 +298,23 @@ class PostgreSQLClient:
             parameters = self.queries.position_parameters(rows[-1][-1])
             await asyncio.sleep(0)
         self._logger.info(f"Found {record_count} records from table '{table}'")
+
+    async def _representable(self, table, keep, read, alias=None):
+        """Runs `read`, and again with date and time values outside the range of Python as NULL when the driver can't decode a row.
+
+        One such value would otherwise fail every sync of the table.
+        """
+        if table not in self._out_of_range:
+            try:
+                return await read(None)
+            except (ValueError, OverflowError) as e:
+                self._logger.warning(
+                    f"Table '{table}' has a date or time value that Python can't represent ({e}). "
+                    "Values before year 1, after year 9999 and the time 24:00 are indexed as null."
+                )
+                self._out_of_range.add(table)
+        columns = await self.table_columns(table)
+        return await read(self.queries.representable(columns, keep, alias))
 
     async def _snapshot_page(self, query, parameters, snapshot):
         if snapshot is None or snapshot.name is None:
@@ -312,7 +357,8 @@ class PostgreSQLClient:
     async def execute(self, statement):
         async with self.engine.connect() as connection:  # pyright: ignore
             await connection.execution_options(isolation_level="AUTOCOMMIT")
-            await connection.execute(text(statement))
+            # Not `text()`, which would read a colon in a quoted name as a parameter.
+            await connection.exec_driver_sql(statement)
 
     async def rows_by_key(self, table, key, keys):
         """Reads the rows with the primary keys `keys`, which are tuples of text values.
@@ -320,12 +366,18 @@ class PostgreSQLClient:
         Returns the column names of the table and one row per key: the key in the types of
         its columns, followed by the values of the row or by `NULL`s if there is no such row.
         """
-        query = self.queries.rows_by_key(schema=self.schema, table=table, key=key)
         parameters = {
             f"key_{index}": [values[index] for values in keys]
             for index in range(len(key))
         }
-        column_names, rows = await self._page(query, parameters)  # pyright: ignore
+
+        async def _read(select):
+            query = self.queries.rows_by_key(
+                schema=self.schema, table=table, key=key, select=select
+            )
+            return await self._page(query, parameters)
+
+        column_names, rows = await self._representable(table, key, _read, alias="t")
         return column_names[len(key) :], rows
 
     async def replication_connection(self):
@@ -392,11 +444,13 @@ class PostgreSQLClient:
         Returns:
             dictionary: Connection arguments
         """
+        # Positions are stored as text. In another date style a later sync could not read them, or would swap day and month.
+        connect_args: dict = {"server_settings": {"DateStyle": "ISO, MDY"}}
         if not self.ssl_enabled:
-            return {}
+            return connect_args
 
         pem_format = get_pem_format(key=self.ssl_ca)
         ctx = ssl.create_default_context()
         ctx.load_verify_locations(cadata=pem_format)
-        connect_args = {"ssl": ctx}
+        connect_args["ssl"] = ctx
         return connect_args

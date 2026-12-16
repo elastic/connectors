@@ -6,12 +6,15 @@
 """Decodes the messages of the `pgoutput` logical decoding plugin, protocol version 1."""
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 REPLICA_IDENTITY_DEFAULT = "d"
 REPLICA_IDENTITY_NOTHING = "n"
 REPLICA_IDENTITY_FULL = "f"
 REPLICA_IDENTITY_INDEX = "i"
+
+# Seconds between the Unix epoch and 2000-01-01, the epoch of PostgreSQL timestamps.
+POSTGRES_EPOCH = 946684800
 
 
 class Unchanged:
@@ -34,6 +37,8 @@ class Begin:
 class Commit:
     commit_lsn: int
     end_lsn: int
+    # Commit time in seconds since the Unix epoch.
+    timestamp: float | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -124,8 +129,8 @@ def decode(data):
         final_lsn, _, xid = struct.unpack_from("!QqI", data, 1)
         return Begin(final_lsn, xid)
     if kind == b"C":
-        commit_lsn, end_lsn = struct.unpack_from("!QQ", data, 2)
-        return Commit(commit_lsn, end_lsn)
+        commit_lsn, end_lsn, timestamp = struct.unpack_from("!QQq", data, 2)
+        return Commit(commit_lsn, end_lsn, timestamp / 1_000_000 + POSTGRES_EPOCH)
     if kind == b"R":
         (oid,) = struct.unpack_from("!I", data, 1)
         schema, offset = _cstring(data, 5)

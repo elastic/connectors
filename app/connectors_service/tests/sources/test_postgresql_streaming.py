@@ -15,7 +15,11 @@ from collections import deque
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from connectors_sdk.source import STREAM_FIELD, DataSourceConfiguration
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    DataSourceConfiguration,
+    StreamingResyncRequired,
+)
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 
 from connectors.protocol import JobStatus, JobType
@@ -31,10 +35,12 @@ from connectors.sources.postgresql.cdc import (
     object_name,
 )
 from connectors.sources.postgresql.client import (
+    Column,
     ExportedSnapshot,
     PostgreSQLClient,
     SnapshotLostError,
 )
+from connectors.sources.postgresql.queries import PostgreSQLQueries
 from connectors.sources.postgresql.replication import (
     Keepalive,
     ReplicationServerError,
@@ -74,6 +80,8 @@ from tests.test_checkpointing import (
 )
 
 NAME = object_name("1")
+OTHER = f"{NAME}_b"
+SLOTS = (NAME, OTHER)
 QUIET = None
 FIRST_LSN = 0x1000
 
@@ -100,9 +108,14 @@ class FakeConnection:
 
     async def query(self, sql):
         database = self.database
-        assert sql == f'CREATE_REPLICATION_SLOT "{NAME}" LOGICAL pgoutput'
+        (name,) = [
+            name
+            for name in SLOTS
+            if sql == f'CREATE_REPLICATION_SLOT "{name}" LOGICAL pgoutput'
+        ]
         if database.slot_error is not None:
             raise database.slot_error
+        database.current = name
         database.slot = {
             "confirmed_flush_lsn": format_lsn(database.next_lsn),
             "wal_status": "reserved",
@@ -117,7 +130,9 @@ class FakeConnection:
         ]
 
     async def start_replication(self, slot, lsn, publication):
-        assert (slot, publication) == (NAME, NAME)
+        assert publication == NAME
+        assert slot in self.database.slots
+        self.database.current = slot
         self.database.started_from.append(format_lsn(lsn))
         self.streaming = True
 
@@ -149,9 +164,20 @@ class FakeReplicatedDatabase(FakeDatabase):
         self.settings = [170002, "logical", False, True, False, "1GB"]
         self.replica_identities = {}
         self.identity_columns = {}
+        self.persistence = {}
+        self.generated_keys = set()
+        self.deferrable_keys = set()
+        self.row_filters = []
+        self.wal_end = "FF/0"
+        self.read_only = False
+        self.identity_lookups = 0
+        # Oids of a partitioned table and of what is below it, by the oid of the partitioned table.
+        self.partitions = {}
         self.oids = {}
         self.publication = None
-        self.slot = None
+        # Slots by name. `slot` is the one that was created or read last.
+        self.slots = {}
+        self.current = NAME
         self.slot_error = None
         self.connect_error = None
         self.next_lsn = FIRST_LSN
@@ -183,16 +209,39 @@ class FakeReplicatedDatabase(FakeDatabase):
         queries = self.queries
         if query == queries.replication_settings():
             return [tuple(self.settings)]
+        identities = {
+            name: (
+                name,
+                self.oid(name),
+                self.replica_identities.get(name, "d"),
+                [column.name for column in self.key(name)] or None,
+                self.identity_columns.get(name),
+                self.persistence.get(name, "p"),
+                name in self.generated_keys,
+                name in self.deferrable_keys,
+            )
+            for name in self.data
+        }
         if query == queries.table_identities(schema=self.schema):
+            return list(identities.values())
+        if query.startswith(queries.table_identities(schema=self.schema)):
+            # The identity of one table, asked for when PostgreSQL describes it.
+            self.identity_lookups += 1
             return [
-                (
-                    name,
-                    self.oid(name),
-                    self.replica_identities.get(name, "d"),
-                    [column.name for column in self.key(name)] or None,
-                    self.identity_columns.get(name),
-                )
-                for name in self.data
+                row
+                for row in identities.values()
+                if query == queries.table_identities(schema=self.schema, oid=row[1])
+            ]
+        if query == queries.wal_end():
+            return [(self.wal_end,)]
+        if query == queries.publication_row_filters(name=NAME):
+            return [("public", name) for name in self.row_filters]
+        if query.startswith("WITH RECURSIVE tree"):
+            return [
+                (oid,)
+                for root, below in self.partitions.items()
+                if query == queries.partitions(oid=root)
+                for oid in below
             ]
         if query == queries.publication(name=NAME):
             if self.publication is None:
@@ -200,22 +249,46 @@ class FakeReplicatedDatabase(FakeDatabase):
             return [(self.publication["all"], self.publication["complete"])]
         if query == queries.publication_tables(name=NAME):
             return sorted(self.publication["tables"])
-        if query == queries.replication_slot(name=NAME):
-            return [] if self.slot is None else [(json.dumps(self.slot),)]
-        if query == queries.drop_replication_slot(name=NAME):
-            if self.slot is None:
-                raise ProgrammingError(
-                    query, None, ServerError("42704", "slot does not exist")
-                )
-            self.slot = None
-            self.executed.append("drop slot")
-            return [("",)]
+        for name in SLOTS:
+            if query == queries.replication_slot(name=name):
+                slot = self.slots.get(name)
+                return [] if slot is None else [(json.dumps(slot),)]
+            if query == queries.drop_replication_slot(name=name):
+                if name not in self.slots:
+                    raise ProgrammingError(
+                        query, None, ServerError("42704", "slot does not exist")
+                    )
+                del self.slots[name]
+                self.executed.append("drop slot" if name == NAME else "drop other slot")
+                return [("",)]
         assert query.startswith("SELECT pg_terminate_backend(")
-        self.terminated.append(self.slot["active_pid"])
-        self.slot["active_pid"] = None
+        (slot,) = [
+            slot
+            for slot in self.slots.values()
+            if query == queries.terminate_backend(pid=slot["active_pid"])
+        ]
+        self.terminated.append(slot["active_pid"])
+        slot["active_pid"] = None
         return [(True,)]
 
+    @property
+    def slot(self):
+        return self.slots.get(self.current)
+
+    @slot.setter
+    def slot(self, value):
+        if value is None:
+            self.slots.pop(self.current, None)
+        else:
+            self.slots[self.current] = value
+
     async def execute(self, statement):
+        if self.read_only:
+            raise DBAPIError(
+                statement,
+                None,
+                ServerError("25006", "cannot execute in a read-only transaction"),
+            )
         if statement.startswith(self.denied_statements or "none"):
             raise denied(statement)
         self.executed.append(statement)
@@ -412,6 +485,7 @@ async def test_full_sync_reads_in_the_snapshot_of_a_new_slot(
         "pk": ["3"],
         "cursor": None,
         "lsn": "0/1000",
+        "slot": NAME,
         "oid": database.oid("a"),
         "key": ["id"],
         "key_types": ["integer"],
@@ -514,6 +588,129 @@ async def test_full_sync_refuses_a_table_whose_changes_do_not_identify_rows(
     assert database.executed == []
 
 
+async def test_full_sync_refuses_an_unlogged_table(es, connector_index, database):
+    database.data = {"a": table(1)}
+    database.persistence["a"] = "u"
+    select(connector_index, streaming=["a"])
+
+    assert "it is unlogged" in await failed_full_sync(connector_index)
+    assert database.executed == []
+
+
+async def test_full_sync_does_not_publish_a_table_with_a_deferrable_primary_key(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    database.deferrable_keys.add("a")
+    select(connector_index, streaming=["a"])
+
+    error = await failed_full_sync(connector_index)
+
+    assert 'ALTER TABLE "public"."a" REPLICA IDENTITY FULL' in error
+    # PostgreSQL would refuse updates and deletes of the published table.
+    assert database.executed == []
+
+
+async def test_full_sync_publishes_a_deferrable_primary_key_with_full_identity(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    database.deferrable_keys.add("a")
+    database.replica_identities["a"] = "f"
+    select(connector_index, streaming=["a"])
+
+    await full_sync(connector_index)
+
+    assert database.slot is not None
+
+
+async def test_full_sync_refuses_a_generated_primary_key(es, connector_index, database):
+    database.data = {"a": table(1)}
+    database.generated_keys.add("a")
+    select(connector_index, streaming=["a"])
+
+    assert "generated column" in await failed_full_sync(connector_index)
+    assert database.executed == []
+
+
+async def test_catalog_does_not_offer_streaming_for_tables_postgresql_does_not_publish(
+    database,
+):
+    database.data = {"a": table(1), "unlogged": table(1), "generated": table(1)}
+    database.persistence["unlogged"] = "u"
+    database.generated_keys.add("generated")
+
+    catalog = await source(database).discover()
+
+    assert {
+        stream_.name: "streaming" in stream_.supported_sync_modes
+        for stream_ in catalog.streams
+    } == {stream("a"): True, stream("unlogged"): False, stream("generated"): False}
+
+
+async def test_full_sync_refuses_a_publication_with_a_row_filter(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1)}
+    database.publication = {
+        "all": False,
+        "complete": True,
+        "tables": {("public", "a")},
+    }
+    database.row_filters = ["a"]
+    select(connector_index, streaming=["a"])
+
+    assert "has a row filter on a" in await failed_full_sync(connector_index)
+    assert database.slot is None
+
+
+async def test_streaming_refuses_a_publication_with_a_row_filter(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.row_filters = ["a"]
+
+    assert "has a row filter on a" in await failed_streaming(connector_index)
+    assert position(connector_index, "a") == "0/1000"
+
+
+async def test_streaming_fails_when_changes_arrive_as_changes_of_the_partitioned_table(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.partitions[999] = [999, database.oid("a")]
+    database.changes(
+        database.relation("a", name="parent", oid=999),
+        *database.transaction(0x1100, update(999, ("1", "x", "1"))),
+    )
+
+    error = await failed_streaming(connector_index)
+
+    assert "SET (publish_via_partition_root = false)" in error
+    assert "changes of a as changes of the partitioned table 'public.parent'" in error
+    assert position(connector_index, "a") == "0/1000"
+
+
+async def test_streaming_skips_a_partitioned_table_without_streamed_partitions(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.partitions[999] = [999, 998]
+    database.changes(
+        database.relation("a", name="parent", oid=999),
+        *database.transaction(0x1100, update(999, ("1", "x", "1"))),
+    )
+    _, _, task = start_streaming(connector_index)
+
+    await streamed(connector_index, database, 0x1100)
+    await stop(task)
+
+    assert set(es.docs) == ids("a", 1)
+
+
 @pytest.mark.parametrize(
     "replica_identity, identity_columns", [("f", None), ("i", ["name", "id"])]
 )
@@ -607,22 +804,119 @@ async def test_full_sync_leaves_a_publication_of_all_tables_alone(
     assert database.executed == []
 
 
-async def test_full_sync_replaces_the_slot_of_the_previous_one(
+async def test_full_sync_creates_the_slot_the_stream_does_not_use(
     es, connector_index, database
 ):
     database.data = {"a": table(1, 2)}
     select(connector_index, streaming=["a"])
     await full_sync(connector_index)
-    # A job that was replaced still reads the slot.
-    database.slot["active_pid"] = 4711
     database.next_lsn = 0x2000
+
+    await full_sync(connector_index)
+
+    # Until the second full sync completed, the stream could continue from the slot of the first.
+    assert set(database.slots) == {NAME, OTHER}
+    assert database.slots[NAME]["confirmed_flush_lsn"] == "0/1000"
+    assert streams(connector_index)[stream("a")]["state"]["slot"] == OTHER
+    assert position(connector_index, "a") == "0/2000"
+    assert database.snapshots[-1] == "snapshot-2"
+
+    database.next_lsn = 0x3000
+    await full_sync(connector_index)
+
+    assert streams(connector_index)[stream("a")]["state"]["slot"] == NAME
+    assert database.slots[NAME]["confirmed_flush_lsn"] == "0/3000"
+    assert database.executed.count("drop slot") == 1
+
+
+async def test_failed_full_sync_leaves_the_slot_of_the_stream_alone(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2)}
+    await prepared(es, connector_index, database, "a")
+    database.next_lsn = 0x2000
+    database.failing = {"a": Exception("connection lost")}
+
+    assert "connection lost" in await failed_full_sync(connector_index)
+
+    assert database.slots[NAME]["confirmed_flush_lsn"] == "0/1000"
+    assert position(connector_index, "a") == "0/1000"
+
+    database.failing = {}
+    database.data["a"].rows[0]["name"] = "changed"
+    database.changes(
+        database.relation("a"),
+        *database.transaction(0x1100, update(database.oid("a"), ("1", "x", "1"))),
+    )
+    _, job_index, task = start_streaming(connector_index)
+    await streamed(connector_index, database, 0x1100)
+    await stop(task)
+
+    assert es.docs["xe_public_a_1"]["public_a_name"] == "changed"
+    assert job_index.source["status"] == JobStatus.SUSPENDED.value
+    # What the failed full sync left behind would only retain WAL.
+    assert set(database.slots) == {NAME}
+    assert database.started_from == ["0/1000"]
+
+
+async def test_full_sync_replaces_a_slot_someone_still_reads(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2)}
+    select(connector_index, streaming=["a"])
+    database.slots[NAME] = {"active_pid": 4711, "wal_status": "reserved"}
 
     await full_sync(connector_index)
 
     assert database.terminated == [4711]
     assert database.executed.count("drop slot") == 1
-    assert position(connector_index, "a") == "0/2000"
-    assert database.snapshots[-1] == "snapshot-2"
+    assert position(connector_index, "a") == "0/1000"
+
+
+async def test_streaming_needs_a_full_sync_when_the_server_lacks_changes_it_read(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    # A standby that was promoted before it had received everything, with the slot synchronized to it.
+    database.slot["confirmed_flush_lsn"] = "0/800"
+    database.wal_end = "0/900"
+
+    error = await failed_streaming(connector_index)
+
+    assert "0/1000 is after the end of the log of the server (0/900)" in error
+    assert position(connector_index, "a") is None
+
+
+async def test_full_sync_on_a_standby_says_where_to_create_the_publication(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    database.read_only = True
+    select(connector_index, streaming=["a"])
+
+    error = await failed_full_sync(connector_index)
+
+    assert (
+        f'Run this on the primary: CREATE PUBLICATION "{NAME}" FOR TABLE "public"."a"'
+        in error
+    )
+    assert database.slot is None
+
+
+async def test_streaming_needs_a_full_sync_when_positions_belong_to_different_slots(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1)}
+    await prepared(es, connector_index, database, "a", "b")
+    stored = connector_index.source["sync_cursor"]["checkpoint"]["streams"]
+    next(s for s in stored if s["stream"] == stream("b"))["state"]["slot"] = OTHER
+
+    error = await failed_streaming(connector_index)
+
+    assert "do not belong to one replication slot" in error
+    assert position(connector_index, "a") is None
+    assert position(connector_index, "b") is None
 
 
 @pytest.mark.parametrize(
@@ -778,6 +1072,7 @@ async def test_streaming_writes_the_documents_a_full_sync_writes(
         "pk": ["3"],
         "cursor": None,
         "lsn": "0/1200",
+        "slot": NAME,
         "oid": database.oid("a"),
         "key": ["id"],
         "key_types": ["integer"],
@@ -845,6 +1140,35 @@ async def test_streaming_follows_a_changed_primary_key(es, connector_index, data
     await stop(task)
 
     assert set(es.docs) == ids("a", 2, 10)
+
+
+async def test_streaming_deletes_the_document_of_a_key_stored_in_another_form(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2)}
+    await prepared(es, connector_index, database, "a")
+    es.docs["xe_public_a_1.0"] = es.docs.pop("xe_public_a_1")
+    names = [column.name for column in database.data["a"].columns]
+    stored = {"id": "1.00", "name": "row 1", "updated_at": 1}
+
+    async def rows_by_key(table_name, key, keys):
+        # Both forms of the key are equal to the one the row has now.
+        return names, [(*values, *(stored[name] for name in names)) for values in keys]
+
+    database.rows_by_key = rows_by_key
+    database.changes(
+        database.relation("a"),
+        *database.transaction(
+            0x1100,
+            update(database.oid("a"), ("1.00", "x", "1"), old=("1.0", None, None)),
+        ),
+    )
+    _, _, task = start_streaming(connector_index)
+
+    await streamed(connector_index, database, 0x1100)
+    await stop(task)
+
+    assert set(es.docs) == ids("a", 2, "1.00")
 
 
 async def test_streaming_reads_the_final_row_of_a_key_that_changed_several_times(
@@ -930,6 +1254,24 @@ async def test_streaming_truncate_deletes_the_documents_of_that_table(
     assert set(es.docs) == ids("a", 7) | ids("b", 1, 2)
 
 
+async def test_streaming_looks_up_one_table_when_postgresql_describes_it(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1), "c": table(1)}
+    await prepared(es, connector_index, database, "a", "b", "c")
+    database.data["a"].rows[0]["name"] = "changed"
+    database.changes(
+        database.relation("a"),
+        *database.transaction(0x1100, update(database.oid("a"), ("1", "x", "1"))),
+    )
+    _, _, task = start_streaming(connector_index)
+
+    await streamed(connector_index, database, 0x1100)
+    await stop(task)
+
+    assert database.identity_lookups == 1
+
+
 async def test_streaming_skips_tables_it_does_not_stream(es, connector_index, database):
     database.data = {"a": table(1), "b": table(1)}
     select(connector_index, streaming=["a"], full=["b"])
@@ -1003,6 +1345,7 @@ def change_stream(database, batch_size=10, retry_count=0, start=FIRST_LSN):
         LogicalReplication(database, "1", Mock()),
         database,
         tables,
+        NAME,
         start,
         batch_size=batch_size,
         retry_count=retry_count,
@@ -1147,6 +1490,22 @@ async def test_streaming_does_not_retry_other_errors(es, connector_index, databa
     assert len(database.started_from) == 1
 
 
+async def test_streaming_needs_a_full_sync_when_the_publication_is_dropped_while_it_runs(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.changes(
+        ReplicationServerError({"C": "42704", "M": 'publication "p" does not exist'})
+    )
+
+    error = await failed_streaming(connector_index)
+
+    assert 'publication "p" does not exist. Run a full sync.' in error
+    assert position(connector_index, "a") is None
+    assert len(database.started_from) == 1
+
+
 @pytest.mark.parametrize(
     "slot, reason",
     [
@@ -1253,6 +1612,34 @@ async def test_streaming_needs_a_full_sync_when_a_table_is_no_longer_the_one_it_
     assert reason in error
     assert streams(connector_index)[stream("a")]["state"] is None
     assert position(connector_index, "b") == "0/1000"
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        (lambda database: database.oids.update(a=555), "dropped and created again"),
+        (
+            lambda database: database.publication["tables"].discard(("public", "a")),
+            "does not contain the table anymore",
+        ),
+    ],
+)
+async def test_streaming_notices_a_table_that_changed_without_a_change_in_the_log(
+    es, connector_index, database, change, reason
+):
+    database.data = {"a": table(1), "b": table(1)}
+    await prepared(es, connector_index, database, "a", "b")
+    database.changes(Keepalive(0x1100, False), QUIET)
+    with patch("connectors.sources.postgresql.datasource.TABLE_CHECK_SECONDS", 0):
+        _, job_index, task = start_streaming(connector_index)
+        await streamed(connector_index, database, 0x1100)
+        change(database)
+        database.changes(Keepalive(0x1200, False), QUIET)
+        await task
+
+    assert reason in job_index.source["error"]
+    assert streams(connector_index)[stream("a")]["state"] is None
+    assert position(connector_index, "b") == "0/1100"
 
 
 @pytest.mark.parametrize(
@@ -1450,12 +1837,12 @@ async def test_dropping_a_slot_that_just_disappeared_is_not_an_error(database):
     replication = LogicalReplication(database, "1", Mock())
     database.slot = {"active_pid": None}
 
-    async def _vanished():
+    async def _vanished(name):
         slot, database.slot = database.slot, None
         return slot
 
     with patch.object(replication, "slot", _vanished):
-        assert await replication.drop_slot() is False
+        assert await replication.drop_slot(NAME) is False
 
 
 async def test_discover_offers_streaming_for_tables_that_can_be_streamed(database):
@@ -1560,10 +1947,11 @@ async def test_client_reads_without_the_snapshot_once_it_is_gone():
 
 
 class FakeEngine:
-    def __init__(self, fail_on=None):
+    def __init__(self, fail_on=None, undecodable=None):
         self.statements = []
         self.options = []
         self.fail_on = fail_on
+        self.undecodable = undecodable
 
     def connect(self):
         return self
@@ -1583,7 +1971,13 @@ class FakeEngine:
             raise DBAPIError(
                 str(statement), None, Exception("invalid snapshot identifier")
             )
+        if self.undecodable and str(statement).startswith(self.undecodable + " "):
+            msg = "year 10000 is out of range"
+            raise ValueError(msg)
         return Mock(keys=Mock(return_value=["id"]), fetchall=Mock(return_value=[(1,)]))
+
+    async def exec_driver_sql(self, statement):
+        self.statements.append((statement, None))
 
 
 async def test_client_reads_a_page_in_an_exported_snapshot():
@@ -1621,9 +2015,51 @@ async def test_client_reads_rows_by_their_keys_as_text():
         'SELECT k.*, t.* FROM (SELECT CAST(text_0 AS integer) AS "_sync_key_0", '
         'CAST(text_1 AS character varying(8)) AS "_sync_key_1" '
         "FROM unnest(CAST(:key_0 AS text[]), CAST(:key_1 AS text[])) AS u(text_0, text_1)) AS k "
-        'LEFT JOIN "public"."orders" AS t ON t."seq" = k."_sync_key_0" AND t."tenant" = k."_sync_key_1"'
+        'LEFT JOIN ONLY "public"."orders" AS t ON t."seq" = k."_sync_key_0" AND t."tenant" = k."_sync_key_1"'
     )
     assert client.engine.options == [{"isolation_level": "AUTOCOMMIT"}]
+
+
+async def test_client_reads_values_python_cannot_hold_as_null():
+    client = real_client()
+    client.engine = FakeEngine(undecodable="SELECT k.*, t.*")
+    columns = [
+        Column("id", "integer", "N", 0),
+        Column("day", "date", "D", None),
+        Column("at", "timestamp(3) with time zone", "D", None),
+        Column("name", "text", "S", None),
+    ]
+    client.table_columns = AsyncMock(return_value=columns)
+
+    await client.rows_by_key("orders", columns[:1], [("1",)])
+    await client.rows_by_key("orders", columns[:1], [("2",)])
+
+    statements = [statement for statement, _ in client.engine.statements]
+    guarded = (
+        "SELECT k.*, t.\"id\", CASE WHEN t.\"day\" BETWEEN DATE '0001-01-01' AND DATE '9999-12-31' "
+        'OR NOT isfinite(t."day") THEN t."day" END AS "day", '
+        "CASE WHEN t.\"at\" BETWEEN TIMESTAMPTZ '0001-01-01 00:00:00+00' AND TIMESTAMPTZ '9999-12-31 23:59:59.999999+00' "
+        'OR NOT isfinite(t."at") THEN t."at" END AS "at", t."name" FROM'
+    )
+    assert statements[0].startswith("SELECT k.*, t.* FROM")
+    # The table is read this way from then on.
+    assert [statement[: len(guarded)] for statement in statements[1:]] == [
+        guarded,
+        guarded,
+    ]
+
+
+def test_queries_keep_the_columns_a_table_is_ordered_by():
+    key = Column("at", "time without time zone", "D", 0)
+    other = Column("until", "time(3) with time zone", "D", None)
+    queries = PostgreSQLQueries()
+
+    assert queries.representable([key, other], [key]) == (
+        '"at", CASE WHEN CAST("until" AS time) < TIME \'24\\:00\\:00\' THEN "until" END AS "until"'
+    )
+    assert queries.representable([key], []) == (
+        'CASE WHEN "at" < TIME \'24\\:00\\:00\' THEN "at" END AS "at"'
+    )
 
 
 async def test_client_runs_statements_and_opens_replication_connections():
@@ -1684,7 +2120,7 @@ async def test_change_stream_closes_a_connection_that_cannot_start(database):
     refused = ReplicationServerError({"C": "42704", "M": "publication does not exist"})
 
     with patch.object(FakeConnection, "start_replication", side_effect=refused):
-        with pytest.raises(ReplicationServerError):
+        with pytest.raises(StreamingResyncRequired):
             await events_until_position(change_stream(database), 0x1100)
 
     assert [connection.closed for connection in database.connections] == [True]
@@ -1708,7 +2144,7 @@ async def test_dropping_a_slot_waits_for_its_reader_to_go(database):
     database.slot = {"active_pid": 4711}
     seen = []
 
-    async def _slot():
+    async def _slot(name):
         seen.append(database.slot and dict(database.slot))
         if len(seen) == 3:
             database.slot["active_pid"] = None
@@ -1719,7 +2155,7 @@ async def test_dropping_a_slot_waits_for_its_reader_to_go(database):
 
     with patch.object(replication, "slot", _slot):
         with patch.object(database, "rows", side_effect=_terminate) as rows:
-            assert await replication.drop_slot() is True
+            assert await replication.drop_slot(NAME) is True
 
     assert len(seen) == 3
     assert rows.await_count == 2
@@ -1730,7 +2166,7 @@ async def test_dropping_a_slot_waits_for_its_reader_to_go(database):
     [
         (
             "drop slot",
-            lambda replication: replication.drop_slot(),
+            lambda replication: replication.drop_slot(NAME),
         ),
         (
             "DROP PUBLICATION",
@@ -1783,3 +2219,34 @@ async def test_full_sync_warns_when_an_unread_slot_can_fill_the_disk(
     data_source.set_logger(Mock())
     await data_source.discover()
     data_source._logger.warning.assert_not_called()
+
+
+async def test_change_stream_tells_how_far_the_server_was_read(database):
+    database.data = {"a": table(1)}
+    database.slot = {"confirmed_flush_lsn": "0/1000", "wal_status": "reserved"}
+    changes = change_stream(database)
+    database.changes(Keepalive(0x1100, False, 1_700_000_000.5))
+
+    events = changes.events()
+    caught_up = await anext(events)
+    await events.aclose()
+
+    assert caught_up == Position(0x1100)
+    assert caught_up.source_time == 1_700_000_000.5
+
+
+def test_commit_message_has_its_commit_time():
+    decoded = pgoutput.decode(commit(0x1100))
+    assert decoded.end_lsn == 0x1100
+    assert decoded.timestamp == pgoutput.POSTGRES_EPOCH
+
+
+async def test_change_stream_asks_the_server_for_its_clock(database):
+    database.data = {"a": table(1)}
+    database.slot = {"confirmed_flush_lsn": "0/1000", "wal_status": "reserved"}
+    changes = change_stream(database)
+    changes._connection = Mock()
+
+    changes._send_status(reply=True)
+
+    assert changes._connection.send_status.call_args.args[2] is True

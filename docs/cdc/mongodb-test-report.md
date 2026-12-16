@@ -192,6 +192,15 @@ Streaming is not ready for production:
 6. Failures and topologies were only tested on MongoDB 7.0 without authentication, on a prototype Elasticsearch.
 7. Id collisions between `_id` values of different types are silent.
 
+Since this report the framework changed for items 1, 2, 4 and 5, see [operations.md](operations.md) for the design and the runs:
+
+- 1: a worker that lost its job sends no bulk request, a request that was already on its way is rejected by Elasticsearch through the version of the documents, and positions are tied to the claim. What is left is an old index operation that arrives more than `index.gc_deletes`, which jobs raise to 30 minutes, after the new worker deleted the document.
+- 2: `service.streaming_takeover_timeout` and `service.idle_job_timeout` replace the constants.
+- 4: a document Elasticsearch rejects is skipped and recorded on the job, and the thresholds count over time. An event the source itself can't read, like a date outside the range of the configured conversion, still stops the stream.
+- 5: `sync_health` on the job and the connector has the lag.
+
+The rows above about a frozen worker and about rejected documents describe the code as it was tested here.
+
 ## Rerun
 
 The harness is not part of the repository. It lives in `/private/tmp/claude-501/s/770614471971/scratchpad/mongodb-hardening/`: `harness.py` (topologies, service, connectors, writers, oracle), one script per ladder step and `esproxy.py`. It needs Docker, the `mongo:7` image, an Elasticsearch with the streaming job type on `localhost:19450` (`start_es.sh`) and the virtual environment of this repository. Containers are named `mdbh-*` and use ports 19450 to 19499.

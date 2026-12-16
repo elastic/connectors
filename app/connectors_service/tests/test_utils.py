@@ -24,8 +24,10 @@ from connectors.utils import (
     MemQueue,
     NonBlockingBoundedSemaphore,
     RetryStrategy,
+    SlidingCounter,
     TooManyErrors,
     UnknownRetryStrategyError,
+    WindowedErrorMonitor,
     base64url_to_base64,
     decode_base64_value,
     deep_merge_dicts,
@@ -1354,3 +1356,58 @@ def test_get_source_klasses():
 
     sources = list(get_source_klasses(settings))
     assert sources == [MyConnector, MyConnector]
+
+
+def test_sliding_counter_forgets_what_is_older_than_its_window():
+    with patch("connectors.utils.time.monotonic", return_value=1000.0) as clock:
+        counter = SlidingCounter(window=300)
+        counter.add()
+        counter.add(4)
+        assert counter.total() == 5
+
+        clock.return_value = 1299.0
+        counter.add()
+        assert counter.total() == 6
+
+        clock.return_value = 1311.0
+        assert counter.total() == 1
+
+        clock.return_value = 1700.0
+        assert counter.total() == 0
+
+
+def test_windowed_error_monitor_needs_both_many_and_mostly_errors():
+    monitor = WindowedErrorMonitor(max_total_errors=5, max_error_rate=0.5)
+    for _ in range(100):
+        monitor.track_success()
+    # Many errors that are few of the operations.
+    for _ in range(50):
+        monitor.track_error(Exception("rejected"))
+
+    monitor = WindowedErrorMonitor(max_total_errors=5, max_error_rate=0.5)
+    # Only errors, and few of them.
+    for _ in range(5):
+        monitor.track_error(Exception("rejected"))
+    with pytest.raises(TooManyErrors, match="rejected 6 of 6 operations"):
+        monitor.track_error(Exception("rejected"))
+
+
+def test_windowed_error_monitor_forgets_old_errors():
+    with patch("connectors.utils.time.monotonic", return_value=1000.0) as clock:
+        monitor = WindowedErrorMonitor(
+            max_total_errors=5, max_error_rate=0.5, error_window_seconds=60
+        )
+        for hour in range(100):
+            clock.return_value = 1000.0 + hour * 3600
+            for _ in range(5):
+                monitor.track_error(Exception("rejected"))
+
+    assert monitor.total_error_count == 500
+
+
+def test_windowed_error_monitor_only_counts_when_disabled():
+    monitor = WindowedErrorMonitor(enabled=False, max_total_errors=1, max_error_rate=0)
+    for _ in range(10):
+        monitor.track_error(Exception("rejected"))
+
+    assert monitor.total_error_count == 10

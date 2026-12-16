@@ -66,15 +66,19 @@ Returning from `get_docs` therefore means that everything was enumerated, except
 
 Nothing is deleted when the sync fails or is interrupted. The resumed sync deletes once it finishes, and documents read before the interruption are safe because they have the snapshot id.
 
-Documents that are deleted in the source while a snapshot runs can stay in the index until the next full sync.
+Documents that are deleted in the source while a snapshot runs can stay in the index until the next full sync. The same goes for a row that changes after it was read, also in the time between an interruption and the sync that continues: a continued sync does not read it again. An incremental or streaming sync picks the change up, the next full sync otherwise.
 
 An incremental sync deletes one kind of document: when the source yields a document that the basic sync rules exclude, the copy that was indexed before it stopped matching is deleted by id.
 
 ## Rejected writes
 
-If Elasticsearch finally rejects a write, and the sync stays below the `error_monitor` thresholds, the checkpoint moves past it. One bad document can't block a sync forever, but an incremental sync does not try it again until it changes or a full sync runs. The rejection is logged and counted in `bulk_item_responses.result_errors`.
+If Elasticsearch rejects a document, the sync skips it and the checkpoint moves past it. Bad documents can't block a sync forever, but an incremental sync does not try one again until it changes or a full sync runs. The rejection is logged, counted in `bulk_item_responses.result_errors` and recorded on the sync job in `rejected_documents`, and the checkpoint is saved after that record. The sync fails when more than `error_monitor.max_total_errors` operations were rejected within `error_monitor.error_window_seconds` and they are more than `error_monitor.max_error_rate` of its operations, when the index can't be written, and when operations still fail with 429 or a 5xx status after the retries. [cdc/operations.md](cdc/operations.md#rejected-documents) has the policy in full.
 
 The previous copy of that document is never deleted by the snapshot. The same goes for documents that were dropped for their size, dropped by the ingest pipeline or whose download failed. Their ids are stored with the snapshot. Above 10000 ids, or when no document in the index has the snapshot id although documents were written, the snapshot deletes nothing.
+
+## Jobs that lost their worker
+
+A sync of a checkpointing source stores a `worker_id` on its job and reports with it. When the job cleanup failed the job, because it did not report for `service.idle_job_timeout` seconds, a worker that comes back stops: it starts no bulk request once its last report is half that time old, its writes carry a version that a later sync outranks, and it can no longer save checkpoints. [cdc/operations.md](cdc/operations.md#write-path-fencing) describes the mechanism, which streaming syncs share.
 
 ## Stored state
 
@@ -96,8 +100,23 @@ What a full sync does with the documents of a table:
 | A read fails, for example a table named in `tables` that the user may not read | The sync fails and deletes nothing |
 | Has no primary key | Kept if the table was synced before, with a warning on every sync. A table that never had one is skipped |
 | `tables` is `*` and the user lost all privileges on the table, so `information_schema.tables` no longer lists it while `pg_class` does | Kept if the table was synced before, with a warning on every sync |
+| `tables` is `*` and the user has no `SELECT` privilege on the whole table, only on some columns or only other privileges | Skipped with a warning. Kept if the table was synced before |
 | Dropped, or removed from `tables` | Deleted |
 | Query of an advanced sync rule that is skipped because its id columns are missing | Kept |
+
+A table is read without the rows of tables that inherit from it (`FROM ONLY`), which are streams of their own.
+
+Values the documents can't hold as they are:
+
+| Value | Document |
+| --- | --- |
+| `interval` | ISO 8601 duration such as `P1DT2H3M4S`. The driver counts a month as 30 days |
+| Range and multirange | Object with `gte` or `gt` and `lte` or `lt`, `{"empty": true}` for an empty range |
+| Composite type | Object with the fields of the type |
+| `NaN`, `Infinity` in `real`, `double precision` and `numeric` | null |
+| Date and time values before year 1 or after year 9999, a `timestamptz` that passes year 9999 in UTC, the time `24:00` | null, with a warning. The driver can't decode them, and without this one such value fails every sync of its table |
+
+Sessions of the connector use `DateStyle` ISO, also for the queries of advanced sync rules. Positions are stored as text and have to read the same whatever the role is set to.
 
 While the documents of a table are kept, a full sync only deletes in the streams it read completely. Documents from before PostgreSQL saved checkpoints have no `_sync_stream` and are deleted by the first full sync that keeps no table. To delete kept documents, drop the table or list the tables to sync in `tables`.
 
@@ -119,9 +138,11 @@ An incremental sync does not see:
 
 - deleted rows, the next full sync deletes their documents
 - rows whose cursor column is `NULL` or did not change with the row
-- changes below a cursor value that lies in the future
+- changes below a cursor value in the future of a `timestamp` or `date` column, for at most 14 hours, see below
 - tables without a primary key or without a cursor column, which are skipped with a log message
 - advanced sync rules, an incremental sync with advanced rules reads nothing
+
+A cursor value that is saved must be one that later rows pass. The saved value of a `timestamptz` column is at most `now()`. The saved value of a `timestamp` or `date` column is at most the wall clock 14 hours ahead of UTC, because without a time zone the values can be the local time of any place. `NaN` and `Infinity` of a numeric column are never saved. Rows above the saved value are read again by every incremental sync until it has passed them. Without this, one row from a clock that runs fast, or with `infinity`, hides every later change of its table.
 
 A table without a saved position for its cursor column is read completely in cursor order. This applies to a new table and after the cursor column was changed.
 

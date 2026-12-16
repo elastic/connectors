@@ -543,12 +543,15 @@ class MySqlDataSource(CheckpointedSqlSource):
             f"Streaming the tables {format_list(sorted(states))} of database '{self.database}'"
         )
 
+        source_time = None
+
         def checkpoints():
             return [
                 Checkpoint(
                     self._table_stream(table),
                     state | {BINLOG_STATE: position},
                     complete=True,
+                    source_time=source_time,
                 )
                 for table, state in states.items()
             ]
@@ -573,6 +576,10 @@ class MySqlDataSource(CheckpointedSqlSource):
                         for operation in self._change_operations(item):
                             yield operation  # noqa: ASYNC119
                         unsaved += len(item.rows)
+                        source_time = item.timestamp or source_time
+                    elif item is None and reader.idle_at is not None:
+                        # The server sends a heartbeat when it has nothing else to send.
+                        source_time = max(source_time or 0, reader.idle_at)
                     elif isinstance(item, Commit):
                         moved = moved or item.position != position
                         position = item.position

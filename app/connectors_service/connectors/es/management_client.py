@@ -4,6 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 
+import re
 from functools import partial
 
 from connectors_sdk.logger import logger
@@ -20,6 +21,15 @@ from connectors.es.content_index_mappings import (
     CONTENT_INDEX_DOCUMENT_ID_FIELD,
     CONTENT_INDEX_DOCUMENT_ID_MAPPING,
 )
+
+GC_DELETES = "index.gc_deletes"
+_TIME_UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def _seconds(time_value):
+    """Seconds of an Elasticsearch time value like `60s`, 0 if it has another form."""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(ms|s|m|h|d)", str(time_value))
+    return float(match.group(1)) * _TIME_UNITS[match.group(2)] if match else 0
 
 
 class ESManagementClient(ESClient):
@@ -103,6 +113,40 @@ class ESManagementClient(ESClient):
                 properties=CHECKPOINT_FIELDS_MAPPING,
             )
         )
+
+    async def ensure_gc_deletes(self, index_name, minimum):
+        """Makes the index remember the versions of deleted documents for at least `minimum` seconds.
+
+        Returns the indices whose `index.gc_deletes` was raised.
+        """
+        response = await self._retrier.execute_with_retry(
+            partial(
+                self.client.indices.get_settings,
+                index=index_name,
+                name=GC_DELETES,
+                include_defaults=True,
+                flat_settings=True,
+            )
+        )
+        raised = [
+            name
+            for name, index in response.items()
+            if _seconds(
+                {**index.get("defaults", {}), **index.get("settings", {})}.get(
+                    GC_DELETES
+                )
+            )
+            < minimum
+        ]
+        if raised:
+            await self._retrier.execute_with_retry(
+                partial(
+                    self.client.indices.put_settings,
+                    index=",".join(raised),
+                    settings={GC_DELETES: f"{int(minimum)}s"},
+                )
+            )
+        return raised
 
     async def ensure_field_mappings(self, index_name, properties):
         """Adds the mappings of the fields the index does not map yet, returns the names of the added fields."""
@@ -247,14 +291,24 @@ class ESManagementClient(ESClient):
             )
         )
 
-    async def bulk_insert(self, operations, pipeline):
-        return await self._retrier.execute_with_retry(
-            partial(
-                self.client.bulk,
-                operations=operations,
-                pipeline=pipeline,
+    async def bulk_insert(self, operations, pipeline, before_send=None):
+        """`before_send` is awaited before every attempt, and the client does not retry on its own then."""
+        if before_send is None:
+            return await self._retrier.execute_with_retry(
+                partial(
+                    self.client.bulk,
+                    operations=operations,
+                    pipeline=pipeline,
+                )
             )
-        )
+
+        client = self.client.options(max_retries=0, retry_on_timeout=False)
+
+        async def send():
+            await before_send()
+            return await client.bulk(operations=operations, pipeline=pipeline)
+
+        return await self._retrier.execute_with_retry(send)
 
     async def yield_existing_documents_metadata(self, index):
         """Returns an iterator on the `_id` and `_timestamp` fields of all documents in an index.

@@ -5,7 +5,11 @@
 #
 import hashlib
 import json
+import math
+import time
 from dataclasses import dataclass
+from datetime import timedelta
+from decimal import Decimal
 from ipaddress import (
     IPv4Address,
     IPv4Interface,
@@ -16,6 +20,7 @@ from ipaddress import (
 )
 from uuid import UUID
 
+from asyncpg import Record
 from asyncpg.exceptions._base import InternalClientError
 from asyncpg.types import (
     BitString,
@@ -26,6 +31,7 @@ from asyncpg.types import (
     Path,
     Point,
     Polygon,
+    Range,
 )
 from connectors_sdk.catalog import (
     SYNC_MODE_FULL,
@@ -84,6 +90,10 @@ QUERY_STREAM_PREFIX = "query:"
 CHECKPOINT_ROWS = 1000
 DEFAULT_CURSOR_OVERLAP = 300
 OVERLAP_CATEGORIES = (DATETIME_CATEGORY, NUMERIC_CATEGORY)
+# Cursor values, as text, that sort above every number. Saved as a position they would hide every row that changes later.
+NOT_A_CURSOR_POSITION = ("NaN", "Infinity")
+# How often a streaming sync checks that its tables are still the ones the full sync read.
+TABLE_CHECK_SECONDS = 60
 # State of a stream whose documents a full sync deleted, the next one forgets the stream.
 RETIRED = {"retired": True}
 CURSOR_NAMES = (
@@ -135,11 +145,12 @@ def guess_cursor_column(columns):
 class StreamingSnapshot:
     """What a full sync hands to the streaming syncs that follow it.
 
-    `lsn` is the consistent point of the replication slot. `exported` is the snapshot of the
+    `lsn` is the consistent point of the replication slot `slot`. `exported` is the snapshot of the
     database at that point, which exists while `connection` is open.
     """
 
     lsn: str
+    slot: str
     tables: dict
     exported: ExportedSnapshot | None = None
     connection: object | None = None
@@ -147,11 +158,22 @@ class StreamingSnapshot:
     def state(self, table):
         if table not in self.tables:
             return {}
-        return {"lsn": self.lsn} | self.tables[table]
+        return {"lsn": self.lsn, "slot": self.slot} | self.tables[table]
 
     def close(self):
         if self.connection is not None:
             self.connection.close()  # pyright: ignore
+
+
+def interval_text(value):
+    """An interval as an ISO 8601 duration. The driver has already turned months into 30 days."""
+    sign = "-" if value < timedelta(0) else ""
+    value = abs(value)
+    minutes, seconds = divmod(value.seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if value.microseconds:
+        seconds = f"{seconds}.{value.microseconds:06d}".rstrip("0")
+    return f"{sign}P{value.days}DT{hours}H{minutes}M{seconds}S"
 
 
 def field_mapping(column):
@@ -408,6 +430,27 @@ class PostgreSQLDataSource(BaseDataSource):
                     return str(value)
                 case BitString():
                     return value.as_string()
+                case timedelta():
+                    return interval_text(value)
+                case Range():
+                    if value.isempty:
+                        return {"empty": True}
+                    bounds = {
+                        ("gte" if value.lower_inc else "gt"): value.lower,
+                        ("lte" if value.upper_inc else "lt"): value.upper,
+                    }
+                    return {
+                        bound: _serialize(limit)
+                        for bound, limit in bounds.items()
+                        if limit is not None
+                    }
+                case Record():
+                    return {k: _serialize(v) for k, v in value.items()}
+                case float() if not math.isfinite(value):
+                    # JSON has no NaN and no infinity.
+                    return None
+                case Decimal() if not value.is_finite():
+                    return None
                 case list() | tuple():
                     return [_serialize(item) for item in value]
                 case dict():
@@ -497,7 +540,16 @@ class PostgreSQLDataSource(BaseDataSource):
     async def _tables(self):
         selected = self._selected_tables()
         if selected is None:
+            unreadable = set()
+            if is_wildcard(configured_tables(self.postgresql_client.tables)):
+                # information_schema lists a table on any privilege, such as SELECT on some of its columns.
+                unreadable = await self.postgresql_client.unreadable_tables()
             async for table in self.postgresql_client.get_tables_to_fetch():
+                if table in unreadable:
+                    self._logger.warning(
+                        f"Skipping table '{table}', user '{self.postgresql_client.user}' has no SELECT privilege on the whole table"
+                    )
+                    continue
                 yield table
             return
 
@@ -868,31 +920,43 @@ class PostgreSQLDataSource(BaseDataSource):
             return None
 
         await replication.ensure_publication(list(tables))
+        await replication.check_row_filters(set(tables))
 
         positions = {
-            state["lsn"]
+            (state["lsn"], state.get("slot"))
             for state in map(self._streaming_state, selection.values())
             if state is not None
         }
         if len(positions) == 1:
-            (lsn,) = positions
-            if await replication.slot_serves(parse_lsn(lsn)):
+            ((lsn, slot),) = positions
+            if await replication.slot_serves(slot, parse_lsn(lsn)):
                 self._logger.info(
-                    f"Continuing with replication slot '{replication.name}' of the interrupted full sync. "
+                    f"Continuing with replication slot '{slot}' of the interrupted full sync. "
                     "Its snapshot is gone, so the remaining rows are read as they are now and streaming repeats the changes made since."
                 )
-                return StreamingSnapshot(lsn, tables)
+                return StreamingSnapshot(lsn, slot, tables)  # pyright: ignore
 
         # Rows that were read before the new slot starts can have changed since, unseen by it.
         for stream in selection.values():
             self._checkpoints.pop(stream, None)
-        connection, lsn, snapshot = await replication.create_slot()
+        # The slot of the last completed full sync stays: if this sync fails, the stream continues from it.
+        slot = replication.other_slot(self._stored_slot(selection.values()))
+        connection, lsn, snapshot = await replication.create_slot(slot)
         self._logger.info(
-            f"Reading the tables in the snapshot of replication slot '{replication.name}' at {format_lsn(lsn)}"
+            f"Reading the tables in the snapshot of replication slot '{slot}' at {format_lsn(lsn)}"
         )
         return StreamingSnapshot(
-            format_lsn(lsn), tables, ExportedSnapshot(snapshot), connection
+            format_lsn(lsn), slot, tables, ExportedSnapshot(snapshot), connection
         )
+
+    def _stored_slot(self, streams):
+        """The slot the positions of the last completed sync belong to, `None` if it stored none."""
+        synced = self.synced_streams()
+        for stream in streams:
+            state = synced[stream].state if stream in synced else None
+            if isinstance(state, dict) and state.get("lsn"):
+                return state.get("slot")
+        return None
 
     async def _streamed_tables(self):
         """The tables a streaming sync reads: selected for streaming and prepared by a full sync."""
@@ -951,6 +1015,7 @@ class PostgreSQLDataSource(BaseDataSource):
                 missing,
                 f"publication '{replication.name}' does not contain the table anymore",
             )
+        await replication.check_row_filters({table.name for table in tables})
         return tables
 
     async def _current_rows(self, table, keys):
@@ -970,18 +1035,19 @@ class PostgreSQLDataSource(BaseDataSource):
             )
             exists = width + column_names.index(key_names[0])
             for row in rows:
+                key = dict(zip(key_names, row[:width], strict=True))
+                deleted = {
+                    "_id": self._doc_id(table.name, key, key_names),
+                    STREAM_FIELD: table.stream,
+                }
                 if row[exists] is None:
-                    key = dict(zip(key_names, row[:width], strict=True))
-                    doc = {
-                        "_id": self._doc_id(table.name, key, key_names),
-                        STREAM_FIELD: table.stream,
-                    }
-                    yield doc, None, OP_DELETE
-                else:
-                    doc = self._row_doc(
-                        table.name, column_names, row[width:], key_names
-                    )
-                    yield doc, None, OP_INDEX
+                    yield deleted, None, OP_DELETE
+                    continue
+                doc = self._row_doc(table.name, column_names, row[width:], key_names)
+                if doc["_id"] != deleted["_id"]:
+                    # An update can store an equal key that prints differently, such as 1.0 as 1.00, and the id is built from the printed key.
+                    yield deleted, None, OP_DELETE
+                yield doc, None, OP_INDEX
 
     async def get_docs_streaming(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Streams the changes of the selected tables from the replication slot of the connector.
@@ -995,19 +1061,30 @@ class PostgreSQLDataSource(BaseDataSource):
 
         tables = await self._streamed_tables()
         replication = self._replication
+        slots = {table.state.get("slot") for table in tables}
+        if len(slots) > 1 or not slots <= set(replication.slots):
+            raise StreamingResyncRequired(
+                [table.stream for table in tables],
+                "the positions do not belong to one replication slot of the connector",
+            )
+        (slot,) = slots
+        # What a full sync that did not complete, or the full sync before the last, left behind only retains WAL.
+        await replication.drop_slot(replication.other_slot(slot))
         start = min(parse_lsn(table.state["lsn"]) for table in tables)
         self._logger.info(
-            f"Streaming the changes of {len(tables)} tables from replication slot '{replication.name}' at {format_lsn(start)}"
+            f"Streaming the changes of {len(tables)} tables from replication slot '{slot}' at {format_lsn(start)}"
         )
         self._change_stream = ChangeStream(
             replication,
             self.postgresql_client,
             tables,
+            slot,
             start,
             retry_count=self.postgresql_client.retry_count,
             logger_=self._logger,
         )
         events = self._change_stream.events()
+        checked = time.monotonic()
         try:
             async for event in events:
                 if isinstance(event, KeyBatch):
@@ -1017,10 +1094,17 @@ class PostgreSQLDataSource(BaseDataSource):
                     self._logger.info(f"Table '{event.table.name}' was truncated")
                     yield StreamTruncated(event.table.stream)
                 else:
+                    if time.monotonic() - checked >= TABLE_CHECK_SECONDS:
+                        # A table that was dropped, created again or taken out of the publication sends no change that says so.
+                        await self._streamed_tables()
+                        checked = time.monotonic()
                     lsn = format_lsn(event.lsn)
                     for table in tables:
                         yield Checkpoint(
-                            table.stream, table.state | {"lsn": lsn}, complete=True
+                            table.stream,
+                            table.state | {"lsn": lsn},
+                            complete=True,
+                            source_time=event.source_time,
                         )
         finally:
             await events.aclose()
@@ -1102,20 +1186,26 @@ class PostgreSQLDataSource(BaseDataSource):
             parameters = queries.position_parameters([last["value"], *last["pk"]])
 
         unsaved = 0
-        position = None
+        last_position = None
         async for doc, position in self._table_docs(
             table, key, order_by, where, parameters
         ):
             yield doc, None, OP_INDEX
+            if position[0] not in NOT_A_CURSOR_POSITION:
+                last_position = position
             unsaved += 1
-            if unsaved == CHECKPOINT_ROWS:
-                yield self._cursor_checkpoint(stream, cursor, position)
+            if unsaved == CHECKPOINT_ROWS and last_position is not None:
+                yield await self._cursor_checkpoint(stream, cursor, last_position)
                 unsaved = 0
-        if unsaved:
-            yield self._cursor_checkpoint(stream, cursor, position)
+        if unsaved and last_position is not None:
+            yield await self._cursor_checkpoint(stream, cursor, last_position)
 
-    def _cursor_checkpoint(self, stream, cursor, position):
+    async def _cursor_checkpoint(self, stream, cursor, position):
         value, *pk = position
+        ceiling = await self.postgresql_client.cursor_ceiling(cursor, value)
+        if ceiling != value:
+            # Rows above the ceiling are read again by every sync until the ceiling has passed them.
+            value, pk = ceiling, None
         return Checkpoint(
             stream, {"cursor": {"column": cursor.name, "value": value, "pk": pk}}
         )

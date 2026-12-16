@@ -7,6 +7,7 @@
 A task periodically clean up orphaned and idle jobs.
 """
 
+from connectors.config import idle_job_timeout
 from connectors.es.index import DocumentNotFoundError
 from connectors.es.management_client import ESManagementClient
 from connectors.protocol import ConnectorIndex, SyncJobIndex
@@ -90,7 +91,10 @@ class JobCleanUpService(BaseService):
             ]
 
             marked_count = total_count = 0
-            async for job in self.sync_job_index.idle_jobs(connector_ids=connector_ids):
+            async for job in self.sync_job_index.idle_jobs(
+                connector_ids=connector_ids,
+                threshold=idle_job_timeout(self.service_config),
+            ):
                 job_id = job.id
                 try:
                     connector_id = job.connector_id

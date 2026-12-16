@@ -318,6 +318,21 @@ def bson_type_name(value):
     )
 
 
+def _token_time(token):
+    """The cluster time a resume token stands for, in seconds since the epoch.
+
+    A version 1 or 2 token starts with the type byte of a timestamp and its seconds.
+    Without changes the server returns the token of the newest oplog entry it scanned.
+    """
+    data = token.get("_data") if isinstance(token, dict) else None
+    if not isinstance(data, str) or not data.startswith("82") or len(data) < 10:
+        return None
+    try:
+        return int(data[2:10], 16)
+    except ValueError:
+        return None
+
+
 class MongoDataSource(BaseDataSource):
     """MongoDB"""
 
@@ -1008,7 +1023,12 @@ class MongoDataSource(BaseDataSource):
                         >= CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS
                     )
                     if idle or unsaved_changes >= CHANGE_STREAM_CHECKPOINT_CHANGES:
-                        yield Checkpoint(stream, {"resume_token": token}, complete=True)
+                        yield Checkpoint(
+                            stream,
+                            {"resume_token": token},
+                            complete=True,
+                            source_time=_token_time(token),
+                        )
                         unsaved_changes = 0
                         last_checkpoint = time.monotonic()
                 break

@@ -53,6 +53,7 @@ from connectors.sources.mongo.datasource import (
     MissingPrivilegeError,
     OplogGuard,
     StreamNotSelectedError,
+    _token_time,
     bson_type_name,
 )
 from connectors.sources.mongo.ids import (
@@ -2181,3 +2182,38 @@ async def test_oplog_check_that_loses_its_server_is_repeated(clock):
     clock[0] = 60
     with pytest.raises(SnapshotRestartRequired):
         await guard.check(read=10)
+
+
+def test_resume_token_tells_the_cluster_time():
+    assert (
+        _token_time({"_data": "826B21E962000000012B022C0100296E5A1004"}) == 0x6B21E962
+    )
+    assert _token_time({"_data": "idle-0"}) is None
+    assert _token_time({"_data": "82zzzzzzzz"}) is None
+    assert _token_time({"_data": b"\x82"}) is None
+    assert _token_time(None) is None
+
+
+@pytest.mark.asyncio
+async def test_streaming_checkpoints_carry_the_time_of_the_resume_token():
+    polls = [change("insert", 1, {"title": "new"}), None]
+    async with streaming_source(polls, {"resume_token": {"_data": "start"}}) as (
+        source,
+        collection,
+        changes,
+    ):
+        poll = changes.try_next
+
+        async def try_next():
+            polled = await poll()
+            changes._resume_token = {"_data": "8269000000000000012B"}
+            return polled
+
+        changes.try_next = try_next
+        docs = source.get_docs_streaming()
+        async for item in docs:
+            if isinstance(item, Checkpoint):
+                break
+        await docs.aclose()
+
+    assert item.source_time == 0x69000000

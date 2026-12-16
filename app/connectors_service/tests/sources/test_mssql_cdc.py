@@ -16,7 +16,7 @@ import asyncio
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -905,15 +905,6 @@ async def test_streaming_saves_positions_inside_a_large_transaction(
         for id_ in range(4, 10):
             database.insert("orders", row(id_))
         database.update("orders", 1, name="changed")
-    saved = []
-    writes = sync.connector_index.update
-
-    async def update(doc_id, doc, **kwargs):
-        saved.append(doc)
-        await writes(doc_id, doc, **kwargs)
-
-    sync.connector_index.update = update
-
     _, task = sync.start()
     await until(
         lambda: (
@@ -925,7 +916,7 @@ async def test_streaming_saves_positions_inside_a_large_transaction(
 
     inside = [
         stream["state"]["cdc"]
-        for doc in saved
+        for doc in sync.connector_index.cursor_writes()
         for stream in (doc.get("sync_cursor") or {})
         .get("checkpoint", {})
         .get("streams", [])
@@ -1648,3 +1639,26 @@ async def test_client_reads_access_to_change_data_capture():
     assert await client.capture_instance_start_lsn("dbo_orders") is None
     assert await client.capture_instance_start_lsn("dbo_orders") == lsn(5)
     assert await client.seconds_since_capture_scan() == 42
+
+
+async def test_streaming_checkpoints_of_a_table_that_is_caught_up_have_the_server_time(
+    es, sync, database, orders
+):
+    await sync.full()
+    database.insert("orders", row(4))
+    checkpoints = []
+    make_checkpoint = MSSQLDataSource._cdc_checkpoint
+
+    def collect(self, table_):
+        checkpoints.append(make_checkpoint(self, table_))
+        return checkpoints[-1]
+
+    with patch.object(MSSQLDataSource, "_cdc_checkpoint", collect):
+        _, task = sync.start()
+        await until(lambda: any(c.source_time is not None for c in checkpoints))
+        await stop(task)
+
+    # The commit time of the last captured LSN plus the time since then, on the clock of the server.
+    assert {c.source_time for c in checkpoints if c.source_time is not None} == {
+        datetime(2026, 1, 2, 3, 4, 6, 500000, tzinfo=timezone.utc)
+    }

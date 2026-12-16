@@ -9,6 +9,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ssl
 import struct
 from unittest.mock import Mock, patch
 
@@ -144,7 +145,7 @@ class FakeWriter:
     def messages(self):
         """The typed messages that were sent, the untyped startup message is skipped."""
         sent, messages = self.sent, []
-        if sent[:1] == b"\x00":
+        while sent[:1] == b"\x00":
             (length,) = struct.unpack_from("!I", sent)
             sent = sent[length:]
         while sent:
@@ -164,6 +165,9 @@ def connection(*server_messages):
 
 async def connect(*server_messages, ssl_context=None, password="secret"):
     reader = asyncio.StreamReader()
+    if server_messages[0] not in (b"S", b"N"):
+        # The answer of a server without TLS to the request for it.
+        reader.feed_data(b"N")
     for server_message in server_messages:
         reader.feed_data(server_message)
     writer = FakeWriter()
@@ -306,6 +310,21 @@ async def test_startup_with_ssl_upgrades_the_connection_first():
 
     with pytest.raises(ReplicationProtocolError, match="does not accept SSL"):
         await connect(b"N", ssl_context=context)
+
+
+async def test_startup_without_verification_encrypts_when_the_server_can():
+    connected, writer = await connect(b"S", authentication(0), READY)
+
+    ((context,), options) = writer.start_tls.call_args
+    assert context.verify_mode == ssl.CERT_NONE
+    assert options == {"server_hostname": "db"}
+    assert connected.parameters == {}
+
+
+def test_saslprep_leaves_mixed_text_directions_alone():
+    # A right-to-left letter next to a left-to-right one is prohibited, the server uses such a password as it is.
+    assert saslprep("\u2167\u05d0a") == "\u2167\u05d0a"
+    assert saslprep("\u05d0\u00ad\u05d0") == "\u05d0\u05d0"
 
 
 async def test_query_returns_rows_as_text():
@@ -485,3 +504,15 @@ def test_decode_rejects_binary_values():
     binary = b"I" + struct.pack("!I", 5) + b"N" + struct.pack("!H", 1) + b"b"
     with pytest.raises(pgoutput.PgOutputError, match="Unsupported column value"):
         pgoutput.decode(binary + struct.pack("!I", 1) + b"x")
+
+
+async def test_keepalive_has_the_clock_of_the_server():
+    connected, _, _ = connection(
+        COPY_BOTH, message(b"d", b"k" + struct.pack("!QqB", 100, 2_500_000, 0))
+    )
+    await connected.start_replication("slot", 0x16B3748, "pub")
+
+    keepalive_message = await connected.receive(1)
+
+    assert keepalive_message == Keepalive(100, False)
+    assert keepalive_message.server_time == pgoutput.POSTGRES_EPOCH + 2.5

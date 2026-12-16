@@ -196,6 +196,7 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 "scripts/verify.py" = ["EM"]
 "tests/*" = ["B017", "S101", "S", "ASYNC110"]
 "tests/conftest.py" = ["EM"]
+"tests/sources/fixtures/postgresql/hardening/**" = ["T20", "ASYNC", "B905", "EM", "PLW1510"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["connectors", "tests"]
