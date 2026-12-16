@@ -1,0 +1,126 @@
+#
+# Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+# or more contributor license agreements. Licensed under the Elastic License 2.0;
+# you may not use this file except in compliance with the Elastic License 2.0.
+#
+"""Elasticsearch ids and resume positions of MongoDB `_id` values.
+
+`document_id` gives two different `_id` values of a collection two different ids:
+
+- an ObjectId is its 24 hex characters,
+- a string is itself, unless it reads like the id of another value: then it is `string:<text>`,
+- every other value is `<BSON type>:<text>`, such as `int:1` or `date:1700000000000`.
+"""
+
+import re
+from datetime import datetime
+from uuid import UUID
+
+from bson import (
+    Binary,
+    DatetimeMS,
+    DBRef,
+    Decimal128,
+    MaxKey,
+    MinKey,
+    ObjectId,
+    Regex,
+    Timestamp,
+    json_util,
+)
+from bson.binary import UUID_SUBTYPE, UuidRepresentation
+from bson.code import Code
+from bson.codec_options import DatetimeConversion
+from bson.json_util import JSONMode, JSONOptions
+
+STRING_TAG = "string"
+TYPE_TAGS = (
+    (dict, "object"),
+    ((list, tuple), "array"),
+    ((Binary, bytes), "binData"),
+    (Timestamp, "timestamp"),
+    (Regex, "regex"),
+    (Code, "javascript"),
+    (MinKey, "minKey"),
+    (MaxKey, "maxKey"),
+    (DBRef, "dbPointer"),
+)
+OTHER_TAG = "bson"
+RESERVED_TAGS = (
+    STRING_TAG,
+    "int",
+    "long",
+    "double",
+    "decimal",
+    "bool",
+    "null",
+    "date",
+    "uuid",
+    "objectId",
+    "symbol",
+    "undefined",
+    OTHER_TAG,
+    *(tag for _, tag in TYPE_TAGS),
+)
+RESERVED_STRING = re.compile(
+    rf"\A(?:[0-9a-f]{{24}}\Z|(?:{'|'.join(RESERVED_TAGS)}):)", re.DOTALL
+)
+
+
+def _json_options(uuid_representation):
+    return JSONOptions(
+        json_mode=JSONMode.CANONICAL,
+        uuid_representation=uuid_representation,
+        datetime_conversion=DatetimeConversion.DATETIME_AUTO,
+    )
+
+
+def _canonical(value, uuid_representation=UuidRepresentation.STANDARD):
+    return json_util.dumps(
+        value,
+        json_options=_json_options(uuid_representation),
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def document_id(value):
+    """The Elasticsearch id of the document with the `_id` `value`, as the driver decoded it."""
+    if isinstance(value, ObjectId):
+        return str(value)
+    if isinstance(value, str) and not isinstance(value, Code):
+        if value == "" or RESERVED_STRING.match(value):
+            return f"{STRING_TAG}:{value}"
+        return value
+    if isinstance(value, bool):
+        return f"bool:{'true' if value else 'false'}"
+    if isinstance(value, int):
+        return f"int:{value}"
+    if isinstance(value, float):
+        return f"double:{value!r}"
+    if isinstance(value, Decimal128):
+        return f"decimal:{value}"
+    if value is None:
+        return "null:"
+    if isinstance(value, (datetime, DatetimeMS)):
+        if isinstance(value, datetime):
+            value = DatetimeMS(value)
+        return f"date:{int(value)}"
+    if isinstance(value, UUID):
+        return f"uuid:{value}"
+    if isinstance(value, Binary) and value.subtype == UUID_SUBTYPE and len(value) == 16:
+        return f"uuid:{value.as_uuid()}"
+    tag = next((tag for types, tag in TYPE_TAGS if isinstance(value, types)), OTHER_TAG)
+    try:
+        return f"{tag}:{_canonical(value)}"
+    except TypeError:
+        return f"{OTHER_TAG}:{value!r}"
+
+
+def encode_position(value, uuid_representation):
+    """An `_id` as text a checkpoint can store, with the BSON type of every value in it."""
+    return _canonical({"_id": value}, uuid_representation)
+
+
+def decode_position(text, uuid_representation):
+    return json_util.loads(text, json_options=_json_options(uuid_representation))["_id"]

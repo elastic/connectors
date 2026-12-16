@@ -4,6 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import asyncio
+import copy
 import itertools
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -25,27 +26,44 @@ from bson import (
     Regex,
     Timestamp,
 )
+from bson.binary import UuidRepresentation
+from bson.code import Code
 from bson.codec_options import CodecOptions
 from bson.decimal128 import Decimal128
-from bson.errors import InvalidBSON
 from bson.int64 import Int64
-from connectors_sdk.catalog import Field, Stream
+from connectors_sdk.catalog import Field, SelectedStream, Stream
 from connectors_sdk.filtering.validation import Filter
 from connectors_sdk.source import (
     Checkpoint,
     ConfigurableFieldValueError,
+    SnapshotRestartRequired,
     StreamingResyncRequired,
 )
 from elastic_transport import JsonSerializer
-from pymongo.errors import AutoReconnect, OperationFailure
+from pymongo.errors import AutoReconnect, CursorNotFound, OperationFailure
 
 from connectors.sources.mongo import MongoAdvancedRulesValidator, MongoDataSource
 from connectors.sources.mongo.datasource import (
     CHANGE_STREAM_PIPELINE,
     CHANGE_STREAM_RETRY_SECONDS,
     DISCOVER_SAMPLE_DOCUMENTS,
+    FULL_SYNC_RETRY_SECONDS,
+    ID_ORDER,
+    OUT_OF_RANGE_DATE_WARNINGS,
+    MissingPrivilegeError,
+    OplogGuard,
     StreamNotSelectedError,
     bson_type_name,
+)
+from connectors.sources.mongo.ids import (
+    decode_position,
+    document_id,
+    encode_position,
+)
+from connectors.sources.mongo.oplog import (
+    OplogWindow,
+    change_stream_can_start,
+    oplog_window,
 )
 from tests.commons import AsyncIterator
 from tests.sources.support import create_source
@@ -269,8 +287,8 @@ async def test_advanced_rules_validator_accepts_pipelines_that_only_read(pipelin
 
 
 def build_resp():
-    doc1 = {"id": "one", "tuple": (1, 2, 3), "date": datetime.now()}
-    doc2 = {"id": "two", "dict": {"a": "b"}, "decimal": Decimal128("0.0005")}
+    doc1 = {"_id": "one", "tuple": (1, 2, 3), "date": datetime.now()}
+    doc2 = {"_id": "two", "dict": {"a": "b"}, "decimal": Decimal128("0.0005")}
 
     class Docs(dict):
         def __init__(self):
@@ -293,14 +311,13 @@ def build_resp():
     "pymongo.synchronous.mongo_client.MongoClient._run_operation",
     lambda *xi, **kw: build_resp(),
 )
-@mock.patch.object(
-    MongoDataSource, "_change_stream_start", AsyncMock(return_value=None)
-)
+@mock.patch.object(MongoDataSource, "_operation_time", AsyncMock(return_value=None))
+@mock.patch.object(MongoDataSource, "_is_collection", AsyncMock(return_value=True))
 async def test_get_docs(*args):
     async with create_mongo_source() as source:
         items = [item async for item in source.get_docs()]
 
-        assert [doc["id"] for doc, _ in items[:-1]] == ["one", "two"]
+        assert [doc["_id"] for doc, _ in items[:-1]] == ["one", "two"]
         assert all(doc["_sync_stream"] == STREAM for doc, _ in items[:-1])
         assert items[-1] == Checkpoint(STREAM, None, complete=True)
 
@@ -461,6 +478,9 @@ async def test_validate_config_when_database_name_invalid_then_raises_exception(
             # assert that message contains database names from the server too
             for database_name in server_database_names:
                 assert e.match(database_name)
+            # A user without privileges sees no database, which reads like a missing one.
+            assert e.match("or user 'foo' has no privilege on it")
+            assert e.match("'find' action")
 
 
 @pytest.mark.asyncio
@@ -512,6 +532,7 @@ async def test_validate_config_when_collection_lookup_unauthorized_and_collectio
                 await source.validate_config()
 
     assert e.match("Collection 'second' does not exist within database 'hello'")
+    assert e.match("or user 'foo' has no privilege on it")
 
 
 @pytest.mark.asyncio
@@ -558,6 +579,8 @@ async def test_validate_config_when_collection_access_unauthorized(
                 await source.validate_config()
 
     assert e.match("Database 'hello' or collection 'second' is not accessible by user")
+    # The answer of the server tells a wrong password from a missing privilege.
+    assert e.match("Unauthorized")
 
 
 @pytest.mark.asyncio
@@ -632,18 +655,20 @@ async def test_validate_config_when_configuration_valid_then_does_not_raise():
             {"clamped_min": datetime.min.isoformat()},
         ),
         (
-            # DatetimeMS -> raw ms
+            # a date the driver could not represent -> the nearest date
             {"ms": DatetimeMS(2**62)},
-            {"ms": 2**62},
+            {"ms": "9999-12-31T23:59:59.999000"},
         ),
         (
             {"ms_zero": DatetimeMS(0)},
-            {"ms_zero": 0},
+            {"ms_zero": "1970-01-01T00:00:00"},
         ),
         (
-            # nested DatetimeMS
             {"nested": {"ms": DatetimeMS(5)}, "list": [DatetimeMS(-(2**62))]},
-            {"nested": {"ms": 5}, "list": [-(2**62)]},
+            {
+                "nested": {"ms": "1970-01-01T00:00:00.005000"},
+                "list": ["0001-01-01T00:00:00"],
+            },
         ),
         (
             # generic binary data is decoded by pymongo as bytes -> base64
@@ -688,24 +713,27 @@ async def test_serialize_output_is_accepted_by_the_bulk_serializer():
 
 
 @pytest.mark.asyncio
-async def test_get_client_defaults_to_legacy_datetime_conversion():
-    # Unconfigured keeps legacy DATETIME (raise); opt-in only.
-    async with create_mongo_source() as source:
-        client = source.get_client()
-        assert client.codec_options.datetime_conversion == DatetimeConversion.DATETIME
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "conversion",
-    ["DATETIME", "DATETIME_CLAMP", "DATETIME_AUTO", "DATETIME_MS"],
+    "conversion, driver_conversion",
+    [
+        ("DATETIME", DatetimeConversion.DATETIME_AUTO),
+        ("DATETIME_CLAMP", DatetimeConversion.DATETIME_AUTO),
+        ("DATETIME_AUTO", DatetimeConversion.DATETIME_AUTO),
+        ("DATETIME_MS", DatetimeConversion.DATETIME_MS),
+    ],
 )
-async def test_get_client_uses_configured_datetime_conversion(conversion):
+async def test_driver_never_fails_a_read_on_a_date_or_a_string(
+    conversion, driver_conversion
+):
     async with create_mongo_source(datetime_conversion=conversion) as source:
-        client = source.get_client()
-        assert (
-            client.codec_options.datetime_conversion == DatetimeConversion[conversion]
-        )
+        codec = source.get_client().codec_options
+
+    assert codec.datetime_conversion == driver_conversion
+    assert codec.unicode_decode_error_handler == "replace"
+    bson.decode(_encode_out_of_range_date(), codec_options=codec)
+    assert bson.decode(
+        b"\x10\x00\x00\x00\x02s\x00\x04\x00\x00\x00a\xffb\x00\x00", codec_options=codec
+    ) == {"s": "a\ufffdb"}
 
 
 def _encode_out_of_range_date():
@@ -716,28 +744,16 @@ def _encode_out_of_range_date():
 
 
 @pytest.mark.asyncio
-async def test_legacy_conversion_raises_on_out_of_range_date():
-    # Legacy mode raises on out-of-range dates.
-    async with create_mongo_source(datetime_conversion="DATETIME") as source:
-        client = source.get_client()
-        codec = client.codec_options
-        with pytest.raises(InvalidBSON):
-            bson.decode(_encode_out_of_range_date(), codec_options=codec)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "conversion, expected",
     [
-        # Clamp -> ISO string
+        ("DATETIME", "9999-12-31T23:59:59.999000"),
         ("DATETIME_CLAMP", "9999-12-31T23:59:59.999000"),
-        # Auto/MS -> raw ms
         ("DATETIME_AUTO", 2**62),
         ("DATETIME_MS", 2**62),
     ],
 )
 async def test_out_of_range_date_conversion_and_serialization(conversion, expected):
-    # Non-legacy modes let the sync continue.
     async with create_mongo_source(datetime_conversion=conversion) as source:
         client = source.get_client()
         codec = client.codec_options
@@ -746,6 +762,42 @@ async def test_out_of_range_date_conversion_and_serialization(conversion, expect
         serialized = source.serialize(dict(decoded))
 
         assert serialized["date"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "conversion, warnings",
+    [("DATETIME", 1), ("DATETIME_CLAMP", 0), ("DATETIME_AUTO", 0)],
+)
+async def test_out_of_range_date_is_indexed_with_a_warning_that_names_the_document(
+    conversion, warnings
+):
+    doc = {"_id": 7, "at": DatetimeMS(2**62), "nested": [{"at": DatetimeMS(-(2**62))}]}
+    in_range = {"_id": 8, "at": datetime(2026, 1, 2)}
+    async with create_mongo_source(datetime_conversion=conversion) as source:
+        source._logger = Mock()
+        indexed = source._stream_doc(doc)
+        source._stream_doc(in_range)
+
+    assert indexed["_id"] == "int:7"
+    assert source._logger.warning.call_count == warnings
+    if warnings:
+        message = source._logger.warning.call_args.args[0]
+        assert "'int:7'" in message
+        assert "2 date(s)" in message
+        assert indexed["at"] == "9999-12-31T23:59:59.999000"
+        assert indexed["nested"] == [{"at": "0001-01-01T00:00:00"}]
+
+
+@pytest.mark.asyncio
+async def test_warnings_about_out_of_range_dates_stop():
+    async with create_mongo_source() as source:
+        source._logger = Mock()
+        for i in range(OUT_OF_RANGE_DATE_WARNINGS + 50):
+            source._stream_doc({"_id": i, "at": DatetimeMS(2**62)})
+
+    assert source._logger.warning.call_count == OUT_OF_RANGE_DATE_WARNINGS + 1
+    assert "Not logging further" in source._logger.warning.call_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -810,7 +862,7 @@ async def test_one_client_serves_ping_validate_config_and_get_docs():
     client = mongo_client()
     database = client.__getitem__.return_value
     database.list_collection_names = AsyncMock(return_value=[DEFAULT_COLLECTION])
-    database.__getitem__.return_value.find = AsyncIterator(items=[{"_id": 1}])
+    database.__getitem__.return_value.find = AsyncIterator(items=[{"_id": "one"}])
 
     with mock.patch(
         "connectors.sources.mongo.datasource.AsyncIOMotorClient", return_value=client
@@ -827,7 +879,7 @@ async def test_one_client_serves_ping_validate_config_and_get_docs():
             client_class.assert_called_once()
             client.close.assert_not_called()
 
-    assert docs == [{"_id": "1", "_sync_stream": STREAM}]
+    assert docs == [{"_id": "one", "_sync_stream": STREAM}]
     client.close.assert_called_once()
 
 
@@ -950,7 +1002,7 @@ async def test_change_stream_events_become_operations_with_the_ids_of_a_full_syn
             None,
             "index",
         ),
-        ({"_id": "2", "title": "changed", "_sync_stream": STREAM}, None, "index"),
+        ({"_id": "int:2", "title": "changed", "_sync_stream": STREAM}, None, "index"),
         ({"_id": "three", "title": "replaced", "_sync_stream": STREAM}, None, "index"),
         ({"_id": str(object_id), "_sync_stream": STREAM}, None, "delete"),
         Checkpoint(STREAM, {"resume_token": {"_data": "idle-0"}}, complete=True),
@@ -1056,9 +1108,9 @@ async def test_change_stream_is_opened_again_where_it_failed():
                 items.append(item)
 
     assert [item[0]["_id"] for item in items if not isinstance(item, Checkpoint)] == [
-        "1",
-        "2",
-        "3",
+        "int:1",
+        "int:2",
+        "int:3",
     ]
     assert [
         call.kwargs["resume_after"] for call in collection.watch.call_args_list
@@ -1123,20 +1175,24 @@ async def test_full_sync_ends_with_the_position_it_started_at(ping_response, pos
     client = mongo_client(ping_response)
     collection = client.__getitem__.return_value.__getitem__.return_value
     collection.find = AsyncIterator(items=[{"_id": 1}])
+    collection.estimated_document_count = AsyncMock(return_value=1)
 
     async with create_mongo_source() as source:
         source.client = client
-        items = [item async for item in source.get_docs()]
+        with mock.patch.object(OplogGuard, "check", AsyncMock()):
+            items = [item async for item in source.get_docs()]
 
     assert items == [
-        ({"_id": "1", "_sync_stream": STREAM}, None),
+        ({"_id": "int:1", "_sync_stream": STREAM}, None),
         Checkpoint(STREAM, position, complete=True),
     ]
     # The read waits for the start position on a secondary that is behind.
     client.start_session.assert_awaited_once_with(causal_consistency=True)
     session = client.start_session.return_value
     client.admin.command.assert_awaited_once_with("ping", session=session)
-    assert collection.find.call_kwargs == [{"session": session}]
+    assert collection.find.call_kwargs == [
+        {"sort": ID_ORDER, "hint": ID_ORDER, "session": session}
+    ]
     session.end_session.assert_awaited_once()
     assert MongoDataSource.features()["streaming_sync"] == {"enabled": True}
 
@@ -1289,19 +1345,22 @@ async def test_serialize_leaves_nothing_a_bulk_request_fails_on(value, serialize
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "document_id, index_id",
+    "mongo_id, index_id",
     [
-        (0, "0"),
-        (False, "False"),
-        (None, "None"),
-        (7, "7"),
+        (0, "int:0"),
+        (False, "bool:false"),
+        (None, "null:"),
+        ("", "string:"),
+        (7, "int:7"),
         ("text", "text"),
         (ObjectId("65f0c0ffee0000000000abcd"), "65f0c0ffee0000000000abcd"),
-        ({"a": 1, "b": "x"}, "{'a': 1, 'b': 'x'}"),
+        ({"a": 1, "b": "x"}, 'object:{"a":{"$numberInt":"1"},"b":"x"}'),
     ],
 )
-async def test_document_ids_are_text_also_when_they_are_falsy(document_id, index_id):
-    polls = [change("insert", document_id, {}), change("delete", document_id), None]
+async def test_change_stream_and_full_sync_give_a_document_the_same_id(
+    mongo_id, index_id
+):
+    polls = [change("insert", mongo_id, {}), change("delete", mongo_id), None]
     async with streaming_source(polls, {"resume_token": {"_data": "start"}}) as (
         source,
         _,
@@ -1311,11 +1370,13 @@ async def test_document_ids_are_text_also_when_they_are_falsy(document_id, index
         with pytest.raises(StreamingResyncRequired):
             async for item in source.get_docs_streaming():
                 items.append(item)
+        full_sync_id = source._stream_doc({"_id": mongo_id})["_id"]
 
     assert [(doc["_id"], operation) for doc, _, operation in items[:2]] == [
         (index_id, "index"),
         (index_id, "delete"),
     ]
+    assert full_sync_id == index_id
 
 
 @pytest.mark.asyncio
@@ -1330,3 +1391,724 @@ async def test_full_sync_with_advanced_rules_stores_no_position():
         items = [item async for item in source.get_docs(filtering)]
 
     assert items[-1] == Checkpoint(STREAM, None, complete=True)
+
+
+ID_COLLISION_GROUPS = [
+    [1, "1", 1.0, Decimal128("1"), True, "True", "true"],
+    [ObjectId("65f0c0ffee0000000000abcd"), "65f0c0ffee0000000000abcd"],
+    [datetime(2020, 1, 1), "2020-01-01T00:00:00", 1577836800000, "1577836800000"],
+    [{"a": 1}, "{'a': 1}", {"a": "1"}, {"a": Int64(2**40)}, {"a": 2**40 + 0.5}],
+    [{"a": 1, "b": 2}, {"b": 2, "a": 1}],
+    [None, "None", "null", "", 0, False, MinKey(), MaxKey()],
+    [b"ab", Binary(b"ab", 128), "YWI=", Binary(b"ab", 5)],
+    [
+        Binary.from_uuid(UUID("abddda2e-96f9-4f51-a512-f1225b0717c0")),
+        "abddda2e-96f9-4f51-a512-f1225b0717c0",
+        Binary(UUID("abddda2e-96f9-4f51-a512-f1225b0717c0").bytes, 3),
+    ],
+    [
+        Timestamp(1700000000, 1),
+        "2023-11-14T22:13:20+00:00",
+        datetime(2023, 11, 14, 22, 13, 20),
+    ],
+    [DatetimeMS(2**62), 2**62, "9999-12-31T23:59:59.999000", DatetimeMS(2**61)],
+    [Code("x"), "x", "javascript:x"],
+    ["int:1", "string:int:1", "string:", "date:0", "null:", "object:{}", {}],
+]
+
+
+def test_ids_of_different_values_differ():
+    values = [value for group in ID_COLLISION_GROUPS for value in group]
+    ids = [document_id(value) for value in values]
+
+    assert len(set(ids)) == len(ids), sorted(i for i in ids if ids.count(i) > 1)
+
+
+@pytest.mark.parametrize(
+    "value, index_id",
+    [
+        (ObjectId("65f0c0ffee0000000000abcd"), "65f0c0ffee0000000000abcd"),
+        ("text", "text"),
+        ("123", "123"),
+        ("user:123", "user:123"),
+        ("2020-01-01", "2020-01-01"),
+        ("65F0C0FFEE0000000000ABCD", "65F0C0FFEE0000000000ABCD"),
+        ("65f0c0ffee0000000000abcd", "string:65f0c0ffee0000000000abcd"),
+        ("65f0c0ffee0000000000abcd\n", "65f0c0ffee0000000000abcd\n"),
+        ("int:1", "string:int:1"),
+        ("string:x", "string:string:x"),
+        ("", "string:"),
+        (1, "int:1"),
+        (Int64(2**40), "int:1099511627776"),
+        (1.5, "double:1.5"),
+        (float("nan"), "double:nan"),
+        (Decimal128("1.50"), "decimal:1.50"),
+        (True, "bool:true"),
+        (None, "null:"),
+        (datetime(2020, 1, 1), "date:1577836800000"),
+        (DatetimeMS(2**62), f"date:{2**62}"),
+        (
+            UUID("abddda2e-96f9-4f51-a512-f1225b0717c0"),
+            "uuid:abddda2e-96f9-4f51-a512-f1225b0717c0",
+        ),
+        (
+            Binary.from_uuid(UUID("abddda2e-96f9-4f51-a512-f1225b0717c0")),
+            "uuid:abddda2e-96f9-4f51-a512-f1225b0717c0",
+        ),
+        (b"ab", 'binData:{"$binary":{"base64":"YWI=","subType":"00"}}'),
+        (Timestamp(5, 1), 'timestamp:{"$timestamp":{"t":5,"i":1}}'),
+        (MaxKey(), 'maxKey:{"$maxKey":1}'),
+        (
+            {"b": datetime(2020, 1, 1), "a": [1, "é"]},
+            'object:{"b":{"$date":{"$numberLong":"1577836800000"}},"a":[{"$numberInt":"1"},"é"]}',
+        ),
+    ],
+)
+def test_document_id(value, index_id):
+    assert document_id(value) == index_id
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        1,
+        Int64(1),
+        1.0,
+        float("nan"),
+        Decimal128("1.0"),
+        "1",
+        "",
+        None,
+        True,
+        ObjectId("65f0c0ffee0000000000abcd"),
+        datetime(2020, 1, 1, 0, 0, 0, 123000),
+        DatetimeMS(2**62),
+        DatetimeMS(-(2**62)),
+        Timestamp(5, 1),
+        b"ab",
+        Binary(b"ab", 128),
+        Binary.from_uuid(UUID("abddda2e-96f9-4f51-a512-f1225b0717c0")),
+        MinKey(),
+        MaxKey(),
+        {"b": Int64(1), "a": {"c": [1.5, None, datetime(1960, 1, 1)]}},
+    ],
+)
+def test_position_keeps_the_bson_type_of_an_id(value):
+    text = encode_position(value, UuidRepresentation.UNSPECIFIED)
+    decoded = decode_position(text, UuidRepresentation.UNSPECIFIED)
+
+    assert bson.encode({"_id": decoded}) == bson.encode({"_id": value})
+    assert JsonSerializer().dumps({"state": text})
+
+
+class FakeCollection:
+    """A collection whose `find` follows `sort`, `min` and an `_id` filter. `failures` are raised in order, each after as many documents of one `find`."""
+
+    name = DEFAULT_COLLECTION
+
+    def __init__(self, docs, failures=()):
+        self.docs = docs
+        self.failures = list(failures)
+        self.find_calls = []
+        self.codec_options = CodecOptions()
+        self.estimated_document_count = AsyncMock(return_value=len(docs))
+        self.database = MagicMock()
+        self.aggregate = AsyncIterator(items=[], reusable=True)
+
+    def find(self, query=None, **kwargs):
+        query = query or kwargs.get("filter")
+        self.find_calls.append({"filter": query} | kwargs if query else kwargs)
+        docs = [copy.deepcopy(doc) for doc in self.docs]
+        if query and "_id" in query:
+            docs = [doc for doc in docs if doc["_id"] == query["_id"]]
+        elif "min" in kwargs:
+            bound = kwargs["min"]["_id"]
+            docs = [
+                doc
+                for doc in docs
+                if not isinstance(doc["_id"], MaxKey) and doc["_id"] >= bound
+            ]
+        failure = self.failures.pop(0) if self.failures and not query else None
+        return self._cursor(docs, failure)
+
+    async def _cursor(self, docs, failure):
+        for n, doc in enumerate(docs):
+            if failure is not None and n == failure[0]:
+                raise failure[1]
+            yield doc
+        if failure is not None and failure[0] >= len(docs):
+            raise failure[1]
+
+
+@asynccontextmanager
+async def full_sync_source(
+    docs, checkpoint=None, ping_response=None, failures=(), synced=None, **config
+):
+    client = mongo_client(
+        ping_response
+        if ping_response is not None
+        else {"operationTime": Timestamp(1700000000, 7)}
+    )
+    collection = FakeCollection(docs, failures)
+    client.__getitem__.return_value.__getitem__.return_value = collection
+    async with create_mongo_source(**config) as source:
+        source.client = client
+        source.set_checkpoints(
+            {} if checkpoint is None else {STREAM: checkpoint}, synced_streams=synced
+        )
+        with (
+            mock.patch(f"{DATASOURCE}.FULL_SYNC_CHECKPOINT_DOCUMENTS", 2),
+            mock.patch.object(OplogGuard, "check", AsyncMock()),
+        ):
+            yield source, collection
+
+
+def position_of(value):
+    return encode_position(value, UuidRepresentation.UNSPECIFIED)
+
+
+def doc_ids(items):
+    return [item[0]["_id"] for item in items if not isinstance(item, Checkpoint)]
+
+
+def checkpoints_of(items):
+    return [item for item in items if isinstance(item, Checkpoint)]
+
+
+@pytest.mark.asyncio
+async def test_full_sync_saves_the_last_id_and_its_start_position_as_it_reads():
+    docs = [{"_id": i} for i in range(1, 6)]
+    async with full_sync_source(docs) as (source, collection):
+        items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["int:1", "int:2", "int:3", "int:4", "int:5"]
+    position = [1700000000, 7]
+    assert checkpoints_of(items) == [
+        Checkpoint(
+            STREAM, {"cluster_time": position, "after": position_of(2), "read": 2}
+        ),
+        Checkpoint(
+            STREAM, {"cluster_time": position, "after": position_of(4), "read": 4}
+        ),
+        Checkpoint(STREAM, {"cluster_time": position}, complete=True),
+    ]
+    # A checkpoint follows the documents it covers.
+    assert isinstance(items[2], Checkpoint) and isinstance(items[5], Checkpoint)
+
+
+@pytest.mark.asyncio
+async def test_interrupted_full_sync_continues_after_the_saved_id_from_the_first_position():
+    docs = [{"_id": i} for i in range(1, 6)]
+    saved = Checkpoint(
+        STREAM, {"cluster_time": [1600000000, 1], "after": position_of(2), "read": 2}
+    )
+    async with full_sync_source(docs, saved) as (source, collection):
+        items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["int:3", "int:4", "int:5"]
+    assert collection.find_calls[0]["min"] == {"_id": 2}
+    assert collection.find_calls[0]["hint"] == ID_ORDER
+    assert collection.find_calls[0]["sort"] == ID_ORDER
+    assert checkpoints_of(items) == [
+        Checkpoint(
+            STREAM,
+            {"cluster_time": [1600000000, 1], "after": position_of(4), "read": 4},
+        ),
+        Checkpoint(STREAM, {"cluster_time": [1600000000, 1]}, complete=True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resume_does_not_skip_the_first_document_when_the_saved_one_is_gone():
+    docs = [{"_id": 1}, {"_id": 3}, {"_id": 4}]
+    saved = Checkpoint(
+        STREAM, {"cluster_time": [1600000000, 1], "after": position_of(2), "read": 2}
+    )
+    async with full_sync_source(docs, saved) as (source, _):
+        items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["int:3", "int:4"]
+
+
+@pytest.mark.asyncio
+async def test_resume_does_not_skip_a_document_whose_id_only_compares_equal():
+    # 2.0 was deleted and 2 inserted: the same key of the index, another document.
+    docs = [{"_id": 1}, {"_id": 2}, {"_id": 3}]
+    saved = Checkpoint(
+        STREAM, {"cluster_time": None, "after": position_of(2.0), "read": 2}
+    )
+    async with full_sync_source(docs, saved, ping_response={"ok": 1}) as (source, _):
+        items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["int:2", "int:3"]
+    assert items[-1] == Checkpoint(STREAM, None, complete=True)
+
+
+@pytest.mark.asyncio
+async def test_resume_reads_the_max_key_document_the_index_scan_ends_before():
+    docs = [{"_id": "a"}, {"_id": "b"}, {"_id": MaxKey()}]
+    saved = Checkpoint(
+        STREAM, {"cluster_time": None, "after": position_of("a"), "read": 1}
+    )
+    async with full_sync_source(docs, saved) as (source, collection):
+        items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["b", 'maxKey:{"$maxKey":1}']
+    assert collection.find_calls[1]["filter"] == {"_id": MaxKey()}
+
+
+@pytest.mark.asyncio
+async def test_resume_after_the_max_key_document_reads_nothing():
+    saved = Checkpoint(
+        STREAM, {"cluster_time": None, "after": position_of(MaxKey()), "read": 3}
+    )
+    async with full_sync_source([{"_id": MaxKey()}], saved) as (source, collection):
+        items = [item async for item in source.get_docs()]
+
+    assert items == [Checkpoint(STREAM, None, complete=True)]
+    assert collection.find_calls == []
+
+
+@pytest.mark.asyncio
+async def test_resume_position_is_the_id_as_it_was_read():
+    docs = [{"_id": {"at": datetime(2020, 1, 1), "n": Int64(1)}, "x": 1}] * 2
+    async with full_sync_source(docs) as (source, _):
+        items = [item async for item in source.get_docs()]
+
+    after = decode_position(
+        checkpoints_of(items)[0].state["after"], UuidRepresentation.UNSPECIFIED
+    )
+    assert after == {"at": datetime(2020, 1, 1), "n": Int64(1)}
+    assert isinstance(after["n"], Int64)
+
+
+@pytest.mark.asyncio
+async def test_full_sync_that_was_read_completely_is_not_read_again():
+    done = Checkpoint(STREAM, {"cluster_time": [1600000000, 1]}, complete=True)
+    async with full_sync_source([{"_id": 1}], done) as (source, collection):
+        items = [item async for item in source.get_docs()]
+
+    assert items == [done]
+    assert collection.find_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rule, ordered",
+    [
+        ({"find": {"projection": ["title"], "batch_size": 10}}, True),
+        ({"find": {"filter": {}, "projection": {"big": 0}}}, True),
+        ({"find": {"filter": {"a": 1}}}, False),
+        ({"find": {"projection": {"_id": 0}}}, False),
+        ({"find": {"limit": 5}}, False),
+        ({"find": {"skip": 1}}, False),
+        ({"aggregate": {"pipeline": [{"$match": {"a": 1}}]}}, False),
+    ],
+)
+async def test_advanced_rules_are_resumed_when_they_read_the_whole_collection(
+    rule, ordered
+):
+    docs = [{"_id": i} for i in range(1, 6)]
+    filtering = Filter({"advanced_snippet": {"value": rule}})
+    async with full_sync_source(docs) as (source, collection):
+        collection.aggregate = AsyncIterator(items=copy.deepcopy(docs))
+        session = source.client.start_session.return_value
+        items = [item async for item in source.get_docs(filtering)]
+
+    assert doc_ids(items) == ["int:1", "int:2", "int:3", "int:4", "int:5"]
+    # A change stream can't continue what a rule selects.
+    assert items[-1] == Checkpoint(STREAM, None, complete=True)
+    saved = [checkpoint.state for checkpoint in checkpoints_of(items)[:-1]]
+    if not ordered:
+        assert saved == []
+        assert all("hint" not in call for call in collection.find_calls)
+        return
+    assert [state["after"] for state in saved] == [position_of(2), position_of(4)]
+    assert {state["cluster_time"] for state in saved} == {None}
+    options = {k: v for k, v in rule["find"].items() if k != "filter"}
+    assert collection.find_calls == [
+        options | {"sort": ID_ORDER, "hint": ID_ORDER, "session": session}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_view_is_read_without_an_order_and_without_checkpoints():
+    docs = [{"_id": i} for i in range(1, 6)]
+    async with full_sync_source(docs) as (source, collection):
+        source.client.__getitem__.return_value.list_collections = AsyncMock(
+            return_value=AsyncIterator(items=[{"name": "col", "type": "view"}])
+        )
+        items = [item async for item in source.get_docs()]
+
+    assert len(doc_ids(items)) == 5
+    assert checkpoints_of(items) == [Checkpoint(STREAM, None, complete=True)]
+    assert "hint" not in collection.find_calls[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [AutoReconnect("connection closed"), CursorNotFound("cursor id 5 not found", 43)],
+)
+async def test_read_that_loses_its_server_continues_after_the_last_document(failure):
+    docs = [{"_id": i} for i in range(1, 6)]
+    async with full_sync_source(docs, failures=[(3, failure)]) as (source, collection):
+        with mock.patch(f"{DATASOURCE}.asyncio.sleep", AsyncMock()) as sleep:
+            items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["int:1", "int:2", "int:3", "int:4", "int:5"]
+    assert "min" not in collection.find_calls[0]
+    assert collection.find_calls[1]["min"] == {"_id": 3}
+    sleep.assert_awaited_once_with(1)
+    assert items[-1] == Checkpoint(
+        STREAM, {"cluster_time": [1700000000, 7]}, complete=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_read_that_keeps_failing_fails_the_sync_without_a_final_checkpoint():
+    docs = [{"_id": i} for i in range(1, 6)]
+    failures = [(1, AutoReconnect("down"))] + [(0, AutoReconnect("down"))] * 20
+    async with full_sync_source(docs, failures=failures) as (source, _):
+        session = source.client.start_session.return_value
+        clock = itertools.count(0, FULL_SYNC_RETRY_SECONDS / 4)
+        items = []
+        with (
+            mock.patch(f"{DATASOURCE}.asyncio.sleep", AsyncMock()) as sleep,
+            mock.patch(f"{DATASOURCE}.time.monotonic", lambda: next(clock)),
+            pytest.raises(AutoReconnect),
+        ):
+            async for item in source.get_docs():
+                items.append(item)
+
+    assert doc_ids(items) == ["int:1"]
+    assert [call.args[0] for call in sleep.await_args_list] == [1, 2, 4, 8]
+    assert checkpoints_of(items) == []
+    session.end_session.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_read_error_of_the_server_is_not_retried():
+    failure = OperationFailure("Executor error during find command", 96)
+    async with full_sync_source([{"_id": 1}], failures=[(0, failure)]) as (source, c):
+        with pytest.raises(OperationFailure):
+            async for _ in source.get_docs():
+                pass
+
+    assert len(c.find_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_full_sync_names_the_privilege_its_user_is_missing():
+    failure = OperationFailure("not authorized on db to execute command", 13)
+    async with full_sync_source([{"_id": 1}], failures=[(0, failure)]) as (source, c):
+        items = []
+        with pytest.raises(MissingPrivilegeError, match="'find' action") as e:
+            async for item in source.get_docs():
+                items.append(item)
+
+    assert "user 'foo'" in str(e.value)
+    assert "not authorized on db" in str(e.value)
+    # Without a final checkpoint nothing is deleted.
+    assert items == []
+    assert len(c.find_calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure, error, message",
+    [
+        (
+            OperationFailure("not authorized on db to execute command", 13),
+            MissingPrivilegeError,
+            "'find' and 'changeStream' actions",
+        ),
+        (OperationFailure("Authentication failed.", 18), OperationFailure, "failed"),
+    ],
+)
+async def test_change_stream_without_the_privilege_fails_at_once(
+    failure, error, message
+):
+    async with streaming_source([], {"resume_token": {"_data": "start"}}, failure) as (
+        source,
+        collection,
+        _,
+    ):
+        with (
+            mock.patch(f"{DATASOURCE}.asyncio.sleep", AsyncMock()) as sleep,
+            pytest.raises(error, match=message),
+        ):
+            async for _ in source.get_docs_streaming():
+                pass
+
+    sleep.assert_not_awaited()
+    collection.watch.assert_called_once()
+
+
+def oplog_guard(
+    first,
+    last,
+    required=False,
+    total=1000,
+    initiating=False,
+    probe=None,
+    position=1000,
+):
+    """A guard of a full sync that started at the cluster time `position`, on an oplog from `first` to `last`."""
+    collection = FakeCollection([])
+    oplog = collection.database.client.__getitem__.return_value.__getitem__.return_value
+    first_entry = {"ts": Timestamp(first, 1)}
+    if initiating:
+        first_entry["o"] = {"msg": "initiating set"}
+    oplog.find_one = AsyncMock(
+        side_effect=[first_entry, {"ts": Timestamp(last, 1)}] * 9
+    )
+    collection.database.command = AsyncMock(
+        side_effect=probe or [{"cursor": {"id": 0, "firstBatch": []}}] * 9
+    )
+    logger = Mock()
+    guard = OplogGuard(collection, STREAM, [position, 5], required, total, logger)
+    return guard, collection, logger
+
+
+HISTORY_LOST = OperationFailure("Resume of change stream was not possible", 286)
+
+
+@pytest.mark.asyncio
+async def test_full_sync_stops_when_streaming_is_in_use_and_its_position_left_the_oplog():
+    guard, collection, _ = oplog_guard(1500, 5000, required=True, probe=[HISTORY_LOST])
+
+    with pytest.raises(SnapshotRestartRequired) as e:
+        await guard.check(read=400)
+
+    message = str(e.value)
+    assert "no longer has the position" in message
+    assert "1970-01-01T00:16:40+00:00, 67 min ago" in message
+    assert "The oplog covers 58 min" in message
+    assert "replSetResizeOplog" in message
+    assert "starts from the beginning" in message
+    command = collection.database.command.await_args.args[0]
+    assert command["pipeline"][0] == {
+        "$changeStream": {"startAtOperationTime": Timestamp(1000, 5)}
+    }
+
+
+@pytest.mark.asyncio
+async def test_full_sync_goes_on_without_a_position_when_streaming_is_not_in_use():
+    guard, collection, logger = oplog_guard(1500, 5000, probe=[HISTORY_LOST])
+
+    await guard.check(read=400)
+    await guard.check(read=500, force=True)
+
+    assert guard.lost
+    assert logger.warning.call_count == 1
+    assert "stores no position" in logger.warning.call_args.args[0]
+    collection.database.command.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_position_that_the_server_still_accepts_is_not_lost():
+    # The first entry is newer than the position, the server has the last word.
+    guard, collection, logger = oplog_guard(1500, 1600, required=True)
+
+    await guard.check(read=0)
+
+    assert not guard.lost
+    collection.database.command.assert_awaited_once()
+
+
+@pytest.fixture
+def clock():
+    now = [0]
+    with mock.patch(f"{DATASOURCE}.time.monotonic", lambda: now[0]):
+        yield now
+
+
+@pytest.mark.asyncio
+async def test_full_sync_that_outlasts_the_oplog_window_is_warned_about_early(clock):
+    # The oplog covers 2000 seconds and the sync started 60 seconds before its last entry.
+    guard, _, logger = oplog_guard(100, 2100, total=10_000, position=2040)
+
+    await guard.check(read=0)
+    assert logger.warning.call_count == 0
+    clock[0] = 60
+    await guard.check(read=100)
+    assert logger.warning.call_count == 1
+    # Checked once a minute, warned once in ten.
+    clock[0] = 130
+    await guard.check(read=220)
+    assert logger.warning.call_count == 1
+    clock[0] = 700
+    await guard.check(read=1100)
+    assert logger.warning.call_count == 2
+
+    message = logger.warning.call_args_list[0].args[0]
+    assert "The oplog covers 33 min" in message
+    assert "started 60 s ago" in message
+    assert (
+        "has read 100 of about 10000 documents and needs about 99 min more" in message
+    )
+    assert "likely to leave the oplog" in message
+    assert "Make the oplog cover at least 2.1 h" in message
+
+
+@pytest.mark.asyncio
+async def test_full_sync_that_fits_the_oplog_window_gets_no_warning(clock):
+    guard, _, logger = oplog_guard(100, 90_000, total=10_000, position=89_990)
+
+    await guard.check(read=0)
+    clock[0] = 60
+    await guard.check(read=1000)
+
+    logger.warning.assert_not_called()
+    assert "The oplog covers 25.0 h" in logger.info.call_args_list[0].args[0]
+
+
+@pytest.mark.asyncio
+async def test_resumed_full_sync_that_already_used_the_window_is_warned_at_once(clock):
+    guard, _, logger = oplog_guard(100, 2100, total=10_000, position=300)
+
+    await guard.check(read=5000)
+
+    message = logger.warning.call_args.args[0]
+    assert "started 30 min ago, has read 5000 of about 10000 documents." in message
+
+
+@pytest.mark.asyncio
+async def test_oplog_that_never_removed_an_entry_gives_no_estimate(clock):
+    guard, collection, logger = oplog_guard(100, 1100, initiating=True, total=10**9)
+
+    await guard.check(read=0)
+    clock[0] = 60
+    await guard.check(read=10)
+
+    logger.warning.assert_not_called()
+    assert "has not removed an entry yet" in logger.info.call_args.args[0]
+    collection.database.command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_without_access_to_the_oplog_the_server_is_asked_about_the_position(
+    clock,
+):
+    guard, collection, logger = oplog_guard(
+        0, 0, required=True, probe=[{"cursor": {"id": 7}}, {"ok": 1}, HISTORY_LOST]
+    )
+    oplog = collection.database.client.__getitem__.return_value.__getitem__.return_value
+    oplog.find_one = AsyncMock(side_effect=OperationFailure("not authorized", 13))
+    await guard.check(read=0)
+    # Within five minutes of the last question.
+    clock[0] = 100
+    await guard.check(read=10)
+    assert collection.database.command.await_count == 2
+    clock[0] = 400
+    with pytest.raises(SnapshotRestartRequired):
+        await guard.check(read=20)
+
+    oplog.find_one.assert_awaited_once()
+    assert "local.oplog.rs can't be read" in logger.info.call_args_list[0].args[0]
+    assert collection.database.command.await_args_list[1].args[0] == {
+        "killCursors": DEFAULT_COLLECTION,
+        "cursors": [7],
+    }
+
+
+@pytest.mark.asyncio
+async def test_user_without_the_change_stream_privilege_still_syncs():
+    unauthorized = OperationFailure("not authorized to execute command aggregate", 13)
+    guard, collection, logger = oplog_guard(
+        1500, 5000, required=True, probe=[unauthorized]
+    )
+
+    await guard.check(read=0)
+    await guard.check(read=10, force=True)
+
+    assert not guard.lost
+    collection.database.command.assert_awaited_once()
+    assert "Can't check" in logger.info.call_args_list[0].args[0]
+
+
+@pytest.mark.asyncio
+async def test_probe_that_runs_into_its_time_limit_found_the_position():
+    collection = FakeCollection([])
+    collection.database.command = AsyncMock(
+        side_effect=OperationFailure("operation exceeded time limit", 50)
+    )
+
+    assert await change_stream_can_start(collection, Timestamp(1, 1))
+
+
+@pytest.mark.asyncio
+async def test_oplog_window_knows_an_oplog_that_was_never_truncated():
+    client = MagicMock()
+    oplog = client.__getitem__.return_value.__getitem__.return_value
+    oplog.find_one = AsyncMock(
+        side_effect=[
+            {"ts": Timestamp(100, 1), "o": {"msg": "initiating set"}},
+            {"ts": Timestamp(400, 3)},
+        ]
+    )
+
+    assert await oplog_window(client) == OplogWindow(
+        Timestamp(100, 1), Timestamp(400, 3), truncated=False
+    )
+    assert oplog.find_one.await_args_list[0].kwargs["sort"] == [("$natural", 1)]
+    assert oplog.find_one.await_args_list[1].kwargs["sort"] == [("$natural", -1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selected_mode, last_state, required",
+    [
+        (None, None, False),
+        (None, {"cluster_time": [1, 1]}, False),
+        (None, {"resume_token": {"_data": "x"}}, True),
+        ("streaming", None, True),
+        ("full", None, False),
+    ],
+)
+async def test_lost_position_only_stops_a_full_sync_when_streaming_is_in_use(
+    selected_mode, last_state, required
+):
+    synced = {STREAM: Checkpoint(STREAM, last_state, complete=True)}
+    async with full_sync_source([{"_id": 1}], synced=synced) as (source, _):
+        if selected_mode is not None:
+            source.set_selected_streams(
+                [SelectedStream(name=STREAM, sync_mode=selected_mode)]
+            )
+        with mock.patch(f"{DATASOURCE}.OplogGuard") as guard_class:
+            guard_class.return_value.check = AsyncMock()
+            guard_class.return_value.lost = False
+            async for _ in source.get_docs():
+                pass
+
+    assert guard_class.call_args.args[3] is required
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_at_check", [1, 2, 4])
+async def test_full_sync_whose_position_was_lost_stores_none(lost_at_check):
+    docs = [{"_id": i} for i in range(1, 6)]
+    async with full_sync_source(docs) as (source, _):
+        with mock.patch(f"{DATASOURCE}.OplogGuard") as guard_class:
+            guard = guard_class.return_value
+            guard.lost = False
+
+            async def check(read, force=False):
+                guard.lost = guard.check.await_count >= lost_at_check
+
+            guard.check = AsyncMock(side_effect=check)
+            items = [item async for item in source.get_docs()]
+
+    assert items[-1] == Checkpoint(STREAM, None, complete=True)
+    saved = [
+        checkpoint.state["cluster_time"] for checkpoint in checkpoints_of(items)[:-1]
+    ]
+    assert (
+        saved
+        == {
+            1: [None, None],
+            2: [[1700000000, 7], None],
+            4: [[1700000000, 7], [1700000000, 7]],
+        }[lost_at_check]
+    )
