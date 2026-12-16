@@ -420,7 +420,7 @@ async def test_client_get_column_names_for_query_drops_trailing_semicolon(
         await client.get_column_names_for_query(query)
 
     mock_cursor.execute.assert_awaited_once_with(
-        "SELECT q.* FROM (SELECT id, class FROM students\n) as q LIMIT 0"
+        "SELECT q.* FROM (SELECT id, class FROM students\n) AS q LIMIT 0"
     )
 
 
@@ -440,7 +440,7 @@ async def test_client_get_column_names_for_query_keeps_closing_parenthesis_after
         await client.get_column_names_for_query("SELECT id FROM students -- all\n")
 
     mock_cursor.execute.assert_awaited_once_with(
-        "SELECT q.* FROM (SELECT id FROM students -- all\n) as q LIMIT 0"
+        "SELECT q.* FROM (SELECT id FROM students -- all\n) AS q LIMIT 0"
     )
 
 
@@ -673,6 +673,54 @@ async def test_page_retry_requires_the_original_transaction(
     assert yielded == [(1,), (2,), (3,)]
     assert cursor.execute.await_count == 3
     connection.ping.assert_awaited_once_with(reconnect=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query, derived_table",
+    [
+        (
+            "SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id",
+            "(SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id\n) AS q",
+        ),
+        (
+            "SELECT * FROM a JOIN b ON b.a_id = a.id",
+            "(SELECT * FROM a JOIN b ON b.a_id = a.id\n) AS q",
+        ),
+        (
+            "SELECT * FROM a ORDER BY name DESC",
+            "(SELECT * FROM a ORDER BY name DESC\n) AS q",
+        ),
+        ("SELECT * FROM a LIMIT 7", "(SELECT * FROM a LIMIT 7\n) AS q"),
+        (
+            "SELECT id FROM a UNION ALL SELECT id FROM b",
+            "(SELECT id FROM a UNION ALL SELECT id FROM b\n) AS q",
+        ),
+        ("SELECT * FROM a ; \n", "(SELECT * FROM a\n) AS q"),
+        ("SELECT * FROM a -- all of it", "(SELECT * FROM a -- all of it\n) AS q"),
+        (
+            "WITH big AS (SELECT * FROM a WHERE id > 2) SELECT * FROM big;",
+            "(WITH big AS (SELECT * FROM a WHERE id > 2) SELECT * FROM big\n) AS q",
+        ),
+    ],
+)
+async def test_query_is_counted_through_the_derived_table_of_the_column_lookup(
+    patch_connection_pool, query, derived_table
+):
+    cursor = mock_cursor_paging([(1,), (2,)])
+    cursor.description = [("id",)]
+    patch_connection_pool.acquire.return_value = await mock_connection(cursor)
+    client = await setup_mysql_client()
+
+    async with client:
+        await client.get_column_names_for_query(query)
+        rows = [row async for row in client.yield_rows_for_query(query, ["id"])]
+
+    assert rows == [(1,), (2,)]
+    assert cursor.execute.await_args_list[:2] == [
+        call(f"SELECT q.* FROM {derived_table} LIMIT 0"),
+        call(f"SELECT COUNT(*) FROM {derived_table}"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1002,9 +1050,30 @@ async def test_validate_config_rejects_nonpositive_fetch_size(
         if legacy_config:
             source.configuration.get_field("fetch_size").validations = []
         with patch("aiomysql.create_pool") as pool:
-            with pytest.raises(ConfigurableFieldValueError, match="greater than 0"):
+            with pytest.raises(ConfigurableFieldValueError) as error:
                 await source.validate_config()
             pool.assert_not_called()
+        if legacy_config:
+            assert str(error.value) == (
+                f"'Rows fetched per request' (fetch_size) is {fetch_size} and must be greater than 0. "
+                "Set it to a positive number, or clear it to use the default of 5000."
+            )
+        else:
+            assert "should be greater than 0" in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_validate_config_uses_the_default_for_a_cleared_fetch_size():
+    async with create_source(
+        MySqlDataSource,
+        host="db",
+        port=3306,
+        user="reader",
+        password="pw",
+        database=DATABASE,
+        fetch_size=None,
+    ) as source:
+        assert source.mysql_client().fetch_size == 5000
 
 
 @pytest.mark.parametrize(

@@ -75,6 +75,11 @@ def has_top_level_order_by(query, backslash_escapes=True):
     return False
 
 
+def as_derived_table(query):
+    # The newline keeps a trailing `-- comment` from swallowing the closing parenthesis
+    return f"({strip_trailing_semicolons(query)}\n) AS q"
+
+
 class QuerySnapshotLostError(RuntimeError):
     """A failed page can no longer be read in the original transaction."""
 
@@ -101,7 +106,7 @@ class MySQLClient:
         self.max_pool_size = max_pool_size
         self.fetch_size = DEFAULT_FETCH_SIZE if fetch_size is None else fetch_size
         if self.fetch_size <= 0:
-            msg = "'Rows fetched per request' (fetch_size) must be greater than 0."
+            msg = f"'Rows fetched per request' (fetch_size) is {self.fetch_size} and must be greater than 0. Set it to a positive number, or clear it to use the default of {DEFAULT_FETCH_SIZE}."
             raise ConfigurableFieldValueError(msg)
         self.ssl_enabled = ssl_enabled
         self.ssl_certificate = ssl_certificate
@@ -162,10 +167,7 @@ class MySQLClient:
     )
     async def get_column_names_for_query(self, query):
         async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-            # The newline keeps a trailing `-- comment` from swallowing the closing parenthesis
-            await cursor.execute(
-                f"SELECT q.* FROM ({strip_trailing_semicolons(query)}\n) as q LIMIT 0"
-            )
+            await cursor.execute(f"SELECT q.* FROM {as_derived_table(query)} LIMIT 0")
 
             return [f"{column[0]}" for column in cursor.description]
 
@@ -325,9 +327,9 @@ class MySQLClient:
             raise
 
     async def yield_rows_for_query(self, query, primary_key_columns):
-        # Count result rows, including groups. The newline terminates a trailing SQL comment.
+        # We count through the same derived table as the column lookup, so a query that passed the lookup can be counted.
         [(row_count,)] = await self._fetch_query_rows(
-            f"SELECT COUNT(*) FROM ({strip_trailing_semicolons(query)}\n) AS q"
+            f"SELECT COUNT(*) FROM {as_derived_table(query)}"
         )
         for offset in range(0, row_count, self.fetch_size):
             limit = min(self.fetch_size, row_count - offset)
