@@ -13,7 +13,11 @@ from typing import NamedTuple
 from urllib.parse import quote
 
 import aiohttp
-from aiohttp.client_exceptions import ClientResponseError, ServerDisconnectedError
+from aiohttp.client_exceptions import (
+    ClientPayloadError,
+    ClientResponseError,
+    ServerDisconnectedError,
+)
 
 from connectors.access_control import ACCESS_CONTROL
 from connectors.logger import logger
@@ -329,6 +333,11 @@ class ConfluenceClient:
                     f"Internal Server Error occurred during paginated GET request to API endpoint {url}"
                 )
                 raise
+            except ClientPayloadError:
+                self._logger.error(
+                    f"Response payload could not be read during paginated GET request to API endpoint {url}"
+                )
+                raise
             except Exception as exception:
                 self._logger.warning(
                     f"Skipping data for type {url_name} from {url}. Exception: {exception}."
@@ -359,6 +368,11 @@ class ConfluenceClient:
                 url_kwargs["start"] = start
                 if len(json_response.get("results", [])) < LIMIT:
                     break
+            except ClientPayloadError:
+                self._logger.error(
+                    f"Response payload could not be read during paginated GET request to API endpoint {url}"
+                )
+                raise
             except Exception as exception:
                 self._logger.warning(
                     f"Skipping data for type {url_name} from {url}. Exception: {exception}."
@@ -1449,4 +1463,6 @@ class ConfluenceDataSource(BaseDataSource):
 
                 async for item in self._consumer():
                     yield item
-            await self.fetchers.join()
+            # A page, blog post or attachment listing that failed part-way must
+            # fail the sync; otherwise a full sync deletes what it did not reach.
+            await self.fetchers.join(raise_on_error=True)
