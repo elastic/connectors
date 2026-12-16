@@ -203,11 +203,11 @@ The rows above about a frozen worker and about rejected documents describe the c
 
 ## Rerun
 
-The harness is not part of the repository. It lives in `/private/tmp/claude-501/s/770614471971/scratchpad/mongodb-hardening/`: `harness.py` (topologies, service, connectors, writers, oracle), one script per ladder step and `esproxy.py`. It needs Docker, the `mongo:7` image, an Elasticsearch with the streaming job type on `localhost:19450` (`start_es.sh`) and the virtual environment of this repository. Containers are named `mdbh-*` and use ports 19450 to 19499.
+The harness is in [`app/connectors_service/tests/sources/fixtures/mongodb/hardening`](../../app/connectors_service/tests/sources/fixtures/mongodb/hardening/README.md): `harness.py` (topologies, service, connectors, writers, oracle), one script per ladder step and `esproxy.py`. It needs Docker, the `mongo:7` image, an Elasticsearch with the streaming job type on `localhost:19750` (`MDBH_ES_URL`) and the virtual environment of this repository. Containers are named `mdbh-*` (`MDBH_PREFIX`) and use ports 19750 to 19849 (`MDBH_PORT_BASE`). The README has the setup, every command and what runs on a stock Elasticsearch.
 
 ```sh
-cd /private/tmp/claude-501/s/770614471971/scratchpad/mongodb-hardening
-./start_es.sh &                                   # prototype Elasticsearch on 19450
+cd app/connectors_service/tests/sources/fixtures/mongodb/hardening
+PY=../../../../../.venv/bin/python
 ./run.sh shapes s1_shapes.py                      # 1. data shapes, output in logs/shapes.out
 ./run.sh semantics s2_semantics.py                # 2. change stream semantics
 ./run.sh kill s3_kill.py 16 stream double term handoff snapshot --docs 30000 --payload 2000
@@ -219,10 +219,10 @@ cd /private/tmp/claude-501/s/770614471971/scratchpad/mongodb-hardening
 ./run.sh scale s7_scale.py load --docs 2000000
 ./run.sh soak s7_scale.py soak --minutes 60
 ./run.sh misc s8_misc.py                          # rules, configuration change, failed reads, standalone, oplog
-python summary.py                                 # pass and fail counts from results.jsonl
+$PY summary.py                                    # pass and fail counts from results.jsonl
 ```
 
-`runbase.sh` runs a script against the code of the commit the branch started from, extracted to `base/`.
+`MDBH_BASE=1 MDBH_BASE_DIR=<worktree>/app/connectors_service` runs a script against the code of another commit, such as the one the branch started from.
 
 ## Second round: resumable full sync, oplog window, ids, poison values, security
 
@@ -406,25 +406,26 @@ Streaming: the blockers that belong to the MongoDB source are closed or narrowed
 
 ### Rerun
 
-The scripts are in `/private/tmp/claude-501/s/770614471971/scratchpad/mongodb-resumable/`, with the harness of the first round. Containers are named `mdbr-*` and use ports 19600 to 19649.
+The scripts are in [`app/connectors_service/tests/sources/fixtures/mongodb/hardening`](../../app/connectors_service/tests/sources/fixtures/mongodb/hardening/README.md), with the harness of the first round.
 
 ```sh
-cd /private/tmp/claude-501/s/770614471971/scratchpad/mongodb-resumable
-./start_es.sh &                                            # prototype Elasticsearch on 19600
-python r2_brackets.py "mongodb://localhost:19606/?directConnection=true" --direct [--collation|--clustered]
-MDBR_IDLE=20 ./run.sh ladder r1_resume.py --docs 3000000 --kills 12 --payload 100 --rate 300 --action mix --checkpoint 30 --gap 60
-MDBR_IDLE=20 ./run.sh zoo r1_resume.py --docs 150000 --kills 4 --zoo
-MDBR_IDLE=20 ./run.sh oplog r3_oplog.py
+cd app/connectors_service/tests/sources/fixtures/mongodb/hardening
+PY=../../../../../.venv/bin/python
+$PY -c "import harness as h; h.start_single(f'{h.PREFIX}-r2-mongo', h.port(16))"
+$PY r2_brackets.py "mongodb://localhost:19766/?directConnection=true" --direct [--collation|--clustered]
+MDBH_IDLE=20 ./run.sh ladder r1_resume.py --docs 3000000 --kills 12 --payload 100 --rate 300 --action mix --checkpoint 30 --gap 60
+MDBH_IDLE=20 ./run.sh zoo r1_resume.py --docs 150000 --kills 4 --zoo
+MDBH_IDLE=20 ./run.sh oplog r3_oplog.py
 ./run.sh auth r4_security.py auth
 ./run.sh tls r4_security.py tls
 ./run.sh srv r5_srv.py
-MDBR_IDLE=20 ./run.sh rules r6_rules.py
+MDBH_IDLE=20 ./run.sh rules r6_rules.py
 ./versions.sh 12                                           # failover on 6.0, 8.0 and 7.0
 ./kills.sh 10                                              # service kills on 6.0, 8.0 and 7.0
 ./sharded_all.sh                                           # resume through mongos, sharded ladder
 ```
 
-`MDBR_MONGO_IMAGE` selects the image, `MDBR_IDLE` the idle job threshold in seconds.
+`MDBH_MONGO_IMAGE` selects the image, `MDBH_IDLE` the idle job threshold in seconds.
 
 ## Third round: write path, change stream during a full sync, upgrade, large collections, remaining scenarios
 
@@ -726,23 +727,22 @@ Streaming. The blockers of the first two rounds that belong to the MongoDB sourc
 
 ### Rerun
 
-The scripts of this round are in `/private/tmp/claude-501/s/770614471971/scratchpad/mongodb-round3/`, with the harness and the scenarios of the first two rounds, containers named `mdb3-*` and ports 19750 to 19849. `upgrade/`, `bigcoll/`, `misc6/` and `fence/` hold the upgrade, large collection, remaining-scenario and fencing scripts with their own results files.
+The scripts of this round are in [`app/connectors_service/tests/sources/fixtures/mongodb/hardening`](../../app/connectors_service/tests/sources/fixtures/mongodb/hardening/README.md), with the harness and the scenarios of the first two rounds. `upgrade/`, `bigcoll/` and `misc6/` hold the upgrade, large collection and remaining-scenario scripts with their own results files. The fencing scripts are in [`app/connectors_service/tests/sources/fixtures/streaming/hardening`](../../app/connectors_service/tests/sources/fixtures/streaming/hardening/README.md).
 
 ```sh
-cd /private/tmp/claude-501/s/770614471971/scratchpad/mongodb-round3
-./start_es.sh &                                               # prototype Elasticsearch on 19750
-PY=<repository>/app/connectors_service/.venv/bin/python
-$PY <repository>/app/connectors_service/scripts/bench_write_path.py --host http://localhost:19750
-$PY bench_live.py <label>; $PY bench_backlog.py <label>       # MDBR_BASE=1 MDBR_BASE_DIR=<dir> runs other code
-MDBR_IDLE=60 $PY r7_tail.py legacy tail kills lost            # full sync with a rolling oplog
-MDBR_IDLE=60 $PY r1_resume.py --docs 1000000 --kills 8 --action mix --tail
-MDBR_IDLE=60 $PY r1_resume.py --docs 400000 --kills 8 --action mongo --gap 6 --tail
+cd app/connectors_service/tests/sources/fixtures/mongodb/hardening
+PY=$PWD/../../../../../.venv/bin/python
+$PY ../../../../../scripts/bench_write_path.py --host http://localhost:19750
+$PY bench_live.py <label>; $PY bench_backlog.py <label>       # MDBH_BASE=1 MDBH_BASE_DIR=<dir> runs other code
+MDBH_IDLE=60 $PY r7_tail.py legacy tail kills lost            # full sync with a rolling oplog
+MDBH_IDLE=60 $PY r1_resume.py --docs 1000000 --kills 8 --action mix --tail
+MDBH_IDLE=60 $PY r1_resume.py --docs 400000 --kills 8 --action mongo --gap 6 --tail
 $PY r8_secondary.py [--broken]                                # reads from a lagging secondary
 $PY r10_natural.py                                            # larger than memory, read order
 $PY r2_brackets.py <url> --direct --big --chunk 4             # resume at every position, 9 MB documents
-(cd upgrade && $PY u1.py old zoo plain window kill block foreign && $PY u3.py old sweepkill collide)
-(cd misc6 && . env.sh && $PY m6_idle.py && $PY m6_rollback.py && $PY m6_tls.py && $PY m6_blackhole.py --mode c2s --hold 300)
-(cd fence && MDBH_STOCK=1 $PY f1_fence.py freeze 8 --takeover 10 && MDBH_STOCK=1 $PY f4_idle.py 6 --idle 60)
+(cd upgrade && $PY u1.py old zoo plain window kill block foreign && $PY u3.py old sweepkill collide)   # MDBH_OLD_DIR=<checkout of main>/app/connectors_service
+(cd misc6 && $PY m6_idle.py && $PY m6_rollback.py && $PY m6_tls.py && $PY m6_blackhole.py --mode c2s --hold 300)
+(cd ../../streaming/hardening && MDBH_STOCK=1 $PY f1_fence.py freeze 8 --takeover 10 && MDBH_STOCK=1 $PY f4_idle.py 6 --idle 60)
 $PY soak3.py --hours 3
-python3.11 final_table.py                                     # results per run on the final code
+./final_pass.sh                                               # every scenario once, then final_table.py: results per run
 ```
