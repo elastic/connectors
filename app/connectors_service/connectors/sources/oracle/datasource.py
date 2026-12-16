@@ -16,6 +16,7 @@ from connectors.sources.shared.database.generic_database import (
 from connectors.sources.shared.database.sql_source import (
     CheckpointedSqlSource,
     cursor_configuration,
+    document_id_configuration,
     primary_key,
 )
 
@@ -171,6 +172,7 @@ class OracleDataSource(CheckpointedSqlSource):
                 "ui_restrictions": ["advanced"],
             },
             **cursor_configuration(order=14),
+            **document_id_configuration(order=17),
         }
 
     async def validate_config(self):
@@ -193,6 +195,15 @@ class OracleDataSource(CheckpointedSqlSource):
     def _id_prefix(self, tables):
         return f"{self.database}_{'_'.join(sorted(tables))}"
 
+    def _id_names(self):
+        return [self.database]
+
+    def _doc_id(self, table, row, key_names):
+        if self._deconflicted_ids:
+            return f"{self._deconflicted_id([table], row, key_names)}_"
+        keys_value = "".join(f"{encode_id_value(row.get(key))}_" for key in key_names)
+        return f"{self.database}_{table}_{keys_value}"
+
     async def _tables(self):
         tables = [table async for table in self.oracle_client.get_tables_to_fetch()]
         await self._check_table_ids(self.oracle_client, tables)
@@ -214,10 +225,9 @@ class OracleDataSource(CheckpointedSqlSource):
         def make_doc(column_names, values):
             names = map_column_names(column_names=column_names, tables=[table])
             row = dict(zip(names, values, strict=True))
-            keys_value = "".join(f"{encode_id_value(row.get(key))}_" for key in keys)
             row.update(
                 {
-                    "_id": f"{self.database}_{table}_{keys_value}",
+                    "_id": self._doc_id(table, row, keys),
                     "_timestamp": last_update_time or iso_utc(),
                     "Database": self.database,
                     "Table": table,
@@ -233,6 +243,7 @@ class OracleDataSource(CheckpointedSqlSource):
         Yields:
             The document of every row, and checkpoints from which an interrupted sync continues.
         """
+        self._full_sync_writes_ids()
         read_streams = set()
         for table in await self._tables():
             read_streams.add(self._table_stream(table))
@@ -252,6 +263,7 @@ class OracleDataSource(CheckpointedSqlSource):
         Yields:
             The document of every such row, and checkpoints from which the next incremental sync continues.
         """
+        self._incremental_sync_keeps_ids(sync_cursor)
         for table in await self._tables():
             async for item in self._incremental_table(self.oracle_client, table):
                 yield item

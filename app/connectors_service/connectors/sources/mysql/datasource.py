@@ -52,6 +52,7 @@ from connectors.sources.shared.database.sql_source import (
     TABLE_STREAM_PREFIX,
     CheckpointedSqlSource,
     cursor_configuration,
+    document_id_configuration,
 )
 from connectors.utils import (
     CancellableSleeps,
@@ -177,6 +178,7 @@ class MySqlDataSource(CheckpointedSqlSource):
                 "type": "int",
                 "ui_restrictions": ["advanced"],
             },
+            **document_id_configuration(order=15),
         }
 
     def serialize(self, doc):
@@ -258,6 +260,7 @@ class MySqlDataSource(CheckpointedSqlSource):
         Yields:
             The document of every row, and checkpoints from which an interrupted sync continues.
         """
+        self._full_sync_writes_ids()
         read_streams = set()
         tables_can_be_hidden = False
         async with self.mysql_client() as client:
@@ -306,6 +309,7 @@ class MySqlDataSource(CheckpointedSqlSource):
         Yields:
             The document of every such row, and checkpoints from which the next incremental sync continues.
         """
+        self._incremental_sync_keeps_ids(sync_cursor)
         if filtering and filtering.has_advanced_rules():
             self._logger.warning(
                 "Incremental syncs do not run advanced sync rules. Changes are picked up by the next full sync."
@@ -496,7 +500,7 @@ class MySqlDataSource(CheckpointedSqlSource):
         )
         for change in changes.rows:
             before_id = (
-                generate_id(table, change.before, changes.primary_key)
+                self._doc_id(table, change.before, changes.primary_key)
                 if change.before is not None
                 else None
             )
@@ -509,6 +513,7 @@ class MySqlDataSource(CheckpointedSqlSource):
                         primary_key_columns=changes.primary_key,
                         table=table,
                         timestamp=timestamp,
+                        make_id=self._doc_id,
                     )
                 )
                 doc[STREAM_FIELD] = stream
@@ -529,6 +534,9 @@ class MySqlDataSource(CheckpointedSqlSource):
             raise NotImplementedError(msg)
 
         states = self._streamed_tables()
+        self._streaming_sync_keeps_ids(
+            {self._table_stream(table): state for table, state in states.items()}
+        )
         positions = []
         for state in states.values():
             if state[BINLOG_STATE] not in positions:
@@ -618,6 +626,15 @@ class MySqlDataSource(CheckpointedSqlSource):
     def _id_prefix(self, tables):
         return "_".join(sorted(tables))
 
+    def _id_names(self):
+        return []
+
+    def _doc_id(self, tables, row, key_names):
+        if self._deconflicted_ids:
+            tables = tables if isinstance(tables, list) else [tables]
+            return self._deconflicted_id(tables, row, key_names)
+        return generate_id(tables, row, key_names)
+
     def _id_columns(self, columns):
         return [column for column in columns if column.key_position is not None]
 
@@ -644,6 +661,7 @@ class MySqlDataSource(CheckpointedSqlSource):
                 primary_key_columns=id_columns,
                 table=table,
                 timestamp=last_update_time,
+                make_id=self._doc_id,
             )
 
         return make_doc
@@ -705,6 +723,7 @@ class MySqlDataSource(CheckpointedSqlSource):
                 primary_key_columns=primary_key_columns,
                 table=tables,
                 timestamp=max(last_update_times) if len(last_update_times) else None,
+                make_id=self._doc_id,
             )
 
     async def get_tables_to_fetch(self):

@@ -32,14 +32,17 @@ from connectors_sdk.source import (
     BaseDataSource,
     Checkpoint,
     ConfigurableFieldValueError,
+    StreamingResyncRequired,
 )
 
 from connectors.es.sink import OP_INDEX
 from connectors.sources.shared.database.generic_database import (
+    DECONFLICTED_IDS_LABEL,
     ID_ANY,
     ID_NUMBER,
     IdShape,
     check_document_ids,
+    deconflicted_id,
     related_id_prefixes,
 )
 
@@ -64,6 +67,7 @@ CURSOR_NAMES = (
     "modified",
 )
 CURSOR_NAME_PARTS = ("updat", "modif")
+DECONFLICTED_IDS = "deconflicted_ids"
 
 
 @dataclass(frozen=True)
@@ -139,6 +143,89 @@ def cursor_configuration(order):
             "ui_restrictions": ["advanced"],
         },
     }
+
+
+def document_id_configuration(order):
+    return {
+        DECONFLICTED_IDS: {
+            "display": "toggle",
+            "label": DECONFLICTED_IDS_LABEL,
+            "order": order,
+            "tooltip": "Gives every row an id that no row of another table can have, so tables such as user and user_role can be synced into one index. Changing this setting changes document ids and costs a full reindex: incremental and streaming syncs fail until a full sync has indexed every row again, which also deletes the documents with the old ids.",
+            "type": "bool",
+            "ui_restrictions": ["advanced"],
+            "value": True,
+        }
+    }
+
+
+class DocumentIdsChangedError(Exception):
+    """The index holds documents with ids of the other scheme, which only a full sync replaces."""
+
+
+class SqlDocumentIds(BaseDataSource):
+    """Builds the document ids of a SQL source and keeps the two schemes out of one index."""
+
+    @classmethod
+    def existing_connector_values(cls):
+        return {DECONFLICTED_IDS: False}
+
+    @property
+    def _deconflicted_ids(self):
+        # A configuration without the field was stored before the field existed, and reading it would return the default of new connectors.
+        return self.configuration.has_field(DECONFLICTED_IDS) and bool(
+            self.configuration[DECONFLICTED_IDS]
+        )
+
+    def _id_names(self):
+        """The names a deconflicted id starts with, the ones the released ids start with."""
+        raise NotImplementedError
+
+    def _deconflicted_id(self, tables, row, key_names):
+        return deconflicted_id(
+            self._id_names(), tables, [row.get(name) for name in key_names]
+        )
+
+    def _id_state(self):
+        """What the stored state of a sync says about the ids of its documents."""
+        return {DECONFLICTED_IDS: True} if self._deconflicted_ids else {}
+
+    def _full_sync_writes_ids(self):
+        self._sync_cursor = self._id_state() or None
+        if any(
+            isinstance(checkpoint.state, dict)
+            and checkpoint.state != RETIRED
+            and bool(checkpoint.state.get(DECONFLICTED_IDS)) != self._deconflicted_ids
+            for checkpoint in self.synced_streams().values()
+        ):
+            self._logger.warning(
+                f"'{DECONFLICTED_IDS_LABEL}' was turned {'on' if self._deconflicted_ids else 'off'} since the last full sync. "
+                "This sync indexes every row under its new id and deletes the documents with the old ids when it completes, until then the index has both."
+            )
+
+    def _incremental_sync_keeps_ids(self, sync_cursor):
+        """Raises `DocumentIdsChangedError` unless the last completed full sync wrote the ids this sync would write."""
+        if bool((sync_cursor or {}).get(DECONFLICTED_IDS)) != self._deconflicted_ids:
+            msg = (
+                f"'{DECONFLICTED_IDS_LABEL}' is {'on' if self._deconflicted_ids else 'off'} and no full sync has completed with that setting. "
+                "An incremental sync would index rows under new ids next to the documents they already have, so nothing is synced. Run a full sync."
+            )
+            raise DocumentIdsChangedError(msg)
+        # The cursor of a completed sync replaces the stored one.
+        self._sync_cursor = self._id_state() or None
+
+    def _streaming_sync_keeps_ids(self, states):
+        """Raises `StreamingResyncRequired` for the streams in `states`, stored states by stream, whose documents have ids of the other scheme."""
+        changed = sorted(
+            stream
+            for stream, state in states.items()
+            if bool(state.get(DECONFLICTED_IDS)) != self._deconflicted_ids
+        )
+        if changed:
+            raise StreamingResyncRequired(
+                changed,
+                f"'{DECONFLICTED_IDS_LABEL}' was turned {'on' if self._deconflicted_ids else 'off'} and the documents have the ids from before",
+            )
 
 
 class SqlQueries:
@@ -227,7 +314,7 @@ async def keyset_pages(
         parameters = queries.position_parameters(rows[-1][-1])
 
 
-class CheckpointedSqlSource(BaseDataSource):
+class CheckpointedSqlSource(SqlDocumentIds):
     """A data source that reads tables as streams."""
 
     overlap_categories = (DATETIME, NUMERIC)
@@ -256,6 +343,8 @@ class CheckpointedSqlSource(BaseDataSource):
 
     async def _check_table_ids(self, client, tables):
         """Raises `DocumentIdCollisionError` if rows of two of the tables can get the same document id."""
+        if self._deconflicted_ids:
+            return
         prefixes = {table: self._id_prefix([table]) for table in tables}
         shapes = []
         for table in sorted(related_id_prefixes(prefixes)):
@@ -275,6 +364,8 @@ class CheckpointedSqlSource(BaseDataSource):
 
         `queries` are pairs of the tables of a rule and the number of its id columns. Queries on the same tables share ids.
         """
+        if self._deconflicted_ids:
+            return
         shapes = {}
         for tables, id_columns in queries:
             prefix = self._id_prefix(tables)
@@ -427,10 +518,15 @@ class CheckpointedSqlSource(BaseDataSource):
             yield doc, None
             unsaved += 1
             if unsaved == CHECKPOINT_ROWS:
-                yield Checkpoint(stream, {"pk": position, "cursor": cursor_state})
+                yield Checkpoint(
+                    stream,
+                    {"pk": position, "cursor": cursor_state} | self._id_state(),
+                )
                 unsaved = 0
         yield Checkpoint(
-            stream, {"pk": position, "cursor": cursor_state}, complete=True
+            stream,
+            {"pk": position, "cursor": cursor_state} | self._id_state(),
+            complete=True,
         )
 
     async def _cursor_high_water(self, client, table, columns):
@@ -549,5 +645,7 @@ class CheckpointedSqlSource(BaseDataSource):
     def _cursor_checkpoint(self, stream, cursor, position):
         value, *pk = position
         return Checkpoint(
-            stream, {"cursor": {"column": cursor.name, "value": value, "pk": pk}}
+            stream,
+            {"cursor": {"column": cursor.name, "value": value, "pk": pk}}
+            | self._id_state(),
         )

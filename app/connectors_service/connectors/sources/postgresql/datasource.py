@@ -44,7 +44,6 @@ from connectors_sdk.catalog import (
 )
 from connectors_sdk.source import (
     STREAM_FIELD,
-    BaseDataSource,
     Checkpoint,
     ConfigurableFieldValueError,
     StreamingResyncRequired,
@@ -100,6 +99,10 @@ from connectors.sources.shared.database.generic_database import (
     id_text,
     is_wildcard,
     map_column_names,
+)
+from connectors.sources.shared.database.sql_source import (
+    SqlDocumentIds,
+    document_id_configuration,
 )
 
 TABLE_STREAM_PREFIX = "table:"
@@ -240,7 +243,7 @@ def field_mapping(column):
     return None
 
 
-class PostgreSQLDataSource(BaseDataSource):
+class PostgreSQLDataSource(SqlDocumentIds):
     """PostgreSQL"""
 
     name = "PostgreSQL"
@@ -445,6 +448,7 @@ class PostgreSQLDataSource(BaseDataSource):
                 "type": "int",
                 "ui_restrictions": ["advanced"],
             },
+            **document_id_configuration(order=20),
         }
 
     def advanced_rules_validators(self):
@@ -736,8 +740,13 @@ class PostgreSQLDataSource(BaseDataSource):
         await super().validate_config()
         self._table_cursor_columns()
 
-    def _doc_id(self, table, row, key_names):
-        return f"{self.database}_{self.schema}_{hash_id([table], row, key_names)}"
+    def _id_names(self):
+        return [self.database, self.schema]
+
+    def _doc_id(self, tables, row, key_names):
+        if self._deconflicted_ids:
+            return self._deconflicted_id(tables, row, key_names)
+        return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
 
     def _id_prefix(self, tables):
         return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
@@ -745,6 +754,8 @@ class PostgreSQLDataSource(BaseDataSource):
     async def _synced_tables(self):
         """The tables to sync, after a check that no two of them can give rows the same document id."""
         tables = [table async for table in self._tables()]
+        if self._deconflicted_ids:
+            return tables
         readable = await self.postgresql_client.schema_columns()
         check_document_ids(
             [
@@ -761,6 +772,8 @@ class PostgreSQLDataSource(BaseDataSource):
 
     async def _check_query_ids(self, rules):
         """Raises if the queries of two advanced rules can give rows the same document id. Queries on the same tables share ids."""
+        if self._deconflicted_ids:
+            return
         shapes = {}
         for rule in rules:
             tables = rule["tables"]
@@ -785,7 +798,7 @@ class PostgreSQLDataSource(BaseDataSource):
     def _row_doc(self, table, column_names, values, key_names):
         row = dict(zip(column_names, values, strict=True))
         doc = self.row2doc(
-            row=row, doc_id=self._doc_id(table, row, key_names), table=table
+            row=row, doc_id=self._doc_id([table], row, key_names), table=table
         )
         doc[STREAM_FIELD] = self._table_stream(table)
         return self.serialize(doc=doc)
@@ -864,7 +877,9 @@ class PostgreSQLDataSource(BaseDataSource):
                 if unsaved == CHECKPOINT_ROWS:
                     yield Checkpoint(
                         stream,
-                        {"pk": position, "cursor": cursor_state} | streaming_state,
+                        {"pk": position, "cursor": cursor_state}
+                        | streaming_state
+                        | self._id_state(),
                     )
                     unsaved = 0
         finally:
@@ -872,7 +887,9 @@ class PostgreSQLDataSource(BaseDataSource):
                 await own_snapshot.close()
         yield Checkpoint(
             stream,
-            {"pk": position, "cursor": cursor_state} | streaming_state,
+            {"pk": position, "cursor": cursor_state}
+            | streaming_state
+            | self._id_state(),
             complete=True,
         )
 
@@ -923,8 +940,11 @@ class PostgreSQLDataSource(BaseDataSource):
 
             async for values in streamer:
                 row = dict(zip(column_names, values, strict=True))
-                doc_id = f"{self.database}_{self.schema}_{hash_id(list(tables), row, id_columns)}"
-                doc = self.row2doc(row=row, doc_id=doc_id, table=tables)
+                doc = self.row2doc(
+                    row=row,
+                    doc_id=self._doc_id(tables, row, id_columns),
+                    table=tables,
+                )
                 doc[STREAM_FIELD] = stream
                 yield self.serialize(doc=doc), None
         except (InternalClientError, ProgrammingError) as exception:
@@ -972,6 +992,7 @@ class PostgreSQLDataSource(BaseDataSource):
             The document of every row, and checkpoints from which an interrupted sync continues.
         """
         self._logger.info("Successfully connected to Postgresql.")
+        self._full_sync_writes_ids()
         read_streams = set()
         tables_can_be_hidden = False
         if filtering and filtering.has_advanced_rules():
@@ -1218,7 +1239,7 @@ class PostgreSQLDataSource(BaseDataSource):
             for row in rows:
                 key = dict(zip(key_names, row[:width], strict=True))
                 deleted = {
-                    "_id": self._doc_id(table.name, key, key_names),
+                    "_id": self._doc_id([table.name], key, key_names),
                     STREAM_FIELD: table.stream,
                 }
                 if row[exists] is None:
@@ -1240,6 +1261,13 @@ class PostgreSQLDataSource(BaseDataSource):
             msg = "Streaming sync does not support advanced sync rules."
             raise NotImplementedError(msg)
 
+        self._streaming_sync_keeps_ids(
+            {
+                stream: state
+                for stream in self._streaming_selection().values()
+                if (state := self._streaming_state(stream)) is not None
+            }
+        )
         await self._synced_tables()
         tables = await self._streamed_tables()
         replication = self._replication
@@ -1318,6 +1346,7 @@ class PostgreSQLDataSource(BaseDataSource):
         Yields:
             The document of every such row, and checkpoints from which the next incremental sync continues.
         """
+        self._incremental_sync_keeps_ids(sync_cursor)
         if filtering and filtering.has_advanced_rules():
             self._logger.warning(
                 "Incremental syncs do not run advanced sync rules. Changes are picked up by the next full sync."
@@ -1391,5 +1420,7 @@ class PostgreSQLDataSource(BaseDataSource):
             # Rows above the ceiling are read again by every sync until the ceiling has passed them.
             value, pk = ceiling, None
         return Checkpoint(
-            stream, {"cursor": {"column": cursor.name, "value": value, "pk": pk}}
+            stream,
+            {"cursor": {"column": cursor.name, "value": value, "pk": pk}}
+            | self._id_state(),
         )

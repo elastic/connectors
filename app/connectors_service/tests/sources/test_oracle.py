@@ -16,8 +16,13 @@ from sqlalchemy.exc import ProgrammingError
 
 from connectors.sources.oracle import OracleClient, OracleDataSource, OracleQueries
 from connectors.sources.shared.database.sql_source import NUMERIC, OTHER, Column
-from tests.sources.support import create_source
+from tests.sources.support import create_source as create_source_with_defaults
 from tests.sources.test_generic_database import mock_sync_db_engine
+
+
+def create_source(klass, **extras):
+    return create_source_with_defaults(klass, **({"deconflicted_ids": False} | extras))
+
 
 DSN_SID = "oracle+oracledb://admin:Password_123@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=9090))(CONNECT_DATA=(SID=xe)))"
 DSN_SERVICE_NAME = "oracle+oracledb://admin:Password_123@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=9090))(CONNECT_DATA=(service_name=xe)))"

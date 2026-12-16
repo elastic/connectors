@@ -54,7 +54,12 @@ from connectors.sources.postgresql import (
 from connectors.sources.postgresql.client import Column
 from connectors.sources.postgresql.datasource import primary_key
 from connectors.sources.postgresql.queries import OVERSIZED_COLUMN, POSITION_COLUMN
-from tests.sources.support import create_source
+from tests.sources.support import create_source as create_source_with_defaults
+
+
+def create_source(klass, **extras):
+    return create_source_with_defaults(klass, **({"deconflicted_ids": False} | extras))
+
 
 ADVANCED_SNIPPET = "advanced_snippet"
 POSTGRESQL_CONNECTION_STRING = (

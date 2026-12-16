@@ -18,6 +18,7 @@ WILDCARD = "*"
 DEFAULT_FETCH_SIZE = 50
 DEFAULT_RETRY_COUNT = 3
 DEFAULT_WAIT_MULTIPLIER = 2
+DECONFLICTED_IDS_LABEL = "Deconflicted document ids"
 
 
 def configured_tables(tables):
@@ -81,6 +82,31 @@ def hash_id(tables, row, primary_key_columns):
     return (
         f"{'_'.join(sorted(tables))}_"
         f"{'_'.join(encode_id_value(row.get(pk)) for pk in primary_key_columns)}"
+    )
+
+
+def encode_id_part(value):
+    """`_` joins the parts of a deconflicted id and `,` the tables of a query, so both and `%` are percent-encoded inside a part."""
+    if value is None:
+        return "%null"
+    return str(value).replace("%", "%25").replace("_", "%5F").replace(",", "%2C")
+
+
+def deconflicted_id(names, tables, key_values):
+    """An id that splits into its parts in one way, so rows of different tables never share one.
+
+    Example:
+        names: db, public
+        tables: user_role
+        key values: 5
+        db_public_user%5Frole_5
+    """
+    return "_".join(
+        [
+            *(encode_id_part(name) for name in names),
+            ",".join(encode_id_part(table) for table in sorted(tables)),
+            *(encode_id_part(value) for value in key_values),
+        ]
     )
 
 
@@ -200,7 +226,8 @@ def check_document_ids(shapes):
             f"Rows of different tables can get the same document id: {'; '.join(collisions[:5])}"
             f"{f' and {len(collisions) - 5} more pairs' if len(collisions) > 5 else ''}. "
             "The id is the table name and the primary key values joined by '_', and one document would replace the other, "
-            "so nothing is synced. Rename one table of each pair, or sync them with separate connectors into separate indices."
+            "so nothing is synced. Rename one table of each pair, sync them with separate connectors into separate indices, "
+            f"or turn on '{DECONFLICTED_IDS_LABEL}'."
         )
         raise DocumentIdCollisionError(msg)
 
