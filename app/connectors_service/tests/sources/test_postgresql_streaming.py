@@ -1279,9 +1279,9 @@ async def test_streaming_uses_composite_keys_in_key_order(
     await streamed(connector_index, database, 0x1100)
     await stop(task)
 
-    assert full_sync_ids == {"xe_public_a_x%5Fy_1", "xe_public_a_x%5Fy_2"}
-    assert set(es.docs) == {"xe_public_a_x%5Fy_2"}
-    assert es.docs["xe_public_a_x%5Fy_2"]["public_a_name"] == "changed"
+    assert full_sync_ids == {"xe_public_a_x_y_1", "xe_public_a_x_y_2"}
+    assert set(es.docs) == {"xe_public_a_x_y_2"}
+    assert es.docs["xe_public_a_x_y_2"]["public_a_name"] == "changed"
 
 
 async def test_streaming_truncate_deletes_the_documents_of_that_table(

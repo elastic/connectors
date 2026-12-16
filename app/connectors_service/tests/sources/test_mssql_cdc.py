@@ -696,8 +696,8 @@ async def test_streaming_reads_every_table_and_moves_idle_tables_along(
     await stop(task)
 
     assert set(es.docs) == sync.ids("orders", 1, 2) | sync.ids("idle", 1) | {
-        "xe_dbo_customers_a%5Fb_1",
-        "xe_dbo_customers_a%5Fb_2",
+        "xe_dbo_customers_a_b_1",
+        "xe_dbo_customers_a_b_2",
     }
     streamed = indexed(es)
     # A full sync writes the same documents under the same ids.

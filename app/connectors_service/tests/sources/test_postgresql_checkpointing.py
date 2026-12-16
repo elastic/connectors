@@ -825,7 +825,7 @@ async def test_full_sync_fails_and_deletes_nothing_when_a_query_fails(
     assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2)
 
 
-async def test_full_sync_replaces_the_documents_of_rows_whose_id_changed(
+async def test_rows_whose_released_ids_are_equal_share_a_document_and_a_warning(
     es, connector_index, database
 ):
     columns = {"id": "text", "name": "text"}
@@ -835,22 +835,33 @@ async def test_full_sync_replaces_the_documents_of_rows_whose_id_changed(
             *({"id": id_, "name": name} for id_, name in rows),
             key=("id", "name"),
             columns=columns,
-        )
+        ),
+        "plain": table(1),
     }
-    # ("1", "2_3") and ("1_2", "3") shared xe_public_t_1_2_3 before `_` was escaped
-    es.seed(
-        legacy("xe_public_t_7_plain")
-        | legacy("xe_public_t_1_2_3")
-        | legacy("xe_public_t_a_b_c")
-    )
+    warned = []
+    with patch.object(
+        PostgreSQLDataSource,
+        "_warn_ambiguous_ids",
+        lambda self, names: warned.append(list(names)),
+    ):
+        await full_sync(connector_index, cursor_column="")
 
-    await full_sync(connector_index, cursor_column="")
+    assert set(es.docs) == {
+        "xe_public_t_7_plain",
+        "xe_public_t_1_2_3",
+        "xe_public_t_a_b_c",
+        "xe_public_plain_1",
+    }
+    assert warned == [["table 't'"]]
+
+    await full_sync(connector_index, cursor_column="", deconflicted_ids=True)
 
     assert set(es.docs) == {
         "xe_public_t_7_plain",
         "xe_public_t_1_2%5F3",
         "xe_public_t_1%5F2_3",
         "xe_public_t_a%5Fb_c",
+        "xe_public_plain_1",
     }
 
 

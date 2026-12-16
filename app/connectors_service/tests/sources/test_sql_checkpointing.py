@@ -1701,3 +1701,59 @@ async def test_full_and_incremental_sync_hash_an_over_long_deconflicted_id_alike
 
     assert set(es.docs) == {hashed, deconflicted(sync, "emp_table", "short", 8)}
     assert es.docs[hashed][sync.field("emp_table", "name")] == "changed"
+
+
+async def test_sync_warns_about_released_ids_that_depend_on_key_values(
+    es, sync, database
+):
+    database.data = {
+        "pair": FakeTable(
+            {"area": "a_b", "code": "c", "id": 1, "name": "x", "updated_at": 1},
+            {"area": "a", "code": "b_c", "id": 2, "name": "y", "updated_at": 1},
+            key=("area", "code"),
+            columns={"area": str, "code": str} | COLUMNS,
+        ),
+        "user": FakeTable(
+            {"code": "role_5", "id": 5, "name": "a", "updated_at": 1},
+            key=("code",),
+            columns={"code": str} | COLUMNS,
+        ),
+        "user_role": table(5),
+        "plain": composite(("north", 1)),
+    }
+    warned = []
+    with patch.object(
+        sync.dialect.source,
+        "_warn_ambiguous_ids",
+        lambda self, names: warned.extend(names),
+    ):
+        await sync.full()
+        assert sorted(warned) == [
+            "table 'pair'",
+            "table 'user' and table 'user_role'",
+        ]
+        # Two rows of `pair` share an id, and so do the row of `user` and the row of `user_role`.
+        assert len(es.docs) == 3
+
+        warned.clear()
+        await sync.full(**ON)
+
+    assert warned == []
+    assert len(es.docs) == 5
+
+
+def test_warning_about_released_ids_is_logged_once_per_sync(sync):
+    source = sync.dialect.source(DataSourceConfiguration(sync.configuration()))
+    logger = Mock()
+    source.set_logger(logger)
+
+    source._warn_ambiguous_ids(["table 'pair'"])
+    source._warn_ambiguous_ids(["table 'pair'", "table 'other'"])
+    source._warn_ambiguous_ids(["table 'pair'"])
+
+    assert [
+        call.args[0].split(" get ")[0] for call in logger.warning.call_args_list
+    ] == [
+        "Rows of table 'pair'",
+        "Rows of table 'other'",
+    ]

@@ -199,6 +199,7 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 "tests/sources/fixtures/postgresql/hardening/**" = ["T20", "ASYNC", "B905", "EM", "PLW1510"]
 "tests/sources/fixtures/mongodb/hardening/**" = ["T20", "ASYNC", "B905", "EM", "PLW1510"]
 "tests/sources/fixtures/streaming/hardening/**" = ["T20", "ASYNC", "B905", "EM", "PLW1510"]
+"tests/sources/fixtures/released_document_ids/generate.py" = ["T20"]
 "tests/sources/fixtures/dead_letter/hardening/**" = ["T20", "ASYNC", "B905", "EM", "PLW1510"]
 
 [tool.ruff.lint.isort]

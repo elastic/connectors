@@ -1031,6 +1031,7 @@ class Connector(ESDocument):
 
     def validated_doc(self, source_klass):
         simple_config = source_klass.get_simple_configuration()
+        source_fields = set(simple_config)
         for name, field in framework_configuration(source_klass).items():
             simple_config.setdefault(name, DEFAULT_CONFIGURATION | field)
         current_config = self.configuration.to_dict()
@@ -1055,8 +1056,10 @@ class Connector(ESDocument):
             doc["configuration"] = self.updated_configuration_fields(
                 missing_fields, current_config, simple_config
             )
+            # A configuration with none of the fields of the source was not written for it, so the connector is new.
+            existing = bool(source_fields & current_config.keys())
             for name, value in source_klass.existing_connector_values().items():
-                if name in missing_fields:
+                if existing and name in missing_fields:
                     doc["configuration"][name] = doc["configuration"][name] | {
                         "value": value
                     }

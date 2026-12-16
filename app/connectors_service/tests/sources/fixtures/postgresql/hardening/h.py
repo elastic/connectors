@@ -76,9 +76,8 @@ def object_name(connector_id):
 
 
 def encode(value):
-    if value is None:
-        return "%null"
-    return str(value).replace("%", "%25").replace("_", "%5F")
+    """A key value as the released ids have it."""
+    return str(value)
 
 
 es = AsyncElasticsearch(ES_URL, request_timeout=120)
@@ -330,7 +329,10 @@ class Connector:
     def doc_id(self, table, key):
         if self.values["deconflicted_ids"]:
             parts = [self.database, self.schema, table.name, *key]
-            doc_id = "_".join(encode(part).replace(",", "%2C") for part in parts)
+            doc_id = "_".join(
+                str(part).replace("%", "%25").replace("_", "%5F").replace(",", "%2C")
+                for part in parts
+            )
             if len(doc_id.encode()) > 512:
                 return f"hash:{hashlib.sha256(doc_id.encode()).hexdigest()}"
             return doc_id
