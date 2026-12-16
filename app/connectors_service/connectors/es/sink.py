@@ -22,6 +22,7 @@ import asyncio
 import copy
 import functools
 import logging
+import re
 import time
 from collections import deque
 
@@ -109,6 +110,16 @@ SUCCESSFUL_RESULTS = ("created", "deleted", "updated", "noop")
 TRANSIENT_ITEM_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 # Per-item bulk failures that say the index can't be written, which skipping documents does not fix.
 INDEX_NOT_WRITABLE_STATUS_CODES = frozenset({401, 403, 404})
+# The same, answered with another status.
+INDEX_NOT_WRITABLE_ERROR_TYPES = frozenset(
+    {
+        "index_closed_exception",
+        "index_not_found_exception",
+        "security_exception",
+        "cluster_block_exception",
+    }
+)
+MISSING_PIPELINE_REASON = re.compile(r"pipeline with id \[.*\] does not exist")
 # Seconds between two progress lines of a streaming sync.
 STREAMING_PROGRESS_INTERVAL = 60
 
@@ -158,6 +169,17 @@ class IndexFieldLimitExceededError(DocumentIngestionError):
 # reached `index.mapping.total_fields.limit`, e.g. "Limit of total fields [1000]
 # has been exceeded while adding new fields [2]".
 FIELD_LIMIT_ERROR_REASON = "Limit of total fields"
+
+
+def is_destination_error(status, error):
+    """Checks whether a bulk item failed for a reason every other document of the sync would fail for too."""
+    if status in INDEX_NOT_WRITABLE_STATUS_CODES:
+        return True
+    if not isinstance(error, dict):
+        return False
+    return error.get("type") in INDEX_NOT_WRITABLE_ERROR_TYPES or bool(
+        MISSING_PIPELINE_REASON.search(str(error.get("reason", "")))
+    )
 
 
 def is_field_limit_error(error):
@@ -548,7 +570,7 @@ class Sink:
                         raise IndexFieldLimitExceededError(msg)
                     if self.rejected is not None:
                         status = item[action_item].get("status")
-                        if status in INDEX_NOT_WRITABLE_STATUS_CODES:
+                        if is_destination_error(status, error):
                             msg = f"Index '{item[action_item].get('_index')}' can't be written. {message}"
                             raise IndexNotWritableError(msg)
                         document = self._document_of(operations, doc_id)
@@ -1192,6 +1214,12 @@ class Extractor:
         """Deletes what a finished snapshot did not see: documents of completely
         enumerated streams that were not written during the snapshot."""
         await self._settled()
+
+        if self.checkpoints.wrote_nothing():
+            self._logger.warning(
+                "Not deleting documents: none of the documents this sync tried to write was written"
+            )
+            return
 
         query = self.checkpoints.sweep_query()
         if query is None:

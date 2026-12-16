@@ -52,6 +52,7 @@ DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_INTERVAL = 2
 DEFAULT_REQUEST_TIMEOUT = 30
 DEFAULT_CLOSE_TIMEOUT = 30
+DEFAULT_DRAIN_TIMEOUT = 5
 MAX_RETRY_DELAY = 30
 SETUP_RETRY_INTERVAL = 60
 FAILURE_LOG_INTERVAL = 60
@@ -380,6 +381,7 @@ class DeadLetterQueue:
         self._retry_interval = options.get("retry_interval", DEFAULT_RETRY_INTERVAL)
         self._request_timeout = options.get("request_timeout", DEFAULT_REQUEST_TIMEOUT)
         self._close_timeout = options.get("close_timeout", DEFAULT_CLOSE_TIMEOUT)
+        self._drain_timeout = options.get("drain_timeout", DEFAULT_DRAIN_TIMEOUT)
         self._buffer = deque()
         self._buffered_size = 0
         self._in_flight = 0
@@ -774,6 +776,17 @@ class DeadLetterQueue:
                 raise self._template_missing() from e
             raise self._name_taken(e) from e
         self._logger.info(f"Created the dead letter data stream '{self.name}'")
+
+    async def drain(self):
+        """Waits, for at most `drain_timeout` seconds, until every entry that was offered is written or counted."""
+        if self._task is None or self._closed or self._idle.is_set():
+            return
+        try:
+            await asyncio.wait_for(self._idle.wait(), self._drain_timeout)
+        except asyncio.TimeoutError:
+            self._logger.debug(
+                f"Entries for the dead letter data stream '{self.name}' are still waiting after {self._drain_timeout} seconds"
+            )
 
     async def close(self):
         """Writes what is buffered, for at most `close_timeout` seconds."""

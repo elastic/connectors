@@ -1576,6 +1576,60 @@ async def test_job_completes_when_the_client_can_not_be_built(
     assert job_index.source["dead_letter_failed_count"] == 1
 
 
+async def test_drain_waits_for_the_entries_that_were_offered():
+    cluster = FakeCluster()
+    cluster.hold = asyncio.Event()
+    queue = new_queue(cluster, drain_timeout=5)
+
+    await queue.drain()
+    queue.offer(entry("1"), {"n": 1})
+    drained = asyncio.create_task(queue.drain())
+    await until(lambda: cluster.requests)
+    assert not drained.done()
+
+    cluster.hold.set()
+    await drained
+    assert queue.written_count == 1
+    await queue.close()
+    await queue.drain()
+
+
+async def test_drain_gives_up_after_its_timeout():
+    cluster = FakeCluster()
+    cluster.hold = asyncio.Event()
+    queue = new_queue(cluster, drain_timeout=0.05, close_timeout=0.05)
+
+    queue.offer(entry("1"), {"n": 1})
+    await queue.drain()
+
+    assert queue.written_count == 0
+    await queue.close()
+    assert queue.failed_count == 1
+
+
+async def test_position_is_saved_after_the_entry_was_written(
+    es, connector_index, source, no_waiting
+):
+    source.tables = {"t": rows(1, 2, 3)}
+    es.rejected = {"t-2"}
+    cluster = FakeCluster()
+    cluster.hold = asyncio.Event()
+    runner, job_index = enabled_job(connector_index)
+
+    with patch.object(dead_letter, "ESClient", return_value=cluster):
+        job = asyncio.create_task(runner.execute())
+        await until(lambda: cluster.requests)
+        for _ in range(50):
+            await real_sleep(0)
+        assert connector_index.cursor_writes() == []
+        cluster.hold.set()
+        await job
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert job_index.source["dead_letter_document_count"] == 1
+    assert connector_index.cursor_writes()
+
+
 async def test_queue_keeps_nothing_per_document():
     cluster = FakeCluster()
     queue = new_queue(cluster)

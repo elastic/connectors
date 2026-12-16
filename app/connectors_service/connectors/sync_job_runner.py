@@ -500,6 +500,8 @@ class SyncJobRunner:
 
     async def _record_rejections(self):
         """A position only moves past a rejected document once the job document has its record."""
+        if self._rejected is not None:
+            await self._rejected.settle()
         if (
             self._fence is not None
             and self._rejected is not None
