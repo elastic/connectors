@@ -185,6 +185,22 @@ class OracleClient:
         self._logger.debug(f"Found primary keys for table '{table}'")
         return primary_keys
 
+    async def get_table_primary_key_types(self, table):
+        return {
+            name: type_
+            async for name, type_ in fetch(
+                cursor_func=partial(
+                    self.get_cursor,
+                    self.queries.table_primary_key_types(
+                        user=self.user,
+                        table=table,
+                    ),
+                ),
+                fetch_size=self.fetch_size,
+                retry_count=self.retry_count,
+            )
+        }
+
     async def get_table_last_update_time(self, table):
         self._logger.debug(f"Fetching last updated time for table '{table}'")
         [last_update_time] = await anext(

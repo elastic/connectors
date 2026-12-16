@@ -3,6 +3,7 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+import re
 from ipaddress import (
     IPv4Address,
     IPv4Interface,
@@ -33,9 +34,43 @@ from connectors.sources.postgresql.validator import PostgreSQLAdvancedRulesValid
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    ID_ANY,
+    ID_BOOLEAN,
+    ID_INTEGER,
+    ID_NUMBER,
+    ID_TEMPORAL,
+    ID_UUID,
+    check_query_ids,
+    check_table_ids,
     hash_id,
+    id_text,
     map_column_names,
 )
+
+INTEGER_TYPES = ("smallint", "integer", "bigint")
+FLOAT_TYPES = ("real", "double precision", "numeric")
+CHARACTER_TYPE = re.compile(r"character(?: varying)?\((\d+)\)")
+DATETIME_CATEGORY = "D"
+
+
+def id_values(type_, category):
+    """The text a key column of this type can put into a document id."""
+    if type_ in INTEGER_TYPES:
+        return ID_INTEGER
+    if type_ == "boolean":
+        return ID_BOOLEAN
+    if type_ == "uuid":
+        return ID_UUID
+    if type_.endswith("[]"):
+        return ID_ANY
+    if type_.startswith(FLOAT_TYPES):
+        return ID_NUMBER
+    if category == DATETIME_CATEGORY:
+        return ID_TEMPORAL
+    limited = CHARACTER_TYPE.fullmatch(type_)
+    if limited:
+        return id_text(int(limited.group(1)))
+    return ID_ANY
 
 
 class PostgreSQLDataSource(BaseDataSource):
@@ -274,6 +309,26 @@ class PostgreSQLDataSource(BaseDataSource):
             primary_key_columns,
         )
 
+    def _id_prefix(self, tables):
+        return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
+
+    async def _key_id_values(self, table):
+        types = await self.postgresql_client.get_table_primary_key_types(table)
+        return [
+            id_values(*types[column]) if column in types else ID_ANY
+            for column in await self.postgresql_client.get_table_primary_key(table)
+        ]
+
+    async def _check_query_ids(self, rules):
+        queries = []
+        for rule in rules:
+            tables = rule.get("tables")
+            id_columns = (
+                rule.get("id_columns") or (await self.get_primary_key(tables=tables))[0]
+            )
+            queries.append((tables, self._id_prefix(tables), len(id_columns)))
+        check_query_ids(queries)
+
     async def fetch_documents_from_table(self, table):
         """Fetches all the table entries and format them in Elasticsearch documents
 
@@ -397,6 +452,7 @@ class PostgreSQLDataSource(BaseDataSource):
             self._logger.info(
                 f"Fetching records from the database using advanced sync rules: {advanced_rules}"
             )
+            await self._check_query_ids(advanced_rules)
             for rule in advanced_rules:
                 query = rule.get("query")
                 tables = rule.get("tables")
@@ -411,16 +467,20 @@ class PostgreSQLDataSource(BaseDataSource):
                     yield row, None
 
         else:
-            table_count = 0
-
-            async for table in self.postgresql_client.get_tables_to_fetch():
-                table_count += 1
+            tables = [
+                table async for table in self.postgresql_client.get_tables_to_fetch()
+            ]
+            await check_table_ids(
+                {table: self._id_prefix([table]) for table in tables},
+                self._key_id_values,
+            )
+            for table in tables:
                 async for row in self.fetch_documents_from_table(
                     table=table,
                 ):
                     yield row, None
 
-            if table_count < 1:
+            if not tables:
                 self._logger.warning(
                     f"Fetched 0 tables for schema: {self.schema} and database: {self.database}"
                 )

@@ -17,11 +17,23 @@ import pytest
 
 from connectors.sources.mssql import MSSQLQueries
 from connectors.sources.shared.database.generic_database import (
+    ID_ANY,
+    ID_INTEGER,
+    ID_NUMBER,
+    ID_TEMPORAL,
+    ID_UUID,
+    DocumentIdCollisionError,
+    IdShape,
+    check_document_ids,
+    check_query_ids,
+    check_table_ids,
     configured_tables,
     fetch,
     hash_id,
+    id_text,
     is_wildcard,
     map_column_names,
+    related_id_prefixes,
 )
 
 SCHEMA = "dbo"
@@ -360,3 +372,218 @@ def test_hash_id_is_unchanged_for_random_keys_without_underscore_percent_or_null
         assert hash_id("emp_table", row, columns) == id_before_escaping(
             "emp_table", row, columns
         )
+
+
+def test_rows_of_two_tables_can_get_the_same_id():
+    assert (
+        hash_id("orders", {"year": 2024, "number": 5}, ["year", "number"])
+        == hash_id("orders_2024", {"id": 5}, ["id"])
+        == "orders_2024_5"
+    )
+
+
+def shape(prefix, *key):
+    return IdShape(f"table '{prefix}'", prefix, key)
+
+
+def collides(*shapes):
+    try:
+        check_document_ids(list(shapes))
+    except DocumentIdCollisionError:
+        return True
+    return False
+
+
+def test_table_named_after_a_key_value_of_another_collides():
+    user = shape("db_public_user", ID_ANY, ID_INTEGER)
+    user_role = shape("db_public_user_role", ID_INTEGER)
+
+    with pytest.raises(DocumentIdCollisionError) as error:
+        check_document_ids([user, user_role])
+
+    message = str(error.value)
+    assert "table 'db_public_user' and table 'db_public_user_role'" in message
+    assert "'db_public_user_role_1'" in message
+    assert "Rename one table" in message
+
+
+@pytest.mark.parametrize(
+    "first, second, expected",
+    [
+        pytest.param(
+            shape("db_s_order", ID_INTEGER, ID_INTEGER),
+            shape("db_s_order_item", ID_INTEGER),
+            False,
+            id="name-part-is-no-number",
+        ),
+        pytest.param(
+            shape("db_s_order", ID_INTEGER, ID_INTEGER),
+            shape("db_s_order_2024", ID_INTEGER),
+            True,
+            id="numeric-name-part",
+        ),
+        pytest.param(
+            shape("db_s_order", ID_NUMBER, ID_INTEGER),
+            shape("db_s_order_1.5", ID_INTEGER),
+            True,
+            id="decimal-name-part",
+        ),
+        pytest.param(
+            shape("db_s_log", ID_TEMPORAL, ID_INTEGER),
+            shape("db_s_log_2024-01-01", ID_INTEGER),
+            True,
+            id="date-name-part",
+        ),
+        pytest.param(
+            shape("db_s_user", id_text(3), ID_INTEGER),
+            shape("db_s_user_role", ID_INTEGER),
+            False,
+            id="name-part-longer-than-the-column",
+        ),
+        pytest.param(
+            shape("db_s_user", id_text(4), ID_INTEGER),
+            shape("db_s_user_role", ID_INTEGER),
+            True,
+            id="name-part-fits-the-column",
+        ),
+        pytest.param(
+            shape("db_s_user", ID_ANY, ID_UUID),
+            shape("db_s_user_role", ID_INTEGER),
+            False,
+            id="uuid-and-integer-share-no-text",
+        ),
+        pytest.param(
+            shape("db_s_user", ID_ANY, ID_NUMBER),
+            shape("db_s_user_role", ID_INTEGER),
+            True,
+            id="number-and-integer-share-text",
+        ),
+        pytest.param(
+            shape("db_a_b", ID_ANY, ID_INTEGER),
+            shape("db_a_b_c", ID_INTEGER),
+            True,
+            id="schema-a-table-b-and-schema-a-b-table-c",
+        ),
+        pytest.param(
+            shape("db_a", ID_ANY, ID_ANY, ID_INTEGER),
+            shape("db_a_b_c", ID_INTEGER),
+            True,
+            id="two-name-parts-are-two-key-values",
+        ),
+        pytest.param(
+            shape("db_s_user", ID_ANY, ID_INTEGER),
+            shape("db_s_user_50%", ID_INTEGER),
+            False,
+            id="raw-percent-is-no-encoded-value",
+        ),
+        pytest.param(
+            shape("db_s_user", ID_ANY, ID_INTEGER),
+            shape("db_s_user_a%5Fb", ID_INTEGER),
+            True,
+            id="encoded-underscore",
+        ),
+        pytest.param(
+            shape("db_s_user", ID_ANY),
+            shape("db_s_user_role", ID_INTEGER),
+            False,
+            id="fewer-parts",
+        ),
+        pytest.param(
+            shape("db_s_user", ID_ANY, ID_INTEGER, ID_INTEGER),
+            shape("db_s_user_role", ID_INTEGER),
+            False,
+            id="more-parts",
+        ),
+        pytest.param(
+            shape("db_s_user", ID_INTEGER),
+            shape("db_s_role", ID_INTEGER),
+            False,
+            id="unrelated-names",
+        ),
+    ],
+)
+def test_ids_collide_when_every_part_can_be_equal(first, second, expected):
+    assert collides(first, second) is expected
+    assert collides(second, first) is expected
+
+
+def test_length_of_a_character_column_counts_decoded_characters():
+    assert id_text(3).can_be("a%5Fb")
+    assert not id_text(2).can_be("a%5Fb")
+    assert ID_ANY.can_be("%null")
+    assert not ID_ANY.can_be("a_b")
+    assert not ID_INTEGER.can_be("%null")
+
+
+def test_collision_message_names_five_pairs_and_counts_the_rest():
+    shapes = [shape("t", *[ID_ANY] * 2)] + [
+        shape(f"t_{index}", ID_ANY) for index in range(7)
+    ]
+
+    with pytest.raises(DocumentIdCollisionError) as error:
+        check_document_ids(shapes)
+
+    assert str(error.value).count("both can produce") == 5
+    assert "and 2 more pairs" in str(error.value)
+
+
+def test_no_collision_among_ordinary_tables():
+    check_document_ids(
+        [
+            shape("db_s_customer", ID_INTEGER),
+            shape("db_s_customer_address", ID_INTEGER),
+            shape("db_s_order", ID_INTEGER),
+            shape("db_s_order_item", ID_INTEGER, ID_INTEGER),
+        ]
+    )
+
+
+def test_related_prefixes_are_those_one_continues():
+    prefixes = {
+        "user": "db_s_user",
+        "user_role": "db_s_user_role",
+        "users": "db_s_users",
+        "order": "db_s_order",
+        "other": "db_t_user_role",
+    }
+
+    assert related_id_prefixes(prefixes) == {"user", "user_role"}
+    assert related_id_prefixes({"a": "db_a", "b": "db_b"}) == set()
+
+
+@pytest.mark.asyncio
+async def test_check_table_ids_reads_the_keys_of_related_tables_only():
+    asked = []
+
+    async def key_values(table):
+        asked.append(table)
+        return {"orders": [ID_INTEGER, ID_INTEGER], "orders_2024": [ID_INTEGER]}[table]
+
+    prefixes = {"orders": "orders", "orders_2024": "orders_2024", "users": "users"}
+
+    with pytest.raises(DocumentIdCollisionError) as error:
+        await check_table_ids(prefixes, key_values)
+
+    assert asked == ["orders", "orders_2024"]
+    assert "table 'orders' and table 'orders_2024'" in str(error.value)
+    assert "'orders_2024_1'" in str(error.value)
+    assert "separate connectors into separate indices" in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_check_table_ids_ignores_tables_without_a_key():
+    async def key_values(table):
+        return {"orders": [], "orders_2024": [ID_INTEGER]}[table]
+
+    await check_table_ids(
+        {"orders": "orders", "orders_2024": "orders_2024"}, key_values
+    )
+
+
+def test_check_query_ids():
+    check_query_ids([(["a"], "a", 2), (["a"], "a", 2), (["a", "b"], "a_b", 2)])
+
+    with pytest.raises(DocumentIdCollisionError) as error:
+        check_query_ids([(["a"], "a", 2), (["a", "b"], "a_b", 1)])
+
+    assert "the query on a and the query on a, b" in str(error.value)
