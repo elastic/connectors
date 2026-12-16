@@ -99,6 +99,7 @@ class MySqlDataSource(BaseDataSource):
                 "required": False,
                 "type": "int",
                 "ui_restrictions": ["advanced"],
+                "validations": [{"type": "greater_than", "constraint": 0}],
             },
             "retry_count": {
                 "default_value": RETRIES,
@@ -139,15 +140,15 @@ class MySqlDataSource(BaseDataSource):
             ConfigurableFieldDependencyError: A inter-field dependency is not met
         """
         await super().validate_config()
-        await self._remote_validation()
+        await self._remote_validation(self.mysql_client())
 
     @retryable(
         retries=RETRIES,
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
-    async def _remote_validation(self):
-        async with self.mysql_client() as client:
+    async def _remote_validation(self, mysql_client):
+        async with mysql_client as client:
             async with client.connection.cursor() as cursor:
                 await self._validate_database_accessible(cursor)
                 await self._validate_tables_accessible(cursor)
@@ -251,6 +252,7 @@ class MySqlDataSource(BaseDataSource):
                 )
 
     async def _yield_docs_custom_query(self, client, tables, query, id_columns):
+        await client.begin_query_snapshot()
         primary_key_columns = [
             await client.get_primary_key_column_names(table) for table in tables
         ]

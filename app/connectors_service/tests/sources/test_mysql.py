@@ -6,7 +6,7 @@
 import asyncio
 import datetime
 import re
-from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, call, patch
 
 import aiomysql
 import pytest
@@ -23,6 +23,7 @@ from connectors.sources.mysql import (
     generate_id,
     row2doc,
 )
+from connectors.sources.mysql.client import QuerySnapshotLostError
 from connectors.utils import iso_utc
 from tests.commons import AsyncIterator
 from tests.sources.support import create_source
@@ -110,6 +111,7 @@ def mocked_mysql_client(
     client.get_last_update_time = AsyncMock(side_effect=last_update_times)
 
     if custom_query:
+        client.begin_query_snapshot = AsyncMock()
         client.get_column_names_for_query = AsyncMock(return_value=table_cols)
         client.yield_rows_for_query = AsyncIterator(documents)
     else:
@@ -481,7 +483,7 @@ async def test_client_yield_rows_for_table(patch_connection_pool):
 @pytest.mark.asyncio
 async def test_client_yield_rows_for_query(patch_connection_pool):
     rows = [DOC_ONE, DOC_TWO, DOC_THREE]
-    mock_cursor = mock_cursor_fetchall()
+    mock_cursor = mock_cursor_paging(rows)
     patch_connection_pool.acquire.return_value = await mock_connection(mock_cursor)
 
     client = await setup_mysql_client()
@@ -498,16 +500,15 @@ async def test_client_yield_rows_for_query(patch_connection_pool):
         assert len(yielded_docs) == len(rows)
 
 
-def mock_cursor_paging(rows, first_group_size=1):
-    """Cursor that serves `rows` by the LIMIT/OFFSET of the executed query. A
-    COUNT(*) over a GROUP BY query returns one count per group, so `fetchone`
-    returns the size of the first group."""
+def mock_cursor_paging(rows):
+    """Return the count of the complete result and serve its LIMIT/OFFSET pages."""
     mock_cursor = MagicMock(spec=aiomysql.Cursor)
     mock_cursor.__aenter__.return_value = mock_cursor
-    mock_cursor.fetchone = AsyncMock(return_value=(first_group_size,))
 
     async def fetchall():
         query = mock_cursor.execute.call_args.args[0]
+        if query.startswith("SELECT COUNT(*) FROM ("):
+            return [(len(rows),)]
         limit, offset = re.search(r"LIMIT (\d+) OFFSET (\d+)", query).groups()
         return rows[int(offset) : int(offset) + int(limit)]
 
@@ -527,17 +528,21 @@ async def test_client_yield_rows_for_query_reads_every_page_of_a_group_by_query(
 
     client = await setup_mysql_client()
     client.fetch_size = 3
+    query = "SELECT name, COUNT(*) FROM db.table GROUP BY name -- all groups"
 
     async with client:
         yielded_rows = [
             row
             async for row in client.yield_rows_for_query(
-                "SELECT name, COUNT(*) FROM db.table GROUP BY name",
+                query,
                 primary_key_columns=["name"],
             )
         ]
 
     assert yielded_rows == rows
+    assert mock_cursor.execute.await_args_list[0] == call(
+        f"SELECT COUNT(*) FROM ({query}\n) AS q"
+    )
 
 
 @pytest.mark.asyncio
@@ -558,15 +563,127 @@ async def test_client_yield_rows_for_query_raises_when_a_page_fails(
     client = await setup_mysql_client()
     client.fetch_size = 3
 
+    yielded_rows = []
     async with client:
         with (
             patch("connectors.utils.time_to_sleep_between_retries", return_value=0),
             pytest.raises(IndexError),
         ):
-            async for _ in client.yield_rows_for_query(
+            async for row in client.yield_rows_for_query(
                 "SELECT name, COUNT(*) FROM db.table GROUP BY name",
                 primary_key_columns=["name"],
             ):
+                yielded_rows.append(row)
+
+    assert yielded_rows == [(f"group {i}", 1) for i in range(3)]
+
+
+@pytest.mark.asyncio
+async def test_query_page_retry_does_not_replay_rows(patch_connection_pool):
+    rows = [(i,) for i in range(7)]
+    cursor = mock_cursor_paging(rows)
+    cursor.fetchall = AsyncMock(
+        side_effect=[
+            [(len(rows),)],
+            rows[:3],
+            IndexError("interrupted page"),
+            rows[3:6],
+            rows[6:],
+        ]
+    )
+    patch_connection_pool.acquire.return_value = await mock_connection(cursor)
+    client = await setup_mysql_client()
+    client.fetch_size = 3
+    async with client:
+        with patch("connectors.utils.time_to_sleep_between_retries", return_value=0):
+            yielded = [
+                row
+                async for row in client.yield_rows_for_query("SELECT id FROM t", ["id"])
+            ]
+
+    assert yielded == rows
+    assert [
+        query.args[0].split("OFFSET ")[1]
+        for query in cursor.execute.await_args_list[1:]
+    ] == ["0;", "3;", "3;", "6;"]
+
+
+@pytest.mark.asyncio
+async def test_query_scan_ends_at_its_initial_result_size(patch_connection_pool):
+    rows = [(i,) for i in range(4)]
+    initial_rows = rows.copy()
+    cursor = mock_cursor_paging(rows)
+    cursor.description = [("id",)]
+    cursor.fetchone = AsyncMock(return_value=None)
+    read = cursor.fetchall
+
+    async def fetchall():
+        query = cursor.execute.call_args.args[0]
+        if query.startswith("SELECT COLUMN_NAME"):
+            return [("id",)]
+        result = await read()
+        if "OFFSET 0;" in query:
+            rows.extend([(4,), (5,), (6,)])
+        return result
+
+    cursor.fetchall = fetchall
+    patch_connection_pool.acquire.return_value = await mock_connection(cursor)
+    async with create_source(
+        MySqlDataSource, database=DATABASE, port=3306, fetch_size=3
+    ) as source:
+        yielded = [
+            doc["id"] async for doc in source.fetch_documents(["t"], "SELECT id FROM t")
+        ]
+
+    assert yielded == [row[0] for row in initial_rows]
+    assert cursor.execute.await_args_list[:2] == [
+        call("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"),
+        call("START TRANSACTION WITH CONSISTENT SNAPSHOT"),
+    ]
+    assert cursor.execute.await_args_list[-1].args[0].endswith("LIMIT 1 OFFSET 3;")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnected", [False, True])
+async def test_page_retry_requires_the_original_transaction(
+    patch_connection_pool, disconnected
+):
+    cursor = mock_cursor_paging([])
+    cursor.fetchall = AsyncMock(
+        side_effect=[
+            [(4,)],
+            [(1,), (2,), (3,)],
+            aiomysql.OperationalError("read interrupted"),
+        ]
+    )
+    connection = await mock_connection(cursor)
+    if disconnected:
+        connection.ping.side_effect = aiomysql.InterfaceError("closed")
+    connection.get_transaction_status.return_value = False
+    patch_connection_pool.acquire.return_value = connection
+    client = await setup_mysql_client()
+    client.fetch_size = 3
+    yielded = []
+    async with client:
+        with pytest.raises(QuerySnapshotLostError, match="snapshot was lost"):
+            async for row in client.yield_rows_for_query("SELECT id FROM t", ["id"]):
+                yielded.append(row)
+
+    assert yielded == [(1,), (2,), (3,)]
+    assert cursor.execute.await_count == 3
+    connection.ping.assert_awaited_once_with(reconnect=False)
+
+
+@pytest.mark.asyncio
+async def test_query_scan_fails_if_a_counted_page_is_short(patch_connection_pool):
+    cursor = mock_cursor_paging([])
+    cursor.fetchall = AsyncMock(side_effect=[[(4,)], [(1,), (2,), (3,)], []])
+    patch_connection_pool.acquire.return_value = await mock_connection(cursor)
+    client = await setup_mysql_client()
+    client.fetch_size = 3
+    async with client:
+        with pytest.raises(RuntimeError, match="expected 1, received 0"):
+            async for _ in client.yield_rows_for_query("SELECT id FROM t", ["id"]):
                 pass
 
 
@@ -838,6 +955,29 @@ async def test_validate_config_when_host_empty_then_raise_error():
     async with create_source(MySqlDataSource, host="") as source:
         with pytest.raises(ConfigurableFieldValueError):
             await source.validate_config()
+
+
+@pytest.mark.parametrize("fetch_size", [0, -1])
+@pytest.mark.parametrize("legacy_config", [False, True])
+@pytest.mark.asyncio
+async def test_validate_config_rejects_nonpositive_fetch_size(
+    fetch_size, legacy_config
+):
+    async with create_source(
+        MySqlDataSource,
+        host="db",
+        port=3306,
+        user="reader",
+        password="pw",
+        database=DATABASE,
+        fetch_size=fetch_size,
+    ) as source:
+        if legacy_config:
+            source.configuration.get_field("fetch_size").validations = []
+        with patch("aiomysql.create_pool") as pool:
+            with pytest.raises(ConfigurableFieldValueError, match="greater than 0"):
+                await source.validate_config()
+            pool.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1471,7 +1611,7 @@ def test_row2doc(
 async def test_update_query_with_pagination_attributes(query, updated_query):
     client = await setup_mysql_client()
     expected_updated_query = client._update_query_with_pagination_attributes(
-        query=query, offset=0, primary_key_columns=["id"]
+        query=query, offset=0, primary_key_columns=["id"], limit=client.fetch_size
     )
     assert expected_updated_query == updated_query
 
@@ -1502,7 +1642,7 @@ async def test_update_query_with_pagination_attributes_no_backslash_escapes(
     )
     assert (
         client._update_query_with_pagination_attributes(
-            query=query, offset=0, primary_key_columns=["id"]
+            query=query, offset=0, primary_key_columns=["id"], limit=client.fetch_size
         )
         == updated_query
     )
