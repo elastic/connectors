@@ -69,6 +69,7 @@ CHECKPOINT_FIELDS = (
     "status",
     "error",
     "release_at",
+    "sync_health",
     "restart",
 )
 CHECKPOINT_STREAM_FIELDS = (

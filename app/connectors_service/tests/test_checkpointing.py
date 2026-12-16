@@ -124,6 +124,7 @@ class FakeElasticsearch:
         self.mappings = {}
         self.versions = {}
         self.before_bulk = None
+        self.item_error = None
         self.gc_deletes = 60
         self._held = {}
         self._failed = []
@@ -174,6 +175,8 @@ class FakeElasticsearch:
     def _apply(self, action):
         op, doc_id, body, version = action
         item = {"_id": doc_id, "_index": INDEX}
+        if self.item_error is not None:
+            return item | self.item_error
         if version is not None:
             current = self.versions.get(doc_id, 0)
             if current > version:
@@ -413,6 +416,7 @@ class FakeJobsServer:
             "error",
             "lease_expires_at",
             "release_at",
+            "sync_health",
             "restart",
             "streams",
             "if_seq_no",
@@ -1406,6 +1410,23 @@ async def test_full_sync_does_not_delete_filtered_documents_one_by_one(
 
     assert set(es.docs) == ids("t", 1)
     assert es.bulk_requests == [[(OP_INDEX, "t-1")], [(OP_DELETE, "t-2")]]
+
+
+async def test_full_sync_fails_when_its_last_bulk_request_fails(
+    es, connector_index, source
+):
+    """The sweep waits for every write to settle, which a failed request never does."""
+    source.tables = {"t": rows(*range(1, 16))}
+    es.seed(previously_synced("t", 99))
+    es.rejected = ids("t", *range(1, 16))
+
+    _, job_index = await asyncio.wait_for(
+        run_job(connector_index, error_monitor={"max_total_errors": 5}), timeout=10
+    )
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "Elasticsearch rejected" in job_index.source["error"]
+    assert set(es.docs) == ids("t", 99)
 
 
 async def test_full_sync_starts_over_when_the_source_cannot_continue(

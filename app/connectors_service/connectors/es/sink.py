@@ -22,6 +22,7 @@ import asyncio
 import copy
 import functools
 import logging
+import re
 import time
 from collections import deque
 
@@ -58,12 +59,14 @@ from connectors.protocol.connectors import (
     INDEXED_DOCUMENT_COUNT,
     INDEXED_DOCUMENT_VOLUME,
 )
+from connectors.rejections import DOCUMENT_TOO_LARGE
 from connectors.utils import (
     ConcurrentTasks,
     Counters,
     ErrorMonitor,
     MemQueue,
     RetryStrategy,
+    WindowedErrorMonitor,
     aenumerate,
     get_size,
     sanitize,
@@ -105,6 +108,18 @@ SUCCESSFUL_RESULTS = ("created", "deleted", "updated", "noop")
 
 # Per-item bulk failures that should be retried (aligned with TransientElasticsearchRetrier).
 TRANSIENT_ITEM_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+# Per-item bulk failures that say the index can't be written, which skipping documents does not fix.
+INDEX_NOT_WRITABLE_STATUS_CODES = frozenset({401, 403, 404})
+# The same, answered with another status.
+INDEX_NOT_WRITABLE_ERROR_TYPES = frozenset(
+    {
+        "index_closed_exception",
+        "index_not_found_exception",
+        "security_exception",
+        "cluster_block_exception",
+    }
+)
+MISSING_PIPELINE_REASON = re.compile(r"pipeline with id \[.*\] does not exist")
 # Seconds between two progress lines of a streaming sync.
 STREAMING_PROGRESS_INTERVAL = 60
 
@@ -142,6 +157,10 @@ class DocumentIngestionError(Exception):
     pass
 
 
+class IndexNotWritableError(Exception):
+    pass
+
+
 class IndexFieldLimitExceededError(DocumentIngestionError):
     pass
 
@@ -150,6 +169,17 @@ class IndexFieldLimitExceededError(DocumentIngestionError):
 # reached `index.mapping.total_fields.limit`, e.g. "Limit of total fields [1000]
 # has been exceeded while adding new fields [2]".
 FIELD_LIMIT_ERROR_REASON = "Limit of total fields"
+
+
+def is_destination_error(status, error):
+    """Checks whether a bulk item failed for a reason every other document of the sync would fail for too."""
+    if status in INDEX_NOT_WRITABLE_STATUS_CODES:
+        return True
+    if not isinstance(error, dict):
+        return False
+    return error.get("type") in INDEX_NOT_WRITABLE_ERROR_TYPES or bool(
+        MISSING_PIPELINE_REASON.search(str(error.get("reason", "")))
+    )
 
 
 def is_field_limit_error(error):
@@ -188,6 +218,9 @@ class Sink:
       every checkpoint -- default: `False`
     - `fence` -- a `WriteFence` that is checked before every bulk request and
       versions the operations -- default: `None`
+    - `rejected` -- a `RejectedDocuments` that records the documents Elasticsearch
+      rejects, which are skipped. Without it they only count for the error
+      monitor -- default: `None`
     """
 
     def __init__(
@@ -207,12 +240,14 @@ class Sink:
         checkpoints=None,
         streaming=False,
         fence=None,
+        rejected=None,
     ):
         self.client = client
         self.queue = queue
         self.checkpoints = checkpoints
         self.streaming = streaming
         self.fence = fence
+        self.rejected = rejected
         self._batch_num = 0
         self._operations = 0
         # ids of every dispatched batch whose bulk request has no final outcome yet, by batch number
@@ -280,10 +315,14 @@ class Sink:
         # populate stats in `finally` to still count already-accepted docs.
         try:
             await self._process_bulk_response(
-                res, ids_to_ops, do_log=self._enable_bulk_operations_logging
+                res,
+                ids_to_ops,
+                do_log=self._enable_bulk_operations_logging,
+                operations=operations,
             )
         finally:
-            if res.get("errors"):
+            # Recorded rejections are logged by the record.
+            if res.get("errors") and self.rejected is None:
                 for item in res["items"]:
                     for op, data in item.items():
                         if "error" in data:
@@ -389,6 +428,13 @@ class Sink:
                     raise StaleWriteError(result.get("_id"), error.get("reason"))
         return res
 
+    def _document_of(self, operations, doc_id):
+        for i, entry in enumerate(operations or []):
+            action = entry.get(OP_INDEX) if len(entry) == 1 else None
+            if isinstance(action, dict) and action.get("_id") == doc_id:
+                return operations[i + 1]
+        return None
+
     async def _bulk_insert_with_transient_item_retries(self, operations, pipeline_name):
         res = await self._bulk_insert(operations, pipeline_name)
         items = list(res.get("items", []))
@@ -443,7 +489,9 @@ class Sink:
 
         return self._bulk_response_from_items(items)
 
-    async def _process_bulk_response(self, res, ids_to_ops, do_log=False):
+    async def _process_bulk_response(
+        self, res, ids_to_ops, do_log=False, operations=None
+    ):
         for item in res.get("items", []):
             if OP_INDEX in item:
                 action_item = OP_INDEX
@@ -520,6 +568,19 @@ class Sink:
                             f"'index.mapping.total_fields.limit' index setting. {message}"
                         )
                         raise IndexFieldLimitExceededError(msg)
+                    if self.rejected is not None:
+                        status = item[action_item].get("status")
+                        if is_destination_error(status, error):
+                            msg = f"Index '{item[action_item].get('_index')}' can't be written. {message}"
+                            raise IndexNotWritableError(msg)
+                        document = self._document_of(operations, doc_id)
+                        self.rejected.add(
+                            doc_id,
+                            action_item,
+                            (document or {}).get(STREAM_FIELD),
+                            error,
+                            status,
+                        )
                     self.error_monitor.track_error(DocumentIngestionError(message))
                     if do_log:
                         self._logger.debug(message)
@@ -705,6 +766,16 @@ class Sink:
                         self.counters.increment(DOCS_DROPPED_TOO_LARGE)
                         if self.checkpoints is not None:
                             self.checkpoints.unwritten(doc_id)
+                        if self.rejected is not None:
+                            self.rejected.add(
+                                doc_id,
+                                operation,
+                                doc["doc"].get(STREAM_FIELD),
+                                {
+                                    "type": DOCUMENT_TOO_LARGE,
+                                    "reason": f"{serialized_size} bytes serialized, above elasticsearch.bulk.max_text_document_size",
+                                },
+                            )
                         continue
                 # Flush before adding if this doc would overflow either cap.
                 # `len(ops)` matches `_bulk_op`'s output (1 entry for delete,
@@ -1142,6 +1213,12 @@ class Extractor:
         enumerated streams that were not written during the snapshot."""
         await self._settled()
 
+        if self.checkpoints.wrote_nothing():
+            self._logger.warning(
+                "Not deleting documents: none of the documents this sync tried to write was written"
+            )
+            return
+
         query = self.checkpoints.sweep_query()
         if query is None:
             self._logger.info(
@@ -1300,10 +1377,18 @@ class SyncOrchestrator:
         self._sink_task = None
         self.error = None
         self.canceled = False
-        error_monitor_config = elastic_config.get("bulk", {}).get("error_monitor", {})
+        self._error_monitor_config = elastic_config.get("bulk", {}).get(
+            "error_monitor", {}
+        )
         # Unpack as kwargs; passing the dict positionally would bind it to
         # `enabled` and silently default every threshold.
-        self.error_monitor = ErrorMonitor(**error_monitor_config)
+        self.error_monitor = ErrorMonitor(
+            **{
+                key: value
+                for key, value in self._error_monitor_config.items()
+                if key != "error_window_seconds"
+            }
+        )
 
     async def close(self):
         await self.es_management_client.close()
@@ -1457,6 +1542,7 @@ class SyncOrchestrator:
         enable_bulk_operations_logging=False,
         checkpoints=None,
         fence=None,
+        rejected=None,
     ):
         """Performs a batch of `_bulk` calls, given a generator of documents
 
@@ -1471,6 +1557,7 @@ class SyncOrchestrator:
         - options: dict of options (from `elasticsearch.bulk` in the config file)
         - checkpoints: the `SyncCheckpoints` of a data source that yields checkpoints -- default: `None`
         - fence: the `WriteFence` of the job -- default: `None`
+        - rejected: a `RejectedDocuments`, rejected documents are skipped and recorded in it -- default: `None`
         """
         if self._extractor_task is not None or self._sink_task is not None:
             msg = "Async bulk task has already started."
@@ -1508,6 +1595,9 @@ class SyncOrchestrator:
             refresh_timeout=mem_queue_refresh_timeout,
             refresh_interval=mem_queue_refresh_interval,
         )
+
+        if rejected is not None:
+            self.error_monitor = WindowedErrorMonitor(**self._error_monitor_config)
 
         # start the fetcher
         self._extractor = Extractor(
@@ -1548,6 +1638,7 @@ class SyncOrchestrator:
             checkpoints=checkpoints,
             streaming=job_type == JobType.STREAMING,
             fence=fence,
+            rejected=rejected,
         )
         self._sink_task = asyncio.create_task(
             self._sink.run(), name=f"Sink for {job_type} sync to {index}"

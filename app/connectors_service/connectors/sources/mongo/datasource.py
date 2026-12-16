@@ -107,6 +107,12 @@ def _token_timestamp(token):
         return None
 
 
+def _token_time(token):
+    """The cluster time of a resume token in seconds since the epoch."""
+    timestamp = _token_timestamp(token)
+    return None if timestamp is None else timestamp.time
+
+
 class MongoDataSource(BaseDataSource):
     """MongoDB"""
 
@@ -523,6 +529,7 @@ class MongoDataSource(BaseDataSource):
                 if idle or unsaved_changes >= CHANGE_STREAM_CHECKPOINT_CHANGES:
                     yield StreamPosition(
                         {"resume_token": token},
+                        source_time=_token_time(token),
                     )
                     unsaved_changes = 0
                     last_checkpoint = time.monotonic()

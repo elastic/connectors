@@ -37,6 +37,7 @@ DEFAULT_CONCURRENT_DOWNLOADS = 10
 DEFAULT_CATALOG_DISCOVERY_INTERVAL = 300
 DEFAULT_CHECKPOINT_INTERVAL = 30
 DEFAULT_CHECKPOINT_MAX_DOCS = 50000
+DEFAULT_ERROR_WINDOW_SECONDS = 300
 # Longer than a bulk request stays on its way: TCP gives up on a segment after about 15 minutes.
 DEFAULT_FENCE_GC_DELETES = 1800
 
@@ -46,6 +47,7 @@ DEFAULT_STREAMING_PAUSE_RETENTION = 24 * 60 * 60
 DEFAULT_IDLE_JOB_TIMEOUT = 300
 MIN_STREAMING_TAKEOVER_TIMEOUT = 5
 MIN_IDLE_JOB_TIMEOUT = 60
+DEFAULT_STREAMING_LAG_WARNING_THRESHOLD = 300
 
 # --- File handling defaults ----------------------------------------------------------
 DEFAULT_MAX_FILE_SIZE = 10485760  # 10MiB
@@ -98,6 +100,7 @@ def _default_config():
                     "max_error_rate": 0.15,
                     "error_window_size": 100,
                     "error_queue_size": 10,
+                    "error_window_seconds": DEFAULT_ERROR_WINDOW_SECONDS,
                 },
                 "fence_gc_deletes": DEFAULT_FENCE_GC_DELETES,
                 "checkpoint": {
@@ -137,6 +140,7 @@ def _default_config():
             "idle_job_timeout": DEFAULT_IDLE_JOB_TIMEOUT,
             "streaming_takeover_timeout": DEFAULT_STREAMING_TAKEOVER_TIMEOUT,
             "streaming_pause_retention": DEFAULT_STREAMING_PAUSE_RETENTION,
+            "streaming_lag_warning_threshold": DEFAULT_STREAMING_LAG_WARNING_THRESHOLD,
             "log_level": "INFO",
             "fips_mode": False,
         },

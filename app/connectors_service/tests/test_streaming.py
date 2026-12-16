@@ -156,6 +156,7 @@ def fake_source(monkeypatch):
         ("saved", []),
         ("saving_fails", False),
         ("released", []),
+        ("source_time", None),
     ):
         monkeypatch.setattr(FakeStreamingSource, attribute, value)
     return FakeStreamingSource

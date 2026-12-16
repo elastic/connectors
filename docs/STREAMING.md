@@ -37,6 +37,7 @@ GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming
     },
     "table:public.invoices": { "definition": "<hash>", "snapshot": "pending", "status": "pending" }
   },
+  "sync_health": { "status": "healthy", "lag_seconds": 3 },
   "restart": { "count": 2, "next_attempt_at": null, "last_error": "...", "last_error_at": "..." },
   "release_at": null,
   "events": [ { "at": "...", "generation": 7, "from": "error", "to": "pending", "reason": "..." } ]
@@ -55,6 +56,7 @@ GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming
 | `restart` | How often the job failed in a row, when the scheduler starts it again and the last error |
 | `release_at` | Until when a job that was turned off keeps its position, see [Turning streaming off](#turning-streaming-off) |
 | `events` | The last 20 status changes with their reason |
+| `sync_health`, `rejected_document_count`, `rejected_documents` | See [operations.md](cdc/operations.md) |
 
 The job does not change `last_sync_status`, `sync_cursor` or any other field of the connector document. Full and incremental syncs keep their position in `sync_cursor` on the connector.
 
@@ -133,7 +135,7 @@ A changed setting that changes document ids needs a full sync before the stream 
 
 ## Positions
 
-The reader has one position, because one reader follows one change log. It is saved to `position` on the job at most every `elasticsearch.bulk.checkpoint.interval` seconds and when the job stops. Only a position whose operations all have a final outcome in Elasticsearch is saved, so a restarted job repeats operations and never skips one. Repeating is harmless: operations on one id are applied in order and deleting a missing document is not an error.
+The reader has one position, because one reader follows one change log. It is saved to `position` on the job at most every `elasticsearch.bulk.checkpoint.interval` seconds and when the job stops. Only a position whose operations all have a final outcome in Elasticsearch is saved, so a restarted job repeats operations and never skips one. Repeating is harmless: operations on one id are applied in order and deleting a missing document is not an error. A position past a rejected document is saved in the same write as the record of that document.
 
 Every write of the job, a save of the position included, is sent with the sequence number the document was read with, and with the id of the worker and the write epoch of its claim. Elasticsearch only applies it to a document that still has all three. A worker that gets a conflict reads the document again. If it no longer names the claim of the worker, or the job is no longer running, the worker stops and saves nothing.
 
@@ -199,6 +201,7 @@ class MyDataSource(BaseDataSource):
 - Use the same `_id` as the full sync.
 - Yield a position every few seconds, also when nothing changed. Operations are sent to Elasticsearch when a position follows them, and a job that makes way for a content sync stops at a position.
 - A position must be a point every stream was read through. A source that reads one change table per stream keeps the place in each of them in its position, as SQL Server does.
+- Set `source_time` on the positions: the commit time of the last change before it, or the time of the backend when nothing is left to read. The lag of the job is computed from it, see [the contract](cdc/operations.md#the-contract-for-a-source).
 - List in `position_safe_fields` the configuration fields that can change without making the position invalid. A change of any other field asks for new snapshots.
 - Expect to be cancelled anywhere: the generator is closed when the job is suspended, canceled or its settings changed, and after 30 seconds without a position when a content sync waits. Do not block the event loop in a read.
 - Yield `StreamTruncated(stream)` when the source emptied a stream. Every document of the stream is deleted, in order with the operations around it.

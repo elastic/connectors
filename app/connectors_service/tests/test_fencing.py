@@ -12,6 +12,7 @@ import time
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from connectors_sdk.source import Checkpoint
 from elastic_transport import ConnectionError as TransportConnectionError
 
 from connectors.checkpoints import SyncCheckpoints
@@ -21,6 +22,7 @@ from connectors.es.sink import (
     OP_INDEX,
     OP_UPDATE,
     Sink,
+    is_destination_error,
 )
 from connectors.fencing import (
     ELAPSED_BITS,
@@ -32,12 +34,20 @@ from connectors.fencing import (
     report_interval_for,
 )
 from connectors.protocol import JobStatus, JobType
+from connectors.protocol.connectors import ProtocolError
+from connectors.rejections import (
+    DOCUMENT_TOO_LARGE,
+    MAX_RECORDED,
+    RejectedDocuments,
+)
+from connectors.sync_job_runner import SYNC_HEALTH
 from tests.test_checkpointing import (
     BULK_OPTIONS,
     INDEX,
     FakeElasticsearch,
     FakeIndex,
     create_job,
+    ids,
     previously_synced,
     real_sleep,
     rows,
@@ -105,6 +115,7 @@ def fake_source(monkeypatch):
         ("saved", []),
         ("saving_fails", False),
         ("released", []),
+        ("source_time", None),
     ):
         monkeypatch.setattr(FakeStreamingSource, attribute, value)
     return FakeStreamingSource
@@ -308,6 +319,79 @@ async def test_sink_fails_on_a_write_that_a_later_claim_overtook():
 
     assert raised.value.newer_write_epoch() == 9
     assert client.docs == {}
+
+
+async def test_sink_records_a_document_that_is_too_large():
+    rejected = RejectedDocuments(Mock())
+    sink = new_sink(
+        FakeElasticsearch(),
+        queue_of(("big", {"body": "x" * 2_000_000, "_sync_stream": "t"})),
+        max_text_document_size=1,
+        checkpoints=SyncCheckpoints(
+            None, JobType.INCREMENTAL, "fingerprint", "destination"
+        ),
+        rejected=rejected,
+    )
+
+    await sink.run()
+
+    (record,) = rejected.to_doc()["rejected_documents"]
+    assert (record["id"], record["stream"], record["type"]) == (
+        "big",
+        "t",
+        DOCUMENT_TOO_LARGE,
+    )
+
+
+def test_rejected_documents_keep_the_last_ones_and_count_all():
+    rejected = RejectedDocuments(Mock())
+    for number in range(MAX_RECORDED + 20):
+        rejected.add(
+            str(number),
+            OP_INDEX,
+            "t",
+            {
+                "type": "document_parsing_exception",
+                "reason": "failed to parse",
+                "caused_by": {"reason": "x" * 1000},
+            },
+            400,
+        )
+
+    doc = rejected.to_doc()
+    assert doc["rejected_document_count"] == MAX_RECORDED + 20
+    assert [r["id"] for r in doc["rejected_documents"]] == [
+        str(number) for number in range(20, MAX_RECORDED + 20)
+    ]
+    assert doc["rejected_documents"][0]["reason"].startswith("failed to parse: xxx")
+    assert len(doc["rejected_documents"][0]["reason"]) == 500
+    assert rejected.recent_count() == MAX_RECORDED + 20
+
+
+def test_rejected_documents_continue_the_record_of_a_resumed_job():
+    rejected = RejectedDocuments(
+        Mock(),
+        stored={"rejected_document_count": 7, "rejected_documents": [{"id": "old"}]},
+    )
+    rejected.add("new", OP_INDEX, "t", {"type": "x", "reason": "y"}, 400)
+
+    doc = rejected.to_doc()
+    assert doc["rejected_document_count"] == 8
+    assert [r["id"] for r in doc["rejected_documents"]] == ["old", "new"]
+
+
+def test_rejected_documents_log_a_burst_once():
+    logger = Mock()
+    rejected = RejectedDocuments(logger)
+    with patch("connectors.rejections.time.monotonic", return_value=120):
+        for number in range(50):
+            rejected.add(str(number), OP_INDEX, "t", {"type": "x", "reason": "y"})
+    assert logger.warning.call_count == 10
+
+    with patch("connectors.rejections.time.monotonic", return_value=180):
+        rejected.add("later", OP_INDEX, "t", {"type": "x", "reason": "y"})
+    assert logger.warning.call_count == 12
+    assert "Skipped 40 more" in logger.warning.call_args_list[10].args[0]
 
 
 async def test_streaming_writes_with_the_write_epoch_of_its_claim(
@@ -523,6 +607,282 @@ async def test_full_sync_that_the_cleanup_failed_leaves_job_and_connector_alone(
     assert connector_index.source["last_sync_status"] == JobStatus.IN_PROGRESS.value
 
 
+async def test_streaming_skips_and_records_rejected_documents(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    es.rejected = ids(STREAM, 2)
+    source.changes = changes(1, 2, 3)
+    runner, job_index, task = start(connector_index)
+
+    await until(lambda: offset(connector_index) == 3)
+    await until(lambda: job_index.source.get("rejected_document_count") == 1)
+
+    assert set(es.docs) == ids(STREAM, 1, 3)
+    (record,) = job_index.source["rejected_documents"]
+    assert record == {
+        "id": "t-2",
+        "operation": OP_INDEX,
+        "stream": STREAM,
+        "status": 400,
+        "type": "document_parsing_exception",
+        "reason": "no",
+        "at": record["at"],
+    }
+    assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
+    await until(
+        lambda: job_index.source[SYNC_HEALTH]["issues"] == ["rejected_documents"]
+    )
+    assert job_index.source[SYNC_HEALTH]["status"] == "degraded"
+    await stop(task)
+    assert job_index.source["rejected_document_count"] == 1
+    assert job_index.source[SYNC_HEALTH]["status"] == "stopped"
+
+
+async def test_position_waits_for_the_record_of_a_rejected_document(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    es.rejected = ids(STREAM, 2)
+    source.changes = changes(1, 2, 3)
+    report = FakeIndex.update_by_script
+
+    async def failing_report(self, doc_id, script, **kwargs):
+        if "rejected_documents" in (script["params"].get("doc") or {}):
+            msg = "can't store the record"
+            raise ProtocolError(msg)
+        return await report(self, doc_id, script, **kwargs)
+
+    with patch.object(FakeIndex, "update_by_script", failing_report):
+        runner, job_index, task = start(connector_index)
+        await until(lambda: runner._rejected is not None and runner._rejected.count)
+        for _ in range(50):
+            await real_sleep(0)
+        saved_without_the_record = offset(connector_index)
+
+    try:
+        await until(lambda: offset(connector_index) == 3)
+    finally:
+        await stop(task)
+    assert saved_without_the_record == 0
+    assert job_index.source["rejected_document_count"] == 1
+
+
+async def test_burst_of_rejected_documents_does_not_stop_a_streaming_sync(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    es.rejected = ids(STREAM, *range(1, 40))
+    source.changes = changes(*range(1, 41))
+    runner, job_index, task = start(connector_index)
+
+    await until(lambda: offset(connector_index) == 40)
+    await until(lambda: job_index.source.get("rejected_document_count") == 39)
+
+    assert set(es.docs) == ids(STREAM, 40)
+    assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
+    assert len(job_index.source["rejected_documents"]) == 39
+    await stop(task)
+
+
+async def test_streaming_sync_fails_when_most_documents_are_rejected(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    es.rejected = ids(STREAM, *range(1, 31))
+    source.changes = changes(*range(1, 31))
+
+    with patch.dict(
+        "tests.test_checkpointing.BULK_OPTIONS",
+        {"error_monitor": {"max_total_errors": 10, "max_error_rate": 0.5}},
+    ):
+        runner, job_index, task = start(connector_index)
+        await asyncio.wait_for(task, timeout=10)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "Elasticsearch rejected" in job_index.source["error"]
+    assert job_index.source["rejected_document_count"] >= 10
+
+
+async def test_full_sync_skips_and_records_rejected_documents(
+    es, connector_index, source
+):
+    """A run of rejected documents used to fail every attempt of the full sync at the same rows."""
+    source.tables = {STREAM: rows(*range(1, 21))}
+    es.seed(previously_synced(STREAM, 1, 99))
+    es.rejected = ids(STREAM, *range(1, 16))
+
+    _, job_index = await run_job(connector_index, source_klass=FakeStreamingSource)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert job_index.source["rejected_document_count"] == 15
+    assert {r["id"] for r in job_index.source["rejected_documents"]} == ids(
+        STREAM, *range(1, 16)
+    )
+    assert job_index.source[SYNC_HEALTH]["rejected_document_count"] == 15
+    # The previous copy of a rejected document stays, a document that is gone from the source does not.
+    assert set(es.docs) == ids(STREAM, 1, *range(16, 21))
+
+
+async def test_index_that_cannot_be_written_fails_the_sync_where_it_is(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    es.item_error = {
+        "status": 403,
+        "error": {"type": "cluster_block_exception", "reason": "index read-only"},
+    }
+    source.changes = changes(1, 2)
+
+    runner, job_index, task = start(connector_index)
+    await asyncio.wait_for(task, timeout=10)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "can't be written" in job_index.source["error"]
+    assert offset(connector_index) == 0
+    assert job_index.source["rejected_document_count"] == 0
+
+
+DESTINATION_ERRORS = [
+    {
+        "status": 400,
+        "error": {
+            "type": "illegal_argument_exception",
+            "reason": "pipeline with id [search-default-ingestion] does not exist",
+        },
+    },
+    {"status": 400, "error": {"type": "index_closed_exception", "reason": "closed"}},
+    {
+        "status": 403,
+        "error": {"type": "security_exception", "reason": "action is unauthorized"},
+    },
+    {
+        "status": 404,
+        "error": {"type": "index_not_found_exception", "reason": "no such index"},
+    },
+]
+
+
+@pytest.mark.parametrize("item_error", DESTINATION_ERRORS)
+async def test_streaming_fails_when_the_destination_refuses_every_document(
+    es, connector_index, source, item_error
+):
+    stored_position(connector_index, 0)
+    es.item_error = item_error
+    source.changes = changes(1, 2)
+
+    runner, job_index, task = start(connector_index)
+    await asyncio.wait_for(task, timeout=10)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "can't be written" in job_index.source["error"]
+    assert item_error["error"]["reason"] in job_index.source["error"]
+    assert offset(connector_index) == 0
+    assert job_index.source["rejected_document_count"] == 0
+
+
+@pytest.mark.parametrize("item_error", DESTINATION_ERRORS)
+async def test_full_sync_fails_when_the_destination_refuses_every_document(
+    es, connector_index, source, item_error
+):
+    source.tables = {STREAM: rows(1, 2, 3)}
+    es.seed(previously_synced(STREAM, 1, 9))
+    es.item_error = item_error
+
+    _, job_index = await run_job(connector_index, source_klass=FakeStreamingSource)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "can't be written" in job_index.source["error"]
+    assert item_error["error"]["reason"] in job_index.source["error"]
+    assert job_index.source["rejected_document_count"] == 0
+    assert set(es.docs) == ids(STREAM, 1, 9)
+    assert not [
+        action
+        for request in es.bulk_requests
+        for action in request
+        if action[0] == OP_DELETE
+    ]
+    assert STREAM not in {
+        stream["stream"]
+        for stream in (connector_index.source["sync_cursor"] or {})
+        .get("checkpoint", {})
+        .get("streams", [])
+        if stream["complete"]
+    }
+    assert connector_index.source.get("last_sync_status") != "completed"
+
+
+@pytest.mark.parametrize(
+    "status, error, expected",
+    [
+        (
+            400,
+            {"type": "document_parsing_exception", "reason": "failed to parse"},
+            False,
+        ),
+        (400, {"type": "mapper_parsing_exception", "reason": "failed to parse"}, False),
+        (
+            400,
+            {"type": "illegal_argument_exception", "reason": "unable to convert [x]"},
+            False,
+        ),
+        (
+            400,
+            {"type": "illegal_argument_exception", "reason": "immense term"},
+            False,
+        ),
+        (
+            400,
+            {
+                "type": "illegal_argument_exception",
+                "reason": "pipeline with id [mine] does not exist",
+            },
+            True,
+        ),
+        (400, {"type": "index_closed_exception", "reason": "closed"}, True),
+        (400, {"type": "security_exception", "reason": "no"}, True),
+        (403, {"type": "cluster_block_exception", "reason": "blocked"}, True),
+        (404, {"type": "index_not_found_exception", "reason": "no such index"}, True),
+        (401, None, True),
+        (400, "not a dictionary", False),
+        (None, {"type": "document_too_large", "reason": "big"}, False),
+    ],
+)
+def test_failures_of_the_destination_are_told_from_those_of_a_document(
+    status, error, expected
+):
+    assert is_destination_error(status, error) is expected
+
+
+async def test_full_sync_that_wrote_nothing_deletes_nothing(
+    es, connector_index, source
+):
+    source.tables = {STREAM: rows(1, 2, 3)}
+    es.seed(previously_synced(STREAM, 1, 8, 9))
+    es.rejected = ids(STREAM, 1, 2, 3)
+
+    _, job_index = await run_job(connector_index, source_klass=FakeStreamingSource)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert job_index.source["rejected_document_count"] == 3
+    assert job_index.source["indexed_document_count"] == 0
+    assert job_index.source["deleted_document_count"] == 0
+    assert set(es.docs) == ids(STREAM, 1, 8, 9)
+    assert es.docs[f"{STREAM}-1"]["title"] == "old"
+
+
+async def test_full_sync_of_an_emptied_source_still_deletes(
+    es, connector_index, source
+):
+    source.tables = {STREAM: {}}
+    es.seed(previously_synced(STREAM, 1, 2))
+
+    _, job_index = await run_job(connector_index, source_klass=FakeStreamingSource)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert es.docs == {}
+
+
 async def test_operations_that_keep_failing_for_a_while_are_not_dropped(
     es, connector_index, source
 ):
@@ -536,6 +896,89 @@ async def test_operations_that_keep_failing_for_a_while_are_not_dropped(
     assert job_index.source["status"] == JobStatus.ERROR.value
     assert "overloaded" in job_index.source["error"]
     assert offset(connector_index) == 0
+
+
+async def test_streaming_publishes_its_lag(es, connector_index, source):
+    stored_position(connector_index, 0)
+    source.changes = changes(1)
+    source.source_time = time.time() - 5
+    runner, job_index, task = start(connector_index)
+
+    await until(lambda: job_index.source.get(SYNC_HEALTH, {}).get("lag_seconds"))
+
+    health = job_index.source[SYNC_HEALTH]
+    assert 5 <= health["lag_seconds"] < 10
+    assert health["status"] == "healthy"
+    assert health["issues"] == []
+    assert health["job_id"] == "1-streaming"
+    assert health["write_epoch"] == 1
+    assert health["last_checkpoint_age_seconds"] < 5
+    assert health["source_time"] is not None
+    assert health["last_checkpoint_at"] is not None
+    await stop(task)
+    assert job_index.source[SYNC_HEALTH]["status"] == "stopped"
+    assert job_index.source[SYNC_HEALTH]["job_status"] == "suspended"
+    assert SYNC_HEALTH not in connector_index.source
+
+
+async def test_streaming_that_is_behind_is_degraded_and_warns_once(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.changes = changes(1)
+    source.source_time = time.time() - 1000
+    runner, job_index, task = start(connector_index)
+    runner.sync_job.log_warning = Mock()
+
+    await until(lambda: job_index.source.get(SYNC_HEALTH, {}).get("issues"))
+    for _ in range(100):
+        await real_sleep(0)
+
+    assert job_index.source[SYNC_HEALTH]["issues"] == ["lagging"]
+    assert job_index.source[SYNC_HEALTH]["status"] == "degraded"
+    warnings = [
+        call.args[0]
+        for call in runner.sync_job.log_warning.call_args_list
+        if "is behind" in call.args[0]
+    ]
+    assert len(warnings) == 1
+    assert "lagging" in warnings[0]
+    await stop(task)
+
+
+async def test_lag_is_unknown_when_the_source_does_not_report_it(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.changes = changes(1)
+    runner, job_index, task = start(connector_index)
+
+    await until(lambda: SYNC_HEALTH in job_index.source)
+
+    assert job_index.source[SYNC_HEALTH]["lag_seconds"] is None
+    assert job_index.source[SYNC_HEALTH]["status"] == "healthy"
+    await stop(task)
+
+
+def test_checkpoints_report_the_stream_that_is_furthest_behind():
+    checkpoints = SyncCheckpoints(None, JobType.STREAMING, "fingerprint", "destination")
+    assert checkpoints.applied_source_time() is None
+
+    checkpoints.acknowledge(Checkpoint("a", {"p": 1}, True, source_time=100.0), 1)
+    checkpoints.acknowledge(Checkpoint("b", {"p": 1}, True, source_time=90), 2)
+    checkpoints.acknowledge(Checkpoint("c", {"p": 1}, True), 3)
+    assert checkpoints.applied_source_time() == 90
+
+    # A checkpoint without a time keeps the last one, a stream that lost its position has none.
+    checkpoints.acknowledge(Checkpoint("b", {"p": 2}, True), 4)
+    assert checkpoints.applied_source_time() == 90
+    checkpoints.acknowledge(Checkpoint("b", None), 5)
+    assert checkpoints.applied_source_time() == 100
+    assert checkpoints.cursor()["checkpoint"]["streams"][0] == {
+        "stream": "a",
+        "state": {"p": 1},
+        "complete": True,
+    }
 
 
 async def test_fenced_job_makes_the_index_keep_the_versions_of_deletes(

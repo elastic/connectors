@@ -207,6 +207,13 @@
 ##  When the queue grows past this size, the oldest entry is dropped.
 #elasticsearch.bulk.error_monitor.error_queue_size: 10
 #
+##  Connectors that emit checkpoints, and their streaming syncs, skip a document that Elasticsearch
+##  rejects and record it on the sync job. For them the thresholds count over this many seconds:
+##  the sync fails when more than `max_total_errors` operations were rejected in that time and they
+##  are more than `max_error_rate` of its operations. `max_consecutive_errors` and
+##  `error_window_size` do not apply to them. See docs/cdc/operations.md.
+#elasticsearch.bulk.error_monitor.error_window_seconds: 300
+#
 #
 ##  Seconds that the content index of a connector that emits checkpoints keeps the version of
 ##  a deleted document (`index.gc_deletes`, 60 seconds in Elasticsearch). For that long
@@ -321,6 +328,12 @@
 ##  Seconds without a report after which the job cleanup fails a sync that is no streaming sync.
 ##    The cleanup runs every `service.job_cleanup_interval` seconds. At least 60.
 #service.idle_job_timeout: 300
+#
+#
+##  A streaming sync that is more than this many seconds behind its source, or that
+##    acknowledged no checkpoint for this long, logs a warning and reports itself as degraded.
+##    0 turns the check off.
+#service.streaming_lag_warning_threshold: 300
 #
 #
 ##  The maximum number of concurrent access control syncs.

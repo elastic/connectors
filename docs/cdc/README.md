@@ -49,7 +49,7 @@ class MyDataSource(BaseDataSource):
 | --- | --- |
 | `(document, lazy download, OP_INDEX)` | The document is written. `_id` is the id the full sync gives the same row, `STREAM_FIELD` names its stream. |
 | `(document, None, OP_DELETE)` | The document with this `_id` is deleted. Deleting a document that is not there is not an error. |
-| `StreamPosition(state, source_time=...)` | The position of the reader. Everything yielded before it, in all streams, is covered by it. |
+| `StreamPosition(state, source_time=...)` | The position of the reader. Everything yielded before it, in all streams, is covered by it. `source_time` is how far the source was read, see [Lag](#lag-source_time). |
 | `StreamTruncated(stream)` | Every document of `stream` is deleted, after the operations yielded before it were applied. Operations yielded after it are applied after the delete. |
 
 What a streaming source is given before `get_docs_streaming` runs:
@@ -74,6 +74,16 @@ Rules for the source:
 The framework saves the state of the last acknowledged `StreamPosition` to `position` on the streaming job of the connector, the document `<connector id>-streaming` in the sync jobs index. A position is acknowledged when every operation yielded before it has a final outcome in Elasticsearch: it was applied, or it was rejected and counted. A save happens at most every `elasticsearch.bulk.checkpoint.interval` seconds (30), earlier after `elasticsearch.bulk.checkpoint.max_docs` acknowledged operations (50000), and when the job stops. The connector document is not written.
 
 A full sync takes the snapshots and leaves the state of the final checkpoint of every stream in `sync_cursor.checkpoint.streams` on the connector, with its id in `completed_snapshot`. The next claim of the streaming job takes the states of a full sync it has not seen: `streams.<name>.start_position` is `{"snapshot": <id>, "state": <state>}` with `snapshot: done`, and `position` is cleared. The reader then starts from the start positions. Only the worker of the streaming job and the scheduler write the streaming job. The source has to take them so that the stream contains every change the full sync did not read. The full sync keeps its own position in `sync_cursor` on the connector, see [CHECKPOINTS.md](../CHECKPOINTS.md).
+
+A document that Elasticsearch rejects does not hold the position back: it is skipped and recorded on the job, and the position is saved in the same write as the record. An index that can't be written and operations that keep failing with 429 or a 5xx status fail the job instead, with the position before them. See [operations.md](operations.md#rejected-documents).
+
+## Lag: `source_time`
+
+`source_time` on a position is the commit time of the last change yielded before it, or the current time of the backend when the backend has nothing more to send. It is a timezone-aware `datetime` or seconds since the epoch. The framework subtracts it from the current time once the position is acknowledged and publishes the result as the lag of the job, see [operations.md](operations.md#lag-and-health).
+
+- Take the time from the backend: a commit timestamp, or a message in which the backend says it is idle, such as a keepalive or a heartbeat. A source that uses its own clock while it waits reports no lag during an outage of the backend.
+- Leave it out when the source can't tell. The last value stays, so the lag grows until the source knows more.
+- It is not stored and not part of what makes two positions equal.
 
 ## Acknowledged positions: `position_saved`
 
