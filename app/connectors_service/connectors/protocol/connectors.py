@@ -52,6 +52,7 @@ from connectors.streaming_state import (
     MAX_EVENTS,
     SNAPSHOT_DONE,
     apply_write,
+    next_write_epoch,
     passed,
     streaming_job_id,
 )
@@ -633,10 +634,6 @@ class StreamingJobLostError(StaleWorkerError):
     """The streaming job document is gone, the scheduler creates a new one without a position."""
 
 
-class StreamingGenerationChangedError(Exception):
-    """Another process gave the streaming job new settings or snapshots since its reader started."""
-
-
 class StreamingJob(SyncJob):
     """The one streaming job of a connector, see `connectors.streaming_state`.
 
@@ -661,10 +658,6 @@ class StreamingJob(SyncJob):
         return int(self.get("write_epoch") or 0)
 
     @property
-    def write_epoch_counter(self):
-        return max(int(self.get("write_epoch_counter") or 0), self.write_epoch)
-
-    @property
     def streams(self):
         streams = self.get("streams", default={})
         return streams if isinstance(streams, dict) else {}
@@ -680,7 +673,7 @@ class StreamingJob(SyncJob):
     def started_streams(self):
         """The start position of every stream whose snapshot is done."""
         return {
-            name: stream.get("start_position")
+            name: (stream.get("start_position") or {}).get("state")
             for name, stream in self.streams.items()
             if stream.get("snapshot") == SNAPSHOT_DONE
         }
@@ -694,7 +687,7 @@ class StreamingJob(SyncJob):
         )
 
     def lease_expired(self):
-        """By the clock of this host, which is only a hint: a claim is decided by the clock of Elasticsearch."""
+        """By the clock of this host, which is only a hint: the store decides whether a claim applies."""
         expires = self.get("lease_expires_at")
         return expires is None or passed(expires)
 
@@ -721,7 +714,8 @@ class StreamingJob(SyncJob):
     ):
         """Updates the document if it is still the one in memory, raises `elasticsearch.ConflictError` otherwise.
 
-        Returns `False` for a claim while the lease of another worker runs.
+        Returns `False` for a claim while the lease of another worker runs, and for a write that
+        takes the job with a write epoch that is not higher than the one of the document.
         `lease_timeout` are the seconds after which another worker may claim the job.
         `check` is called with the copy in memory right before the write is sent.
         `owner` is the id of the worker and the write epoch of its claim, which the document has to name.
@@ -763,25 +757,32 @@ class StreamingJob(SyncJob):
             self._primary_term = result["_primary_term"]
         return True
 
-    def _check_owner(self, owner, generation):
+    def _check_owner(self, owner):
         if not self.held_by(*owner):
             msg = "Another worker took the streaming job over or another process ended it."
             raise StaleWorkerError(msg)
-        if generation is not None and generation != self.generation:
-            raise StreamingGenerationChangedError
 
-    async def owner_write(self, owner, generation=None, **changes):
+    async def take(self, worker_id, floor=0, doc=None, **changes):
+        """A write that makes `worker_id` the one the job names, with a higher write epoch than every writer before.
+
+        `floor` is an epoch the new one has to be above as well. Returns the epoch, or `None`
+        when the write did not apply.
+        """
+        write_epoch = next_write_epoch(self.write_epoch, floor)
+        doc = (doc or {}) | {"worker_id": worker_id, "write_epoch": write_epoch}
+        return write_epoch if await self.write(doc=doc, **changes) else None
+
+    async def owner_write(self, owner, **changes):
         """A write of the worker that holds the lease, which is checked on the document the write applies to.
 
         `owner` is the id of the worker and the write epoch of its claim. Raises `StaleWorkerError`
-        when that claim no longer runs the job, and `StreamingGenerationChangedError` when
-        `generation` is given and no longer current.
+        when that claim no longer runs the job.
         """
         for attempt in range(OWNER_WRITE_ATTEMPTS):
             try:
                 await self.write(
                     **changes,
-                    check=partial(self._check_owner, owner, generation),
+                    check=partial(self._check_owner, owner),
                     owner=owner,
                 )
                 return

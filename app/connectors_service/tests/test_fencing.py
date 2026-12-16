@@ -394,7 +394,6 @@ async def test_streaming_writes_with_the_write_epoch_of_its_claim(
         "t-2": 1,
     }
     assert job_index.source["write_epoch"] == 1
-    assert job_index.source["write_epoch_counter"] == 1
     assert job_index.source["lease_timeout"] == 60
     assert job_index.source["lease_expires_at"] > job_index.source["last_seen"]
     assert "write_epoch" not in connector_index.source
@@ -511,13 +510,48 @@ async def test_job_outruns_versions_left_by_a_lost_epoch_counter(
     assert job_index.source["status"] == JobStatus.ERROR.value
     assert "a later claim of the connector wrote it" in job_index.source["error"]
     assert offset(connector_index) == 0
-    assert job_index.source["write_epoch_counter"] == 40
+    assert job_index.source["write_epoch"] == 40
 
     job_index.source["status"] = JobStatus.PENDING.value
     _, _, task = start(connector_index)
     await until(lambda: offset(connector_index) == 1)
     assert es.versions["t-1"] >> ELAPSED_BITS == 41
     await stop(task)
+
+
+async def test_job_that_was_created_again_writes_above_what_it_wrote_before(
+    es, connector_index, source
+):
+    """The epoch went with the deleted job document, the documents it wrote kept their versions."""
+    es.seed(previously_synced(STREAM, 1))
+    es.versions["t-1"] = 41 << ELAPSED_BITS
+    connector_index.jobs = None
+    stored_position(connector_index, 0)
+    connector_index.jobs.highest_version = es.versions["t-1"]
+    source.changes = changes(1)
+
+    _, job_index, task = start(connector_index)
+    await until(lambda: offset(connector_index) == 1)
+    await stop(task)
+
+    assert job_index.source["write_epoch"] == 43
+    assert es.versions["t-1"] >> ELAPSED_BITS == 43
+    assert "restart" not in job_index.source
+
+
+async def test_full_sync_after_a_deleted_streaming_job_writes_above_its_versions(
+    es, connector_index, source
+):
+    es.seed(previously_synced(STREAM, 1))
+    es.versions["t-1"] = 41 << ELAPSED_BITS
+    source.tables = {STREAM: rows(1)}
+    runner, job_index = create_job(connector_index, source_klass=FakeStreamingSource)
+    connector_index.jobs.highest_version = es.versions["t-1"]
+
+    await runner.execute()
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert es.versions["t-1"] >> ELAPSED_BITS == 42
 
 
 async def test_full_sync_outruns_the_versions_of_a_streaming_job_that_was_deleted(

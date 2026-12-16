@@ -42,7 +42,11 @@ from connectors.sources.mssql.cdc import (
     parse_lsn,
     table_instances,
 )
-from connectors.streaming_state import pending_stream, stream_definition
+from connectors.streaming_state import (
+    pending_stream,
+    start_position,
+    stream_definition,
+)
 from tests.sources.support import create_source
 from tests.sources.test_sql_checkpointing import (
     MSSQL,
@@ -60,6 +64,7 @@ from tests.test_checkpointing import (
     real_sleep,
     snapshot_streams,
     streaming_job,
+    take_snapshots,
     until,
 )
 from tests.test_streaming import kill
@@ -369,12 +374,23 @@ class CdcSync(Sync):
         """Leaves the streaming job as a full sync does that read the table."""
         self.create_job(job_type=JobType.STREAMING)
         name = self.stream(table_name)
+        state = {"cdc": position(1)}
+        self.connector_index.source["sync_cursor"] = {
+            "checkpoint": {
+                "streams": [{"stream": name, "state": state, "complete": True}],
+                "completed_snapshot": "a full sync",
+                "snapshot": None,
+            }
+        }
         streaming_job(self.connector_index)["streams"][name] = pending_stream(
             stream_definition(name)
-        ) | {"snapshot": "done", "start_position": {"cdc": position(1)}}
+        ) | {
+            "snapshot": "done",
+            "start_position": start_position("a full sync", state),
+        }
 
     def store_position(self, table_name, cdc):
-        job = streaming_job(self.connector_index)
+        job = take_snapshots(self.connector_index, MSSQLDataSource)
         job["position"] = (job["position"] or {}) | {self.stream(table_name): cdc}
 
     def select(self, **modes):

@@ -3,22 +3,18 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
-"""The streaming job document: both stores, the compare-and-set writes of its owner, and what is derived from the connector."""
+"""The streaming job document: both stores, the writes of its owner, and what is derived from the connector."""
 
 import asyncio
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from connectors_sdk.source import Checkpoint
 from elasticsearch import ApiError, ConflictError
 
 from connectors.fencing import StaleWorkerError
 from connectors.protocol import Connector
-from connectors.protocol.connectors import (
-    StreamingGenerationChangedError,
-    StreamingJobLostError,
-)
+from connectors.protocol.connectors import StreamingJobLostError
 from connectors.protocol.streaming_store import (
     WRITE_SCRIPT,
     ApiStreamingJobStore,
@@ -35,7 +31,7 @@ from connectors.streaming_state import (
     plan_refresh,
     restart_delay,
     saturate,
-    seed_streams,
+    start_position,
     stream_definition,
     wanted_definitions,
 )
@@ -43,9 +39,7 @@ from tests.test_checkpointing import INDEX, FakeIndex, FakeJobsServer
 from tests.test_streaming import FakeStreamingSource
 
 JOB_ID = "1-streaming"
-# Workers with the write epoch of their claim.
-A = ("A", 1)
-B = ("B", 3)
+LEASE = 60
 
 
 @pytest.fixture(name="jobs", params=["bridge", "api"])
@@ -61,6 +55,11 @@ def jobs_server(request):
     return server
 
 
+def bridge_only(jobs, what):
+    if jobs.api:
+        pytest.skip(f"the connector API does not have {what}")
+
+
 def connector(jobs):
     return Connector(Mock(), {"_id": "1", "_source": jobs.connectors["1"]})
 
@@ -70,29 +69,31 @@ async def create(jobs):
     return job
 
 
-async def claimed(jobs, owner=A, generation=1, lease_timeout=60):
-    """The job as the worker that claimed it holds it."""
-    job = await create(jobs) if JOB_ID not in jobs.docs else await read(jobs)
-    worker_id, write_epoch = owner
-    assert await job.write(
-        doc={
-            "status": "in_progress",
-            "worker_id": worker_id,
-            "write_epoch": write_epoch,
-            "generation": generation,
-        },
-        lease_timeout=lease_timeout,
-        claim=True,
-    )
-    return job
-
-
 async def read(jobs):
     return await FakeIndex({}, jobs).streaming_job("1")
 
 
+async def claimed(jobs, worker_id="A"):
+    """The job and the claim of the worker that holds it."""
+    job = await create(jobs) if JOB_ID not in jobs.docs else await read(jobs)
+    write_epoch = await job.take(
+        worker_id, doc={"status": "in_progress"}, lease_timeout=LEASE, claim=True
+    )
+    assert write_epoch is not None
+    return job, (worker_id, write_epoch)
+
+
 def stored(jobs):
     return jobs.docs[JOB_ID]["_source"]
+
+
+def written_by_another_process(jobs, **fields):
+    jobs.docs[JOB_ID]["_source"].update(fields)
+    jobs.docs[JOB_ID]["_seq_no"] += 1
+
+
+def lease_runs_out(jobs):
+    jobs.now = datetime.now(timezone.utc) + timedelta(seconds=LEASE + 1)
 
 
 async def test_job_is_created_once_and_read_by_its_fixed_id(jobs):
@@ -114,26 +115,61 @@ async def test_job_is_created_once_and_read_by_its_fixed_id(jobs):
     assert [job.id async for job in index.streaming_jobs(["1", "2"])] == [JOB_ID]
 
 
-async def test_write_applies_only_to_the_document_that_was_read(jobs):
-    job, other = await create(jobs), await create(jobs)
+async def test_claims_get_odd_write_epochs_that_only_go_up(jobs):
+    job, first = await claimed(jobs, "A")
+    await job.owner_write(first, doc={"status": "suspended"})
+    _, second = await claimed(jobs, "B")
+    job = await read(jobs)
+    # A content sync of the connector reserved a higher epoch on the connector document.
+    third = await job.take("C", floor=40, doc={"status": "in_progress"})
 
-    await job.write(doc={"position": {"lsn": 1}})
+    assert (first, second, third) == (("A", 1), ("B", 3), 41)
+    assert (stored(jobs)["worker_id"], stored(jobs)["write_epoch"]) == ("C", 41)
+
+
+async def test_of_two_workers_that_take_a_job_one_gets_it(jobs):
+    await create(jobs)
+    first, second = await read(jobs), await read(jobs)
+
+    assert await first.take("A", doc={"status": "in_progress"}) == 1
     with pytest.raises(ConflictError):
-        await other.write(doc={"position": {"lsn": 99}})
+        await second.take("B", doc={"status": "in_progress"})
 
-    assert stored(jobs)["position"] == {"lsn": 1}
-    await other.reload()
-    assert other.position == {"lsn": 1}
-    await other.write(doc={"position": {"lsn": 2}})
-    assert stored(jobs)["position"] == {"lsn": 2}
+    assert stored(jobs)["worker_id"] == "A"
+
+
+async def test_write_applies_only_to_the_document_that_was_read(jobs):
+    bridge_only(jobs, "the sequence number of a job in its answer to a read")
+    job, owner = await claimed(jobs)
+    written_by_another_process(jobs, note="something")
+
+    with pytest.raises(ConflictError):
+        await job.write(doc={"position": {"lsn": 99}}, owner=owner)
+
+    assert stored(jobs)["position"] is None
+
+
+async def test_job_is_not_taken_with_an_epoch_that_is_not_higher(jobs):
+    await claimed(jobs, "A")
+    written_by_another_process(jobs, worker_id="B", write_epoch=5)
+    taker = await read(jobs)
+
+    if jobs.api:
+        with pytest.raises(ConflictError):
+            await taker.write(doc={"worker_id": "C", "write_epoch": 5})
+    else:
+        assert not await taker.write(doc={"worker_id": "C", "write_epoch": 5})
+    assert await taker.take("C") == 7
+
+    assert (stored(jobs)["worker_id"], stored(jobs)["write_epoch"]) == ("C", 7)
 
 
 async def test_writes_of_one_worker_follow_each_other_without_reading(jobs):
-    job = await create(jobs)
+    job, owner = await claimed(jobs)
     requests = len(jobs.requests)
 
     for lsn in range(5):
-        await job.write(doc={"position": {"lsn": lsn}}, lease_timeout=30)
+        await job.owner_write(owner, doc={"position": {"lsn": lsn}}, lease_timeout=30)
 
     assert stored(jobs)["position"] == {"lsn": 4}
     assert job.position == {"lsn": 4}
@@ -142,142 +178,136 @@ async def test_writes_of_one_worker_follow_each_other_without_reading(jobs):
     assert len(jobs.requests) - requests == (5 if jobs.api else 0)
 
 
-async def test_write_merges_streams_and_keeps_the_last_events(jobs):
-    job = await create(jobs)
+async def test_write_merges_stream_entries(jobs):
+    job, owner = await claimed(jobs)
 
-    await job.write(
+    await job.owner_write(
+        owner,
         streams={
-            "a": {"snapshot": "done", "start_position": {"lsn": 1}},
+            "a": {"snapshot": "done", "start_position": start_position("s", {"p": 1})},
             "b": {"snapshot": "pending"},
-        }
+        },
     )
-    await job.write(streams={"a": {"indexed_document_count": 3}, "b": None})
-    for number in range(MAX_EVENTS + 5):
-        await job.write(event=event(1, "pending", "in_progress", f"claim {number}"))
+    await job.owner_write(
+        owner, streams={"a": {"indexed_document_count": 3}, "b": None}
+    )
 
     assert stored(jobs)["streams"] == {
         "a": {
             "snapshot": "done",
-            "start_position": {"lsn": 1},
+            "start_position": {"snapshot": "s", "state": {"p": 1}},
             "indexed_document_count": 3,
         }
     }
     assert job.streams == stored(jobs)["streams"]
+
+
+async def test_write_keeps_the_last_events(jobs):
+    bridge_only(jobs, "events")
+    job, owner = await claimed(jobs)
+
+    for number in range(MAX_EVENTS + 5):
+        await job.owner_write(
+            owner, event=event(1, "pending", "in_progress", f"claim {number}")
+        )
+
     reasons = [entry["reason"] for entry in stored(jobs)["events"]]
     assert reasons == [f"claim {number}" for number in range(5, MAX_EVENTS + 5)]
     assert all(entry["at"] for entry in stored(jobs)["events"])
 
 
-async def test_claim_waits_for_the_lease_on_the_clock_of_elasticsearch(jobs):
-    await claimed(jobs, A, lease_timeout=60)
+async def test_claim_waits_until_the_lease_ran_out(jobs):
+    await claimed(jobs, "A")
     taker = await read(jobs)
 
-    assert not await taker.write(doc={"worker_id": "B"}, lease_timeout=60, claim=True)
+    assert (
+        await taker.take(
+            "B", doc={"status": "in_progress"}, lease_timeout=LEASE, claim=True
+        )
+        is None
+    )
     assert stored(jobs)["worker_id"] == "A"
-    # The clock of the worker that wants the job does not count.
-    assert not taker.lease_expired()
 
-    jobs.now = datetime.now(timezone.utc) + timedelta(seconds=61)
-    assert await taker.write(
-        doc={"status": "in_progress", "worker_id": "B"}, lease_timeout=60, claim=True
+    lease_runs_out(jobs)
+    assert await taker.take(
+        "B", doc={"status": "in_progress"}, lease_timeout=LEASE, claim=True
     )
     assert stored(jobs)["worker_id"] == "B"
     expires = datetime.fromisoformat(stored(jobs)["lease_expires_at"])
-    assert expires == jobs.now + timedelta(seconds=60)
+    assert expires == jobs.now + timedelta(seconds=LEASE)
+
+
+async def test_lease_of_the_bridge_runs_on_the_clock_of_elasticsearch(jobs):
+    bridge_only(jobs, "a lease it checks itself")
+    await claimed(jobs, "A")
+    taker = await read(jobs)
+    taker._source["lease_expires_at"] = "2020-01-01T00:00:00+00:00"
+
+    # Whatever the worker that wants the job believes, Elasticsearch compares with its own clock.
+    assert taker.lease_expired()
+    assert await taker.take("B", lease_timeout=LEASE, claim=True) is None
 
 
 async def test_job_that_is_not_running_is_claimed_whatever_its_lease_says(jobs):
-    job = await claimed(jobs, A)
-    await job.owner_write(A, doc={"status": "suspended"})
+    job, owner = await claimed(jobs, "A")
+    await job.owner_write(owner, doc={"status": "suspended"})
 
     taker = await read(jobs)
-    assert await taker.write(
-        doc={"status": "in_progress", "worker_id": "B"}, lease_timeout=60, claim=True
+    assert await taker.take(
+        "B", doc={"status": "in_progress"}, lease_timeout=LEASE, claim=True
     )
 
 
 async def test_worker_that_lost_the_lease_cannot_save_a_position(jobs):
     """It was frozen for longer than its lease, another worker claimed the job, and it comes back with a position to save."""
-    stale = await claimed(jobs, A)
-    await stale.owner_write(A, 1, doc={"position": {"lsn": 10}})
-    jobs.now = datetime.now(timezone.utc) + timedelta(hours=1)
-    taker = await read(jobs)
-    assert await taker.write(
-        doc={"status": "in_progress", "worker_id": "B", "write_epoch": 3},
-        lease_timeout=60,
-        claim=True,
-    )
-    await taker.owner_write(B, 1, doc={"position": {"lsn": 12}})
+    stale, first = await claimed(jobs, "A")
+    await stale.owner_write(first, doc={"position": {"lsn": 10}})
+    lease_runs_out(jobs)
+    taker, second = await claimed(jobs, "B")
+    await taker.owner_write(second, doc={"position": {"lsn": 12}})
 
     with pytest.raises(StaleWorkerError):
-        await stale.owner_write(A, 1, doc={"position": {"lsn": 11}})
+        await stale.owner_write(first, doc={"position": {"lsn": 11}})
     with pytest.raises(StaleWorkerError):
-        await stale.owner_write(A, doc={"status": "suspended"})
+        await stale.owner_write(first, doc={"status": "suspended"})
 
     assert stored(jobs)["position"] == {"lsn": 12}
     assert stored(jobs)["status"] == "in_progress"
     assert stored(jobs)["worker_id"] == "B"
+    assert second[1] > first[1]
 
 
-async def test_owner_reads_again_after_a_conflict_and_writes_if_it_still_holds_the_job(
-    jobs,
-):
-    job = await claimed(jobs, A)
-    # Another process wrote the document, for example the cancel API or a full sync that read the epoch.
-    jobs.docs[JOB_ID]["_source"]["note"] = "written by another process"
-    jobs.docs[JOB_ID]["_seq_no"] += 1
+async def test_owner_writes_on_after_another_process_wrote_the_document(jobs):
+    job, owner = await claimed(jobs)
+    # For example the cancel API, which leaves the worker and its epoch alone.
+    written_by_another_process(jobs, status="canceling")
 
-    await job.owner_write(A, 1, doc={"position": {"lsn": 5}})
+    await job.owner_write(owner, doc={"position": {"lsn": 5}})
 
     assert stored(jobs)["position"] == {"lsn": 5}
-    assert stored(jobs)["note"] == "written by another process"
+    assert stored(jobs)["status"] == "canceling"
 
 
 @pytest.mark.parametrize("status", ["suspended", "error", "canceled", "pending"])
 async def test_owner_does_not_write_a_job_that_another_process_ended(jobs, status):
-    job = await claimed(jobs, A)
-    jobs.docs[JOB_ID]["_source"]["status"] = status
-    jobs.docs[JOB_ID]["_seq_no"] += 1
+    bridge_only(jobs, "a check of the status the worker read")
+    job, owner = await claimed(jobs)
+    written_by_another_process(jobs, status=status)
 
     with pytest.raises(StaleWorkerError):
-        await job.owner_write(A, 1, doc={"position": {"lsn": 5}})
+        await job.owner_write(owner, doc={"position": {"lsn": 5}})
 
     assert stored(jobs)["position"] is None
-
-
-async def test_owner_keeps_writing_a_job_that_is_being_canceled(jobs):
-    job = await claimed(jobs, A)
-    jobs.docs[JOB_ID]["_source"]["status"] = "canceling"
-    jobs.docs[JOB_ID]["_seq_no"] += 1
-
-    await job.owner_write(A, 1, doc={"position": {"lsn": 5}})
-
-    assert stored(jobs)["position"] == {"lsn": 5}
-
-
-async def test_position_of_an_earlier_generation_is_not_saved(jobs):
-    job = await claimed(jobs, A)
-    jobs.docs[JOB_ID]["_source"].update(generation=2, position=None)
-    jobs.docs[JOB_ID]["_seq_no"] += 1
-
-    with pytest.raises(StreamingGenerationChangedError):
-        await job.owner_write(A, 1, doc={"position": {"lsn": 5}})
-    # What does not depend on the generation is still written.
-    await job.owner_write(A, doc={"status": "suspended"})
-
-    assert stored(jobs)["position"] is None
-    assert stored(jobs)["status"] == "suspended"
 
 
 async def test_check_is_made_on_the_copy_the_write_is_sent_with(jobs):
-    """Two tasks of one worker write at the same time: the second must not go out with a sequence number the first one read after the takeover."""
-    job = await claimed(jobs, A)
-    jobs.docs[JOB_ID]["_source"]["worker_id"] = "B"
-    jobs.docs[JOB_ID]["_seq_no"] += 1
+    """Two tasks of one worker write at the same time: the second must not go out with what the first one read after the takeover."""
+    job, owner = await claimed(jobs)
+    written_by_another_process(jobs, worker_id="B", write_epoch=3)
 
     results = await asyncio.gather(
-        job.owner_write(A, doc={"sync_health": {}}),
-        job.owner_write(A, 1, doc={"position": {"lsn": 5}}),
+        job.owner_write(owner, doc={"sync_health": {}}),
+        job.owner_write(owner, doc={"position": {"lsn": 5}}),
         return_exceptions=True,
     )
 
@@ -287,96 +317,150 @@ async def test_check_is_made_on_the_copy_the_write_is_sent_with(jobs):
 
 async def test_write_of_an_owner_names_the_worker_and_the_epoch_of_its_claim(jobs):
     """Whatever the copy in memory says, Elasticsearch only applies the write to a document that names this claim."""
-    job = await claimed(jobs, A)
-    await job.write(doc={"write_epoch": 3})
-    # The same worker id with a later claim, for example after it took its own job over.
-    jobs.docs[JOB_ID]["_source"]["write_epoch"] = 5
+    job, owner = await claimed(jobs)
+    # Another worker took the job and the copy in memory was not read again.
+    jobs.docs[JOB_ID]["_source"].update(worker_id="B", write_epoch=5)
 
-    with pytest.raises(StaleWorkerError):
-        await job.owner_write(A, doc={"position": {"lsn": 5}})
+    with pytest.raises((StaleWorkerError, ConflictError)):
+        await job.write(doc={"position": {"lsn": 5}}, owner=owner)
 
     assert stored(jobs)["position"] is None
 
 
+async def test_owner_can_raise_its_epoch_for_the_next_claim(jobs):
+    job, owner = await claimed(jobs)
+
+    await job.owner_write(owner, doc={"status": "error", "write_epoch": 40})
+    taker = await read(jobs)
+
+    assert await taker.take("B", doc={"status": "in_progress"}) == 41
+
+
 async def test_deleted_job_tells_its_worker(jobs):
-    job = await claimed(jobs, A)
+    job, owner = await claimed(jobs)
     del jobs.docs[JOB_ID]
 
     with pytest.raises(StreamingJobLostError):
-        await job.owner_write(A, 1, doc={"position": {"lsn": 5}})
+        await job.owner_write(owner, doc={"position": {"lsn": 5}})
 
     assert JOB_ID not in jobs.docs
     assert await read(jobs) is None
 
 
-async def test_api_store_sends_the_write_to_the_job_endpoints():
+async def test_api_store_uses_the_endpoints_of_the_streaming_job():
     jobs = FakeJobsServer(api=True)
     jobs.connectors["1"] = {
         "index_name": INDEX,
         "service_type": "fake_streaming",
         "configuration": {},
+        "scheduling": {"streaming": {"enabled": True}},
     }
+    jobs.now = datetime(2026, 12, 16, 10, tzinfo=timezone.utc)
     job = await create(jobs)
-    jobs.requests.clear()
 
-    await job.write(
-        doc={"status": "in_progress", "worker_id": "A", "write_epoch": 3},
-        lease_timeout=60,
+    epoch = await job.take(
+        "A",
+        doc={"status": "in_progress", "generation": 1, "started_at": "now"},
+        event=event(1, "pending", "in_progress", "claimed"),
+        lease_timeout=LEASE,
         claim=True,
     )
     await job.owner_write(
-        ("A", 3),
-        doc={"position": {"lsn": 1}},
-        streams={"t": {"indexed_document_count": 2}},
+        ("A", epoch),
+        doc={
+            "position": {"lsn": 1},
+            "indexed_document_count": 2,
+            "rejected_documents": [],
+        },
+        streams={"t": {"indexed_document_count": 2, "status": "in_progress"}},
     )
-    await job.write(
-        doc={"status": "pending", "generation": 2},
-        event=event(2, "error", "pending", "again"),
+    await job.owner_write(
+        ("A", epoch),
+        doc={"status": "error", "error": "failed", "restart": {"count": 1}},
+    )
+    scheduler = await read(jobs)
+    await scheduler.take(
+        "scheduler", doc={"status": "pending", "generation": 2, "release_at": None}
     )
 
     assert jobs.requests == [
+        ("PUT", "/_connector/1/_streaming_job", None),
+        ("GET", "/_connector/_sync_job/1-streaming", None),
+        # The claim reads the lease first, Elasticsearch does not check it.
+        ("GET", "/_connector/_sync_job/1-streaming", None),
         (
             "PUT",
             "/_connector/_sync_job/1-streaming/_checkpoint",
             {
-                "status": "in_progress",
                 "worker_id": "A",
-                "write_epoch": 3,
-                "lease_timeout": 60.0,
-                "claim": True,
-                "if_seq_no": 0,
-                "if_primary_term": 1,
+                "write_epoch": 1,
+                "status": "in_progress",
+                "lease_expires_at": "2026-12-16T10:01:00+00:00",
             },
         ),
         (
             "PUT",
             "/_connector/_sync_job/1-streaming/_checkpoint",
             {
-                "position": {"lsn": 1},
                 "worker_id": "A",
-                "write_epoch": 3,
-                "streams": {"t": {"indexed_document_count": 2}},
+                "write_epoch": 1,
+                "position": {"lsn": 1},
+                "streams": {
+                    "t": {"indexed_document_count": 2, "status": "in_progress"}
+                },
                 "if_seq_no": 1,
                 "if_primary_term": 1,
             },
         ),
         (
             "PUT",
-            "/_connector/_sync_job/1-streaming/_restart",
+            "/_connector/_sync_job/1-streaming/_checkpoint",
             {
-                "status": "pending",
-                "generation": 2,
-                "event": {
-                    "generation": 2,
-                    "from": "error",
-                    "to": "pending",
-                    "reason": "again",
-                },
+                "worker_id": "A",
+                "write_epoch": 1,
+                "status": "error",
+                "error": "failed",
+                "restart": {"count": 1},
                 "if_seq_no": 2,
                 "if_primary_term": 1,
             },
         ),
+        ("GET", "/_connector/_sync_job/1-streaming", None),
+        ("POST", "/_connector/1/_streaming_job/_restart", None),
+        (
+            "PUT",
+            "/_connector/_sync_job/1-streaming/_checkpoint",
+            {
+                "worker_id": "scheduler",
+                "write_epoch": 3,
+                "release_at": None,
+                "if_seq_no": 4,
+                "if_primary_term": 1,
+            },
+        ),
     ]
+    assert stored(jobs)["status"] == "pending"
+    assert stored(jobs)["generation"] == 2
+    assert "error" not in stored(jobs)
+
+
+async def test_api_store_keeps_the_copy_of_the_connector_while_streaming_is_off():
+    jobs = FakeJobsServer(api=True)
+    jobs.connectors["1"] = {
+        "index_name": INDEX,
+        "service_type": "fake_streaming",
+        "configuration": {},
+        "scheduling": {"streaming": {"enabled": False}},
+    }
+    job = await create(jobs)
+
+    assert await job.take(
+        "scheduler", doc={"connector": {"id": "1"}, "status": "canceled"}
+    )
+    assert stored(jobs)["status"] == "canceled"
+
+    with pytest.raises(ConflictError):
+        await job.take("scheduler", doc={"status": "pending"})
 
 
 async def test_bridge_store_writes_with_a_conditional_scripted_update():
@@ -414,28 +498,47 @@ async def test_bridge_store_writes_with_a_conditional_scripted_update():
 @pytest.mark.parametrize(
     "use_api, capabilities, expected",
     [
-        (True, {"supported": True}, ApiStreamingJobStore),
-        (True, {"supported": False}, BridgeStreamingJobStore),
-        (True, ApiError("no handler", Mock(status=400), {}), BridgeStreamingJobStore),
-        (True, ApiError("forbidden", Mock(status=403), {}), BridgeStreamingJobStore),
-        (False, {"supported": True}, BridgeStreamingJobStore),
+        (True, [{"supported": True}] * 3, ApiStreamingJobStore),
+        (
+            True,
+            [{"supported": True}, {"supported": True}, {"supported": False}],
+            BridgeStreamingJobStore,
+        ),
+        (True, [{"supported": None}], BridgeStreamingJobStore),
+        (True, [ApiError("no handler", Mock(status=400), {})], BridgeStreamingJobStore),
+        (True, [ApiError("forbidden", Mock(status=403), {})], BridgeStreamingJobStore),
+        (False, [], BridgeStreamingJobStore),
     ],
 )
 async def test_store_follows_what_elasticsearch_offers(use_api, capabilities, expected):
     index = Mock(feature_use_connectors_api=use_api)
-    index.client.perform_request = AsyncMock(side_effect=[capabilities])
+    index.client.perform_request = AsyncMock(side_effect=capabilities)
 
     assert isinstance(await streaming_job_store(index), expected)
 
-    if use_api:
-        call = index.client.perform_request.await_args
-        assert call.args == ("GET", "/_capabilities")
-        assert call.kwargs["params"] == {
-            "method": "PUT",
-            "path": "/_connector/id/_streaming_job",
-        }
-    else:
-        index.client.perform_request.assert_not_awaited()
+    asked = [
+        call.kwargs["params"] for call in index.client.perform_request.await_args_list
+    ]
+    assert (
+        asked
+        == [
+            {
+                "method": "PUT",
+                "path": "/_connector/c/_streaming_job",
+                "capabilities": "streaming_job",
+            },
+            {
+                "method": "POST",
+                "path": "/_connector/c/_streaming_job/_restart",
+                "capabilities": "streaming_job",
+            },
+            {
+                "method": "PUT",
+                "path": "/_connector/_sync_job/j/_checkpoint",
+                "capabilities": "streaming_job_checkpoint,if_seq_no",
+            },
+        ][: len(capabilities)]
+    )
 
 
 async def test_store_is_not_chosen_while_elasticsearch_fails():
@@ -510,34 +613,104 @@ def test_definition_follows_name_key_cursor_field_and_sync_mode():
     assert wanted_definitions(connector_with()) is None
 
 
-async def test_refresh_resets_only_the_streams_whose_definition_changed(jobs):
-    job = await create(jobs)
-    await job.write(
-        doc={"position": {"lsn": 9}},
-        streams={
-            name: {
-                "definition": stream_definition(name),
-                "snapshot": SNAPSHOT_DONE,
-                "start_position": {"lsn": 1},
-                "indexed_document_count": 4,
-            }
-            for name in ("kept", "rekeyed", "dropped")
-        },
-    )
+def full_sync(jobs, snapshot_id, **states):
+    """Leaves the cursor of the connector as a completed full sync does."""
+    jobs.connectors["1"]["sync_cursor"] = {
+        "checkpoint": {
+            "streams": [
+                {"stream": name, "state": state, "complete": True}
+                for name, state in states.items()
+            ],
+            "completed_snapshot": snapshot_id,
+            "snapshot": None,
+        }
+    }
+
+
+def select(jobs, *names):
     jobs.connectors["1"]["selected_streams"] = [
-        {"name": name, "sync_mode": "streaming"} for name in ("kept", "rekeyed", "new")
+        {"name": name, "sync_mode": "streaming"} for name in names
     ]
+
+
+async def refreshed(jobs, **kwargs):
+    """Applies what the job needs to match its connector, as a claim does."""
+    job = await read(jobs)
+    refresh = plan_refresh(job, connector(jobs), FakeStreamingSource, **kwargs)
+    await job.take("A", doc=refresh.doc, streams=refresh.streams or None)
+    return refresh
+
+
+async def test_job_takes_the_snapshots_of_a_full_sync_from_the_connector(jobs):
+    await create(jobs)
+    select(jobs, "t", "u", "unread")
+    full_sync(jobs, "s1", t={"lsn": 5}, u={"lsn": 5}, other={"lsn": 5})
+
+    refresh = await refreshed(jobs)
+
+    streams = stored(jobs)["streams"]
+    assert set(streams) == {"t", "u", "unread"}
+    assert streams["t"]["snapshot"] == SNAPSHOT_DONE
+    assert streams["t"]["start_position"] == {"snapshot": "s1", "state": {"lsn": 5}}
+    assert streams["t"]["definition"] == stream_definition("t")
+    assert streams["unread"]["snapshot"] == SNAPSHOT_PENDING
+    assert refresh.reasons == [
+        "a full sync took the snapshots of 2 streams",
+        "unread selected",
+    ]
+    assert refresh.startable()
+
+    # The same full sync is not taken twice, so the position that follows it stays.
+    job = await read(jobs)
+    again = plan_refresh(job, connector(jobs), FakeStreamingSource)
+    assert not again.changed
+    assert (again.doc, again.streams) == ({}, {})
+
+
+async def test_new_full_sync_replaces_the_snapshots_and_the_position(jobs):
+    await create(jobs)
+    select(jobs, "t", "u")
+    full_sync(jobs, "s1", t={"lsn": 5}, u={"lsn": 5})
+    await refreshed(jobs)
+    job = await read(jobs)
+    await job.take("A", doc={"position": {"lsn": 9}})
+
+    # The second full sync could not read u.
+    full_sync(jobs, "s2", t={"lsn": 20})
+    refresh = await refreshed(jobs)
+
+    streams = stored(jobs)["streams"]
+    assert stored(jobs)["position"] is None
+    assert streams["t"]["start_position"] == {"snapshot": "s2", "state": {"lsn": 20}}
+    assert streams["u"]["snapshot"] == SNAPSHOT_PENDING
+    assert streams["u"]["start_position"] == start_position("s2")
+    assert refresh.reasons == ["a full sync took the snapshots of 1 streams"]
+
+
+async def test_refresh_resets_only_the_streams_whose_definition_changed(jobs):
+    await create(jobs)
+    select(jobs, "kept", "rekeyed", "dropped")
+    full_sync(
+        jobs, "s1", kept={"p": 1}, rekeyed={"p": 1}, dropped={"p": 1}, new={"p": 1}
+    )
+    await refreshed(jobs)
+    job = await read(jobs)
+    await job.take("A", doc={"position": {"p": 9}})
+
+    select(jobs, "kept", "rekeyed", "new")
     jobs.connectors["1"]["catalog"] = {
         "streams": [{"name": "rekeyed", "primary_key": ["id", "tenant"]}]
     }
-
+    job = await read(jobs)
     refresh = plan_refresh(job, connector(jobs), FakeStreamingSource)
 
     assert set(refresh.streams) == {"rekeyed", "new", "dropped"}
     assert refresh.streams["dropped"] is None
+    # Both wait for the next full sync, also the one the last full sync happened to read.
     assert refresh.streams["new"]["snapshot"] == SNAPSHOT_PENDING
+    assert refresh.streams["new"]["start_position"] == start_position("s1")
     assert refresh.streams["rekeyed"]["snapshot"] == SNAPSHOT_PENDING
-    assert refresh.streams["rekeyed"]["start_position"] is None
+    assert refresh.streams["rekeyed"]["start_position"] == start_position("s1")
     assert "position" not in refresh.doc
     assert not refresh.invalidated
     assert refresh.startable()
@@ -552,31 +725,58 @@ async def test_refresh_resets_only_the_streams_whose_definition_changed(jobs):
     )
 
 
-async def test_refresh_changes_nothing_while_the_connector_stays_as_it_is(jobs):
-    job = await create(jobs)
-    await job.write(
-        streams={"t": {"definition": stream_definition("t"), "snapshot": SNAPSHOT_DONE}}
-    )
+async def test_job_that_lost_what_it_had_waits_for_the_next_full_sync(jobs):
+    await create(jobs)
+    select(jobs, "t")
+    full_sync(jobs, "s1", t={"lsn": 5})
 
-    refresh = plan_refresh(job, connector(jobs), FakeStreamingSource)
+    refresh = await refreshed(jobs, forget=True)
 
-    assert not refresh.changed
-    assert (refresh.doc, refresh.streams) == ({}, {})
+    assert stored(jobs)["streams"]["t"]["snapshot"] == SNAPSHOT_PENDING
+    assert not refresh.startable()
+    job = await read(jobs)
+    assert not plan_refresh(job, connector(jobs), FakeStreamingSource).changed
 
-
-def test_full_sync_seeds_the_streams_it_completed_with_a_state():
-    job = Mock(streams={"gone": {}, "t": {}})
-    done = {
-        "t": Checkpoint("t", {"lsn": 5}, complete=True),
-        "unread": Checkpoint("unread", {"lsn": 5}),
-        "retired": Checkpoint("retired", "retired", complete=True),
-        "stateless": Checkpoint("stateless", None, complete=True),
+    full_sync(jobs, "s2", t={"lsn": 8})
+    await refreshed(jobs)
+    assert stored(jobs)["streams"]["t"]["start_position"] == {
+        "snapshot": "s2",
+        "state": {"lsn": 8},
     }
 
-    streams = seed_streams(job, connector_with(), done)
 
-    assert streams["gone"] is None
-    assert streams["t"]["snapshot"] == SNAPSHOT_DONE
-    assert streams["t"]["start_position"] == {"lsn": 5}
-    assert streams["t"]["definition"] == stream_definition("t")
-    assert set(streams) == {"gone", "t"}
+async def test_connector_without_a_selection_streams_what_the_full_sync_read(jobs):
+    await create(jobs)
+    select(jobs)
+    full_sync(jobs, "s1", t={"lsn": 5}, u={"lsn": 5})
+    jobs.connectors["1"]["sync_cursor"]["checkpoint"]["streams"].append(
+        {"stream": "retired", "state": "retired", "complete": True}
+    )
+
+    await refreshed(jobs)
+    assert set(stored(jobs)["streams"]) == {"t", "u"}
+
+    full_sync(jobs, "s2", t={"lsn": 9}, v={"lsn": 9})
+    await refreshed(jobs)
+
+    streams = stored(jobs)["streams"]
+    assert set(streams) == {"t", "v"}
+    assert all(stream["snapshot"] == SNAPSHOT_DONE for stream in streams.values())
+
+
+async def test_configuration_that_points_at_other_data_forgets_the_snapshots(jobs):
+    await create(jobs)
+    select(jobs, "t")
+    full_sync(jobs, "s1", t={"lsn": 5})
+    await refreshed(jobs)
+    job = await read(jobs)
+    await job.take("A", doc={"position": {"lsn": 9}})
+
+    jobs.connectors["1"]["configuration"] = {"collection": {"value": "another"}}
+    refresh = await refreshed(jobs)
+
+    assert refresh.invalidated
+    assert stored(jobs)["position"] is None
+    assert stored(jobs)["streams"]["t"]["snapshot"] == SNAPSHOT_PENDING
+    job = await read(jobs)
+    assert not plan_refresh(job, connector(jobs), FakeStreamingSource).streams

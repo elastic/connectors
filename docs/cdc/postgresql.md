@@ -50,7 +50,7 @@ A full sync with tables selected for streaming:
 1. Checks the server, the user and the tables, and creates or updates the publication.
 2. Creates the slot the stored positions do not use, with `CREATE_REPLICATION_SLOT ... LOGICAL pgoutput` on a replication connection. A leftover slot of that name is dropped first. PostgreSQL returns the consistent point of the slot and the name of a snapshot of the database at exactly that point.
 3. Reads every table of the sync in that snapshot: each page runs in a `REPEATABLE READ` transaction that starts with `SET TRANSACTION SNAPSHOT`. The replication connection stays open until the last table is read, because the snapshot exists as long as the session that exported it.
-4. Saves the consistent point with the checkpoint of every streamed table. When the full sync completes, the framework stores these as the start positions of the streams on the streaming job and clears `position`.
+4. Saves the consistent point with the checkpoint of every streamed table. The full sync leaves them in the cursor of the connector. The next claim of the streaming job takes them as the start positions of its streams and clears `position`.
 
 The index then holds the database as it was at the consistent point, and the slot delivers every transaction that committed after it. Nothing is read twice and nothing falls between snapshot and stream. Deletes made while the full sync ran are in the slot, so no deleted row stays in the index.
 

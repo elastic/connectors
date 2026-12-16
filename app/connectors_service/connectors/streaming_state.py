@@ -13,7 +13,10 @@ state and one entry per stream:
         "<name>": {
             "definition": "<hash of name, key, cursor field and sync mode>",
             "snapshot": "pending" | "done",
-            "start_position": <the state a full sync completed the stream with>,
+            "start_position": {
+                "snapshot": "<id of the full sync that read the stream>",
+                "state": <the state that full sync completed the stream with>
+            },
             "status": "...",
             "indexed_document_count": 0,
             "deleted_document_count": 0,
@@ -96,7 +99,7 @@ def passed(value):
 
 
 def next_write_epoch(*floors):
-    """Streaming claims take the odd epochs, so they never share one with a claim that counts on the connector document."""
+    """The writers of the streaming job take the odd epochs, so they never share one with a claim that counts on the connector document."""
     epoch = max(int(floor or 0) for floor in floors) + 1
     return epoch + (epoch + 1) % 2
 
@@ -178,14 +181,35 @@ def empty_counters(names):
     return dict.fromkeys(names, 0)
 
 
-def pending_stream(definition):
+def start_position(snapshot_id, state=None):
+    return {"snapshot": snapshot_id, "state": state}
+
+
+def snapshot_of(stream):
+    """The id of the full sync a stream entry was last compared with."""
+    return ((stream or {}).get("start_position") or {}).get("snapshot")
+
+
+def pending_stream(definition, snapshot_id=None):
+    """A stream that waits for the next full sync. `snapshot_id` is the last one, which it does not start from."""
     return {
         "definition": definition,
         "snapshot": SNAPSHOT_PENDING,
-        "start_position": None,
+        "start_position": start_position(snapshot_id),
         "status": "pending",
         "error": None,
     } | empty_counters(STREAM_COUNTERS)
+
+
+def completed_snapshot(connector):
+    """The id of the last completed full sync of the connector and the state it left for every stream it read to the end."""
+    checkpoint = (connector.sync_cursor or {}).get("checkpoint") or {}
+    states = {
+        stream["stream"]: stream["state"]
+        for stream in checkpoint.get("streams") or []
+        if stream.get("complete") and isinstance(stream.get("state"), dict)
+    }
+    return checkpoint.get("completed_snapshot"), states
 
 
 def event(generation, from_status, to_status, reason):
@@ -245,9 +269,14 @@ class Refresh:
         return generation
 
 
-def plan_refresh(job, connector, source_klass):
-    """Compares the settings and the selection the job was last started with to the connector."""
+def plan_refresh(job, connector, source_klass, forget=False):
+    """Compares the job to its connector: settings, selection and the snapshots of the last completed full sync.
+
+    The streaming job takes the snapshots over from the cursor of the connector, where the full
+    sync left them. With `forget` it starts from none of them, for a job that lost its position.
+    """
     refresh = Refresh(result=copy.deepcopy(job.streams))
+    snapshot_id, states = completed_snapshot(connector)
 
     stored = _settings(job.configuration, job.filtering, job.pipeline)
     current = _settings(
@@ -275,36 +304,67 @@ def plan_refresh(job, connector, source_klass):
         or any(s.get("snapshot") == SNAPSHOT_DONE for s in job.streams.values())
     ):
         refresh.invalidated = True
+        forget = True
         refresh.reasons.append(
             f"new snapshots are needed because {', '.join(unsafe)} changed"
         )
         refresh.doc.update({"position": None, "checkpointed_at": None})
-        for name, stream in job.streams.items():
-            refresh.streams[name] = pending_stream(stream.get("definition"))
-            refresh.result[name] = refresh.streams[name]
 
     wanted = wanted_definitions(connector)
-    if wanted is not None:
-        added, redefined, removed = [], [], []
-        for name in job.streams:
-            if name not in wanted:
-                refresh.streams[name] = None
-                refresh.result.pop(name, None)
-                removed.append(name)
-        for name, definition in wanted.items():
-            stream = job.streams.get(name)
-            if stream is not None and stream.get("definition") == definition:
-                continue
-            (added if stream is None else redefined).append(name)
-            refresh.streams[name] = pending_stream(definition)
-            refresh.result[name] = refresh.streams[name]
-        for label, names in (
-            ("selected", added),
-            ("changed", redefined),
-            ("no longer selected", removed),
-        ):
-            if names:
-                refresh.reasons.append(f"{', '.join(sorted(names))} {label}")
+    if wanted is None:
+        keys = _catalog_keys(connector)
+        wanted = {name: stream_definition(name, keys.get(name)) for name in states}
+    # A stream joins with the snapshot of a full sync the job has not seen. One that is selected later waits for the next.
+    unseen = not forget and snapshot_id not in {
+        snapshot_of(stream) for stream in job.streams.values()
+    }
+    added, redefined, removed, seeded = [], [], [], []
+    for name in job.streams:
+        if name not in wanted:
+            refresh.streams[name] = None
+            refresh.result.pop(name, None)
+            removed.append(name)
+    for name, definition in wanted.items():
+        stream = job.streams.get(name)
+        entry = None
+        if stream is None and not (unseen and name in states):
+            added.append(name)
+            entry = pending_stream(definition, snapshot_id)
+        elif stream is not None and stream.get("definition") != definition:
+            redefined.append(name)
+            entry = pending_stream(definition, snapshot_id)
+        elif forget:
+            if (
+                stream.get("snapshot") != SNAPSHOT_PENDING
+                or snapshot_of(stream) != snapshot_id
+            ):
+                entry = pending_stream(definition, snapshot_id)
+        elif snapshot_of(stream) != snapshot_id or stream is None:
+            entry = pending_stream(definition, snapshot_id)
+            if name in states:
+                seeded.append(name)
+                entry |= {
+                    "snapshot": SNAPSHOT_DONE,
+                    "start_position": start_position(snapshot_id, states[name]),
+                }
+            elif stream is not None and stream.get("snapshot") == SNAPSHOT_PENDING:
+                entry = None
+        if entry is not None:
+            refresh.streams[name] = entry
+            refresh.result[name] = entry
+    if seeded:
+        # The reader starts again where the full sync read the streams.
+        refresh.doc.update({"position": None, "checkpointed_at": None})
+        refresh.reasons.append(
+            f"a full sync took the snapshots of {len(seeded)} streams"
+        )
+    for label, names in (
+        ("selected", added),
+        ("changed", redefined),
+        ("no longer selected", removed),
+    ):
+        if names:
+            refresh.reasons.append(f"{', '.join(sorted(names))} {label}")
 
     if refresh.changed or _differs(
         job.get("connector", "selected_streams", default=[]),
@@ -312,36 +372,6 @@ def plan_refresh(job, connector, source_klass):
     ):
         refresh.doc["connector"] = connector_snapshot(connector)
     return refresh
-
-
-def seed_streams(job, connector, checkpoints):
-    """The stream entries after a full sync completed with the given final checkpoints by stream.
-
-    Returns the changes to `streams`. A stream the full sync left a state for can be streamed from it.
-    """
-    wanted = wanted_definitions(connector)
-    keys = _catalog_keys(connector)
-    if wanted is None:
-        wanted = {
-            name: stream_definition(name, keys.get(name))
-            for name, checkpoint in checkpoints.items()
-            if checkpoint.complete and isinstance(checkpoint.state, dict)
-        }
-    streams: dict = {name: None for name in job.streams if name not in wanted}
-    for name, definition in wanted.items():
-        checkpoint = checkpoints.get(name)
-        entry = pending_stream(definition)
-        if (
-            checkpoint is not None
-            and checkpoint.complete
-            and isinstance(checkpoint.state, dict)
-        ):
-            entry |= {
-                "snapshot": SNAPSHOT_DONE,
-                "start_position": checkpoint.state,
-            }
-        streams[name] = entry
-    return streams
 
 
 def apply_write(source, params, now):

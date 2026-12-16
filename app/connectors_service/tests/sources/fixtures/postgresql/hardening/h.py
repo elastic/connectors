@@ -547,17 +547,23 @@ class Connector:
 
     async def positions(self):
         """The state of every stream as the next sync continues it: a streamed one at the position of the streaming job."""
-        cursor = (await self.doc()).get("sync_cursor") or {}
-        positions = {
-            s["stream"]: s
-            for s in (cursor.get("checkpoint") or {}).get("streams") or []
-        }
+        checkpoint = ((await self.doc()).get("sync_cursor") or {}).get(
+            "checkpoint"
+        ) or {}
+        positions = {s["stream"]: s for s in checkpoint.get("streams") or []}
         job = await self.streaming_job() or {}
         position = job.get("position")
         for name, entry in (job.get("streams") or {}).items():
+            start = entry.get("start_position") or {}
+            if (
+                start.get("snapshot") != checkpoint.get("completed_snapshot")
+                and name in positions
+            ):
+                # The job takes the snapshot of the last full sync at its next claim.
+                continue
             state = None
             if entry.get("snapshot") == "done":
-                state = dict(entry["start_position"])
+                state = dict(start["state"])
                 if position and position.get("slot") == state.get("slot"):
                     state |= {"lsn": position["lsn"], "timeline": position["timeline"]}
             positions[name] = {"stream": name, "state": state, "complete": True}

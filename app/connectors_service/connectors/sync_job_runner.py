@@ -56,6 +56,7 @@ from connectors.es.sink import (
     UnsupportedJobType,
 )
 from connectors.fencing import (
+    ELAPSED_BITS,
     StaleWorkerError,
     StaleWriteError,
     WriteFence,
@@ -70,7 +71,6 @@ from connectors.protocol.connectors import (
     INDEXED_DOCUMENT_VOLUME,
     RUNNING_STATUSES,
     ProtocolError,
-    StreamingGenerationChangedError,
     error_message,
 )
 from connectors.rejections import (
@@ -85,16 +85,15 @@ from connectors.streaming_state import (
     RESTART_RESET_AFTER,
     SNAPSHOT_PENDING,
     STREAM_COUNTERS,
-    Refresh,
     after,
     event,
     has_streaming_streams,
-    next_write_epoch,
     plan_refresh,
     release_resources,
     restart_delay,
     saturate,
-    seed_streams,
+    snapshot_of,
+    start_position,
     streaming_enabled,
     wanted_definitions,
 )
@@ -109,7 +108,7 @@ JOB_CHECK_INTERVAL = 5
 ES_ID_SIZE_LIMIT = 512
 SYNC_HEALTH = "sync_health"
 HEALTH_LOG_INTERVAL = 60
-SEED_ATTEMPTS = 5
+
 LAG_WARNING_INTERVAL = 300
 
 _RETRIABLE_INGESTION_STATS_ERRORS = (
@@ -333,15 +332,6 @@ class SyncJobRunner:
                 f"Suspending the streaming sync to continue with the settings of the connector: {e}"
             )
             await self._sync_done(sync_status=JobStatus.SUSPENDED, reason=str(e))
-        except StreamingGenerationChangedError:
-            self.sync_job.log_warning(
-                "Another process gave the streaming sync new settings or snapshots, suspending without saving the position to continue from there."
-            )
-            await self._sync_done(
-                sync_status=JobStatus.SUSPENDED,
-                reason="its settings or snapshots were replaced while it ran",
-                save_position=False,
-            )
         except StreamingTurnedOffError as e:
             self.sync_job.log_info(f"Ending the streaming sync: {e}")
             await self._sync_done(sync_status=JobStatus.CANCELED, reason=str(e))
@@ -462,7 +452,6 @@ class SyncJobRunner:
                 ConnectorNotFoundError,
                 ConnectorJobNotFoundError,
                 StreamingJobTakenOverError,
-                StreamingGenerationChangedError,
             ):
                 raise
             except _RETRIABLE_INGESTION_STATS_ERRORS as e:
@@ -524,6 +513,28 @@ class SyncJobRunner:
     def _streaming_source(self):
         return getattr(self.source_klass, "streaming_sync_enabled", False) is True
 
+    async def _highest_written_epoch(self):
+        """The write epoch of the highest version in the content index, 0 if it has none.
+
+        A streaming job that was deleted took its epoch with it, and the documents it wrote keep theirs.
+        """
+        try:
+            response = await self.sync_job.index.client.search(
+                index=self.sync_job.index_name,
+                size=1,
+                sort=[{"_version": "desc"}],
+                version=True,
+                source=False,
+                ignore_unavailable=True,
+            )
+        except _RETRIABLE_INGESTION_STATS_ERRORS as e:
+            self.sync_job.log_warning(
+                f"Could not read the highest document version of the index: {e}"
+            )
+            return 0
+        hits = response["hits"]["hits"]
+        return hits[0]["_version"] >> ELAPSED_BITS if hits else 0
+
     async def _fence_claimed_job(self):
         floor = 0
         if self._streaming_source():
@@ -531,8 +542,10 @@ class SyncJobRunner:
                 self.connector.id
             )
             if self._streaming_job is not None:
-                # The claims of the streaming job count on its own document.
-                floor = self._streaming_job.write_epoch_counter
+                # The writers of the streaming job count on its own document.
+                floor = self._streaming_job.write_epoch
+            if not floor:
+                floor = await self._highest_written_epoch()
         write_epoch = await self.connector.reserve_write_epoch(floor=floor)
         mark = WriteFence.mark()
         await self.sync_job.adopt(self._worker_id, write_epoch, self._lease_timeout())
@@ -842,7 +855,8 @@ class SyncJobRunner:
         """The worker of a job the user canceled is gone, so the job is ended for it."""
         await self.connector.disable_streaming()
         try:
-            ended = await self.sync_job.write(
+            ended = await self.sync_job.take(
+                self._worker_id,
                 doc={
                     "status": JobStatus.CANCELED.value,
                     "canceled_at": iso_utc(),
@@ -876,10 +890,10 @@ class SyncJobRunner:
             await self._release_outdated_resources()
         previous = job.status.value
         taken_from = job.worker_id if previous in RUNNING_STATUSES else None
-        # Higher than every epoch of this document and than what the content syncs of the connector reserved.
-        write_epoch = next_write_epoch(
-            job.write_epoch_counter, self.connector.get("write_epoch_counter")
-        )
+        # Higher than what the content syncs of the connector reserved, and than what a job before this one wrote.
+        floor = self.connector.get("write_epoch_counter", default=0)
+        if not job.write_epoch:
+            floor = max(floor, await self._highest_written_epoch())
         generation = job.generation
         if refresh.changed:
             generation = refresh.new_generation(generation + 1)
@@ -893,15 +907,14 @@ class SyncJobRunner:
             reason += f"; {refresh.reason}"
         mark = WriteFence.mark()
         try:
-            claimed = await job.write(
+            write_epoch = await job.take(
+                self._worker_id,
+                floor,
                 doc=refresh.doc
                 | {
                     "status": JobStatus.IN_PROGRESS.value,
                     "started_at": iso_utc(),
                     "worker_hostname": socket.gethostname(),
-                    "worker_id": self._worker_id,
-                    "write_epoch": write_epoch,
-                    "write_epoch_counter": write_epoch,
                     "lease_timeout": self._lease_timeout(),
                     "generation": generation,
                     "error": None,
@@ -913,13 +926,15 @@ class SyncJobRunner:
                 claim=True,
             )
         except elasticsearch.ConflictError:
-            claimed = False
-        if not claimed:
+            write_epoch = None
+        if write_epoch is None:
             self.sync_job.log_info(
                 "Another worker holds the streaming sync, leaving it alone"
             )
             return False
-        self.sync_job.log_debug("Successfully claimed the sync job.")
+        self.sync_job.log_info(
+            f"Claimed the streaming sync as worker {self._worker_id} with write epoch {write_epoch}"
+        )
         self._generation = generation
         self._counter_base = {key: job.get(key, default=0) for key in JOB_COUNTERS}
         self._reported_stream_counts = {
@@ -961,9 +976,6 @@ class SyncJobRunner:
         refresh = plan_refresh(self.sync_job, self.connector, self.source_klass)
         if refresh.changed:
             raise StreamingSettingsChangedError(refresh.reason)
-
-        if self.sync_job.generation != self._generation:
-            raise StreamingGenerationChangedError
 
         # A source that waits for its server yields no position to stop at.
         if (
@@ -1014,10 +1026,7 @@ class SyncJobRunner:
             # The position only moves past a rejected document together with its record.
             doc.update(self._rejected_record())
         await self.sync_job.owner_write(
-            self._owner(),
-            self._generation,
-            doc=doc,
-            lease_timeout=self._lease_timeout(),
+            self._owner(), doc=doc, lease_timeout=self._lease_timeout()
         )
         self._fence.renewed(mark)
         self._rejected_reported = rejected_version
@@ -1025,9 +1034,7 @@ class SyncJobRunner:
         self._persisted_checkpoints = persisting
         await self._position_saved()
 
-    async def _streaming_sync_done(
-        self, sync_status, sync_error=None, reason=None, save_position=True
-    ):
+    async def _streaming_sync_done(self, sync_status, sync_error=None, reason=None):
         """Ends this run of the streaming job with one write, which only applies while this worker holds the job."""
         await self._stop_tasks()
         job = self.sync_job
@@ -1043,12 +1050,16 @@ class SyncJobRunner:
             sync_status, doc["error"] if sync_status == JobStatus.ERROR else None
         )
         position = None
+        save_position = True
         if isinstance(sync_error, StreamingResyncRequired):
             for stream in sync_error.streams:
                 if stream in job.streams:
+                    # It keeps the id of the snapshot it had, so only a later full sync brings it back.
                     streams[stream] = streams.get(stream, {}) | {
                         "snapshot": SNAPSHOT_PENDING,
-                        "start_position": None,
+                        "start_position": start_position(
+                            snapshot_of(job.streams[stream])
+                        ),
                         "status": JobStatus.ERROR.value,
                         "error": doc["error"],
                     }
@@ -1065,8 +1076,8 @@ class SyncJobRunner:
         if isinstance(sync_error, StaleWriteError):
             newer = sync_error.newer_write_epoch()
             if newer is not None:
-                # The epoch counter was lost, the next claim has to write above what the documents have.
-                doc["write_epoch_counter"] = max(job.write_epoch_counter, newer)
+                # Another writer used higher epochs than the job knows, the next claim has to be above them.
+                doc["write_epoch"] = max(job.write_epoch, newer)
         if sync_status == JobStatus.ERROR:
             failures = job.restart.get("count", 0) + 1
             doc["restart"] = {
@@ -1096,21 +1107,9 @@ class SyncJobRunner:
             )
         change = event(generation, job.status.value, sync_status.value, reason)
         try:
-            try:
-                await job.owner_write(
-                    self._owner(),
-                    self._generation if position is not None else None,
-                    doc=doc,
-                    streams=streams or None,
-                    event=change,
-                )
-            except StreamingGenerationChangedError:
-                doc.pop("position", None)
-                doc.pop("checkpointed_at", None)
-                position = None
-                await job.owner_write(
-                    self._owner(), doc=doc, streams=streams or None, event=change
-                )
+            await job.owner_write(
+                self._owner(), doc=doc, streams=streams or None, event=change
+            )
         except StaleWorkerError as e:
             self.sync_job.log_warning(
                 f"This worker no longer runs the streaming sync, leaving its state alone. {e}"
@@ -1139,45 +1138,20 @@ class SyncJobRunner:
         )
         self.log_counters(stats)
 
-    async def _seed_streaming_job(self):
-        """A completed full sync is a new snapshot of every stream, streaming starts again from where it was taken."""
-        index = self.sync_job.index
-        job = await index.streaming_job(self.connector.id)
-        if job is None:
-            # A stream that is selected for streaming was read for it, whether streaming is on yet or not.
-            if not (
-                wanted_definitions(self.connector)
-                or (
-                    streaming_enabled(self.connector)
-                    and has_streaming_streams(self.connector)
-                )
-            ):
-                return
-            job, _ = await index.create_streaming_job(self.connector)
-        for attempt in range(SEED_ATTEMPTS):
-            streams = seed_streams(job, self.connector, self.checkpoints.streams)
-            refresh = Refresh(
-                doc={"position": None, "checkpointed_at": None},
-                streams=streams,
-                result={name: s for name, s in streams.items() if s is not None},
+    async def _create_streaming_job(self):
+        """The streaming job takes the snapshots of this full sync from the cursor of the connector.
+
+        A job that exists by then is not asked to release what this full sync prepared on the backend.
+        """
+        if not (
+            wanted_definitions(self.connector)
+            or (
+                streaming_enabled(self.connector)
+                and has_streaming_streams(self.connector)
             )
-            generation = refresh.new_generation(job.generation + 1)
-            try:
-                await job.write(
-                    doc=refresh.doc,
-                    streams=refresh.streams or None,
-                    event=event(
-                        generation,
-                        job.status.value,
-                        job.status.value,
-                        f"full sync {self.sync_job.id} took the snapshots of {len(refresh.result)} streams",
-                    ),
-                )
-                return
-            except elasticsearch.ConflictError:
-                if attempt == SEED_ATTEMPTS - 1:
-                    raise
-                await job.reload()
+        ):
+            return
+        await self.sync_job.index.create_streaming_job(self.connector)
 
     def _data_source_framework_config(self):
         return DataSourceFrameworkConfig(
@@ -1337,13 +1311,9 @@ class SyncJobRunner:
             self._fence.lost or self.sync_job.status.value not in RUNNING_STATUSES
         )
 
-    async def _sync_done(
-        self, sync_status, sync_error=None, reason=None, save_position=True
-    ):
+    async def _sync_done(self, sync_status, sync_error=None, reason=None):
         if self.sync_job.job_type == JobType.STREAMING:
-            await self._streaming_sync_done(
-                sync_status, sync_error, reason, save_position
-            )
+            await self._streaming_sync_done(sync_status, sync_error, reason)
             return
 
         await self._stop_tasks()
@@ -1390,12 +1360,11 @@ class SyncJobRunner:
                 self.sync_job.log_warning(f"Not saving the sync cursor: {e}")
                 return
             if self.sync_job.job_type == JobType.FULL and self._streaming_source():
-                # Before the job is completed, so the streaming sync does not start from the snapshots before these.
                 try:
-                    await self._seed_streaming_job()
+                    await self._create_streaming_job()
                 except Exception as e:
                     self.sync_job.log_error(
-                        f"Failed to store the snapshots of this full sync on the streaming job, streaming continues from the ones before: {e}",
+                        f"Failed to create the streaming job for the snapshots of this full sync: {e}",
                         exc_info=True,
                     )
 

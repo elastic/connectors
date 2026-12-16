@@ -47,6 +47,7 @@ from tests.test_checkpointing import (
     job_document,
     real_sleep,
     snapshot_streams,
+    streamed_states,
     streaming_job,
     streams,
     until,
@@ -393,21 +394,30 @@ class Sync:
     def streams(self):
         """The state of every stream as the next sync continues it: a streamed one at the position of the streaming job."""
         stored = streams(self.connector_index)
-        job = streaming_job(self.connector_index) or {}
+        states, position = streamed_states(self.connector_index)
         key = "cdc" if self.dialect is MSSQL else "binlog"
-        for name, entry in (job.get("streams") or {}).items():
-            if name not in stored:
+        for name in stored:
+            if name not in states or not self.streamed(name):
                 continue
-            state = None
-            if entry["snapshot"] == "done":
-                state = stored[name]["state"]
-                position = job.get("position")
-                if position is not None and self.dialect is MSSQL:
-                    position = position.get(name)
-                if position is not None:
-                    state = state | {key: position}
+            state = states[name]
+            if state is not None:
+                # What a full or incremental sync keeps for the stream stays in the cursor of the connector.
+                state = stored[name]["state"] | (
+                    {key: state[key]} if key in state else {}
+                )
+                at = (
+                    position.get(name)
+                    if position and self.dialect is MSSQL
+                    else position
+                )
+                if at is not None:
+                    state = state | {key: at}
             stored[name] = stored[name] | {"state": state}
         return stored
+
+    def streamed(self, name):
+        job = streaming_job(self.connector_index) or {}
+        return name in (job.get("streams") or {})
 
 
 @pytest.fixture(autouse=True)

@@ -22,7 +22,7 @@ Every table is a stream named `table:<schema>.<table>`, the same stream a full o
 }
 ```
 
-When the full sync completes, that state becomes `streams.<stream>.start_position` on the streaming job of the connector, `<connector id>-streaming`.
+The full sync leaves that state in the cursor of the connector. The next claim of the streaming job, `<connector id>-streaming`, takes it as `streams.<stream>.start_position.state`.
 
 The position of the streaming job is the place of the reader in every change table, by stream:
 

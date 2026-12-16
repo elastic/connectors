@@ -39,6 +39,7 @@ from connectors.services.base import BaseService
 from connectors.streaming_state import (
     SNAPSHOT_DONE,
     after,
+    completed_snapshot,
     event,
     has_streaming_streams,
     passed,
@@ -48,6 +49,9 @@ from connectors.streaming_state import (
     streaming_enabled,
 )
 from connectors.utils import ConcurrentTasks, get_source_klass
+
+# The name under which a scheduler writes the streaming job while no worker holds it.
+SCHEDULER = "scheduler"
 
 
 class JobSchedulingService(BaseService):
@@ -213,6 +217,7 @@ class JobSchedulingService(BaseService):
 
         wanted = streaming_enabled(connector) and has_streaming_streams(connector)
         job = await self.sync_job_index.streaming_job(connector.id)  # pyright: ignore
+        created = False
         if job is None:
             if not wanted:
                 if connector.id not in self._streaming_released:
@@ -233,7 +238,8 @@ class JobSchedulingService(BaseService):
             # A worker holds the job, or the next one takes it over.
             return
 
-        refresh = plan_refresh(job, connector, source_klass)
+        # A job that was created here lost what it had, so it waits for the snapshots of the next full sync.
+        refresh = plan_refresh(job, connector, source_klass, forget=created)
         if refresh.invalidated:
             await self._release(connector, source_klass, job.configuration)
         status = job.status
@@ -285,7 +291,8 @@ class JobSchedulingService(BaseService):
             generation = refresh.new_generation(generation + 1)
             doc.update(refresh.doc)
         if doc or refresh.streams:
-            written = await job.write(
+            written = await job.take(
+                SCHEDULER,
                 doc=doc,
                 streams=refresh.streams or None,
                 event=event(
@@ -317,10 +324,12 @@ class JobSchedulingService(BaseService):
             return
         if self._holds_position(job):
             # Written before the release, so no worker continues from a position the backend no longer has.
-            await job.write(
+            snapshot_id, _ = completed_snapshot(connector)
+            await job.take(
+                SCHEDULER,
                 doc={"position": None, "checkpointed_at": None},
                 streams={
-                    name: pending_stream(stream.get("definition"))
+                    name: pending_stream(stream.get("definition"), snapshot_id)
                     for name, stream in job.streams.items()
                 },
                 event=event(
@@ -334,7 +343,7 @@ class JobSchedulingService(BaseService):
                 "The streaming sync was not turned on again in time. Releasing its position and what the data source holds for it, it needs a full sync to start again."
             )
         if await self._release(connector, source_klass):
-            await job.write(doc={"release_at": None})
+            await job.take(SCHEDULER, doc={"release_at": None})
 
     async def _run(self):
         """Main event loop."""

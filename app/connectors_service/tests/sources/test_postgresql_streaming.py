@@ -79,8 +79,10 @@ from tests.test_checkpointing import (
     crash,
     real_sleep,
     snapshot_streams,
+    streamed_states,
     streaming_job,
     streams,
+    take_snapshots,
     until,
 )
 
@@ -471,11 +473,11 @@ def stream_entry(connector_index, table_name):
 
 def position(connector_index, table_name):
     """Where streaming continues the table: at the position of the job, or where the full sync read it."""
-    entry = stream_entry(connector_index, table_name)
-    if entry.get("snapshot") != "done":
+    states, job_position = streamed_states(connector_index)
+    state = states.get(stream(table_name))
+    if state is None:
         return None
-    state = streaming_job(connector_index).get("position") or entry["start_position"]
-    return state and state.get("lsn")
+    return (job_position or state).get("lsn")
 
 
 async def streamed(connector_index, database, lsn):
@@ -974,7 +976,8 @@ async def test_streaming_needs_a_full_sync_when_positions_belong_to_different_sl
 ):
     database.data = {"a": table(1), "b": table(1)}
     await prepared(es, connector_index, database, "a", "b")
-    stream_entry(connector_index, "b")["start_position"]["slot"] = OTHER
+    take_snapshots(connector_index, PostgreSQLDataSource)
+    stream_entry(connector_index, "b")["start_position"]["state"]["slot"] = OTHER
 
     error = await failed_streaming(connector_index)
 
@@ -1149,7 +1152,7 @@ async def test_streaming_writes_the_documents_a_full_sync_writes(
         "key": ["id"],
         "key_types": ["integer"],
     }
-    assert stream_entry(connector_index, "a")["start_position"] == started
+    assert stream_entry(connector_index, "a")["start_position"]["state"] == started
     assert streams(connector_index)[stream("a")]["state"] == started
     assert connector_index.cursor_writes() == cursor_writes
     assert job_index.source["status"] == JobStatus.IN_PROGRESS.value
@@ -1705,7 +1708,7 @@ async def test_streaming_needs_a_full_sync_when_a_table_is_no_longer_the_one_it_
 
     assert reason in error
     assert stream_entry(connector_index, "a")["snapshot"] == "pending"
-    assert stream_entry(connector_index, "a")["start_position"] is None
+    assert stream_entry(connector_index, "a")["start_position"]["state"] is None
     assert position(connector_index, "b") == "0/1000"
 
 
@@ -1880,11 +1883,15 @@ async def test_streaming_needs_a_full_sync_first(es, connector_index, database):
     await full_sync(connector_index)
     select(connector_index, streaming=["a"])
 
+    # The last full sync read the table, without a slot.
+    error = await failed_streaming(connector_index)
+    assert "no full sync has prepared the server for streaming it" in error
+    assert stream_entry(connector_index, "a")["snapshot"] == "pending"
+
     _, job_index, task = start_streaming(connector_index)
     await task
 
     assert job_index.source["status"] == JobStatus.SUSPENDED.value
-    assert stream_entry(connector_index, "a")["snapshot"] == "pending"
     assert "a full sync takes them" in job_index.source["events"][-1]["reason"]
     assert database.started_from == []
 

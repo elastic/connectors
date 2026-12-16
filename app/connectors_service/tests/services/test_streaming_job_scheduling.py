@@ -17,13 +17,16 @@ from connectors.streaming_state import (
     SNAPSHOT_DONE,
     SNAPSHOT_PENDING,
     parse_time,
+    start_position,
     streaming_job_id,
 )
 from tests.test_checkpointing import INDEX, FakeIndex, jobs_of, streaming_job
 from tests.test_streaming import (
+    SNAPSHOT,
     STREAM,
     STREAMING,
     FakeStreamingSource,
+    bridge_only,
     events,
     stored_position,
 )
@@ -177,6 +180,7 @@ async def test_failed_streaming_job_starts_again_when_its_delay_has_passed(
     assert job["generation"] == 2
     assert job["position"] == {"offset": 7}
     assert job["restart"]["count"] == 3
+    bridge_only(connector_index, "the counters of the job")
     assert job["indexed_document_count"] == 0
     assert events(connector_index)[-1] == (
         "error",
@@ -189,7 +193,9 @@ async def test_failed_streaming_job_without_a_snapshot_waits_for_a_full_sync(
     connector_index, source
 ):
     job = stored_position(connector_index, 0)
-    job["streams"][STREAM].update(snapshot=SNAPSHOT_PENDING, start_position=None)
+    job["streams"][STREAM].update(
+        snapshot=SNAPSHOT_PENDING, start_position=start_position(SNAPSHOT)
+    )
     job.update(status="error", restart={"count": 1, "next_attempt_at": ago(60)})
 
     await schedule(connector_index)
@@ -293,11 +299,12 @@ async def test_paused_job_stays_paused_through_changes_and_service_restarts(
 
     assert job["status"] == JobStatus.CANCELED.value
     assert job["position"] == {"offset": 7}
-    assert job["generation"] == 2
-    assert job["connector"]["pipeline"]["name"] == "another"
     assert job["streams"]["u"]["snapshot"] == SNAPSHOT_PENDING
     assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
     assert source.released == []
+    bridge_only(connector_index, "the copy of the connector while streaming is off")
+    assert job["generation"] == 2
+    assert job["connector"]["pipeline"]["name"] == "another"
 
 
 async def test_turning_streaming_on_again_resumes_from_the_position(
@@ -334,7 +341,7 @@ async def test_paused_job_is_released_when_its_deadline_has_passed(
     assert job["status"] == JobStatus.CANCELED.value
     assert job["position"] is None
     assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_PENDING
-    assert job["streams"][STREAM]["start_position"] is None
+    assert job["streams"][STREAM]["start_position"] == start_position(SNAPSHOT)
     assert job["release_at"] is None
     assert source.released == [("1", "one")]
     assert "not turned on again in time" in events(connector_index)[-1][2]

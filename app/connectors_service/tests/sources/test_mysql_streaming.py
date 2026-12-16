@@ -50,7 +50,7 @@ from tests.sources.test_sql_checkpointing import MYSQL, connector, row, table
 from tests.test_checkpointing import (
     FakeElasticsearch,
     real_sleep,
-    streaming_job,
+    take_snapshots,
     until,
 )
 
@@ -343,8 +343,8 @@ async def test_streaming_continues_from_the_saved_position(es, mysql):
 
 async def test_streaming_starts_at_the_earliest_position_of_its_tables(es, mysql):
     await mysql.full()
-    job = streaming_job(mysql.connector_index)
-    job["streams"]["table:orders"]["start_position"]["binlog"] = gtid(8)
+    job = take_snapshots(mysql.connector_index, MySqlDataSource)
+    job["streams"]["table:orders"]["start_position"]["state"]["binlog"] = gtid(8)
     mysql.database.gtid_intersection = AsyncMock(return_value=START["gtid"])
     _, task = start(mysql)
     await until(lambda: FakeReader.opened)
@@ -393,8 +393,10 @@ async def test_streaming_only_follows_the_configured_tables(es, mysql):
 
 async def test_streaming_skips_a_table_without_a_position(es, mysql):
     await mysql.full()
-    events = streaming_job(mysql.connector_index)["streams"]["table:events"]
-    events.update(snapshot="pending", start_position=None)
+    job = take_snapshots(mysql.connector_index, MySqlDataSource)
+    events = job["streams"]["table:events"]
+    events.update(snapshot="pending")
+    events["start_position"]["state"] = None
     FakeReader.script = [
         changes("orders", RowChange(INSERT, None, row(4))),
         Commit(gtid(6)),

@@ -29,6 +29,7 @@ from connectors.streaming_state import (
     SNAPSHOT_PENDING,
     parse_time,
     pending_stream,
+    start_position,
     stream_definition,
     streaming_job_id,
 )
@@ -166,8 +167,11 @@ def start(connector_index, content_sync_waiting=False, **service_config):
     return runner, job_index, asyncio.create_task(runner.execute())
 
 
+SNAPSHOT = "the last full sync"
+
+
 def stored_position(connector_index, offset, streams=(STREAM,), position=None):
-    """Leaves the streaming job as a full sync does that read the streams at `offset`."""
+    """Leaves the connector and its streaming job as after a full sync that read the streams at `offset`, and a claim that took its snapshots."""
     jobs = jobs_of(connector_index)
     job = streaming_job(connector_index)
     if job is None:
@@ -176,15 +180,34 @@ def stored_position(connector_index, offset, streams=(STREAM,), position=None):
         stream["name"]: stream
         for stream in connector_index.source.get("selected_streams") or []
     }
+    connector_index.source["sync_cursor"] = {
+        "checkpoint": {
+            "streams": [
+                {"stream": name, "state": {"offset": offset}, "complete": True}
+                for name in streams
+            ],
+            "completed_snapshot": SNAPSHOT,
+            "snapshot": None,
+        }
+    }
     job["streams"] = {
         name: pending_stream(
             stream_definition(name, None, selected.get(name, {}).get("cursor_field"))
         )
-        | {"snapshot": SNAPSHOT_DONE, "start_position": {"offset": offset}}
+        | {
+            "snapshot": SNAPSHOT_DONE,
+            "start_position": start_position(SNAPSHOT, {"offset": offset}),
+        }
         for name in streams
     }
     job["position"] = position
     return job
+
+
+def bridge_only(connector_index, what):
+    """Skips a test of something the connector API does not store for a streaming job."""
+    if jobs_of(connector_index).api:
+        pytest.skip(f"the connector API does not store {what}")
 
 
 def position(connector_index):
@@ -196,6 +219,7 @@ def offset(connector_index):
 
 
 def events(connector_index):
+    bridge_only(connector_index, "events")
     return [
         (event["from"], event["to"], event["reason"])
         for event in streaming_job(connector_index)["events"]
@@ -265,7 +289,7 @@ async def test_streaming_applies_changes_without_sweeping(es, connector_index, s
     assert runner.sync_orchestrator.error_monitor.total_error_count == 0
     await until(lambda: job["streams"][STREAM]["indexed_document_count"] == 2)
     assert job["streams"][STREAM]["deleted_document_count"] == 2
-    assert job["streams"][STREAM]["start_position"] == {"offset": 0}
+    assert job["streams"][STREAM]["start_position"]["state"] == {"offset": 0}
 
     await stop(task)
     assert job["status"] == JobStatus.SUSPENDED.value
@@ -282,6 +306,7 @@ async def test_streaming_does_not_write_the_connector_document(
     es, connector_index, source
 ):
     stored_position(connector_index, 0)
+    cursor = copy.deepcopy(connector_index.source["sync_cursor"])
     source.changes = [(1, OP_INDEX, {"title": "new"})]
     _, _, task = start(connector_index)
 
@@ -289,7 +314,7 @@ async def test_streaming_does_not_write_the_connector_document(
     await stop(task)
 
     assert connector_index.updates == []
-    assert connector_index.source["sync_cursor"] is None
+    assert connector_index.source["sync_cursor"] == cursor
     assert "write_epoch" not in connector_index.source
 
 
@@ -312,10 +337,9 @@ async def test_streaming_starts_where_the_full_sync_read_and_resumes_from_its_po
 
     assert source.started_from == [1, 2]
     assert set(es.docs) == {"t-2", "t-3"}
-    assert streaming_job(connector_index)["streams"][STREAM]["start_position"] == {
-        "offset": 1
-    }
-    assert streaming_job(connector_index)["generation"] == 1
+    job = streaming_job(connector_index)
+    assert job["streams"][STREAM]["start_position"]["state"] == {"offset": 1}
+    assert job["generation"] == 1
 
 
 async def test_streaming_makes_way_for_a_waiting_content_sync(
@@ -347,24 +371,6 @@ async def test_streaming_does_not_start_while_a_content_sync_waits(
     assert es.docs == {}
 
 
-async def test_streaming_does_not_save_its_position_over_new_snapshots(
-    es, connector_index, source
-):
-    stored_position(connector_index, 0)
-    source.changes = [(1, OP_INDEX, {"title": "new"})]
-    _, job_index, task = start(connector_index)
-    await until(lambda: position(connector_index) == {"offset": 1})
-
-    # A full sync that ran at the same time ends with new snapshots and no position.
-    changed_by_another_process(connector_index, generation=2, position=None)
-    source.changes.append((2, OP_INDEX, {"title": "newer"}))
-    await task
-
-    assert job_index.source["status"] == JobStatus.SUSPENDED.value
-    assert position(connector_index) is None
-    assert source.saved == [{"offset": 1}]
-
-
 async def test_streaming_that_needs_a_resync_fails_and_asks_for_a_new_snapshot(
     es, connector_index, source
 ):
@@ -378,7 +384,7 @@ async def test_streaming_that_needs_a_resync_fails_and_asks_for_a_new_snapshot(
     assert "history lost" in job["error"]
     assert job["position"] is None
     assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_PENDING
-    assert job["streams"][STREAM]["start_position"] is None
+    assert job["streams"][STREAM]["start_position"] == start_position(SNAPSHOT)
     assert job["streams"][STREAM]["status"] == "error"
     assert job["restart"]["count"] == 1
     assert "history lost" in job["restart"]["last_error"]
@@ -399,7 +405,7 @@ async def test_resync_of_some_streams_keeps_the_position_for_the_others(
     assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_PENDING
     assert job["streams"]["u"]["snapshot"] == SNAPSHOT_PENDING
     assert job["streams"]["kept"]["snapshot"] == SNAPSHOT_DONE
-    assert job["streams"]["kept"]["start_position"] == {"offset": 0}
+    assert job["streams"]["kept"]["start_position"]["state"] == {"offset": 0}
     assert job["position"] == {"offset": 0}
 
 
@@ -480,31 +486,60 @@ async def test_full_sync_and_streaming_of_two_services_never_write_at_the_same_t
 
     # Streaming replays from where the full sync read, with a higher version than the full sync wrote.
     _, _, streaming = start(connector_index)
+    await until(lambda: source.started_from == [0, 0])
     await until(lambda: position(connector_index) == {"offset": 1})
     await stop(streaming)
-    assert source.started_from == [0, 0]
     assert es.docs["t-1"]["title"] == "streamed"
 
 
-async def test_full_sync_leaves_its_snapshots_on_the_streaming_job(
+async def test_streaming_takes_the_snapshots_of_a_full_sync_when_it_is_claimed(
     es, connector_index, source
 ):
     stored_position(connector_index, 5, position={"offset": 9})
-    streaming_job(connector_index).update(indexed_document_count=40)
+    job = streaming_job(connector_index)
+    job.update(indexed_document_count=40)
+    before = copy.deepcopy(job)
     source.tables = {STREAM: {1: {"title": "one"}}, "u": {}}
+    writes = len(jobs_of(connector_index).writes)
 
     await run_job(connector_index, source_klass=FakeStreamingSource)
 
-    job = streaming_job(connector_index)
-    assert job["position"] is None
+    # The full sync leaves its snapshots in the cursor of the connector and the streaming job alone.
+    checkpoint = connector_index.source["sync_cursor"]["checkpoint"]
+    assert checkpoint["completed_snapshot"] not in (None, SNAPSHOT)
+    assert job == before
+    assert len(jobs_of(connector_index).writes) == writes
+
+    _, _, task = start(connector_index)
+    await until(lambda: source.started_from == [0])
+    await stop(task)
+
+    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
+    assert job["streams"][STREAM]["start_position"] == {
+        "snapshot": checkpoint["completed_snapshot"],
+        "state": {"key": 1},
+    }
+    assert job["streams"]["u"]["start_position"]["state"] == {"key": 0}
+    bridge_only(connector_index, "the generation and the counters at a claim")
     assert job["generation"] == 2
     assert job["indexed_document_count"] == 0
-    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
-    assert job["streams"][STREAM]["start_position"] == {"key": 1}
-    assert job["streams"]["u"]["start_position"] == {"key": 0}
-    assert "took the snapshots of 2 streams" in events(connector_index)[-1][2]
-    # The full sync keeps its own position on the connector.
-    assert connector_index.source["sync_cursor"]["checkpoint"]["streams"]
+    assert (
+        "a full sync took the snapshots of 2 streams" in events(connector_index)[-2][2]
+    )
+
+
+async def test_snapshots_of_a_full_sync_are_taken_once(es, connector_index, source):
+    stored_position(connector_index, 0)
+    source.changes = [(1, OP_INDEX, {"title": "one"})]
+    _, _, task = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 1})
+    await stop(task)
+
+    _, _, task = start(connector_index)
+    await until(lambda: source.started_from == [0, 1])
+    await stop(task)
+
+    assert position(connector_index) == {"offset": 1}
 
 
 async def test_full_sync_seeds_only_the_streams_selected_for_streaming(
@@ -515,10 +550,12 @@ async def test_full_sync_seeds_only_the_streams_selected_for_streaming(
         {"name": "u", "sync_mode": "full"},
         {"name": "missing", "sync_mode": "streaming"},
     ]
-    stored_position(connector_index, 5, streams=(STREAM, "gone"))
     source.tables = {STREAM: {1: {"title": "one"}}, "u": {1: {"title": "one"}}}
 
     await run_job(connector_index, source_klass=FakeStreamingSource)
+    _, _, task = start(connector_index)
+    await until(lambda: source.started_from == [0])
+    await stop(task)
 
     streams = streaming_job(connector_index)["streams"]
     assert set(streams) == {STREAM, "missing"}
@@ -536,8 +573,15 @@ async def test_full_sync_prepares_selected_streams_before_streaming_is_turned_on
     await run_job(connector_index, source_klass=FakeStreamingSource)
 
     job = streaming_job(connector_index)
-    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
     assert job["status"] == JobStatus.PENDING.value
+    assert job["streams"] == {}
+
+    # Streaming is turned on later: the first claim finds the snapshots of that full sync.
+    connector_index.source["scheduling"] = {"streaming": {"enabled": True}}
+    _, _, task = start(connector_index)
+    await until(lambda: source.started_from == [0])
+    await stop(task)
+    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
 
 
 async def test_full_sync_of_a_connector_that_does_not_stream_creates_no_streaming_job(
@@ -694,7 +738,7 @@ async def test_stream_whose_definition_changed_waits_for_a_new_snapshot(
 
     job = streaming_job(connector_index)
     assert job["streams"]["u"]["snapshot"] == SNAPSHOT_PENDING
-    assert job["streams"]["u"]["start_position"] is None
+    assert job["streams"]["u"]["start_position"] == start_position(SNAPSHOT)
     assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
     assert job["position"] == {"offset": 3}
     assert "u changed" in events(connector_index)[0][2]
@@ -1139,6 +1183,7 @@ async def test_streaming_that_is_turned_off_ends_as_canceled(
 async def test_counters_continue_in_a_generation_and_start_over_in_the_next(
     es, connector_index, source
 ):
+    bridge_only(connector_index, "the counters of the job")
     stored_position(connector_index, 0)
     source.changes = [(1, OP_INDEX, {"title": "one"}), (2, OP_INDEX, {"title": "two"})]
     _, _, task = start(connector_index)
@@ -1168,6 +1213,7 @@ async def test_counters_continue_in_a_generation_and_start_over_in_the_next(
 async def test_counters_stop_at_the_highest_value_their_fields_hold(
     es, connector_index, source
 ):
+    bridge_only(connector_index, "the counters of the job")
     job = stored_position(connector_index, 0)
     job.update(
         indexed_document_count=MAX_COUNTER - 1,
@@ -1221,10 +1267,11 @@ async def test_write_epoch_only_goes_up(es, connector_index, source):
     await stop(await run())
 
     assert epochs == [11, 13, 15, 17, 19, 41]
-    assert job["write_epoch_counter"] == 41
+    assert job["write_epoch"] == 41
 
 
 async def test_history_keeps_the_last_status_changes(es, connector_index, source):
+    bridge_only(connector_index, "events")
     stored_position(connector_index, 0)
     job = streaming_job(connector_index)
     for _ in range(MAX_EVENTS):

@@ -20,7 +20,6 @@ GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming
   "generation": 7,
   "worker_id": "f3a1...",
   "write_epoch": 41,
-  "write_epoch_counter": 41,
   "lease_timeout": 60,
   "lease_expires_at": "2026-12-16T10:00:45Z",
   "last_seen": "2026-12-16T10:00:15Z",
@@ -30,7 +29,7 @@ GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming
     "table:public.orders": {
       "definition": "<hash>",
       "snapshot": "done",
-      "start_position": { "lsn": "0/4F00A10", "slot": "elastic_..." },
+      "start_position": { "snapshot": "<id of the full sync>", "state": { "lsn": "0/4F00A10", "slot": "elastic_..." } },
       "status": "in_progress",
       "indexed_document_count": 120000,
       "deleted_document_count": 310,
@@ -51,7 +50,7 @@ GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming
 | `checkpointed_at` | When `position` was last saved |
 | `streams.<name>.definition` | A hash of the stream's name, primary key (from the catalog), cursor field and sync mode |
 | `streams.<name>.snapshot` | `done` once a full sync read the stream, `pending` while it waits for one |
-| `streams.<name>.start_position` | The state the full sync completed the stream with, which is where its snapshot was taken |
+| `streams.<name>.start_position` | `snapshot` is the id of the full sync that read the stream, `state` the state that full sync completed the stream with, which is where its snapshot was taken. A stream that waits has the id of the full sync it does not start from |
 | `generation` | Goes up when the job leaves `error` or `canceled`, when its settings or streams change and when a full sync took new snapshots. Counters count per generation |
 | `worker_id`, `write_epoch`, `lease_expires_at`, `last_seen` | The worker that holds the job, see [Write-path fencing](cdc/operations.md#write-path-fencing) |
 | `restart` | How often the job failed in a row, when the scheduler starts it again and the last error |
@@ -82,8 +81,10 @@ The idle job cleanup leaves the streaming job alone. A job that is deleted is cr
 Streaming is on while `scheduling.streaming.enabled` is `true` on the connector document and, if the connector has selected streams, one of them has the sync mode `streaming`. The scheduler then creates the job. A stream starts once a full sync read it:
 
 1. Select the streams and set the flag.
-2. Run a full sync. It reads every stream at a position the source chooses, and when it completes it writes `snapshot: done` and `start_position` for each of them to the streaming job.
-3. The streaming service claims the job and continues from there.
+2. Run a full sync. It reads every stream at a position the source chooses. When it completes it leaves the state of every stream in `sync_cursor.checkpoint.streams` on the connector, as every full sync does, with its id in `sync_cursor.checkpoint.completed_snapshot`.
+3. The streaming service claims the job. A claim that finds a full sync the job has not seen takes its snapshots: `snapshot: done` and `start_position` for every stream it read, and no `position`. The reader starts from there.
+
+Only the worker that holds the streaming job and the scheduler write it. A full sync creates the job if it is missing and writes nothing else to it.
 
 A full sync that runs before the flag is set prepares the selected streams the same way. The job then waits as `canceled`, and what the full sync prepared is kept until `release_at` like for a stream that was turned off. Without selected streams the flag has to be set before the full sync.
 
@@ -135,9 +136,9 @@ When the stream can't continue from its position, the source raises `StreamingRe
 
 ### Deleted job document
 
-If the document is missing, the scheduler creates it again. It has no position and no snapshot, so the next full sync starts over. Because nothing can continue from what the source held for the lost position, the source is asked to release it.
+If the document is missing, the scheduler creates it again. It has no position, and its streams wait for the next full sync: it does not start from the snapshots of the last one, which the lost position followed. Because nothing can continue from what the source held for that position, the source is asked to release it.
 
-The write epoch counter is lost with the document. The first job that meets a document with a higher version fails once with "a later claim of the connector wrote it" and raises the counter, see [operations.md](cdc/operations.md#write-path-fencing).
+The write epoch went with the document, and the documents it wrote keep their versions. The first claim of a job without an epoch, and a full or incremental sync that finds no epoch on the streaming job, read the highest version of the content index and start above it.
 
 ## Streaming and full syncs
 
@@ -145,8 +146,8 @@ They never write at the same time. The write versions of two jobs order by when 
 
 1. A streaming job stops at its next position when a full or incremental job is waiting, and is not claimed while one is waiting or running. All its writes have an outcome before it is suspended. A source that yields no position within 30 seconds, for example because it waits in a read or is inside a long transaction, is interrupted: the job is suspended at its last acknowledged position and repeats what came after it.
 2. A full or incremental sync does not start while a worker holds the lease of the streaming job.
-3. A full sync that completes writes its snapshots to the streaming job and clears `position`. A source that only notes where it started (the SQL sources, MongoDB when streaming is not in use) stores that as `start_position`, and streaming repeats every change made during the full sync. A source can also read its changes while it reads the snapshot and yield them from `get_docs` with their operation. MongoDB does when streaming is in use, and streaming continues where the full sync stopped reading.
-4. A streaming worker that finds another generation on its job than the one it started with stops without saving its position.
+3. A full sync that completes leaves its snapshots in the cursor of the connector. The next claim of the streaming job takes them and clears `position`. A source that only notes where it started (the SQL sources, MongoDB when streaming is not in use) leaves that as the state, and streaming repeats every change made during the full sync. A source can also read its changes while it reads the snapshot and yield them from `get_docs` with their operation. MongoDB does when streaming is in use, and streaming continues where the full sync stopped reading.
+4. A stream that is selected later, or whose definition changed, waits for the next full sync. It does not start from the last one: the reader is past the point where that full sync read it.
 
 A document can be stale, missing or back in the index while the changes made during a full sync are repeated. It is correct once the stream caught up.
 
@@ -213,10 +214,15 @@ The framework reads and writes the streaming job through one interface with two 
 
 | | Connector API | Bridge |
 | --- | --- | --- |
-| Used when | Elasticsearch has `PUT _connector/{connector_id}/_streaming_job` | It has not, as 8.19 and 9.x releases |
-| Create | `PUT _connector/{connector_id}/_streaming_job` | Index with `op_type=create` and the fixed id. A 409 means the job exists |
-| Read | `GET _connector/_sync_job/{id}` with `_seq_no` and `_primary_term` | Get by id |
-| Claim, heartbeat, position, end of a run | `PUT _connector/_sync_job/{id}/_checkpoint`: the fields to set at the top level of the body, `streams`, `event`, `lease_timeout`, `claim`, the `worker_id` and `write_epoch` of the owner, `if_seq_no` and `if_primary_term` | A scripted update with `if_seq_no` and `if_primary_term`. The script refuses a claim while the lease runs and a write of an owner the document does not name. It sets fields, merges stream entries, appends an event and sets `last_seen` and `lease_expires_at` from the clock of Elasticsearch |
-| Back to `pending` | `PUT _connector/_sync_job/{id}/_restart` | The same scripted update |
+| Used when | Elasticsearch has the fixed-id job, its restart and the job level checkpoint with a lease | It has not, as 8.19 and 9.x releases |
+| Create | `PUT _connector/{connector_id}/_streaming_job`, which answers with `created` | Index with `op_type=create` and the fixed id. A 409 means the job exists |
+| Read | `GET _connector/_sync_job/{id}` | Multi-get by id, with `_seq_no` and `_primary_term` |
+| Every write | `PUT _connector/_sync_job/{id}/_checkpoint` with `worker_id`, `write_epoch` and, after the first write, `if_seq_no` and `if_primary_term` | A scripted update with `if_seq_no` and `if_primary_term` |
+| Who may write | Elasticsearch compares `worker_id` and `write_epoch` with the stored ones: the same worker may write, another one only with a higher epoch | The script does the same: a worker has to be the one the document names with the epoch of its claim, anyone else needs a higher epoch |
+| Lease | `lease_expires_at` is sent by the worker, from its own clock. A claim reads it first and compares with the clock of the claiming host | `last_seen` and `lease_expires_at` are set by the script from the clock of Elasticsearch, and the script refuses a claim while the lease runs |
+| Back to `pending`, new copy of the connector | `POST _connector/{connector_id}/_streaming_job/_restart`, which also starts the new generation | The same scripted update |
+| Not stored | `events`, the counters and rejected documents of the job, `started_at`, `worker_hostname`: the checkpoint endpoint does not take them. Counters per stream are stored | Everything is stored |
 
-The service asks once per connection which one applies (`GET _capabilities?method=PUT&path=/_connector/id/_streaming_job`) and uses it for every job. Both have the same semantics, and the unit tests of the job run against both. The API store is written against the endpoints as proposed. It was not run against an Elasticsearch that has them.
+Every writer of the job has a `worker_id` and takes a higher `write_epoch` than the one before: a worker at its claim, the scheduler (`scheduler`) when it moves a job no worker holds.
+
+The service asks once per connection which one applies and uses it for every job: `GET _capabilities` for `PUT /_connector/c/_streaming_job` (`streaming_job`), `POST /_connector/c/_streaming_job/_restart` (`streaming_job`) and `PUT /_connector/_sync_job/j/_checkpoint` (`streaming_job_checkpoint,if_seq_no`). The unit tests of the job run against both, where the endpoints store what a test looks at. The API store is written against the endpoints of the Elasticsearch prototype and was not run against it.

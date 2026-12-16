@@ -12,7 +12,7 @@ One connector syncs one collection. The stream is named `<database>.<collection>
 
 1. The connector opens a causally consistent session and sends `ping`. The `operationTime` of the answer is the start position.
 2. It reads the collection in `_id` order through the `_id` index, in chunks of 1000 documents, and writes every document. Each chunk is one `find` that starts after the last `_id` and is read in one answer of the server, at most 16 MB. After each chunk it yields a [checkpoint](../CHECKPOINTS.md) with the last `_id`, the start position and the number of documents read.
-3. When the read ends it deletes the documents of the index it did not read, and yields the position of the stream with its final checkpoint. The framework stores it as `streams.<stream>.start_position` on the streaming job of the connector, `<connector id>-streaming`, and clears `position` there.
+3. When the read ends it deletes the documents of the index it did not read, and yields the position of the stream with its final checkpoint. It stays in the cursor of the connector, and the next claim of the streaming job of the connector, `<connector id>-streaming`, takes it as `streams.<stream>.start_position.state` and clears `position`.
 
 The position is taken before the read, so every change the read can have missed is at or after it. With a read preference that allows secondaries, the session makes a secondary that is behind wait until it has the start position.
 

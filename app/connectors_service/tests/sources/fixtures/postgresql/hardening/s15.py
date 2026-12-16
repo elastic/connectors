@@ -341,7 +341,12 @@ async def changes():
         await no_stranded_slot(rig, "after the configuration that needed new snapshots")
 
         section("A table is selected for streaming")
-        before = await job_is(rig, "in_progress")
+
+        async def _has_position():
+            doc = await job(rig)
+            return doc if doc["status"] == "in_progress" and doc["position"] else None
+
+        before = await wait_for("a saved position", _has_position, 120)
         await connector.select(selection(extra={"extra": "streaming"}))
 
         async def _pending_extra():
@@ -481,7 +486,12 @@ async def pause():
         await asyncio.sleep(10)
 
         section("Cancel, write for a while, resume before the deadline")
-        before = await job_is(rig, "in_progress")
+
+        async def _has_position():
+            doc = await job(rig)
+            return doc if doc["status"] == "in_progress" and doc["position"] else None
+
+        before = await wait_for("a saved position", _has_position, 120)
         slot = before["position"]["slot"]
         await connector.api(
             "PUT", f"/_connector/_sync_job/{connector.streaming_job_id}/_cancel"
@@ -671,7 +681,7 @@ async def deleted():
             await wait_for("the slots to be released", _released, 120)
             check(
                 True,
-                f"round {round_}: the source released the slot of the lost position (was {before['position']['slot']})",
+                f"round {round_}: the source released the slot of the lost position (was {(before.get('position') or {}).get('slot')})",
             )
             await asyncio.sleep(10)
             doc = await job(rig)
