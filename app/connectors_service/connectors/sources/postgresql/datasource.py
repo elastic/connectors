@@ -6,6 +6,7 @@
 import hashlib
 import json
 import math
+import re
 import time
 from dataclasses import dataclass
 from datetime import timedelta
@@ -54,6 +55,7 @@ from sqlalchemy.exc import ProgrammingError
 
 from connectors.es.sink import OP_DELETE, OP_INDEX
 from connectors.sources.postgresql.cdc import (
+    DEFAULT_SLOT_CREATION_TIMEOUT,
     KEY_BATCH_SIZE,
     ChangeStream,
     KeyBatch,
@@ -66,6 +68,8 @@ from connectors.sources.postgresql.cdc import (
     table_state,
 )
 from connectors.sources.postgresql.client import (
+    DEFAULT_MAX_COLUMN_SIZE,
+    DEFAULT_QUERY_TIMEOUT,
     ExportedSnapshot,
     PostgreSQLClient,
     primary_key,
@@ -74,13 +78,26 @@ from connectors.sources.postgresql.queries import (
     DATETIME_CATEGORY,
     NUMERIC_CATEGORY,
 )
-from connectors.sources.postgresql.replication import format_lsn, parse_lsn
+from connectors.sources.postgresql.replication import (
+    DEFAULT_NETWORK_TIMEOUT,
+    format_lsn,
+    parse_lsn,
+)
 from connectors.sources.postgresql.validator import PostgreSQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    ID_ANY,
+    ID_BOOLEAN,
+    ID_INTEGER,
+    ID_NUMBER,
+    ID_TEMPORAL,
+    ID_UUID,
+    IdShape,
+    check_document_ids,
     configured_tables,
     hash_id,
+    id_text,
     is_wildcard,
     map_column_names,
 )
@@ -108,6 +125,7 @@ CURSOR_NAMES = (
 CURSOR_NAME_PARTS = ("updat", "modif")
 INTEGER_TYPES = ("smallint", "integer", "bigint")
 FLOAT_TYPES = ("real", "double precision", "numeric")
+CHARACTER_TYPE = re.compile(r"character(?: varying)?\((\d+)\)")
 
 
 def is_timestamp(column):
@@ -121,6 +139,27 @@ def is_cursor_candidate(column):
         column.category == NUMERIC_CATEGORY
         and column.type.startswith(INTEGER_TYPES + FLOAT_TYPES)
     )
+
+
+def id_values(column):
+    """The text a key column can put into a document id."""
+    type_ = column.type
+    if type_ in INTEGER_TYPES:
+        return ID_INTEGER
+    if type_ == "boolean":
+        return ID_BOOLEAN
+    if type_ == "uuid":
+        return ID_UUID
+    if type_.endswith("[]"):
+        return ID_ANY
+    if type_.startswith(FLOAT_TYPES):
+        return ID_NUMBER
+    if column.category == DATETIME_CATEGORY:
+        return ID_TEMPORAL
+    limited = CHARACTER_TYPE.fullmatch(type_)
+    if limited:
+        return id_text(int(limited.group(1)))
+    return ID_ANY
 
 
 def guess_cursor_column(columns):
@@ -151,6 +190,8 @@ class StreamingSnapshot:
 
     lsn: str
     slot: str
+    system: str | None
+    timeline: int | None
     tables: dict
     exported: ExportedSnapshot | None = None
     connection: object | None = None
@@ -158,7 +199,12 @@ class StreamingSnapshot:
     def state(self, table):
         if table not in self.tables:
             return {}
-        return {"lsn": self.lsn, "slot": self.slot} | self.tables[table]
+        return {
+            "lsn": self.lsn,
+            "slot": self.slot,
+            "system": self.system,
+            "timeline": self.timeline,
+        } | self.tables[table]
 
     def close(self):
         if self.connection is not None:
@@ -228,6 +274,9 @@ class PostgreSQLDataSource(BaseDataSource):
             advanced_rules_statement_timeout=self.configuration[
                 "advanced_rules_statement_timeout"
             ],
+            query_timeout=self.configuration["query_timeout"],
+            network_timeout=self.configuration["network_timeout"],
+            max_column_size=self.configuration["max_column_size"],
             logger_=self._logger,
         )
         self._change_stream = None
@@ -238,7 +287,10 @@ class PostgreSQLDataSource(BaseDataSource):
     @property
     def _replication(self):
         return LogicalReplication(
-            self.postgresql_client, self.connector_id, self._logger
+            self.postgresql_client,
+            self.connector_id,
+            self._logger,
+            slot_creation_timeout=self.configuration["slot_creation_timeout"],
         )
 
     @classmethod
@@ -350,6 +402,46 @@ class PostgreSQLDataSource(BaseDataSource):
                 "order": 15,
                 "required": False,
                 "tooltip": "An incremental sync reads again from this far below the last synced cursor value, to find rows that were committed late. In seconds for date and time columns, in units of the column for numeric columns.",
+                "type": "int",
+                "ui_restrictions": ["advanced"],
+            },
+            "query_timeout": {
+                "default_value": DEFAULT_QUERY_TIMEOUT,
+                "display": "numeric",
+                "label": "Statement timeout (seconds)",
+                "order": 16,
+                "required": False,
+                "tooltip": "The connector gives up on a statement, or on the next batch of rows of an advanced sync rule query, that does not return within this time. It bounds how long a connection that was dropped without notice can hold up a sync. 0 means no limit.",
+                "type": "int",
+                "ui_restrictions": ["advanced"],
+            },
+            "network_timeout": {
+                "default_value": DEFAULT_NETWORK_TIMEOUT,
+                "display": "numeric",
+                "label": "Network timeout (seconds)",
+                "order": 17,
+                "required": False,
+                "tooltip": "A connection counts as lost when the server gives no sign of life for this long: TCP keepalive on every connection, and the replies to status updates on the replication connection of a streaming sync. Also the time to connect. 0 leaves it to the operating system.",
+                "type": "int",
+                "ui_restrictions": ["advanced"],
+            },
+            "slot_creation_timeout": {
+                "default_value": DEFAULT_SLOT_CREATION_TIMEOUT,
+                "display": "numeric",
+                "label": "Wait for open transactions (seconds)",
+                "order": 18,
+                "required": False,
+                "tooltip": "A full sync of tables selected for streaming creates a replication slot, which waits for every transaction that is writing at that moment. The full sync fails when they are still open after this time, and names them.",
+                "type": "int",
+                "ui_restrictions": ["advanced"],
+            },
+            "max_column_size": {
+                "default_value": DEFAULT_MAX_COLUMN_SIZE,
+                "display": "numeric",
+                "label": "Largest column value (bytes)",
+                "order": 19,
+                "required": False,
+                "tooltip": "A text value above this size is indexed up to this many characters, a value of another type above it is indexed as null, and a warning names the table and the key of the row. 0 means no limit.",
                 "type": "int",
                 "ui_restrictions": ["advanced"],
             },
@@ -647,6 +739,42 @@ class PostgreSQLDataSource(BaseDataSource):
     def _doc_id(self, table, row, key_names):
         return f"{self.database}_{self.schema}_{hash_id([table], row, key_names)}"
 
+    def _id_prefix(self, tables):
+        return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
+
+    async def _synced_tables(self):
+        """The tables to sync, after a check that no two of them can give rows the same document id."""
+        tables = [table async for table in self._tables()]
+        readable = await self.postgresql_client.schema_columns()
+        check_document_ids(
+            [
+                IdShape(
+                    f"table '{table}'",
+                    self._id_prefix([table]),
+                    tuple(id_values(column) for column in key),
+                )
+                for table in tables
+                if (key := primary_key(readable.get(table, ())))
+            ]
+        )
+        return tables
+
+    async def _check_query_ids(self, rules):
+        """Raises if the queries of two advanced rules can give rows the same document id. Queries on the same tables share ids."""
+        shapes = {}
+        for rule in rules:
+            tables = rule["tables"]
+            id_columns = (
+                rule.get("id_columns") or (await self.get_primary_key(tables=tables))[0]
+            )
+            prefix = self._id_prefix(tables)
+            shapes[tuple(sorted(tables)), len(id_columns)] = IdShape(
+                f"the query on {', '.join(sorted(tables))}",
+                prefix,
+                (ID_ANY,) * len(id_columns),
+            )
+        check_document_ids(list(shapes.values()))
+
     def _key_names(self, table, key):
         return map_column_names(
             column_names=[column.name for column in key],
@@ -709,12 +837,6 @@ class PostgreSQLDataSource(BaseDataSource):
 
         state = (checkpoint.state if checkpoint is not None else None) or {}
         position = state.get("pk")
-        if "cursor" in state:
-            cursor_state = state["cursor"]
-        else:
-            # Rows that change while the table is read get a cursor value above this one, so the first incremental sync starts here.
-            cursor_state = await self._cursor_high_water(table, columns)
-
         where, parameters = None, None
         if position is not None:
             queries = self.postgresql_client.queries
@@ -722,29 +844,43 @@ class PostgreSQLDataSource(BaseDataSource):
             parameters = queries.position_parameters(position)
 
         streaming_state = streaming.state(table) if streaming is not None else {}
-        exported = streaming.exported if streaming is not None else None
+        snapshot = streaming.exported if streaming is not None else None
+        own_snapshot = None
+        if snapshot is None:
+            # Read page by page without one, a row whose key moves behind the reader is missed and its document deleted.
+            snapshot = own_snapshot = await self.postgresql_client.table_snapshot()
         unsaved = 0
-        async for doc, position in self._table_docs(
-            table, key, key, where, parameters, snapshot=exported
-        ):
-            yield doc, None
-            unsaved += 1
-            if unsaved == CHECKPOINT_ROWS:
-                yield Checkpoint(
-                    stream, {"pk": position, "cursor": cursor_state} | streaming_state
-                )
-                unsaved = 0
+        try:
+            if "cursor" in state:
+                cursor_state = state["cursor"]
+            else:
+                # Read in the snapshot of the rows, the first incremental sync starts at the changes they don't have.
+                cursor_state = await self._cursor_high_water(table, columns, snapshot)
+            async for doc, position in self._table_docs(
+                table, key, key, where, parameters, snapshot=snapshot
+            ):
+                yield doc, None
+                unsaved += 1
+                if unsaved == CHECKPOINT_ROWS:
+                    yield Checkpoint(
+                        stream,
+                        {"pk": position, "cursor": cursor_state} | streaming_state,
+                    )
+                    unsaved = 0
+        finally:
+            if own_snapshot is not None:
+                await own_snapshot.close()
         yield Checkpoint(
             stream,
             {"pk": position, "cursor": cursor_state} | streaming_state,
             complete=True,
         )
 
-    async def _cursor_high_water(self, table, columns):
+    async def _cursor_high_water(self, table, columns, snapshot=None):
         cursor = self._cursor_column(table, columns)
         if cursor is None:
             return None
-        value = await self.postgresql_client.cursor_high_water(table, cursor)
+        value = await self.postgresql_client.cursor_high_water(table, cursor, snapshot)
         return {"column": cursor.name, "value": value, "pk": None}
 
     async def _snapshot_query(self, rule):
@@ -843,6 +979,7 @@ class PostgreSQLDataSource(BaseDataSource):
             self._logger.info(
                 f"Fetching records from the database using advanced sync rules: {advanced_rules}"
             )
+            await self._check_query_ids(advanced_rules)
             for rule in advanced_rules:
                 read_streams.add(self._query_stream(rule))
                 async for item in self._snapshot_query(rule):
@@ -852,9 +989,10 @@ class PostgreSQLDataSource(BaseDataSource):
             tables_can_be_hidden = self._selected_tables() is not None or is_wildcard(
                 configured_tables(self.postgresql_client.tables)
             )
+            tables = await self._synced_tables()
             streaming = await self._streaming_snapshot()
             try:
-                async for table in self._tables():
+                for table in tables:
                     read_streams.add(self._table_stream(table))
                     async for item in self._snapshot_table(table, streaming):
                         yield item
@@ -871,6 +1009,36 @@ class PostgreSQLDataSource(BaseDataSource):
             read_streams, tables_can_be_hidden
         ):
             yield checkpoint
+
+    async def can_continue_full_sync(self):
+        """An interrupted full sync continues only while the replication slot it created can still deliver every change since.
+
+        Documents it wrote for rows that were deleted afterwards are otherwise in no slot, and a continued sync does not delete them.
+        """
+        positions = {
+            (
+                state["lsn"],
+                state.get("slot"),
+                state.get("system"),
+                state.get("timeline"),
+            )
+            for state in map(
+                self._streaming_state, self._streaming_selection().values()
+            )
+            if state is not None
+        }
+        if not positions:
+            return True
+        if len(positions) == 1:
+            ((lsn, slot, system, timeline),) = positions
+            if await self._replication.slot_serves(
+                slot, parse_lsn(lsn), system, timeline
+            ):
+                return True
+        self._logger.info(
+            "The replication slot of the interrupted full sync is gone or was read past its start, so the full sync starts over"
+        )
+        return False
 
     def _streaming_selection(self):
         """The streams of the tables that are selected with the sync mode `streaming`, by table."""
@@ -923,30 +1091,43 @@ class PostgreSQLDataSource(BaseDataSource):
         await replication.check_row_filters(set(tables))
 
         positions = {
-            (state["lsn"], state.get("slot"))
+            (
+                state["lsn"],
+                state.get("slot"),
+                state.get("system"),
+                state.get("timeline"),
+            )
             for state in map(self._streaming_state, selection.values())
             if state is not None
         }
         if len(positions) == 1:
-            ((lsn, slot),) = positions
-            if await replication.slot_serves(slot, parse_lsn(lsn)):
+            ((lsn, slot, system, timeline),) = positions
+            if await replication.slot_serves(slot, parse_lsn(lsn), system, timeline):
                 self._logger.info(
                     f"Continuing with replication slot '{slot}' of the interrupted full sync. "
                     "Its snapshot is gone, so the remaining rows are read as they are now and streaming repeats the changes made since."
                 )
-                return StreamingSnapshot(lsn, slot, tables)  # pyright: ignore
+                return StreamingSnapshot(lsn, slot, system, timeline, tables)  # pyright: ignore
 
         # Rows that were read before the new slot starts can have changed since, unseen by it.
         for stream in selection.values():
             self._checkpoints.pop(stream, None)
         # The slot of the last completed full sync stays: if this sync fails, the stream continues from it.
         slot = replication.other_slot(self._stored_slot(selection.values()))
-        connection, lsn, snapshot = await replication.create_slot(slot)
+        connection, lsn, snapshot, system, timeline = await replication.create_slot(
+            slot
+        )
         self._logger.info(
             f"Reading the tables in the snapshot of replication slot '{slot}' at {format_lsn(lsn)}"
         )
         return StreamingSnapshot(
-            format_lsn(lsn), slot, tables, ExportedSnapshot(snapshot), connection
+            format_lsn(lsn),
+            slot,
+            system,
+            timeline,
+            tables,
+            ExportedSnapshot(snapshot),
+            connection,
         )
 
     def _stored_slot(self, streams):
@@ -1059,6 +1240,7 @@ class PostgreSQLDataSource(BaseDataSource):
             msg = "Streaming sync does not support advanced sync rules."
             raise NotImplementedError(msg)
 
+        await self._synced_tables()
         tables = await self._streamed_tables()
         replication = self._replication
         slots = {table.state.get("slot") for table in tables}
@@ -1082,6 +1264,7 @@ class PostgreSQLDataSource(BaseDataSource):
             start,
             retry_count=self.postgresql_client.retry_count,
             logger_=self._logger,
+            network_timeout=self.postgresql_client.network_timeout,
         )
         events = self._change_stream.events()
         checked = time.monotonic()
@@ -1102,7 +1285,8 @@ class PostgreSQLDataSource(BaseDataSource):
                     for table in tables:
                         yield Checkpoint(
                             table.stream,
-                            table.state | {"lsn": lsn},
+                            table.state
+                            | {"lsn": lsn, "timeline": self._change_stream.timeline},
                             complete=True,
                             source_time=event.source_time,
                         )
@@ -1140,7 +1324,7 @@ class PostgreSQLDataSource(BaseDataSource):
             )
             return
 
-        async for table in self._tables():
+        for table in await self._synced_tables():
             async for item in self._incremental_table(table):
                 yield item
 

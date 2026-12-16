@@ -20,3 +20,16 @@ Scenarios (./bg.sh <name> <script> <args> runs one in the background, output in 
 
 Cleanup
   docker rm -f $(docker ps -aq --filter name=pgh-t-); docker network rm pgh-t-net; kill $(cat es.pid)
+
+Round two
+  PGH_T_PREFIX names the containers of mkpair.sh and of t1 and t2 (default pgh-t-), PGH_LOGS the log directory.
+  t1_failover.py <major> <primary port> <standby port> [failover-slot | manual-slot] [lagging-standby] [write-past]
+      manual-slot creates the slot of the connector on the standby (PostgreSQL 16), lagging-standby stops the standby
+      before the primary dies, write-past lets the new primary write past the stored position
+  t7_conflict.py <major> <primary port> <standby port>      pair made with: PGH_T_FEEDBACK= mkpair.sh <major> <ports>
+  t5_auth.py and t6_uvloop.py: T5_PORT and T5_CONTAINER name the TLS server, PGH_CERTS the directory with good.crt, good.key,
+      bad.crt and bad.key. The server has them in /var/lib/postgresql, serves server.crt and server.key (copies of good.*)
+      and has ssl, ssl_cert_file and ssl_key_file set with ALTER SYSTEM, so that t5 can turn TLS off and swap the certificate
+  t3_pgbouncer.py: pgbouncer needs auth_type = scram-sha-256 with a userlist that has the password of pghc in plain text,
+      pool_mode = transaction and ignore_startup_parameters = extra_float_digits
+

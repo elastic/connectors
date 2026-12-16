@@ -38,6 +38,8 @@ LOGS = os.environ.get(
     "PGH_LOGS", os.path.join(tempfile.gettempdir(), "postgresql-hardening")
 )
 os.makedirs(LOGS, exist_ok=True)
+# Appended to connector ids and service names, so runs against several servers can share one Elasticsearch.
+SUFFIX = os.environ.get("PGH_SUFFIX", "")
 
 started = time.monotonic()
 failures = []
@@ -150,12 +152,16 @@ class Service:
         extra="",
         log_level="INFO",
         env=None,
+        service_extra="",
+        args=(),
     ):
         self.name = name
+        connector_ids = [cid + SUFFIX for cid in connector_ids]
         self.config = os.path.join(LOGS, f"config-{name}.yml")
         self.log_path = os.path.join(LOGS, f"service-{name}.log")
         self.process = None
         self.env = env
+        self.args = list(args)
         connectors = "".join(
             f"  - connector_id: {cid}\n    service_type: postgresql\n"
             for cid in connector_ids
@@ -163,7 +169,7 @@ class Service:
         with open(self.config, "w") as f:
             f.write(
                 f"elasticsearch:\n  host: {es_url or ES_URL}\n  bulk:\n    checkpoint:\n      interval: {checkpoint_interval}\n{extra}"
-                f"service:\n  idling: {idling}\n  heartbeat: 30\n  job_cleanup_interval: 30\n  log_level: {log_level}\n"
+                f"service:\n  idling: {idling}\n  heartbeat: 30\n  job_cleanup_interval: 30\n  log_level: {log_level}\n{service_extra}"
                 f"connectors:\n{connectors}"
             )
         open(self.log_path, "w").close()
@@ -172,8 +178,15 @@ class Service:
         self.log_file = open(self.log_path, "a")
         env = dict(os.environ)
         env.update(self.env or {})
+        command = [os.path.join(SERVICE_DIR, ".venv/bin/elastic-ingest")]
+        if "PGH_KILL" in env:
+            # The service kills itself at a named point, see killpoint.py.
+            command = [
+                os.path.join(SERVICE_DIR, ".venv/bin/python"),
+                os.path.join(HERE, "killpoint.py"),
+            ]
         self.process = subprocess.Popen(
-            [os.path.join(SERVICE_DIR, ".venv/bin/elastic-ingest"), "-c", self.config],
+            [*command, "-c", self.config, *self.args],
             stdout=self.log_file,
             stderr=subprocess.STDOUT,
             cwd=SERVICE_DIR,
@@ -288,6 +301,7 @@ class Connector:
         es_client=None,
         **config,
     ):
+        cid += SUFFIX
         self.cid = cid
         self.index = index or f"search-{cid}"
         self.database = database
@@ -359,8 +373,13 @@ class Connector:
         return (await self.es.get(index=".elastic-connectors", id=self.cid))["_source"]
 
     async def update(self, doc):
+        # The service writes to the document too.
         await self.es.update(
-            index=".elastic-connectors", id=self.cid, doc=doc, refresh=True
+            index=".elastic-connectors",
+            id=self.cid,
+            doc=doc,
+            refresh=True,
+            retry_on_conflict=5,
         )
 
     async def select(self, streams):
@@ -526,7 +545,8 @@ class Connector:
         name = await self.slot_name()
         row = await pg.fetchrow(
             "SELECT confirmed_flush_lsn::text AS confirmed, restart_lsn::text AS restart, wal_status, active, active_pid, "
-            "pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint AS retained FROM pg_replication_slots WHERE slot_name = $1",
+            "pg_wal_lsn_diff(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END, restart_lsn)::bigint AS retained "
+            "FROM pg_replication_slots WHERE slot_name = $1",
             name,
         )
         return dict(row) if row else None

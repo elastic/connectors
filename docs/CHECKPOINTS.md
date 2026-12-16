@@ -36,6 +36,7 @@ class MyDataSource(BaseDataSource):
 - `self.synced_streams()` returns the checkpoints of the last sync by stream. A full sync uses it to decide about a stream it no longer reads: a complete checkpoint has its documents deleted, an incomplete one keeps them.
 - `self._sync_cursor` still works and is written when a sync completes.
 - Raise `SnapshotRestartRequired` from `get_docs` when an interrupted full sync can't be continued. The job fails, nothing is deleted, and the next full sync starts a new snapshot.
+- `can_continue_full_sync()` is asked before a full sync continues an interrupted one. A source returns `False` when what it read before the interruption can no longer be completed into a consistent copy. The full sync then starts over with a new snapshot.
 
 A checkpoint covers everything yielded before it, in all streams. Yield one per page, not per document.
 
@@ -66,6 +67,8 @@ Returning from `get_docs` therefore means that everything was enumerated, except
 
 Nothing is deleted when the sync fails or is interrupted. The resumed sync deletes once it finishes, and documents read before the interruption are safe because they have the snapshot id.
 
+A sync that completes saves its final cursor, which ends the snapshot, before its job is marked as completed. A service that stops in between leaves a job that is still in progress and is failed by the job cleanup, and the next full sync starts a new snapshot.
+
 Documents that are deleted in the source while a snapshot runs can stay in the index until the next full sync. The same goes for a row that changes after it was read, also in the time between an interruption and the sync that continues: a continued sync does not read it again. An incremental or streaming sync picks the change up, the next full sync otherwise.
 
 An incremental sync deletes one kind of document: when the source yields a document that the basic sync rules exclude, the copy that was indexed before it stopped matching is deleted by id.
@@ -90,7 +93,7 @@ Every table is a stream named `table:<schema>.<table>`. With advanced sync rules
 
 ### Full sync
 
-A table is read in primary key order, `fetch_size` rows per statement. Every 1000 rows a checkpoint saves the primary key of the last row as text, which the next statement casts back to the column types. An interrupted full sync continues after the saved row and does not read complete tables again. A query of an advanced sync rule cannot be continued: it is complete or it is run again.
+A table is read in primary key order, `fetch_size` rows per statement, all statements of a table in one `REPEATABLE READ` transaction, so the table is read as it was at one moment ([cdc/postgresql.md](cdc/postgresql.md#tables-that-are-not-streamed)). Every 1000 rows a checkpoint saves the primary key of the last row as text, which the next statement casts back to the column types. An interrupted full sync continues after the saved row and does not read complete tables again. A query of an advanced sync rule cannot be continued: it is complete or it is run again.
 
 What a full sync does with the documents of a table:
 
@@ -103,6 +106,7 @@ What a full sync does with the documents of a table:
 | `tables` is `*` and the user has no `SELECT` privilege on the whole table, only on some columns or only other privileges | Skipped with a warning. Kept if the table was synced before |
 | Dropped, or removed from `tables` | Deleted |
 | Query of an advanced sync rule that is skipped because its id columns are missing | Kept |
+| Two tables of the sync can give rows the same document id | The sync fails before it reads and deletes nothing ([cdc/document-ids.md](cdc/document-ids.md)) |
 
 A table is read without the rows of tables that inherit from it (`FROM ONLY`), which are streams of their own.
 
@@ -115,6 +119,7 @@ Values the documents can't hold as they are:
 | Composite type | Object with the fields of the type |
 | `NaN`, `Infinity` in `real`, `double precision` and `numeric` | null |
 | Date and time values before year 1 or after year 9999, a `timestamptz` that passes year 9999 in UTC, the time `24:00` | null, with a warning. The driver can't decode them, and without this one such value fails every sync of its table |
+| A value above "Largest column value" (`max_column_size`, 1 MiB) | Text is cut to that many characters, other types are null, with a warning that names table and key ([cdc/postgresql.md](cdc/postgresql.md#wide-rows)) |
 
 Sessions of the connector use `DateStyle` ISO, also for the queries of advanced sync rules. Positions are stored as text and have to read the same whatever the role is set to.
 
@@ -169,5 +174,7 @@ When a synced table is no longer listed and the user cannot see tables it has no
 A query of an advanced sync rule that is skipped because its id columns are missing is complete, so its documents are deleted.
 
 Microsoft SQL Server makes readers wait for uncommitted rows unless `READ_COMMITTED_SNAPSHOT` is on. With the default a sync waits for a late commit, with snapshot reads `cursor_overlap` covers it as in PostgreSQL. A `rowversion` column works as a cursor column.
+
+A sync of tables that can give rows the same document id fails before it reads, as for PostgreSQL ([cdc/document-ids.md](cdc/document-ids.md)).
 
 Not covered yet: `float` (MySQL) keys or cursors, numeric positions in Oracle sessions whose decimal separator changes between syncs, and names with `%` (MySQL) or `:` (SQL Server, Oracle).

@@ -298,8 +298,18 @@ async def main():
         await owner.execute(
             "UPDATE dates SET v = 'after the future rows', u = current_date WHERE k BETWEEN 10 AND 20"
         )
-        await incremental(
-            "dates: rows changed after a date in the future was synced", ["dates"]
+        # The saved date is at most the one 14 hours ahead of UTC, which is tomorrow from 10:00 UTC on.
+        hidden = await admin.fetchval(
+            "SELECT CAST((now() AT TIME ZONE 'UTC') + interval '14 hours' AS date) > current_date"
+        )
+        clean, diffs = await incremental(
+            "dates: rows changed after a date in the future was synced",
+            ["dates"],
+            expect_clean=False,
+        )
+        check(
+            clean != hidden,
+            f"dates: rows changed after a date in the future was synced are {'hidden until the date has passed, the documented limit' if hidden else 'read'} ({len(diffs[0].stale)} stale)",
         )
         # Without a time zone only values more than 14 hours ahead of UTC are known to be in the future.
         for table, expression in (

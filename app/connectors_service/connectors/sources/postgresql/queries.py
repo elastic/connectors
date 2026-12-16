@@ -3,16 +3,40 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+import re
+
 from connectors.sources.postgresql.replication import quote_identifier, quote_literal
 from connectors.sources.shared.database.generic_database import Queries
 
 POSITION_COLUMN = "_sync_position"
 KEY_COLUMN = "_sync_key"
+OVERSIZED_COLUMN = "_sync_oversized"
 # Types with a NaN, which sorts above every number.
 NAN_TYPES = ("real", "double precision", "numeric")
 # pg_type.typcategory
 DATETIME_CATEGORY = "D"
 NUMERIC_CATEGORY = "N"
+# Categories and types whose values are small whatever they hold: numbers, dates, booleans, time spans, network addresses and enums.
+SMALL_CATEGORIES = ("N", "D", "B", "T", "I", "E")
+SMALL_TYPES = (
+    "uuid",
+    "name",
+    '"char"',
+    "oid",
+    "pg_lsn",
+    "point",
+    "line",
+    "lseg",
+    "box",
+    "circle",
+    "macaddr",
+    "macaddr8",
+)
+# Text of these types is cut at the limit, values of other types above it are left out.
+CUT_TYPES = ("text", "citext")
+# pg_column_size is the stored size, which compression can make this much smaller than the value.
+COMPRESSION_GUARD = 100
+CHARACTER_LENGTH = re.compile(r"character(?: varying)?\((\d+)\)")
 
 
 def escape_colons(sql):
@@ -52,6 +76,29 @@ def _python_limits(type_):
     if type_.startswith("time") and type_.endswith("with time zone"):
         return "CAST({c} AS time) < TIME '24\\:00\\:00'"
     return None
+
+
+def _fits(type_, limit):
+    """Whether a character type with a length can't hold more than `limit` bytes."""
+    length = CHARACTER_LENGTH.fullmatch(type_)
+    return length is not None and int(length.group(1)) * 4 <= limit
+
+
+def _oversized(type_, name, limit):
+    """Condition for a value of more than `limit` bytes, and the expression for what is indexed of such a value."""
+    if type_ in CUT_TYPES or type_.startswith("character varying"):
+        return (
+            f"octet_length({name}) > {limit}",
+            f"left(CAST({name} AS text), {limit})",
+        )
+    if type_ == "bytea":
+        return f"octet_length({name}) > {limit}", "NULL"
+    # The text is only built for a value whose stored size leaves a doubt.
+    stored = f"pg_column_size({name})"
+    return (
+        f"({stored} > {limit} OR ({stored} > {limit // COMPRESSION_GUARD} AND octet_length(CAST({name} AS text)) > {limit}))",
+        "NULL",
+    )
 
 
 def _cursor_ceiling(type_):
@@ -156,22 +203,44 @@ class PostgreSQLQueries(Queries):
             f"ORDER BY {columns} LIMIT {kwargs['limit']}"
         )
 
-    def representable(self, columns, keep, alias=None):
-        """Select list in which date and time values outside the range of Python are `NULL`.
+    def row_values(self, columns, keep, alias=None, limit=0, in_range=False):
+        """Select list for the rows of a table, `None` when every column is selected as it is.
 
-        The columns in `keep` are selected as they are.
+        With `limit`, a value of more than that many bytes is cut or left out, and the last column of the list
+        names the columns of the row this was done to. With `in_range`, date and time values outside the range
+        of Python are `NULL`. The columns in `keep` are selected as they are.
         """
         prefix = f"{alias}." if alias else ""
-        selected = []
+        selected, oversized = [], []
         for column in columns:
             name = prefix + ident(column.name)
-            limits = None if column in keep else _python_limits(column.type)
-            if limits is None:
-                selected.append(name)
-            else:
+            small = (
+                column in keep
+                or column.category in SMALL_CATEGORIES
+                or column.type in SMALL_TYPES
+                or _fits(column.type, limit)
+            )
+            limits = (
+                _python_limits(column.type) if in_range and column not in keep else None
+            )
+            if limits is not None:
                 selected.append(
                     f"CASE WHEN {limits.format(c=name)} THEN {name} END AS {ident(column.name)}"
                 )
+            elif limit and not small:
+                over, kept = _oversized(column.type, name, int(limit))
+                selected.append(
+                    f"CASE WHEN {over} THEN {kept} ELSE {name} END AS {ident(column.name)}"
+                )
+                oversized.append(f"CASE WHEN {over} THEN {literal(column.name)} END")
+            else:
+                selected.append(name)
+        if oversized:
+            selected.append(
+                f'array_remove(ARRAY[{", ".join(oversized)}], NULL) AS "{OVERSIZED_COLUMN}"'
+            )
+        elif not in_range:
+            return None
         return ", ".join(selected)
 
     def after(self, columns):
@@ -304,6 +373,25 @@ class PostgreSQLQueries(Queries):
     def wal_end(self):
         """Query to get how far the log of the server reaches, which on a standby is how far it was replayed"""
         return "SELECT CAST(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END AS text)"
+
+    def wal_sender_timeout(self):
+        """Query to get wal_sender_timeout in milliseconds"""
+        return "SELECT CAST(setting AS bigint) FROM pg_settings WHERE name = 'wal_sender_timeout'"
+
+    def blocking_transactions(self, **kwargs):
+        """Query to get the transactions the backend `pid` waits for: kind, pid or name, user, application, state and age in seconds.
+
+        Another user's state and age are only visible to a member of pg_read_all_stats. A prepared transaction holds its locks without a backend.
+        """
+        pid = int(kwargs["pid"])
+        return (
+            f"SELECT 'backend', CAST(a.pid AS text), CAST(a.usename AS text), a.application_name, a.state, "
+            f"CAST(extract(epoch FROM now() - a.xact_start) AS bigint) "
+            f"FROM pg_stat_activity a WHERE a.pid = ANY(pg_blocking_pids({pid})) "
+            f"UNION ALL SELECT 'prepared', p.gid, CAST(p.owner AS text), NULL, NULL, "
+            f"CAST(extract(epoch FROM now() - p.prepared) AS bigint) "
+            f"FROM pg_prepared_xacts p WHERE p.database = current_database() AND 0 = ANY(pg_blocking_pids({pid}))"
+        )
 
     def replication_slot(self, **kwargs):
         """Query to get the row of a replication slot as JSON, its columns differ between versions"""

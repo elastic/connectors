@@ -1060,3 +1060,52 @@ async def test_full_sync_fails_when_its_last_bulk_request_fails(
     assert job_index.source["status"] == JobStatus.ERROR.value
     assert "Elasticsearch rejected" in job_index.source["error"]
     assert set(es.docs) == ids("t", 99)
+
+
+async def test_full_sync_starts_over_when_the_source_cannot_continue(
+    es, connector_index, source, monkeypatch
+):
+    source.tables = {"t": rows(1, 2, 3, 4)}
+    es.seed(previously_synced("t", 9))
+    es.hold("t-3")
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: "t" in snapshot_streams(connector_index))
+    await crash(job, connector_index, es)
+    interrupted_snapshot = es.docs["t-1"][SNAPSHOT_FIELD]
+    given = []
+
+    async def _cannot(self):
+        given.append(dict(self._checkpoints))
+        return False
+
+    monkeypatch.setattr(source, "can_continue_full_sync", _cannot)
+    es.bulk_requests.clear()
+    await run_job(connector_index)
+
+    assert list(given[0]) == ["t"]
+    assert es.written_ids() == ["t-1", "t-2", "t-3", "t-4", "t-9"]
+    assert set(es.docs) == ids("t", 1, 2, 3, 4)
+    assert interrupted_snapshot not in {doc[SNAPSHOT_FIELD] for doc in es.docs.values()}
+
+
+async def test_snapshot_ends_before_its_job_is_marked_as_completed(
+    es, connector_index, source, monkeypatch
+):
+    source.tables = {"t": rows(1, 2)}
+    seen = []
+    done = SyncJob.done
+
+    async def _done(self, *args, **kwargs):
+        seen.append(checkpoint_state(connector_index))
+        await done(self, *args, **kwargs)
+
+    monkeypatch.setattr(SyncJob, "done", _done)
+    await run_job(connector_index)
+
+    assert seen == [
+        {
+            "streams": [{"stream": "t", "state": {"key": 2}, "complete": True}],
+            "snapshot": None,
+        }
+    ]

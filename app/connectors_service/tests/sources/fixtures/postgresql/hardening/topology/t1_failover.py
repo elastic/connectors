@@ -5,13 +5,17 @@
 #
 """Failover: the connector streams from the primary, the primary dies, the standby is promoted and the connector is pointed at it.
 
-    python t1_failover.py <major> <primary port> <standby port> [failover-slot]
+    python t1_failover.py <major> <primary port> <standby port> [failover-slot] [manual-slot] [lagging-standby] [write-past]
 
 With `failover-slot` (PostgreSQL 17) the slot of the connector is altered to FAILOVER after the full sync,
 and the standby synchronizes it (sync_replication_slots), to see what a failover slot would give.
+With `manual-slot` (PostgreSQL 16) a slot of the same name is created on the standby, as a tool that copies slots would.
+With `lagging-standby` the standby stops replaying before the primary dies, so the connector is ahead of it.
+With `write-past` the new primary then writes until its log reaches past the stored position.
 """
 
 import asyncio
+import os
 import sys
 
 import asyncpg
@@ -22,6 +26,7 @@ from h import (
     dsn,
     fresh_database,
     log,
+    lsn_int,
     run,
     section,
     wait_for,
@@ -39,7 +44,11 @@ from tcommon import (
 
 VER, PPORT, SPORT = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 FAILOVER_SLOT = "failover-slot" in sys.argv[4:]
-A, B = f"pgh-t-pg{VER}a", f"pgh-t-pg{VER}b"
+MANUAL_SLOT = "manual-slot" in sys.argv[4:]
+LAGGING = "lagging-standby" in sys.argv[4:]
+WRITE_PAST = "write-past" in sys.argv[4:]
+PREFIX = os.environ.get("PGH_T_PREFIX", "pgh-t-")
+A, B = f"{PREFIX}pg{VER}a", f"{PREFIX}pg{VER}b"
 DB = "t_fo"
 
 
@@ -101,6 +110,16 @@ async def main():
                 "the slot to be synchronized to the standby", _synced, 120, 2
             )
             log(f"slot on the standby: {dict(synced)}")
+        if MANUAL_SLOT:
+            await churn_once(owner)
+            await asyncio.sleep(3)
+            slot = await connector.slot_name()
+            created = psql(
+                B,
+                f"SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput')",
+                DB,
+            )
+            log(f"slot '{slot}' created on the standby: {created}")
         await connector.start_streaming()
         section(f"PostgreSQL {VER}: streaming from the primary under load")
         stop = asyncio.Event()
@@ -119,7 +138,7 @@ async def main():
             )
             saved_before = await connector.saved_lsn()
 
-        if "lagging-standby" in sys.argv:
+        if LAGGING:
             section(
                 "The standby stops receiving WAL while the connector keeps streaming from the primary"
             )
@@ -130,11 +149,12 @@ async def main():
             )
         section("The primary dies under load, the standby is promoted")
         sh("docker", "kill", A)
-        if "lagging-standby" in sys.argv:
+        if LAGGING:
             sh("docker", "unpause", B)
             await asyncio.sleep(3)
         stop.set()
         await task
+        replayed = psql(B, "SELECT pg_last_wal_replay_lsn()")
         log(psql(B, "SELECT pg_promote(true, 60)"))
         if FAILOVER_SLOT and "keep-standby-slots" not in sys.argv:
             # The new primary has no standby yet. With the setting left as it is, its WAL sender waits for the missing slot and the stream stalls without an error.
@@ -146,11 +166,28 @@ async def main():
             "SELECT slot_name, slot_type, wal_status, confirmed_flush_lsn::text AS confirmed, to_jsonb(s) ->> 'synced' AS synced FROM pg_replication_slots s"
         )
         log(f"slots on the new primary: {[dict(s) for s in slots]}")
+        # The job writes what it read before the primary died.
+        await asyncio.sleep(10)
         docs_before = await doc_count(connector)
         saved = await connector.saved_lsn()
         log(
             f"saved position on the connector: {saved}, new primary is at {await standby.fetchval('SELECT pg_current_wal_lsn()::text')}"
         )
+        ahead = lsn_int(saved) > lsn_int(replayed)
+        log(
+            f"the standby had replayed up to {replayed}: the connector is {'ahead of' if ahead else 'not ahead of'} the new primary"
+        )
+        if LAGGING:
+            check(ahead, "the connector read changes the new primary never had")
+        if WRITE_PAST:
+            while lsn_int(
+                await standby.fetchval("SELECT pg_current_wal_lsn()::text")
+            ) <= lsn_int(saved):
+                for _ in range(10):
+                    await churn_once(new_owner, 200)
+            log(
+                f"the new primary wrote past the stored position: now at {await standby.fetchval('SELECT pg_current_wal_lsn()::text')}"
+            )
         # While the connector still points at the dead primary.
         await asyncio.sleep(30)
         jobs = await connector.jobs("streaming")
@@ -160,9 +197,10 @@ async def main():
         log(
             f"connector status: {(await connector.doc())['status']}, error: {str((await connector.doc()).get('error'))[:200]}"
         )
+        docs_now = await doc_count(connector)
         check(
-            await doc_count(connector) == docs_before,
-            "nothing was deleted while the primary was unreachable",
+            docs_now >= docs_before,
+            f"nothing was deleted while the primary was unreachable ({docs_before} documents, then {docs_now})",
         )
         positions = await connector.positions()
         check(
@@ -180,7 +218,7 @@ async def main():
         await connector.reconfigure(port=SPORT)
         for _ in range(4):
             await churn_once(new_owner)
-        if FAILOVER_SLOT:
+        if (FAILOVER_SLOT or MANUAL_SLOT) and not ahead:
             await connector.wait_streaming(180)
             await asyncio.sleep(5)
             jobs = await connector.jobs("streaming")
@@ -219,7 +257,16 @@ async def main():
             resync = await wait_for(
                 "a resync error on the new primary", _resync, 180, 2
             )
-            log(f"streaming job on the new primary: {resync[0]['error'][:300]}")
+            log(f"streaming job on the new primary: {resync[0]['error'][:400]}")
+            if FAILOVER_SLOT or MANUAL_SLOT:
+                # Without more writes the promotion alone can move the log of the new primary past the stored position.
+                expected = ["left timeline"] + (
+                    [] if WRITE_PAST else ["after the end of the log"]
+                )
+                check(
+                    any(text in resync[0]["error"] for text in expected),
+                    f"the resync error says the new primary lacks changes ({' or '.join(expected)})",
+                )
             await asyncio.sleep(15)
             jobs = await connector.jobs("streaming")
             log(
@@ -230,9 +277,10 @@ async def main():
                 not await connector.jobs("streaming", ("pending", "in_progress")),
                 "no streaming job runs without a position",
             )
+            docs_now = await doc_count(connector)
             check(
-                await doc_count(connector) == docs_before,
-                "nothing was deleted by the failed streaming jobs",
+                docs_now >= docs_before,
+                f"nothing was deleted by the failed streaming jobs ({docs_before} documents, then {docs_now})",
             )
             await connector.oracle(
                 standby,

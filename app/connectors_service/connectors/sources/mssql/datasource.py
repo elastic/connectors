@@ -281,6 +281,13 @@ class MSSQLDataSource(CheckpointedSqlSource):
     def _table_stream(self, table):
         return f"{TABLE_STREAM_PREFIX}{self.schema}.{table}"
 
+    def _id_prefix(self, tables):
+        return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
+
+    def _id_columns(self, columns):
+        key = [column for column in columns if column.key_position is not None]
+        return sorted(key, key=lambda column: column.name)
+
     async def _doc_factory(self, client, table, columns):
         try:
             last_update_time = await client.get_table_last_update_time(table=table)
@@ -409,6 +416,18 @@ class MSSQLDataSource(CheckpointedSqlSource):
             self._logger.info(
                 f"Fetching records from the database using advanced sync rules: {advanced_rules}"
             )
+            self._check_query_ids(
+                [
+                    (
+                        rule.get("tables"),
+                        len(
+                            rule.get("id_columns")
+                            or await self.get_primary_key(tables=rule.get("tables"))
+                        ),
+                    )
+                    for rule in advanced_rules
+                ]
+            )
             for rule in advanced_rules:
                 query = rule.get("query")
                 tables = rule.get("tables")
@@ -430,6 +449,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
                     yield item
         else:
             tables, tables_can_be_hidden = await self._tables()
+            await self._check_table_ids(self.mssql_client, tables)
             capture_instances = await self._readable_capture_instances()
             for table in tables:
                 read_streams.add(self._table_stream(table))
@@ -460,6 +480,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
             return
 
         tables, _ = await self._tables()
+        await self._check_table_ids(self.mssql_client, tables)
         for table in tables:
             checkpoint = self.checkpoint(self._table_stream(table))
             state = (checkpoint.state if checkpoint is not None else None) or {}
@@ -578,6 +599,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
             raise NotImplementedError(msg)
 
         client = self.mssql_client
+        await self._check_table_ids(self.mssql_client, (await self._tables())[0])
         tables = await self._streamed_tables()
         self._logger.info(
             f"Streaming the changes of {len(tables)} tables of schema '{self.schema}' from their change tables"

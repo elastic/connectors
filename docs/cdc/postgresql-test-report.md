@@ -210,3 +210,232 @@ What blocks it:
 4. Failover is safe only in the cases that were tested (blocker 4), and nothing was run on a managed service, where most production databases of this kind live.
 
 What an operator has to know either way: a long transaction blocks full syncs of streamed tables, a full sync holds back vacuum and retains WAL while it runs, tables selected as `full` are not read in a snapshot, and one connector streams about 7,000 to 8,500 changes per second.
+
+# Round two
+
+A second round on the same connector: close the open blockers of round one, run the fixes that had only been verified in process against real servers, widen the coverage, and repeat until a full pass finds nothing. Everything above this line is round one as it was written, including its verdict. The verdict of round two is at the end.
+
+In short: the four blockers of round one are closed or, for document ids, turned into a refusal. Sixteen defects were fixed: six that round one had listed as open and ten new ones, two of those in the framework. A first attempt at the final pass found two of the ten. The final pass found one more, defect 41, at the end of a four-hour soak. The part it affects was repeated on the fix and found nothing.
+
+## Setup of round two
+
+- Code: branch `poc/postgresql-round2`, which contains the framework work on write fencing, rejected documents and lag ([operations.md](operations.md)). The final pass ran on commit `a5b3e032`, the repeat after defect 41 on `cdb8571f`.
+- Elasticsearch 9.7.0-SNAPSHOT with the streaming job type (the prototype build), two instances. Stock Elasticsearch 8.19.26 and 9.6.0, the newest released versions that could be pulled.
+- PostgreSQL 13.23, 14.25, 15.20, 16.16, 17.12 and 18.7 in Docker. Pairs of primary and standby of 16 and 17.
+- The harness of round one with new scenarios: `s8` to `s13`, `t7`, `x8`, `netproxy.py`, `killpoint.py`, see its [README](../../app/connectors_service/tests/sources/fixtures/postgresql/hardening/README.md).
+- The machine ran the scenarios of two other test efforts at the same time, with a load average of 10 to 17 on 14 cores. Times are conservative.
+
+## The open items of round one
+
+| Item | State | What was done |
+| --- | --- | --- |
+| Document ids of two tables can collide (blocker 1) | **Narrowed.** No sync that could lose rows this way runs anymore. The id scheme is unchanged and waits for a decision | Before a full, incremental or streaming sync reads, the tables it syncs are compared for ids that can collide, by name parts and by what the key columns can hold. The sync fails and names the tables. The check is in the shared SQL code, so MySQL, SQL Server and Oracle have it too. [document-ids.md](document-ids.md) is the decision record with the proposed scheme |
+| A burst of rejected documents ends the streaming job (blocker 2) | **Closed** by the framework work. Rerun here with PostgreSQL | 61 rows the mapping rejects in one transaction: the job keeps running, counts and names them, the position moves on, the other tables keep streaming. A full sync with 30 such rows completes and keeps their old documents |
+| A full sync can't start while a transaction that writes is open (blocker 3) | **Narrowed.** The wait is PostgreSQL's and can't be removed | A warning after 10 seconds and every minute names the transactions, with pid, user, application, state and age, also a prepared transaction. The error after the configurable wait names them too. The stream continues meanwhile |
+| Failover onto a standby that lagged and has since written past the stored position (blocker 4) | **Closed** for PostgreSQL 16 and 17 | System identifier and timeline are stored with the positions and compared on every connect |
+| Fix 4 (position after the end of the log) only verified in process | **Closed** | Run live on PostgreSQL 16 and 17, three times each |
+| Fixes 15, 19, 20, 21 never rerun live | **Closed** | 39 authentication and TLS cases, the publication on a standby |
+| Connections that stay open and deliver nothing | **Closed** | Statement timeout, TCP keepalive and user timeout, and a liveness check of the replication connection. All configurable |
+| Tables selected as `full` are not read in one snapshot | **Closed** | One `REPEATABLE READ` transaction per table |
+| Wide rows: 1.2 to 1.6 GB of memory, documents above 3 MiB dropped | **Closed** | Large row changes are reduced while they arrive, values are cut or left out by the database, with a warning that names table and key |
+| PostgreSQL 13, 14, 15 and 18 | **Closed** | The core ladder ran on each |
+| Kill points by position | **Closed** | Nine named points, ten kills each |
+| Slot invalidation on a standby by a recovery conflict | **Closed** | Provoked on 16 and 17 |
+| Write fencing between two services | **Closed** by the framework work. Rerun here with PostgreSQL | A frozen worker past the takeover time, default and lowered |
+| Released stock Elasticsearch | **Narrowed** | 8.19.26 and 9.6.0 pass, both only with `ALLOW_ES_VERSION_MISMATCH=true`: the service refuses an Elasticsearch with another major version or an older minor version than its own 9.7.0, and no 9.7 is released |
+| Managed services | **Open.** Reviewed against their documentation, not tested | [postgresql.md](postgresql.md#managed-services) |
+| A soak longer than 75 minutes | **Closed** | 240 minutes, which found defect 41, and 90 minutes on the fix |
+
+## Defects found in round two
+
+Numbers continue those of round one. "Known" means round one listed it as an open item, the others were found by the runs of this round.
+
+| # | Severity | Defect | Found by | Root cause | Fix |
+| --- | --- | --- | --- | --- | --- |
+| 26 | high | Known. Rows of two tables with the same document id replace each other | `s1.py coll` | `_` in a table name is not encoded | The sync is refused. The scheme is unchanged |
+| 27 | high | Known. After a failover to a standby that lagged, once the new primary had written past the stored position, the stream continued and never applied the changes in between | `t1_failover.py ... lagging-standby write-past` | A position was compared with the end of the log only | System identifier and timeline are stored, `IDENTIFY_SYSTEM` and `TIMELINE_HISTORY` on every connect |
+| 28 | high | Known. A full sync of a table selected as `full` missed rows whose key moved behind the reader, and deleted their documents: 1,237 to 1,326 rows of 300,000 | `x6.py` | Every page was its own statement | One `REPEATABLE READ` transaction per table: 0 missing, 0 duplicate in three runs |
+| 29 | high | An interrupted full sync that could not keep its replication slot left documents of deleted rows in the index for good: 81 to 476 documents in the runs that hit it | Kill points `before_swap` and `after_swap` (2 of 20), restart of PostgreSQL during a full sync on PostgreSQL 18 | The continued sync read the streamed tables again under a new slot, in the old snapshot. Documents the interrupted part had written kept the snapshot id, so the sweep kept them, and their deletes were before the start of the new slot | A data source can refuse to continue an interrupted full sync (`can_continue_full_sync`). PostgreSQL does when the slot is gone or was read past its start, and the full sync starts over. Framework and SDK |
+| 30 | high | A full sync that completed while its service was stopped left a completed job with an unfinished snapshot. The next full sync continued it: it read nothing and deleted nothing | The same kill points: the harness stops the service the moment the job says completed | The job was marked completed before the final cursor was saved | The cursor is saved first. Framework |
+| 31 | medium | Known. A statement or a stream on a connection that was dropped without notice never returned. Reproduced on round-one code: no answer after 90 seconds, when the test gave up | `s8.py`, `s8b.py` | No timeout and no keepalive on any of the three kinds of connection | `query_timeout`, `network_timeout`, liveness of the replication connection |
+| 32 | medium | A worker that hangs kept the replication slot. The worker that took its job over failed with "replication slot is active" until `wal_sender_timeout` ended the old connection, and never recovered with `wal_sender_timeout = 0`. With a takeover time of 10 seconds every takeover cost failed jobs and 53 to 77 seconds | `s11.py zombie` | Only a full sync ended the backend that reads a slot | A streaming job that starts ends that backend. One that connects again only ends its own old backend |
+| 33 | medium | Known. A row with a 200 MB value took the service to 1.2 GB of memory, which it kept | `x4.py` | The whole row change was buffered and decoded, and rows were read whole | Row changes above 1 MiB are reduced on arrival, values above `max_column_size` are cut or left out in SQL: 73 to 111 MB in the same run |
+| 34 | medium | Known. A full sync that waits for an open transaction said nothing for 300 seconds and then said "look for a long-running transaction" | `s9.py` | No lookup of what the slot waits for | Warnings and an error that name the transactions, `slot_creation_timeout` |
+| 35 | low | The slot request that timed out left a backend that created the slot once the transaction it waited for ended, with nobody to read it | `s9.py`: two slots after the failed full sync | Closing the connection does not end a backend that waits for a lock | The backend is terminated |
+| 36 | low | A standby that invalidated the slot for a recovery conflict ended the connection with "canceling statement due to conflict with recovery". The job failed with that text, and only the job after it asked for a full sync. On PostgreSQL 16 the reason read "its WAL was removed" | `t7_conflict.py` | The error was not retried, so the check of the slot did not run. PostgreSQL 16 has `conflicting` and no reason | The stream connects again, the check decides. The reason names the conflict and `hot_standby_feedback` |
+| 37 | low | On a standby the release of streaming resources failed with the raw error of `DROP PUBLICATION` | `t7_conflict.py` | Only "permission denied" was handled | A warning with the statement to run on the primary |
+| 38 | low | A timeout of the driver failed a job with the text "TimeoutError" and nothing else | `s8b.py` | The driver raises it without a message | The message says what did not answer and which settings apply |
+| 39 | medium | Fix 32 did not free the slot: the backend of the frozen worker was terminated and kept the slot until `wal_sender_timeout` all the same | First final pass, `s11.py zombie 10` | PostgreSQL does not end a WAL sender whose client does not read on the first `pg_terminate_backend`. It blocks while it sends its last message, and ends when asked again. Shown in isolation: still active 8 seconds after one call, gone within a second of the second | The backend is asked again every second until the slot is free |
+| 40 | medium | A streaming job failed with "column t.extra2 does not exist" when a column was dropped while its table was streamed. The next job continued | First final pass, `s3.py` on PostgreSQL 13 | Introduced in this round: rows are read with a list of columns, and the list was only read again when it came from an earlier read, not when the table changed between the read of the list and the read of the rows | A failed statement is repeated whenever the columns differ from the ones it named |
+| 41 | high | An incremental sync after a full sync of a connector with streamed tables missed the rows of incremental tables that changed while the full sync read the tables before them: 4,721 rows missing and 22,428 stale of 312,402 at the end of the soak. The next full sync repaired them | Final pass, `s13.py`, the check of the incremental tables at its end. `s14.py` shows it in one full sync | Present in round one. Every table is read in the snapshot of the replication slot, which is taken when the full sync starts. The cursor value the first incremental sync starts from was read outside that snapshot, when the read of the table began: 473 seconds later in the soak. `cursor_overlap` of 300 seconds hid every gap shorter than that, so no shorter scenario saw it | The cursor value is read in the snapshot the rows are read in |
+
+Every fix has a unit test in `tests/sources/test_postgresql*.py`, `tests/sources/test_generic_database.py`, `tests/sources/test_sql_checkpointing.py` or `tests/test_checkpointing.py`.
+
+Defects 29 and 30 deserve a note. Both made a full sync leave wrong documents behind while every job reported success, both need an interruption at the wrong moment, and round one ran the scenarios that could have shown them (kills during full syncs, restarts of PostgreSQL) without hitting them: with three kills at random times the windows were missed. Ten kills at each named point found them twice in twenty.
+
+## Measurements of round two
+
+| What | Result |
+| --- | --- |
+| A silent replication connection (proxy that stops forwarding, `network_timeout` 8 s, `wal_sender_timeout` 10 s) | Noticed after 10.0 to 10.5 s. The same streaming job continued on a new connection |
+| Every connection silent while streaming | The job failed after 26 to 30 s, positions kept, nothing deleted |
+| Only the query connections silent while streaming | The job failed after 23 to 25 s |
+| The snapshot connection of a full sync silent | The full sync completed, the pages are read on other connections |
+| Every connection silent during a full sync, before an incremental sync | Failed after 21 s and 22 to 23 s. A full sync that was stalled while it created its slot failed after 341 s, the wait for open transactions |
+| Packets dropped with `iptables` on Linux, statement timeout 600 s, network timeout 8 s | A full sync failed 30 to 31 s after the packets stopped, a streaming job after 45 s, through keepalive and `TCP_USER_TIMEOUT` |
+| The same statement on round-one code | No answer after 90 s, when the test gave up |
+| Full sync of a `full` table of 300,000 rows during about 3,000 key moves and 1,200 deletes | 0 rows missing, 0 with two documents, in three runs. Round one: 1,237 to 1,326 missing. The read took 55 s and left 12,000 to 33,000 dead tuples, which autovacuum removed |
+| Values of 1, 10, 50 and 200 MB, a 5 MB `jsonb`, updates and inserts of 50 MB rows while streaming | 73 to 111 MB of memory. Round one: 1.2 to 1.6 GB. Every row is indexed, the text cut at 1 MiB, the `jsonb` as null, 13 warnings with table and key |
+| WAL retained by the two slots during a full sync of 1.5 million rows at 9 MiB of WAL per second | The sync took 342 s and 3,058 MiB of WAL were written. The slot of the stream retained up to 3,454 MiB, the new one 2,943 MiB, and the WAL directory grew by 3,072 MiB: the two overlap, the cost is the WAL of the sync and not twice that. The old slot was dropped within a second of the first streaming job after the sync |
+| Catching up after that load | The stream applied about ten million row changes later than they were made: 18,881 rows were still behind 16 minutes after the writes stopped |
+| Frozen worker, takeover time 60 s | The other service streamed 65 s after the freeze. Nothing stale or resurrected after the frozen worker woke up, in 2 rounds |
+| Frozen worker, takeover time 10 s | The other service streamed 13 and 33 s after the freeze, without a failed job, and had caught up with what was written meanwhile 13 and 53 s later. Before the fix every takeover had failed jobs in between |
+| Frozen worker, `wal_sender_timeout = 0` | The other service streamed and caught up as with the default. Before the fix the stream never recovered |
+| Lag reported in `sync_health` | Idle 0.4 to 10 s (the server answers every 10 s), under load 0.3 to 0.5 s, PostgreSQL frozen for 45 s: `lagging` and `stalled`, healthy again afterwards |
+| 61 rows the mapping rejects, in one transaction | The streaming job kept running and recorded 61 rejected documents with their stream. The rows kept their old documents until they were repaired in the database |
+| Slot invalidated at `max_slot_wal_keep_size` (64 MB), service frozen, 400 MB of WAL | One resync error "was invalidated (wal_removed)", no restart loop, nothing deleted, repaired by a full sync |
+| The same during a full sync | The full sync completed, the first streaming job asked for a full sync. A full sync that writes more WAL than the server keeps never reaches streaming |
+| A new slot waits for an open transaction, wait 30 s | Warning after 10 s, error after 39 to 41 s, both with pid, user, application, and for the user's own backends state and age. The stream converged meanwhile |
+
+## Limits found or confirmed in round two
+
+- **The id scheme is unchanged.** Tables whose ids can collide are refused, also when no row collides today. See [document-ids.md](document-ids.md).
+- **PgBouncer without prepared statement support** fails now and then, more often than in round one: 3 of 8 syncs in one run, a stream that did not catch up within a minute in another, nothing in the final pass. Round one saw 1 of 16. Tables are now read in one transaction each, which takes a server connection out of the pool for that time, so the statements outside of it land on other server connections more often. With prepared statement support every sync passed.
+- **A standby without `hot_standby_feedback`** invalidates the slot again and again: on PostgreSQL 16 the slot of the repairing full sync was invalidated within a minute.
+- **A row that exceeds the field limit of the index** stops the stream until someone acts: three failed jobs in 90 seconds, no hang. Policy of the framework.
+- **A server set back in time on its timeline**, such as a file system snapshot started without recovery, is not detected.
+- **A full sync that is continued** still does not read again what the interrupted part read, for tables that are not streamed. A row of such a table that changes or is deleted between the interruption and the continuation keeps its old document until the next full sync, as documented in round one.
+- **The wait for a new slot on a connection that stopped forwarding** ends after "Wait for open transactions" (300 s), not after the network timeout, and the message then names no transaction.
+- **A stream that is overloaded stays behind for long.** After 150 seconds at 76,000 changes per second the connector, at 6,100 per second on a loaded machine, was 24 minutes behind and still applying. Nothing was lost, the index equalled the table once the rest was applied.
+- **A `date` cursor with one value in the future** hides the changes of the day from 10:00 UTC on, until the date has passed. The documented limit of round one, seen again when a scenario ran after that hour. The next full sync repairs it.
+- **A service that streams can take more than 60 seconds to stop.** Seen at the end of both soaks and once at a kill point. The harness killed it, nothing was wrong afterwards. Not analysed.
+- **Lowering `streaming_takeover_timeout`** below about 15 seconds gains little: the job is taken over sooner, and the new worker then needs the time to connect and to replay from the last saved position.
+
+## Not tested in round two
+
+- **Managed services.** Reviewed against documentation only. Aurora's failover behaviour for logical slots is not documented and has to be tried before streaming is relied on there.
+- **PostgreSQL failover slots created by the connector.** It does not create them. The runs used slots that were altered or created by hand.
+- **Kerberos, client certificates, channel binding, token authentication.**
+- **Several connectors on one database** with streaming, and one index written by two connectors.
+- **The Kibana side.**
+- **More than one Elasticsearch node.** Write fencing was proven by the framework work on a single node, and here too.
+- **Advanced sync rules under failures.** They ran in the sync rule scenarios only.
+- **MySQL, SQL Server and Oracle with the id check, live.** Unit tests only.
+- **Values above 200 MB**, and tables with more than a few hundred columns with the size limit.
+- **The whole matrix on the last commit.** After defect 41 only the part it affects ran again, on PostgreSQL 17: versions 13, 14, 15 and 18, the topology scenarios and the scale scenarios ran on the commit before the fix.
+- **The driver error of the 240-minute soak** ("cannot switch to state 12") was not reproduced or analysed.
+- **Linux as the platform of the service** for everything except the packet-drop scenario. The service ran on macOS.
+
+## Shared files touched in round two
+
+| File | Change |
+| --- | --- |
+| `connectors/sources/shared/database/generic_database.py` | `check_document_ids` and what it needs. `hash_id` and `encode_id_value` are unchanged |
+| `connectors/sources/shared/database/sql_source.py` | `_check_table_ids`, `_check_query_ids` and their hooks in `CheckpointedSqlSource` |
+| `connectors/sources/mysql/datasource.py`, `mssql/datasource.py`, `oracle/datasource.py` | Call the check before a full, incremental or streaming sync reads |
+| `connectors/sync_job_runner.py` | The final cursor is saved before a job is marked as completed. A data source is asked whether an interrupted full sync can continue |
+| `connectors/checkpoints.py` | `SyncCheckpoints.start_over` |
+| `libs/connectors_sdk/connectors_sdk/source.py` | `BaseDataSource.can_continue_full_sync`, default `True` |
+| `tests/test_checkpointing.py`, `tests/sources/test_generic_database.py`, `tests/sources/test_sql_checkpointing.py` | Tests of the above |
+| `docs/CHECKPOINTS.md`, `docs/cdc/postgresql.md`, `docs/cdc/document-ids.md` | Behaviour, limits, the decision record |
+
+## The final pass
+
+The whole matrix of round one and the scenarios of round two, on the final code. A first attempt was stopped after 25 minutes: it had found defects 39 and 40. They were fixed, and the pass started again from the beginning on commit `a5b3e032`.
+
+**New defects found by the final pass: 1.** Defect 41, found by the check of the incremental tables at the end of the soak. It was fixed in `cdb8571f`.
+
+**New defects found by the repeat of the affected part: 0.** The fix changes how a full sync reads the cursor of a table, so these ran again on `cdb8571f` with PostgreSQL 17:
+
+| Scenario | Iterations | Checks | Result |
+| --- | --- | --- | --- |
+| `s14.py`, new: full syncs while rows are written, each followed by an incremental sync, `cursor_overlap` 0 | 2 rounds on `a5b3e032`, 3 on the fix | 12 and 13 | `a5b3e032`: both rounds fail, 3,614 rows missing and 4,105 stale in the first. Fix: pass |
+| Column values, `s1.py` types, names and collisions, `s2.py`, `s3.py`, `s6.py` | as in the table below | 368 | pass |
+| `s4.py` | 30 incremental syncs | 68 | pass, after one check was made independent of the time of day, see below |
+| `s5a.py`, `s7.py`, `s5b.py`, `s5d.py` | 15 kills, 3 failed full syncs, 24 injections, 1 | 153 | pass |
+| `s10.py`: the 4 kill points of a full sync and the 2 around the drop of the old slot | 5 each, 35 kills | 204 | pass |
+| Soak `s13.py`, now with an incremental sync and a check of the incremental tables every 10 minutes | 90 minutes, 80,613 write transactions, 23 schema changes, 13 faults, 3 full and 18 incremental syncs | 52 | pass |
+
+One finding of the final pass is open and not counted above, because no document was wrong: in the 240-minute soak one streaming job failed with `InternalClientError: cannot switch to state 12; another operation (2) is in progress`, an error of the driver about a connection that is used while another statement on it has not ended. It followed a stalled connection. The next job continued from the saved position. It happened once in 240 minutes with 33 faults, and not in the 90-minute soak. Root cause not established.
+
+"Checks" are assertions of the harness, across all iterations. Every scenario ends with the oracle.
+
+| Scenario | PostgreSQL | Iterations | Checks | Result |
+| --- | --- | --- | --- | --- |
+| Column values (`probe_types.py`) | 17 | 88 values | 88 | pass |
+| Key types and identities (`s1.py types`): 51 tables, full, incremental, streaming | 13, 14, 15, 17, 18 | 3 + 3 + 4 rounds each | 125 each | pass |
+| Names (`s1.py names`) | 13, 14, 15, 17, 18 | 3 + 3 + 4 rounds each | 53 each | pass |
+| Id collision refused (`s1.py coll`) | 13, 14, 15, 17, 18 | full, incremental, streaming, two connectors | 15 each | pass |
+| Schema objects (`s2.py`) | 13, 14, 15, 17, 18 | 2 full, 3 streaming rounds | 22 each | pass |
+| Change semantics (`s3.py`) | 13, 14, 15, 17, 18 | 1 run, 5 rounds of random writers | 51 each | pass |
+| Incremental (`s4.py`) | 13, 14, 15, 17, 18 | 30 incremental syncs | 68 each | pass |
+| Sync rules (`s6.py`) | 13, 14, 15, 17, 18 | 1 | 14 each | pass |
+| SIGKILL at random times (`s5a.py`) | 13, 14, 15, 17, 18 | 15 kills each | 51 each | pass |
+| Failed full sync (`s7.py`) | 13, 14, 15, 17, 18 | 3 each | 10 each | pass |
+| PostgreSQL failures and interference (`s5b.py`) | 13, 14, 15, 17, 18 | 26 or 27 injections each | 58 to 60 each | pass |
+| Two services, configuration, selection (`s5d.py`) | 13, 14, 15, 17, 18 | 1 each | 38 each | pass |
+| SIGKILL at named points (`s10.py`): 4 in a full sync, 3 in a streaming job, 2 around the drop of the old slot | 17 | 10 each, 89 kills | 556 | 550 pass, 6 failed for the harness, see below. The full sync points again with the corrected check, 9 kills: 65 pass |
+| Elasticsearch 429, 503, slow, rejected documents, frozen, killed (`s5c.py`) | 17 | 12 injections | 32 | pass on the second run. In the first, 2 checks failed for the harness, see below |
+| Silent connections through a proxy (`s8.py`) | 17 | 2 rounds of 6 stalls | 36 | pass with `slot_creation_timeout` 45. In the first run 1 of 36 failed for the harness, see below. A silent replication connection was noticed after 10 seconds, a silent query connection after 21 to 30 |
+| Dropped packets on Linux (`s8b.py`) | 17 | 2 rounds of 2 | 20 | pass |
+| Open transactions at slot creation (`s9.py`) | 17 | 4 cases | 30 | pass |
+| Frozen worker, takeover 60 s, 10 s, and with `wal_sender_timeout = 0` (`s11.py zombie`) | 17 | 2 + 2 + 1 rounds | 41 | pass: nothing stale or resurrected |
+| Rejected documents, lag, epochs across job types (`s11.py`) | 17 | 1 each | 28 | pass |
+| Slot invalidated at `max_slot_wal_keep_size` (`s12.py`) | 17 | 2 rounds of 2 | 26 | pass |
+| Failover with a slot on the standby that lagged (`t1_failover.py`) | 16, 17 | 3 each | 69 | pass: "after the end of the log" or "left timeline" every time |
+| The same, the new primary wrote past the position | 16, 17 | 3 each | 69 | pass: "left timeline" every time |
+| Failover with a slot on a standby that had everything, and without a slot | 16, 17 | 1 each | 27 | pass: continued on the new timeline, and one resync error |
+| Standby: full sync, streaming, vacuum on the primary (`t2_standby.py`) | 16, 17 | 1 each | 30 | 29 pass. On 17 the slot needed 64 s on an idle primary, the check allows 60 |
+| Slot on a standby invalidated by a recovery conflict (`t7_conflict.py`) | 16, 17 | 1 each | 20 | pass |
+| Authentication and TLS of both connections (`t5_auth.py`) | 17 | 40 cases | 40 | pass, with the cases that failed before fixes 15, 20 and 21 |
+| PgBouncer 1.26.1, transaction mode, with and without prepared statements (`t3_pgbouncer.py`) | 17 | 8 syncs and a stream each | 22 | pass |
+| `--uvloop` (`t6_uvloop.py`) | 17 | 1 | 11 | pass |
+| Stock Elasticsearch 9.6.0 and 8.19.26 (`t4_stock.py`) | 17 | 1 each | 68 | pass with `ALLOW_ES_VERSION_MISMATCH=true`, refused at startup without |
+| Scale (`x1` to `x6`) | 17 | 1 each, `x3` and `x4` twice | 59 | `x3` (600 tables), `x4` (wide rows, 80 to 114 MB), `x6` (keys that move under a full sync) pass. `x1`: 12,000,025 rows in 2,660 s, 4,511 documents per second, 111 MB. `x2`, `x3b`, `x5`: 6 checks failed for the harness or for an overload the scenario means to cause, see below |
+| Soak (`s13.py`) | 17 | 240 minutes, 153,701 write transactions, 58 schema changes, 33 faults, 8 full and 23 incremental syncs | 99 | 98 pass: 46 oracle checks of the streamed tables, no document of an unchanged table deleted, memory 41 to 116 MB, 100 file descriptors, 7 connections and 1 slot at most. 1 failed: defect 41 |
+
+Checks that failed in the final pass, and why none of them is counted as a defect:
+
+| Check | Why |
+| --- | --- |
+| `s10.py`, 5 of the full sync points: "one slot is left" | The harness looked before the streaming job had dropped the old slot. It was gone 18 seconds later. The check now waits up to 60 seconds |
+| `s10.py after_swap`: "the service was killed at the point" | The service took more than 60 seconds to stop and the harness killed it. The slot had been dropped, the oracle passes |
+| `s5c.py`, 2 checks after the slow Elasticsearch step | The step ran into the known limit of a sync that is slower than its checkpoints, and the harness continued as if it had not. The step is bounded now |
+| `s8.py`: the stall during slot creation ended after 341 seconds | That is `slot_creation_timeout` (300) plus the detection, the documented bound. The scenario now sets 45 |
+| `t2_standby.py` on 17: the slot took 64 seconds | A slot on a standby waits for the next running-transactions record of an idle primary. PostgreSQL behaviour, in [postgresql.md](postgresql.md) |
+| `x1.py`: no oracle at the end | The count request of the harness timed out after the sync. `x2.py` compared the same 12 million rows afterwards: equal |
+| `x2.py`, 3 checks: a resumed attempt deleted 23 documents, the third attempt did not resume | The connector still had the nearly finished snapshot of a run that was stopped by hand. The second attempt resumed that one, completed and deleted the documents of 23 deleted rows, which is correct, so the third had nothing to resume. The final attempt resumed after a kill, read 2.5% of the rows twice and ended equal to PostgreSQL |
+| `x3b.py`, 2 checks: positions saved 5 and 2 times in 90 seconds | The check expected the position of an idle server to be saved on every keepalive. It is saved when it moves |
+| `x5.py`: index differs from the table 606 seconds after the ramp | The step of 76,000 changes per second left more than the scenario waits for: the connector applied 6,100 per second and was 24 minutes behind when the service was stopped. Started again, it applied the rest in 180 seconds and the index equalled the table. The harness reported "caught up" when its wait of 900 seconds ran out |
+| `s4.py` in the repeat: rows changed after a date in the future was synced | The documented limit: the saved value of a `date` cursor is at most the date 14 hours ahead of UTC, which is tomorrow from 10:00 UTC on. The pass ran before that hour, the repeat after it. The check now states which of the two applies |
+
+## Where PostgreSQL uses the framework work
+
+The framework branch wired PostgreSQL into lag reporting itself (commit times and keepalive clocks as `source_time`). Round two added two things on top of it:
+
+- **Fencing lets a starting job end the old reader.** A streaming job that starts terminates the backend that still reads its slot. That is only safe because a replaced worker can't write anymore: its documents and positions are refused by the write epoch. Before fencing, the slot was the only thing that kept two workers apart.
+- **`can_continue_full_sync`** is a new question of the framework to a data source, asked before an interrupted full sync continues.
+
+Rejected documents, lag and takeover times need nothing from the connector. The scenarios in `s11.py` ran them with PostgreSQL.
+
+## Verdict of round two
+
+**Full and incremental syncs: ready for production on self-managed PostgreSQL 13 to 18**, with three conditions.
+
+- The schema passes the id check, or the tables that can collide are synced by separate connectors. The id scheme itself is undecided.
+- The connector connects directly, or through PgBouncer 1.21 or later with prepared statement support.
+- Managed services are a first deployment, not a tested platform: plain reads are what every client does there, and nothing ran against one.
+
+What supports it: every scenario of both rounds passes on five major versions, a table is now read as one snapshot, a silent connection ends a sync within a bound, wide rows no longer decide the memory of the service, and no run of either round deleted a document it should have kept. What a user has to accept: a full sync that is continued after an interruption keeps what it read before, the read holds back vacuum for as long as a table takes, and tables whose ids can collide are refused.
+
+**Streaming: not ready for unattended production. Ready for a supervised pilot** on self-managed PostgreSQL 16 to 18, and on 13 to 15 against a primary.
+
+What blocks it:
+
+1. **Managed services are untested**, and that is where failover is automatic and slots are handled differently. Aurora's behaviour for logical slots on failover is not documented. The timeline check is the right mechanism and was shown on PostgreSQL 16 and 17 only.
+2. **The defect rate did not reach zero over a full pass.** Round two fixed sixteen defects, ten of them new, two of those in the way a full sync completes and continues, which round one had tested without finding them. The first attempt at a final pass still found two, the final pass one more: defect 41 had been there since round one and needed a full sync of more than five minutes followed by a check that no scenario made. Only the repeat of the affected part was clean. That is not a clean full pass. A second team or a longer run would be the next evidence.
+3. **The platform under it is a prototype**: the streaming job type of Elasticsearch, and write fencing that was proven on a single node.
+4. **Operating it needs care that is not automated**: a full sync retains the WAL of its whole duration and holds back vacuum, a slot that falls behind is invalidated and costs a full sync, a standby needs `hot_standby_feedback`, one connector applies 7,000 to 8,500 changes per second, and nothing alerts on lag yet.
+5. **The id scheme** has to be decided before indices exist that a later change would rewrite.
+
+What speaks for it: the stream survived every failure that was thrown at it in both rounds without a wrong or lost document once the fixes were in, including 89 kills at named points, failover onto a standby that lagged, a frozen worker, invalidated slots and soaks of 240 and 90 minutes with a fault every seven minutes.

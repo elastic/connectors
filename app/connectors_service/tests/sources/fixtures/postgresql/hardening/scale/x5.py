@@ -34,7 +34,7 @@ from xs import expect_agg, statements
 
 PHASES = sys.argv[1:] or ["ramp", "unrelated", "overrun", "backpressure"]
 ROWS = 2_000_000
-CONTAINER = "pgh-x-pg17"
+CONTAINER = os.environ.get("PGH_X_CONTAINER", "pgh-x-pg17")
 SCRIPTS = {
     "update.sql": "\\set k random(1, 2000000)\nUPDATE load SET v = v + 1 WHERE k = :k;\n",
     "insert.sql": "INSERT INTO load (k) VALUES (nextval('kseq'));\n",

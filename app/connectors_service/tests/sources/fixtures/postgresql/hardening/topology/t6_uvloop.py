@@ -9,6 +9,7 @@ Against pgh-t-auth (port 19530, TLS with certs/good.crt):    PGH_PG_PORT=19530 p
 """
 
 import asyncio
+import os
 import sys
 
 from h import (
@@ -33,7 +34,13 @@ async def main():
     await setup_tables(owner, rows=30000)
     cid = "pgh-t-uv" if UVLOOP else "pgh-t-nouv"
     connector = Connector(
-        cid, DB, port=PG_PORT, ssl_enabled=True, ssl_ca=open("certs/good.crt").read()
+        cid,
+        DB,
+        port=PG_PORT,
+        ssl_enabled=True,
+        ssl_ca=open(
+            os.path.join(os.environ.get("PGH_CERTS", "certs"), "good.crt")
+        ).read(),
     )
     await connector.create()
     service = Service(

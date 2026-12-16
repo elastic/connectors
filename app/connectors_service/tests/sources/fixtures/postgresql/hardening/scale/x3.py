@@ -135,8 +135,7 @@ async def main():
         while time.monotonic() - t0 < 120:
             name = NAMES[n % N]
             await owner.execute(
-                f"UPDATE {name} SET v = md5(random()::text) WHERE k = $1",
-                rnd.randint(1, ROWS),
+                f"UPDATE {name} SET v = md5(random()::text) WHERE k = (SELECT max(k) FROM {name})"
             )
             if n % 50 == 0:
                 await owner.execute(
@@ -172,8 +171,7 @@ async def main():
         await connector.start_streaming(timeout=300)
         for name in NAMES:
             await owner.execute(
-                f"UPDATE {name} SET v = md5(random()::text) WHERE k = $1",
-                rnd.randint(1, ROWS),
+                f"UPDATE {name} SET v = md5(random()::text) WHERE k = (SELECT max(k) FROM {name})"
             )
         await connector.expect_clean(
             admin,
@@ -186,7 +184,8 @@ async def main():
         check(
             sum(len(d.stale) for d in diffs) == N - 3
             and not any(d.missing or d.resurrected for d in diffs),
-            "the other 597 tables are untouched by streaming (one stale row each)",
+            f"the other {N - 3} tables are untouched by streaming, one stale row each (stale {sum(len(d.stale) for d in diffs)}, "
+            f"missing {sum(len(d.missing) for d in diffs)}, resurrected {sum(len(d.resurrected) for d in diffs)})",
         )
         await connector.stop_streaming()
         await connector.sync("full", timeout=3600)

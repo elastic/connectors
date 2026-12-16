@@ -32,6 +32,7 @@ from connectors.sources.postgresql.cdc import (
     StreamedTable,
     StreamingSetupError,
     TableIdentity,
+    describe_blockers,
     object_name,
 )
 from connectors.sources.postgresql.client import (
@@ -39,8 +40,9 @@ from connectors.sources.postgresql.client import (
     ExportedSnapshot,
     PostgreSQLClient,
     SnapshotLostError,
+    TableSnapshot,
 )
-from connectors.sources.postgresql.queries import PostgreSQLQueries
+from connectors.sources.postgresql.queries import OVERSIZED_COLUMN, PostgreSQLQueries
 from connectors.sources.postgresql.replication import (
     Keepalive,
     ReplicationServerError,
@@ -49,6 +51,7 @@ from connectors.sources.postgresql.replication import (
 )
 from tests.sources.test_postgresql_checkpointing import (
     COLUMNS,
+    TABLE_SNAPSHOT,
     FakeDatabase,
     FakeTable,
     configuration,
@@ -84,6 +87,7 @@ OTHER = f"{NAME}_b"
 SLOTS = (NAME, OTHER)
 QUIET = None
 FIRST_LSN = 0x1000
+SYSTEM = "7000000000000000001"
 
 
 class ServerError(Exception):
@@ -105,9 +109,24 @@ class FakeConnection:
         self.database = database
         self.closed = False
         self.streaming = False
+        self.backend_pid = 4711
+        self.queries = []
+
+    async def identify_system(self):
+        if self.database.identify_error is not None:
+            raise self.database.identify_error
+        return self.database.system, self.database.timeline
+
+    async def timeline_history(self, timeline):
+        return dict(self.database.history)
 
     async def query(self, sql):
         database = self.database
+        self.queries.append(sql)
+        if sql.startswith("SET "):
+            return []
+        if database.slot_wait is not None:
+            await database.slot_wait.wait()
         (name,) = [
             name
             for name in SLOTS
@@ -189,6 +208,13 @@ class FakeReplicatedDatabase(FakeDatabase):
         self.stream = deque()
         self.started_from = []
         self.flushed = []
+        self.system = SYSTEM
+        self.timeline = 1
+        self.history = {}
+        self.identify_error = None
+        self.wal_sender_timeout = 60000
+        self.blockers = []
+        self.slot_wait = None
 
     def client(self, **kwargs):
         self.retry_count = kwargs["retry_count"]
@@ -234,6 +260,10 @@ class FakeReplicatedDatabase(FakeDatabase):
             ]
         if query == queries.wal_end():
             return [(self.wal_end,)]
+        if query == queries.wal_sender_timeout():
+            return [(self.wal_sender_timeout,)]
+        if query == queries.blocking_transactions(pid=4711):
+            return list(self.blockers)
         if query == queries.publication_row_filters(name=NAME):
             return [("public", name) for name in self.row_filters]
         if query.startswith("WITH RECURSIVE tree"):
@@ -262,11 +292,16 @@ class FakeReplicatedDatabase(FakeDatabase):
                 self.executed.append("drop slot" if name == NAME else "drop other slot")
                 return [("",)]
         assert query.startswith("SELECT pg_terminate_backend(")
-        (slot,) = [
+        readers = [
             slot
             for slot in self.slots.values()
             if query == queries.terminate_backend(pid=slot["active_pid"])
         ]
+        if not readers:
+            # A backend that reads no slot, such as one that waits to create one.
+            self.terminated.append(int(query.split("(")[1].rstrip(")")))
+            return [(True,)]
+        (slot,) = readers
         self.terminated.append(slot["active_pid"])
         slot["active_pid"] = None
         return [(True,)]
@@ -486,6 +521,8 @@ async def test_full_sync_reads_in_the_snapshot_of_a_new_slot(
         "cursor": None,
         "lsn": "0/1000",
         "slot": NAME,
+        "system": SYSTEM,
+        "timeline": 1,
         "oid": database.oid("a"),
         "key": ["id"],
         "key_types": ["integer"],
@@ -499,6 +536,21 @@ async def test_full_sync_reads_in_the_snapshot_of_a_new_slot(
     assert [connection.closed for connection in database.connections] == [True]
 
 
+async def test_full_sync_reads_the_cursor_of_an_incremental_table_in_the_snapshot(
+    es, connector_index, database
+):
+    database.data = {"a": table(1), "b": table(1, 2)}
+    select(connector_index, streaming=["a"])
+    connector_index.source["selected_streams"].append(
+        {"name": stream("b"), "sync_mode": "incremental", "cursor_field": "updated_at"}
+    )
+
+    await full_sync(connector_index)
+
+    assert database.high_water_snapshots == ["snapshot-1"]
+    assert streams(connector_index)[stream("b")]["state"]["cursor"]["value"]
+
+
 async def test_full_sync_without_streaming_tables_creates_no_slot(
     es, connector_index, database
 ):
@@ -509,7 +561,7 @@ async def test_full_sync_without_streaming_tables_creates_no_slot(
 
     assert database.slot is None
     assert database.executed == []
-    assert database.snapshots == [None]
+    assert database.snapshots == [TABLE_SNAPSHOT]
 
 
 async def test_full_sync_skips_a_streaming_table_that_does_not_exist(
@@ -928,7 +980,6 @@ async def test_streaming_needs_a_full_sync_when_positions_belong_to_different_sl
             ),
             "Increase max_replication_slots",
         ),
-        (asyncio.TimeoutError(), "long-running transaction"),
         (ReplicationServerError({"C": "XX000", "M": "internal"}), "internal"),
     ],
 )
@@ -991,7 +1042,7 @@ async def test_interrupted_full_sync_continues_with_its_slot(
 
     assert database.read_ids == ["a_3", "a_4"]
     # The snapshot ended with the interrupted job, the slot still starts where it was taken.
-    assert database.snapshots == [None]
+    assert database.snapshots == [TABLE_SNAPSHOT]
     assert position(connector_index, "a") == "0/1000"
     assert database.snapshots_exported == 1
     assert set(es.docs) == ids("a", 1, 2, 3, 4)
@@ -1073,6 +1124,8 @@ async def test_streaming_writes_the_documents_a_full_sync_writes(
         "cursor": None,
         "lsn": "0/1200",
         "slot": NAME,
+        "system": SYSTEM,
+        "timeline": 1,
         "oid": database.oid("a"),
         "key": ["id"],
         "key_types": ["integer"],
@@ -1336,9 +1389,17 @@ async def test_streaming_hands_on_a_large_transaction_before_it_ends(database):
     ] == [[("1",), ("2",)], [("3",), ("4",)], [("5",)], Position(0x1100)]
 
 
-def change_stream(database, batch_size=10, retry_count=0, start=FIRST_LSN):
+def change_stream(
+    database, batch_size=10, retry_count=0, start=FIRST_LSN, network_timeout=60
+):
     tables = [
-        StreamedTable(name, stream(name), database.oid(name), database.key(name), {})
+        StreamedTable(
+            name,
+            stream(name),
+            database.oid(name),
+            database.key(name),
+            {"system": SYSTEM, "timeline": 1},
+        )
         for name in database.data
     ]
     return ChangeStream(
@@ -1350,6 +1411,7 @@ def change_stream(database, batch_size=10, retry_count=0, start=FIRST_LSN):
         batch_size=batch_size,
         retry_count=retry_count,
         logger_=Mock(),
+        network_timeout=network_timeout,
     )
 
 
@@ -1518,6 +1580,14 @@ async def test_streaming_needs_a_full_sync_when_the_publication_is_dropped_while
                 "invalidation_reason": "rows_removed",
             },
             "rows_removed",
+        ),
+        (
+            {
+                "confirmed_flush_lsn": "0/1000",
+                "wal_status": "reserved",
+                "conflicting": True,
+            },
+            "set hot_standby_feedback = on",
         ),
         (
             {"confirmed_flush_lsn": "0/1001", "wal_status": "reserved"},
@@ -1912,7 +1982,7 @@ def test_table_identity_without_a_problem():
     assert TableIdentity("a", 1, "d", ("id",), ()).problem("public") is None
 
 
-def real_client():
+def real_client(**kwargs):
     return PostgreSQLClient(
         host="db",
         port=5432,
@@ -1925,6 +1995,7 @@ def real_client():
         ssl_ca="",
         logger_=Mock(),
         retry_count=1,
+        **kwargs,
     )
 
 
@@ -2000,12 +2071,13 @@ async def test_client_reads_a_page_in_an_exported_snapshot():
 
 
 async def test_client_reads_rows_by_their_keys_as_text():
-    client = real_client()
+    client = real_client(max_column_size=0)
     client.engine = FakeEngine()
     key = FakeTable(
         key=("tenant", "seq"),
         columns={"seq": "integer", "tenant": "character varying(8)"},
     ).columns
+    client.table_columns = AsyncMock(return_value=key)
 
     columns, rows = await client.rows_by_key("orders", key, [("1", "a"), ("2", "b")])
 
@@ -2021,7 +2093,7 @@ async def test_client_reads_rows_by_their_keys_as_text():
 
 
 async def test_client_reads_values_python_cannot_hold_as_null():
-    client = real_client()
+    client = real_client(max_column_size=0)
     client.engine = FakeEngine(undecodable="SELECT k.*, t.*")
     columns = [
         Column("id", "integer", "N", 0),
@@ -2054,12 +2126,13 @@ def test_queries_keep_the_columns_a_table_is_ordered_by():
     other = Column("until", "time(3) with time zone", "D", None)
     queries = PostgreSQLQueries()
 
-    assert queries.representable([key, other], [key]) == (
+    assert queries.row_values([key, other], [key], in_range=True) == (
         '"at", CASE WHEN CAST("until" AS time) < TIME \'24\\:00\\:00\' THEN "until" END AS "until"'
     )
-    assert queries.representable([key], []) == (
+    assert queries.row_values([key], [], in_range=True) == (
         'CASE WHEN "at" < TIME \'24\\:00\\:00\' THEN "at" END AS "at"'
     )
+    assert queries.row_values([key, other], [key]) is None
 
 
 async def test_client_runs_statements_and_opens_replication_connections():
@@ -2079,7 +2152,14 @@ async def test_client_runs_statements_and_opens_replication_connections():
     ) as connect:
         assert await client.replication_connection() == "connection"
     connect.assert_awaited_once_with(
-        "db", 5432, "admin", "changeme", "xe", ssl_context=None
+        "db",
+        5432,
+        "admin",
+        "changeme",
+        "xe",
+        ssl_context=None,
+        wait_seconds=60,
+        network_timeout=60,
     )
 
 
@@ -2250,3 +2330,721 @@ async def test_change_stream_asks_the_server_for_its_clock(database):
     changes._send_status(reply=True)
 
     assert changes._connection.send_status.call_args.args[2] is True
+
+
+def collide_with(database, connector_index):
+    """Adds a table whose ids can equal those of the streamed table `user`."""
+    database.data["user_role"] = table(5)
+    select(connector_index, streaming=["user"], full=["user_role"])
+
+
+def user_table():
+    return FakeTable(
+        {"tenant": "role", "id": 5, "name": "a", "updated_at": 1},
+        key=("tenant", "id"),
+        columns={"tenant": "text"} | COLUMNS,
+    )
+
+
+async def test_full_sync_creates_no_slot_when_ids_can_collide(
+    es, connector_index, database
+):
+    database.data = {"user": user_table()}
+    collide_with(database, connector_index)
+
+    error = await failed_full_sync(connector_index)
+
+    assert "table 'user' and table 'user_role'" in error
+    assert database.slots == {}
+    assert database.executed == []
+    assert database.connections == []
+    assert es.docs == {}
+
+
+async def test_streaming_does_not_start_when_ids_can_collide(
+    es, connector_index, database
+):
+    database.data = {"user": user_table()}
+    await prepared(es, connector_index, database, "user")
+    collide_with(database, connector_index)
+    lsn = position(connector_index, "user")
+
+    error = await failed_streaming(connector_index)
+
+    assert "table 'user' and table 'user_role'" in error
+    assert database.started_from == []
+    assert position(connector_index, "user") == lsn
+
+
+def replication(database, **kwargs):
+    logger = Mock()
+    return LogicalReplication(database, "1", logger, **kwargs), logger
+
+
+@pytest.mark.parametrize(
+    "timeline, history, lsn, problem, current",
+    [
+        pytest.param(1, {}, 0x1000, None, 1, id="same-timeline"),
+        pytest.param(2, {1: 0x1000}, 0x1000, None, 2, id="left-at-the-position"),
+        pytest.param(3, {1: 0x2000, 2: 0x3000}, 0x1000, None, 3, id="left-later"),
+        pytest.param(
+            2, {1: 0xFFF}, 0x1000, "left timeline 1 at 0/FFF", 2, id="left-earlier"
+        ),
+        pytest.param(
+            3, {2: 0x5000}, 0x1000, "does not continue timeline 1", 3, id="other-past"
+        ),
+    ],
+)
+async def test_timeline_problem(database, timeline, history, lsn, problem, current):
+    database.timeline = timeline
+    database.history = history
+    checked, _ = replication(database)
+
+    found = await checked.timeline_problem(FakeConnection(database), SYSTEM, 1, lsn)
+
+    assert found[1] == current
+    if problem is None:
+        assert found[0] is None
+    else:
+        assert problem in found[0]
+
+
+async def test_timeline_problem_of_another_cluster(database):
+    database.system = "7000000000000000002"
+    checked, _ = replication(database)
+
+    problem, _ = await checked.timeline_problem(
+        FakeConnection(database), SYSTEM, 1, 0x1000
+    )
+
+    assert "database cluster 7000000000000000002" in problem
+    assert SYSTEM in problem
+
+
+async def test_server_that_does_not_identify_itself_is_not_a_timeline_problem(database):
+    database.identify_error = ReplicationServerError({"C": "0A000", "M": "no"})
+    checked, logger = replication(database)
+
+    assert await checked.timeline_problem(
+        FakeConnection(database), SYSTEM, 1, 0x1000
+    ) == (None, 1)
+    assert "can't be detected" in str(logger.warning.call_args)
+
+
+async def test_streaming_continues_on_a_new_timeline_that_has_its_position(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.timeline = 2
+    database.history = {1: 0x1000}
+    database.changes(Keepalive(0x1100, False))
+
+    _, job_index, task = start_streaming(connector_index)
+    await streamed(connector_index, database, 0x1100)
+    await stop(task)
+
+    assert streams(connector_index)[stream("a")]["state"]["timeline"] == 2
+    assert database.started_from == ["0/1000"]
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        (
+            lambda database: (
+                setattr(database, "timeline", 2),
+                setattr(database, "history", {1: 0xFFF}),
+            ),
+            "left timeline 1 at 0/FFF, before the stored position 0/1000",
+        ),
+        (
+            lambda database: setattr(database, "system", "7000000000000000002"),
+            "database cluster 7000000000000000002",
+        ),
+    ],
+)
+async def test_streaming_needs_a_full_sync_on_a_server_without_its_history(
+    es, connector_index, database, change, reason
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    change(database)
+    # The new primary has written past the stored position.
+    database.wal_end = "FF/0"
+
+    error = await failed_streaming(connector_index)
+
+    assert reason in error
+    assert "Run a full sync" in error
+    assert database.started_from == []
+    assert position(connector_index, "a") is None
+
+
+async def test_interrupted_full_sync_starts_over_on_another_timeline(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2, 3, 4)}
+    select(connector_index, streaming=["a"])
+    await interrupt_full_sync(es, connector_index, database)
+    database.read_ids.clear()
+    database.timeline = 2
+    database.history = {1: 0x500}
+    database.next_lsn = 0x2000
+
+    await full_sync(connector_index)
+
+    assert database.read_ids == ["a_1", "a_2", "a_3", "a_4"]
+    assert database.snapshots_exported == 2
+    state = streams(connector_index)[stream("a")]["state"]
+    assert (state["lsn"], state["timeline"]) == ("0/2000", 2)
+
+
+async def test_change_stream_ends_a_connection_that_stays_silent(database):
+    database.data = {"a": table(1)}
+    database.slot = {"confirmed_flush_lsn": "0/1000", "wal_status": "reserved"}
+    database.wal_sender_timeout = 0
+    changes = change_stream(database, network_timeout=6)
+
+    with pytest.raises(ConnectionError, match="sent nothing for 6 seconds"):
+        async for _ in changes.events():
+            pass
+
+    assert [connection.closed for connection in database.connections] == [True]
+
+
+async def test_change_stream_does_not_count_silence_across_messages(database):
+    database.data = {"a": table(1)}
+    database.slot = {"confirmed_flush_lsn": "0/1000", "wal_status": "reserved"}
+    database.wal_sender_timeout = 0
+    changes = change_stream(database, network_timeout=6)
+    database.changes(QUIET, QUIET, Keepalive(0x1100, False), QUIET, QUIET)
+
+    assert Position(0x1100) in await events_until_position(changes, 0x1100)
+
+
+@pytest.mark.parametrize(
+    "network_timeout, wal_sender_timeout, limit",
+    [(60, 30000, 60), (60, 300000, 300), (60, 0, 60), (0, 300000, 0)],
+)
+async def test_silence_limit_follows_the_timeout_of_the_server(
+    database, network_timeout, wal_sender_timeout, limit
+):
+    database.data = {"a": table(1)}
+    database.slot = {"confirmed_flush_lsn": "0/1000", "wal_status": "reserved"}
+    database.wal_sender_timeout = wal_sender_timeout
+    changes = change_stream(database, network_timeout=network_timeout)
+
+    await changes._open()
+    changes.close()
+
+    assert changes._silence_limit == limit
+
+
+BLOCKERS = [
+    ("backend", "77", "app", "psql", "idle in transaction", 512),
+    ("prepared", "gid-1", "batch", None, None, 7200),
+]
+
+
+@pytest.fixture
+def short_slot_waits():
+    with (
+        patch("connectors.sources.postgresql.cdc.SLOT_WAIT_POLL_SECONDS", 0.01),
+        patch("connectors.sources.postgresql.cdc.SLOT_WAIT_NOTICE_SECONDS", 0.02),
+        patch("connectors.sources.postgresql.cdc.SLOT_WAIT_REPEAT_SECONDS", 0.02),
+    ):
+        yield
+
+
+async def test_slot_that_waits_too_long_names_the_open_transactions(
+    database, short_slot_waits
+):
+    database.slot_wait = asyncio.Event()
+    database.blockers = BLOCKERS
+    created, logger = replication(database, slot_creation_timeout=0.1)
+
+    with pytest.raises(StreamingSetupError) as error:
+        await created.create_slot(NAME)
+
+    message = str(error.value)
+    assert f"did not create replication slot '{NAME}' within 0.1 seconds" in message
+    assert (
+        "backend 77 of user 'app' (application 'psql'), idle in transaction, open for 512 seconds"
+        in message
+    )
+    assert (
+        "prepared transaction 'gid-1' of user 'batch', open for 7200 seconds" in message
+    )
+    warnings = [str(call) for call in logger.warning.call_args_list]
+    assert len(warnings) >= 2
+    assert all("backend 77 of user 'app'" in warning for warning in warnings)
+    assert [connection.closed for connection in database.connections] == [True]
+    assert database.slots == {}
+    assert database.terminated == [4711]
+
+
+async def test_slot_is_created_once_the_open_transactions_ended(
+    database, short_slot_waits
+):
+    database.slot_wait = asyncio.Event()
+    database.blockers = BLOCKERS[:1]
+    created, logger = replication(database, slot_creation_timeout=5)
+    asyncio.get_running_loop().call_later(0.06, database.slot_wait.set)
+
+    connection, lsn, snapshot, system, timeline = await created.create_slot(NAME)
+
+    assert (lsn, snapshot, system, timeline) == (FIRST_LSN, "snapshot-1", SYSTEM, 1)
+    assert connection.queries == [
+        "SET idle_in_transaction_session_timeout = 0",
+        f'CREATE_REPLICATION_SLOT "{NAME}" LOGICAL pgoutput',
+    ]
+    assert not connection.closed
+    assert "fails after 5 seconds" in str(logger.warning.call_args)
+
+
+async def test_slot_wait_without_visible_transactions(database, short_slot_waits):
+    database.slot_wait = asyncio.Event()
+    database.rows = AsyncMock(side_effect=[[], Exception("down"), Exception("down")])
+    created, logger = replication(database, slot_creation_timeout=0.05)
+
+    with pytest.raises(StreamingSetupError, match="pg_prepared_xacts"):
+        await created.create_slot(NAME)
+
+
+def test_blockers_of_other_users_are_described_without_state_and_age():
+    assert describe_blockers([("backend", "9", "app", "", None, None)]) == (
+        "backend 9 of user 'app'"
+    )
+    assert describe_blockers([]) == ""
+
+
+def sized_client(**kwargs):
+    client = real_client(**kwargs)
+    client.table_columns = AsyncMock()
+    return client
+
+
+BODY = Column("body", "text", "S", None)
+PAGE_KEY = Column("id", "integer", "N", 0)
+
+
+async def test_client_reads_the_columns_again_when_a_statement_no_longer_fits():
+    client = sized_client()
+    renamed = Column("text", "text", "S", None)
+    client.table_columns.side_effect = [[PAGE_KEY, BODY], [PAGE_KEY, renamed]]
+    gone = ProgrammingError("SELECT", None, Exception("column body does not exist"))
+    read = AsyncMock(
+        side_effect=[(["id", "body"], [(1, "a")]), gone, (["id", "text"], [(1, "a")])]
+    )
+
+    await client._rows_of("orders", [PAGE_KEY], read)
+    assert await client._rows_of("orders", [PAGE_KEY], read) == (
+        ["id", "text"],
+        [(1, "a")],
+    )
+
+    assert client.table_columns.await_count == 2
+    assert '"text"' in read.await_args.args[0]
+
+
+async def test_client_does_not_repeat_a_statement_that_fails_with_fresh_columns():
+    client = sized_client()
+    client.table_columns.return_value = [PAGE_KEY, BODY]
+    read = AsyncMock(side_effect=denied("SELECT"))
+
+    with pytest.raises(ProgrammingError):
+        await client._rows_of("orders", [PAGE_KEY], read)
+
+    assert read.await_count == 1
+
+
+async def test_client_forgets_the_columns_of_a_table_that_changed():
+    client = sized_client()
+    client.table_columns.return_value = [PAGE_KEY, BODY]
+    read = AsyncMock(return_value=(["id", "body"], [(1, "a")]))
+
+    await client._rows_of("orders", [PAGE_KEY], read)
+    await client._rows_of("orders", [PAGE_KEY], read)
+    assert client.table_columns.await_count == 1
+
+    client.forget_columns("orders")
+    client.forget_columns("unknown")
+    await client._rows_of("orders", [PAGE_KEY], read)
+    assert client.table_columns.await_count == 2
+
+
+async def test_client_takes_out_and_logs_the_values_above_the_size_limit():
+    client = sized_client(max_column_size=1000)
+    client.table_columns.return_value = [PAGE_KEY, BODY]
+    names = ["id", "body", OVERSIZED_COLUMN, "_sync_position"]
+    rows = [(1, "a", [], ["1"]), (2, "cut", ["body"], ["2"]), (3, None, None, ["3"])]
+    read = AsyncMock(return_value=(names, rows))
+
+    assert await client._rows_of("orders", [PAGE_KEY], read) == (
+        ["id", "body", "_sync_position"],
+        [(1, "a", ["1"]), (2, "cut", ["2"]), (3, None, ["3"])],
+    )
+
+    (warning,) = [str(call) for call in client._logger.warning.call_args_list]
+    assert (
+        "Table 'orders', row {'id': 2}: body above the limit of 1000 bytes" in warning
+    )
+
+
+async def test_client_logs_the_first_rows_above_the_size_limit_and_counts_the_rest():
+    client = sized_client(max_column_size=1000)
+    for key in range(2000):
+        client._log_oversized("orders", {"id": key}, ["body"])
+
+    warnings = [str(call) for call in client._logger.warning.call_args_list]
+    assert len(warnings) == 12
+    assert "row {'id': 9}" in warnings[9]
+    assert "1000 rows with a value above the limit" in warnings[10]
+    assert "2000 rows" in warnings[11]
+
+
+async def test_client_reads_a_table_without_a_snapshot_it_cannot_open():
+    client = real_client()
+    client.engine = Mock(connect=AsyncMock(side_effect=OSError("down")))
+
+    assert await client.table_snapshot() is None
+    assert "reading it without one" in str(client._logger.warning.call_args)
+
+    connection = AsyncMock()
+    connection.execute.side_effect = OSError("reset")
+    client.engine = Mock(connect=AsyncMock(return_value=connection))
+
+    assert await client.table_snapshot() is None
+    connection.close.assert_awaited_once()
+
+
+async def test_client_opens_a_snapshot_that_may_stay_idle():
+    client = real_client()
+    connection = AsyncMock()
+    client.engine = Mock(connect=AsyncMock(return_value=connection))
+
+    snapshot = await client.table_snapshot()
+
+    assert snapshot.connection is connection
+    connection.execution_options.assert_awaited_once_with(
+        isolation_level="REPEATABLE READ", postgresql_readonly=True
+    )
+    assert [str(call.args[0]) for call in connection.execute.await_args_list] == [
+        "SET LOCAL idle_in_transaction_session_timeout = 0",
+        "SELECT 1+1",
+    ]
+    await snapshot.close()
+    await snapshot.close()
+    connection.close.assert_awaited_once()
+
+
+def snapshot_connection(outcome):
+    connection = AsyncMock()
+    connection.execute = AsyncMock(side_effect=[outcome])
+    return connection
+
+
+async def test_client_reads_a_page_in_the_snapshot_of_its_table():
+    client = real_client()
+    client._page = AsyncMock()
+    result = Mock(keys=Mock(return_value=["id"]), fetchall=Mock(return_value=[(1,)]))
+    snapshot = TableSnapshot(snapshot_connection(result))
+
+    assert await client._snapshot_page("SELECT 1", {"key_0": "1"}, snapshot) == (
+        ["id"],
+        [(1,)],
+    )
+    client._page.assert_not_awaited()
+
+
+async def test_client_reads_on_without_a_table_snapshot_that_is_gone():
+    client = real_client()
+    client._page = AsyncMock(return_value=(["id"], [(2,)]))
+    connection = snapshot_connection(OSError("connection reset"))
+    snapshot = TableSnapshot(connection)
+
+    assert await client._snapshot_page("SELECT 1", None, snapshot) == (["id"], [(2,)])
+    assert await client._snapshot_page("SELECT 1", None, snapshot) == (["id"], [(2,)])
+
+    assert snapshot.connection is None
+    connection.close.assert_awaited_once()
+    assert connection.execute.await_count == 1
+    client._logger.warning.assert_called_once()
+    assert "reading the rest of the table as it is now" in str(
+        client._logger.warning.call_args
+    )
+
+
+async def test_client_ends_a_table_snapshot_whose_statement_failed():
+    client = real_client()
+    client._page = AsyncMock()
+    connection = snapshot_connection(denied("SELECT"))
+    snapshot = TableSnapshot(connection)
+
+    with pytest.raises(ProgrammingError):
+        await client._snapshot_page("SELECT 1", None, snapshot)
+
+    assert snapshot.connection is None
+    connection.close.assert_awaited_once()
+    client._page.assert_not_awaited()
+
+
+async def test_client_keeps_a_table_snapshot_after_a_value_it_cannot_decode():
+    client = real_client()
+    connection = snapshot_connection(ValueError("year 10000 is out of range"))
+    snapshot = TableSnapshot(connection)
+
+    with pytest.raises(ValueError):
+        await client._snapshot_page("SELECT 1", None, snapshot)
+
+    assert snapshot.connection is connection
+
+
+def test_queries_cut_text_and_leave_out_other_values_above_the_limit():
+    queries = PostgreSQLQueries()
+    columns = [
+        PAGE_KEY,
+        BODY,
+        Column("title", "character varying", "S", None),
+        Column("raw", "bytea", "U", None),
+        Column("doc", "jsonb", "U", None),
+        Column("tags", "text[]", "A", None),
+        Column("ref", "uuid", "U", None),
+        Column("day", "date", "D", None),
+        Column("amount", "numeric(10,2)", "N", None),
+        Column("mood", "mood", "E", None),
+    ]
+    stored = 'pg_column_size("{0}")'
+    large = (
+        "(" + stored + " > 1000 OR (" + stored + " > 10 "
+        'AND octet_length(CAST("{0}" AS text)) > 1000))'
+    )
+
+    assert queries.row_values(columns, [PAGE_KEY], limit=1000) == ", ".join(
+        [
+            '"id"',
+            'CASE WHEN octet_length("body") > 1000 THEN left(CAST("body" AS text), 1000) ELSE "body" END AS "body"',
+            'CASE WHEN octet_length("title") > 1000 THEN left(CAST("title" AS text), 1000) ELSE "title" END AS "title"',
+            'CASE WHEN octet_length("raw") > 1000 THEN NULL ELSE "raw" END AS "raw"',
+            f'CASE WHEN {large.format("doc")} THEN NULL ELSE "doc" END AS "doc"',
+            f'CASE WHEN {large.format("tags")} THEN NULL ELSE "tags" END AS "tags"',
+            '"ref"',
+            '"day"',
+            '"amount"',
+            '"mood"',
+            (
+                "array_remove(ARRAY["
+                "CASE WHEN octet_length(\"body\") > 1000 THEN 'body' END, "
+                "CASE WHEN octet_length(\"title\") > 1000 THEN 'title' END, "
+                "CASE WHEN octet_length(\"raw\") > 1000 THEN 'raw' END, "
+                f"CASE WHEN {large.format('doc')} THEN 'doc' END, "
+                f"CASE WHEN {large.format('tags')} THEN 'tags' END"
+                f'], NULL) AS "{OVERSIZED_COLUMN}"'
+            ),
+        ]
+    )
+
+
+def test_queries_select_every_column_as_it_is_without_a_limit():
+    queries = PostgreSQLQueries()
+
+    assert queries.row_values([PAGE_KEY, BODY], [PAGE_KEY], limit=0) is None
+    assert queries.row_values([PAGE_KEY, BODY], [PAGE_KEY, BODY], limit=1000) is None
+    assert queries.row_values([PAGE_KEY], [], limit=1000) is None
+
+
+def test_queries_limit_the_values_of_a_joined_table():
+    queries = PostgreSQLQueries()
+    odd = Column("it's: big", "text", "S", None)
+
+    assert queries.row_values([PAGE_KEY, odd], [PAGE_KEY], alias="t", limit=5) == (
+        't."id", CASE WHEN octet_length(t."it\'s\\: big") > 5 '
+        'THEN left(CAST(t."it\'s\\: big" AS text), 5) ELSE t."it\'s\\: big" END AS "it\'s\\: big", '
+        "array_remove(ARRAY[CASE WHEN octet_length(t.\"it's\\: big\") > 5 THEN 'it''s\\: big' END], NULL) "
+        f'AS "{OVERSIZED_COLUMN}"'
+    )
+
+
+async def test_client_limits_the_values_of_pages_and_of_rows_read_by_key():
+    client = real_client(max_column_size=1000)
+    client.engine = FakeEngine()
+    client.table_columns = AsyncMock(return_value=[PAGE_KEY, BODY])
+    select = client.queries.row_values([PAGE_KEY, BODY], [PAGE_KEY], limit=1000)
+    joined = client.queries.row_values(
+        [PAGE_KEY, BODY], [PAGE_KEY], alias="t", limit=1000
+    )
+
+    async for _ in client.table_pages("orders", [PAGE_KEY]):
+        pass
+    await client.rows_by_key("orders", [PAGE_KEY], [("1",)])
+
+    page, by_key = [statement for statement, _ in client.engine.statements]
+    assert page.startswith(f"SELECT {select}, ARRAY[")
+    assert by_key.startswith(f"SELECT k.*, {joined} FROM (SELECT")
+
+
+def test_client_bounds_statements_and_connecting():
+    assert real_client()._get_connect_args() == {
+        "server_settings": {"DateStyle": "ISO, MDY"},
+        "command_timeout": 300,
+        "timeout": 60,
+    }
+    assert real_client(query_timeout=0, network_timeout=0)._get_connect_args() == {
+        "server_settings": {"DateStyle": "ISO, MDY"}
+    }
+
+
+async def test_slot_read_by_a_backend_the_user_may_not_end_is_not_dropped(database):
+    database.slots[NAME] = {"confirmed_flush_lsn": "0/1000", "active_pid": 815}
+    rows = database.rows
+
+    async def _rows(query):
+        if query == database.queries.terminate_backend(pid=815):
+            raise denied(query)
+        return await rows(query)
+
+    database.rows = _rows
+    dropped, _ = replication(database)
+
+    with pytest.raises(StreamingSetupError) as error:
+        await dropped.drop_slot(NAME)
+
+    assert "read by backend 815 of another user" in str(error.value)
+    assert "SELECT pg_terminate_backend(815)" in str(error.value)
+    assert NAME in database.slots
+
+
+async def test_client_says_what_did_not_answer_when_the_driver_times_out():
+    client = real_client()
+    client.retry_count = 1
+    client.engine = Mock(connect=Mock(side_effect=asyncio.TimeoutError()))
+
+    with pytest.raises(TimeoutError, match="did not answer.*within 300 seconds"):
+        await client.rows("SELECT 1")
+    with pytest.raises(TimeoutError, match="PostgreSQL on .* did not answer"):
+        await client.get_cursor("SELECT 1")
+
+
+def test_row_values_leave_short_character_columns_alone():
+    queries = PostgreSQLQueries()
+    key = Column("id", "integer", "N", 0)
+    short = Column("code", "character varying(10)", "S", None)
+    long = Column("body", "character varying(600000)", "S", None)
+
+    assert queries.row_values([key, short], [key], limit=1024 * 1024) is None
+    assert 'left(CAST("body" AS text), 1048576)' in queries.row_values(
+        [key, long], [key], limit=1024 * 1024
+    )
+
+
+async def test_stream_that_starts_ends_the_worker_that_still_reads_its_slot(database):
+    database.data = {"a": table(1)}
+    database.slot = {
+        "confirmed_flush_lsn": "0/1000",
+        "wal_status": "reserved",
+        "active_pid": 815,
+    }
+    changes = change_stream(database)
+
+    await changes._open()
+    changes.close()
+
+    assert database.terminated == [815]
+
+
+async def test_stream_that_reconnects_only_ends_its_own_lost_connection(database):
+    database.data = {"a": table(1)}
+    database.slot = {"confirmed_flush_lsn": "0/1000", "wal_status": "reserved"}
+    changes = change_stream(database)
+    await changes._open()
+    changes.close()
+    own = changes._backend_pid
+
+    database.slot["active_pid"] = 815
+    await changes._open()
+    changes.close()
+    assert database.terminated == []
+
+    database.slot["active_pid"] = own
+    await changes._open()
+    changes.close()
+    assert database.terminated == [own]
+
+
+def test_stream_connects_again_after_a_recovery_conflict(database):
+    database.data = {"a": table(1)}
+    changes = change_stream(database)
+    conflict = ReplicationServerError(
+        {"C": "40001", "M": "canceling statement due to conflict with recovery"}
+    )
+
+    assert changes._retryable(conflict)
+    assert not changes._retryable(ReplicationServerError({"C": "42601", "M": "syntax"}))
+
+
+async def test_full_sync_that_lost_its_slot_deletes_what_it_wrote_for_rows_that_are_gone(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2, 3, 4)}
+    select(connector_index, streaming=["a"])
+    await interrupt_full_sync(es, connector_index, database)
+    assert "xe_public_a_1" in es.docs
+    # The delete is in no slot: the slot of the interrupted sync is gone, the next one starts after it.
+    database.data["a"].rows.pop(0)
+    database.slot = None
+    database.next_lsn = 0x2000
+
+    await full_sync(connector_index)
+
+    assert set(es.docs) == {"xe_public_a_2", "xe_public_a_3", "xe_public_a_4"}
+    assert position(connector_index, "a") == "0/2000"
+
+
+async def test_reader_that_does_not_end_is_asked_again(database):
+    replication = LogicalReplication(database, "1", Mock())
+    database.slot = {"active_pid": 4711}
+    asked = []
+
+    async def _rows(query):
+        if query.startswith("SELECT pg_terminate_backend("):
+            asked.append(query)
+            if len(asked) == 2:
+                database.slot["active_pid"] = None
+            return [(True,)]
+        return [(json.dumps(database.slot),)]
+
+    with (
+        patch.object(database, "rows", side_effect=_rows),
+        patch("connectors.sources.postgresql.cdc.SLOT_TERMINATE_AGAIN", 0.05),
+    ):
+        await replication.end_reader(NAME)
+
+    assert len(asked) == 2
+
+
+async def test_client_repeats_a_statement_when_the_table_changed_after_its_columns_were_read():
+    client = sized_client()
+    renamed = Column("text", "text", "S", None)
+    client.table_columns.side_effect = [[PAGE_KEY, BODY], [PAGE_KEY, renamed]]
+    gone = ProgrammingError("SELECT", None, Exception("column body does not exist"))
+    read = AsyncMock(side_effect=[gone, (["id", "text"], [(1, "a")])])
+
+    assert await client._rows_of("orders", [PAGE_KEY], read) == (
+        ["id", "text"],
+        [(1, "a")],
+    )
+    assert read.await_count == 2
+
+
+async def test_client_gives_up_on_a_table_that_keeps_changing():
+    client = sized_client()
+    client.table_columns.side_effect = [
+        [PAGE_KEY, Column(f"c{n}", "text", "S", None)] for n in range(10)
+    ]
+    read = AsyncMock(side_effect=denied("SELECT"))
+
+    with pytest.raises(ProgrammingError):
+        await client._rows_of("orders", [PAGE_KEY], read)
+
+    assert read.await_count == 4

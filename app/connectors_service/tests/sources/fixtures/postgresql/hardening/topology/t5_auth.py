@@ -19,11 +19,12 @@ from h import check, failures, object_name, q, section
 
 from connectors.sources.postgresql import PostgreSQLDataSource
 
-PORT = 19530
-C = "pgh-t-auth"
+PORT = int(os.environ.get("T5_PORT", "19530"))
+C = os.environ.get("T5_CONTAINER", "pgh-t-auth")
+CERTS = os.environ.get("PGH_CERTS", "certs")
 HBA = "/var/lib/postgresql/data/pg_hba.conf"
-GOOD_CA = open("certs/good.crt").read()
-BAD_CA = open("certs/bad.crt").read()
+GOOD_CA = open(os.path.join(CERTS, "good.crt")).read()
+BAD_CA = open(os.path.join(CERTS, "bad.crt")).read()
 logging.basicConfig(level=logging.CRITICAL)
 if os.environ.get("PGH_PATCHED"):
     import apply_patched

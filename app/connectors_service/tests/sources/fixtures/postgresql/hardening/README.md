@@ -22,7 +22,7 @@ cd tests/sources/fixtures/postgresql/hardening
 PY=../../../../../.venv/bin/python
 ```
 
-Environment: `PGH_ES` (Elasticsearch URL), `PGH_PG_PORT` (port of the server of `s1` to `s4`, `s6`), `PGH_FAULT_PORT` and `PGH_FAULT_CONTAINER` (server of the `s5` scenarios and `s7`, which restart and pause it), `PGH_LOGS` (service logs and configuration files), `PGH_SERVICE_DIR`.
+Environment: `PGH_SUFFIX` (appended to connector ids, so runs against several servers can share an Elasticsearch), `PGH_ES` (Elasticsearch URL), `PGH_PG_PORT` (port of the server of `s1` to `s4`, `s6`), `PGH_FAULT_PORT` and `PGH_FAULT_CONTAINER` (server of the `s5` scenarios and `s7`, which restart and pause it), `PGH_LOGS` (service logs and configuration files), `PGH_SERVICE_DIR`.
 
 ## Scenarios
 
@@ -31,7 +31,7 @@ Environment: `PGH_ES` (Elasticsearch URL), `PGH_PG_PORT` (port of the server of 
 | `$PY probe_types.py` | In process: 88 column values of every type through the source and the JSON serializer |
 | `$PY s1.py types` | 51 tables: 38 key types, composite keys, replica identities, tables without key. Full syncs in pages of 3 rows, incremental syncs, streaming, each with inserts, updates, key updates, deletes and equal keys in another form |
 | `$PY s1.py names` | Table and column names with quotes, colons, dots, spaces, unicode, reserved words |
-| `$PY s1.py coll` | Two tables whose document ids collide. Fails: open defect |
+| `$PY s1.py coll` | Two tables whose document ids can collide: refused in every sync mode, synced by two connectors into two indices |
 | `$PY s2.py` | Partitions, sub-partitions, inheritance, views, materialized views, foreign and unlogged tables, row-level security, column privileges, generated and identity columns, partition detach and attach while streaming |
 | `$PY s3.py` | Change semantics while streaming: update storm, changes of one row in one transaction, key swaps, rollbacks, savepoints, more than 64 subtransactions, prepared transactions, 200,000-row transactions, COPY, TRUNCATE CASCADE and RESTART IDENTITY, a wrapping sequence, DDL, VACUUM FULL, CLUSTER, REINDEX, dropped, renamed, rekeyed and recreated tables, random concurrent writers on 40 keys |
 | `$PY s4.py` | Incremental syncs: cursor ties, late commits, numeric, text and date cursors, NULL and backwards cursors, values in the future, infinity, NaN, time zone and date style changes, a changed cursor column, advanced rules |
@@ -41,13 +41,21 @@ Environment: `PGH_ES` (Elasticsearch URL), `PGH_PG_PORT` (port of the server of 
 | `$PY s5d.py` | Two services on one connector, configuration changed while jobs run, stream selection changed, streaming turned off and on |
 | `$PY s6.py` | Basic and advanced sync rules with full, incremental and streaming syncs |
 | `$PY s7.py 3` | A full sync that is killed must not end the stream |
+| `$PY s8.py 2` | Through `netproxy.py`: the replication connection, the query connections, the snapshot connection or all of them stay open and deliver nothing, during streaming, full and incremental syncs. Every stall has to be noticed within a bound |
+| `$PY s8b.py 2` | The same with packets dropped by `iptables`: the service runs in a Linux container (`PGH_SVC_CONTAINER`, with `NET_ADMIN`) next to PostgreSQL |
+| `$PY s9.py` | Full syncs of streamed tables while a transaction of another user, of the connector user or a prepared transaction is open |
+| `$PY s10.py 10 [point ...]` | SIGKILL of the service at the points named in `killpoint.py`: after the slot is created, after the last page, before a position is saved, before and after the slot is told, before and after the slot of the previous full sync is dropped, before a full sync writes its final state |
+| `$PY s11.py zombie [takeover seconds] [n]` | The worker of the streaming job is frozen (SIGSTOP) past the takeover time, another service takes over, the first one wakes up. `rejected`: documents the mapping rejects in a stream and in a full sync. `lag`: `sync_health` idle, under load and with PostgreSQL frozen. `epochs`: document versions across job types, deletes and inserts of the same keys |
+| `$PY s12.py 2` | The slot is invalidated at `max_slot_wal_keep_size` while the service is frozen and during a full sync. Needs a server with a small limit, such as 64MB |
+| `$PY s13.py 240` | Soak: minutes of mixed writes through `netproxy.py`, a schema change every 4 minutes, a fault every 7, incremental and full syncs, an oracle check every 5 minutes |
+| `$PY s14.py 3` | Full syncs of streamed, incremental and full tables while rows are written, each followed by an incremental sync, with `cursor_overlap` 0 |
 
 A scenario prints `ok` or `FAIL` per check and ends with `ALL CHECKS PASSED` or the list of failed checks. A killed full or incremental job is marked as failed by the harness (`Rig.abandon_content_jobs`), which is what the job cleanup of the service does after five minutes.
 
 ## Topology
 
-`topology/` has the scenarios that need more than one server: failover to a standby with and without a synchronized slot (`t1_failover.py`), logical decoding on a standby (`t2_standby.py`), pgbouncer in transaction mode (`t3_pgbouncer.py`), stock Elasticsearch (`t4_stock.py`), authentication and TLS of both connections (`t5_auth.py`) and uvloop (`t6_uvloop.py`). `topology/README.txt` says how to start the servers and run them. They use their own copy of `h.py` with other ports.
+`topology/` has the scenarios that need more than one server: failover to a standby with and without a synchronized slot (`t1_failover.py`), logical decoding on a standby (`t2_standby.py`), pgbouncer in transaction mode (`t3_pgbouncer.py`), stock Elasticsearch (`t4_stock.py`), authentication and TLS of both connections (`t5_auth.py`) uvloop (`t6_uvloop.py`) and a slot on a standby that a recovery conflict invalidates (`t7_conflict.py`). `t1_failover.py` also takes `manual-slot`, `lagging-standby` and `write-past`: a standby that is behind the connector when it is promoted, and that writes past the stored position afterwards. `topology/README.txt` says how to start the servers and run them. `mkpair.sh` builds a primary and a standby, `PGH_T_PREFIX` prefixes their names.
 
 ## Scale
 
-`scale/` has the scenarios with 12 million rows, 600 tables, wide rows, a write load ramp, a full sync that overlaps key moves, and the soak. `scale/README.txt` says how to run them.
+`scale/` has the scenarios with 12 million rows, 600 tables, wide rows, a write load ramp, a full sync that overlaps key moves, the WAL two slots retain during a full sync (`x8.py`), and the soak. `scale/README.txt` says how to run them.
