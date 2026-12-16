@@ -4,7 +4,9 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import asyncio
+import contextlib
 import ssl
+from dataclasses import dataclass
 from functools import cached_property, partial
 from urllib.parse import quote
 
@@ -24,6 +26,20 @@ from connectors.sources.shared.database.generic_database import (
     is_wildcard,
 )
 from connectors.utils import RetryStrategy, get_pem_format, retryable
+
+
+@dataclass
+class TableSnapshot:
+    """A REPEATABLE READ transaction in which the pages of one table are read. `connection` is `None` once it is gone."""
+
+    connection: object | None
+
+    async def close(self):
+        connection, self.connection = self.connection, None
+        if connection is not None:
+            # It is closed because it is no longer needed or already broken.
+            with contextlib.suppress(Exception):
+                await connection.close()  # pyright: ignore
 
 
 class PostgreSQLClient:
@@ -56,6 +72,7 @@ class PostgreSQLClient:
         self.ssl_enabled = ssl_enabled
         self.ssl_ca = ssl_ca
         self.queries = PostgreSQLQueries()
+        self._table_snapshots = []
         self.connection_pool = None
         self.connection = None
         self._logger = logger_
@@ -72,6 +89,10 @@ class PostgreSQLClient:
         )
 
     async def close(self):
+        # A sync that is stopped does not get to end the snapshot of the table it reads, and disposing the engine leaves its connection open.
+        for snapshot in self._table_snapshots:
+            await snapshot.close()
+        self._table_snapshots = []
         if "engine" in self.__dict__:
             await self.engine.dispose()
 
@@ -158,20 +179,23 @@ class PostgreSQLClient:
             ],
         )(func)
 
-    async def data_streamer(self, table=None, query=None, order_by_columns=None):
+    async def data_streamer(
+        self, table=None, query=None, order_by_columns=None, snapshot=None
+    ):
         """Streams a table in primary key order, or the result of a query.
 
         Args:
             table (str): Table.
             query (str): Query.
             order_by_columns (list): Primary key columns of the table.
+            snapshot (TableSnapshot): Snapshot of the database to read every page of the table in.
 
         Yields:
             list: It will first yield the column names, then data in each row
         """
         if query is None:
             self._logger.debug(f"Streaming records from database for table '{table}'")
-            rows = self._table_rows(table, order_by_columns)
+            rows = self._table_rows(table, order_by_columns, snapshot)
             source = f"from table '{table}'"
         else:
             self._logger.debug(f"Streaming records from database using query: {query}")
@@ -188,11 +212,11 @@ class PostgreSQLClient:
             await rows.aclose()
         self._logger.info(f"Found {record_count} records {source}")
 
-    async def _table_rows(self, table, primary_key_columns):
+    async def _table_rows(self, table, primary_key_columns, snapshot=None):
         last_key = None
         while True:
             column_names, rows = await self._table_page(  # pyright: ignore
-                table, primary_key_columns, last_key
+                table, primary_key_columns, last_key, snapshot
             )
             if last_key is None:
                 yield column_names
@@ -205,23 +229,72 @@ class PostgreSQLClient:
             last_key = [rows[-1][position] for position in key_positions]
             await asyncio.sleep(0)
 
-    async def _table_page(self, table, primary_key_columns, last_key):
-        query = text(
-            self.queries.table_data(
-                schema=self.schema,
-                table=table,
-                columns=primary_key_columns,
-                limit=self.fetch_size,
-                after_key=last_key is not None,
-            )
+    async def _table_page(self, table, primary_key_columns, last_key, snapshot=None):
+        query = self.queries.table_data(
+            schema=self.schema,
+            table=table,
+            columns=primary_key_columns,
+            limit=self.fetch_size,
+            after_key=last_key is not None,
         )
         parameters = self.queries.table_data_parameters(last_key or [])
+        return await self._snapshot_page(query, parameters, snapshot)
 
+    async def table_snapshot(self):
+        """Opens a snapshot of the database in which a table is read, `None` if it can't be opened."""
+        connection = None
+        try:
+            connection = await self.engine.connect()  # pyright: ignore
+            await connection.execution_options(
+                isolation_level="REPEATABLE READ", postgresql_readonly=True
+            )
+            # The transaction is idle while the documents of a page are indexed.
+            await connection.execute(
+                text("SET LOCAL idle_in_transaction_session_timeout = 0")
+            )
+            await connection.execute(text(self.queries.ping()))
+        except Exception as e:
+            self._logger.warning(
+                f"Could not open a snapshot to read a table in ({e}), reading it without one. "
+                "Rows whose key moves meanwhile can be missed until the next full sync."
+            )
+            if connection is not None:
+                await TableSnapshot(connection).close()
+            return None
+        snapshot = TableSnapshot(connection)
+        self._table_snapshots = [
+            opened for opened in self._table_snapshots if opened.connection is not None
+        ]
+        self._table_snapshots.append(snapshot)
+        return snapshot
+
+    async def _snapshot_page(self, query, parameters, snapshot):
+        if snapshot is not None and snapshot.connection is not None:
+            try:
+                result = await snapshot.connection.execute(
+                    text(query), parameters or {}
+                )
+                return list(result.keys()), result.fetchall()
+            except (ValueError, OverflowError):
+                raise
+            except ProgrammingError:
+                # The failed statement ended the transaction.
+                await snapshot.close()
+                raise
+            except Exception as e:
+                self._logger.warning(
+                    f"The snapshot a table is read in is gone ({e or type(e).__name__}), reading the rest of the table as it is now. "
+                    "Rows whose key moves meanwhile can be missed until the next full sync."
+                )
+                await snapshot.close()
+        return await self._page(query, parameters)  # pyright: ignore
+
+    async def _page(self, query, parameters=None):
         async def _execute():
             async with self.engine.connect() as connection:  # pyright: ignore
                 # A single statement needs no transaction, and skipping it saves two round trips per page.
                 await connection.execution_options(isolation_level="AUTOCOMMIT")
-                result = await connection.execute(query, parameters)
+                result = await connection.execute(text(query), parameters or {})
                 return list(result.keys()), result.fetchall()
 
         return await self._retryable(_execute)()  # pyright: ignore
