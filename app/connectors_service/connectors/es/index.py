@@ -288,35 +288,56 @@ class ESIndex(ESClient):
         if query is None:
             query = {"match_all": {}}
 
+        if sort is None:
+            async for doc in self._all_docs_in_write_order(query, page_size):
+                yield doc
+            return
+
         count = 0
         offset = 0
 
         while True:
-            try:
-                resp = await self._retrier.execute_with_retry(
-                    partial(
-                        self.client.search,
-                        index=self.index_name,
-                        query=query,
-                        sort=sort,
-                        from_=offset,
-                        size=page_size,
-                        expand_wildcards="hidden",
-                        seq_no_primary_term=True,
-                    )
-                )
-            except ApiError as e:
-                logger.error(
-                    f"Elasticsearch returned {e.status_code} for 'GET {self.index_name}/_search' with body:"
-                )
-                logger.error(e.body, exc_info=True)
-                raise
-
-            hits = resp["hits"]["hits"]
-            total = resp["hits"]["total"]["value"]
+            hits, total = await self._search(query, page_size, sort=sort, from_=offset)
             count += len(hits)
             for hit in hits:
                 yield self._create_object(hit)
-            if count >= total:
+            if count >= total or not hits:
                 break
             offset += len(hits)
+
+    async def _all_docs_in_write_order(self, query, page_size):
+        """Pages through the matches after the last one seen, so a document that is written meanwhile moves no other document out of a page."""
+        seen = set()
+        after = None
+        while True:
+            hits, _ = await self._search(
+                query, page_size, sort=[{"_seq_no": "asc"}], search_after=after
+            )
+            for hit in hits:
+                if hit["_id"] not in seen:
+                    seen.add(hit["_id"])
+                    yield self._create_object(hit)
+            if len(hits) < page_size:
+                break
+            after = hits[-1]["sort"]
+
+    async def _search(self, query, page_size, **options):
+        try:
+            resp = await self._retrier.execute_with_retry(
+                partial(
+                    self.client.search,
+                    index=self.index_name,
+                    query=query,
+                    size=page_size,
+                    expand_wildcards="hidden",
+                    seq_no_primary_term=True,
+                    **options,
+                )
+            )
+        except ApiError as e:
+            logger.error(
+                f"Elasticsearch returned {e.status_code} for 'GET {self.index_name}/_search' with body:"
+            )
+            logger.error(e.body, exc_info=True)
+            raise
+        return resp["hits"]["hits"], resp["hits"]["total"]["value"]
