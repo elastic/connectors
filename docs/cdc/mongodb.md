@@ -39,7 +39,7 @@ What is resumed:
 | Advanced rule `aggregate` | No, it starts again. The `_id` of its results need not be unique or ordered |
 | View, time series collection | No, it starts again. They have no `_id` index |
 
-Reading along the `_id` index costs one index lookup per document. For ObjectIds and other ids that grow with time this is the order the documents were written in. A collection with random ids that is much larger than the cache of the server is read slower than before.
+Reading along the `_id` index costs one index lookup per document. In the test a full sync of 2,000,000 small documents took 12% longer than the unordered read. For ObjectIds and other ids that grow with time this is the order the documents were written in. A collection with random ids that is much larger than the cache of the server is read slower than before.
 
 #### Position
 

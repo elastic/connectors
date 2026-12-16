@@ -255,13 +255,15 @@ What is read twice after a kill is bounded by the checkpoint settings: the posit
 
 #### Oplog window
 
-500,000 documents, a second collection is written and deleted at 60 MB per second, which leaves an oplog of 17 to 33 seconds. An uninterrupted full sync takes about 70 seconds.
+A second collection is written and deleted at 60 MB per second, which leaves an oplog of 17 to 33 seconds on 7.0. 500,000 documents on 7.0, where an uninterrupted full sync takes about 70 seconds, and 2,000,000 documents on 6.0 and 8.0 (330 to 360 seconds), where the oplog kept up to 54 seconds while a sync ran. The first run on 7.0 predates the merge of the framework work, the others ran on the merged code.
+
+With 500,000 documents on 6.0 and 8.0 the position was still in the oplog when the sync ended: the sync logged the warning three times, completed with a position, and streaming started. The estimate says "likely", the server decides.
 
 | Scenario | Runs | Result |
 | --- | --- | --- |
-| Nobody streams | 2 on 7.0, 1 each on 6.0 and 8.0 | 25 seconds into the sync the warning: "The oplog covers 33 s ... This full sync of 'r3.big' started 25 s ago, has read 186000 of about 500000 documents and needs about 43 s more. Its start position is likely to leave the oplog ... Make the oplog cover at least ...". Then "The oplog no longer has the position ... This sync goes on and stores no position". The sync completes, the index equals the collection, no position, a streaming job fails with "Run a full sync" |
-| Stream selected for streaming | 2 on 7.0, 1 each on 6.0 and 8.0 | The sync fails after 35 to 44 seconds with the message and `replSetResizeOplog`. 100 documents deleted before it stay in the index, the snapshot is dropped. With the oplog left alone the next full sync starts from the beginning, completes, streaming starts and converges |
-| Position lost while the worker is down | 2 on 7.0, 1 each on 6.0 and 8.0 | The resumed sync fails 9 seconds after it started. The next one starts over, completes and converges |
+| Nobody streams | 3 on 7.0, 1 each on 6.0 and 8.0. The first run on 7.0 is recorded as failed because the script checked the streaming job too early | 25 seconds into the sync the warning: "The oplog covers 33 s ... This full sync of 'r3.big' started 25 s ago, has read 186000 of about 500000 documents and needs about 43 s more. Its start position is likely to leave the oplog ... Make the oplog cover at least ...". Then "The oplog no longer has the position ... This sync goes on and stores no position". The sync completes, the index equals the collection, no position, a streaming job fails with "Run a full sync" |
+| Stream selected for streaming | 3 on 7.0, 1 each on 6.0 and 8.0 | The sync fails after 34 to 64 seconds with the message and `replSetResizeOplog`. 100 documents deleted before it stay in the index, the snapshot is dropped. With the oplog left alone the next full sync starts from the beginning, completes, streaming starts and converges |
+| Position lost while the worker is down | 3 on 7.0, 1 each on 6.0 and 8.0 | The resumed sync fails 9 seconds after it started. The next one starts over, completes and converges |
 | Stream lost its resume token (first round scenario) | 1 | Unchanged: the job fails once, the next full sync stores a position, streaming restarts |
 
 No other scenario of this round logged a lost position or a warning about the oplog.
@@ -317,6 +319,27 @@ A `mongod` with `--tlsMode requireTLS` and a certificate of a private CA, on 6.0
 | Sharded cluster (7.0): streaming, chunk moves while streaming and during 3 full syncs, a shard frozen or killed, full sync with a shard down, `mongos` restarted | 11 | 11 of 11. The full sync reads in `_id` order through `mongos`. A full sync with a shard down fails and deletes nothing |
 | Elasticsearch faults behind the proxy: 502 after applying, item 429, lost answers, slow bulk, down for 136 s, with and without a full sync | 8 | 8 of 8 |
 | Sync rules, configuration change, incremental job, standalone server | 7 | 7 of 7, as in the first round |
+
+#### On the merged code
+
+The framework work (write fencing with an epoch as external document version, the record of rejected documents, lag reporting, configurable timeouts) was merged into this branch after the runs above. A resumed full sync is a new claim with a higher write epoch. These ran again on the merged code, with `service.idle_job_timeout` at 20 seconds:
+
+| Scenario | Result |
+| --- | --- |
+| Ladder: 3,000,000 documents on 7.0, 12 interruptions (5 `SIGKILL`, 4 `SIGINT`, 3 `mongod` restarts), writes at 300 operations per second, streaming afterwards | Equal: 3,051,232 documents. The last attempt chain was killed 5 times and resumed with one position. Documents written by earlier attempts and earlier snapshots were overwritten, and the sweep at the end deleted 15,590 documents that were deleted in the collection. The script started a new full sync after each clean stop, so the run holds four snapshots and is recorded as failed by its check that one position is kept. 67,750 documents at most read twice per kill |
+| 150,000 ObjectIds and 3,050 ids of other types, 4 `SIGKILL`s, streaming afterwards | Converged, 160,932 documents, no id twice, one position |
+| Data shapes: the id cases, dates, strings that are no UTF-8 | Same results. With `DATETIME_AUTO` the document that Elasticsearch rejects is recorded on the job with its id and the reason, in the full sync and in the stream, and `sync_health` lists `rejected_documents`. With the default nothing is rejected |
+| Change stream semantics: 20,000 updates of one document, insert, update and delete in one bulk, 200 ids deleted and inserted again 40 times, replaces, transactions | Converged |
+| Service kills: 4 during a full sync with streaming resumed in between, 2 around the end of a full sync, 2 while streaming | 8 of 8 converged, 59 to 76 seconds after the restart |
+| Oplog window: all three scenarios on 6.0, 7.0 and 8.0 | As in the table above |
+| Advanced rules with a kill | The projection is continued, filter and pipeline start again, all equal |
+| Authentication | 13 of 13 checks |
+
+Cost of the ordered read, one run each on a quiet machine, 2,000,000 documents of about 100 bytes with ObjectIds, no writes: 350 seconds (5,700 documents per second) with the code before this work and 391 seconds (5,100 per second) with it, both on the merged framework. The read along the `_id` index with its checkpoints is about 12% slower.
+
+Changes to the same ids are applied slower on the merged framework than in the first round, on a quiet machine: 3,000 documents inserted, updated and deleted in one bulk converge after 39 to 51 seconds (first round: 15), and 200 ids deleted and inserted again 40 times after 104 to 147 seconds (first round: 21). The lower numbers are the merged framework without this work, the higher ones with it, one run each. The cause was not investigated, it is in the write path of the framework.
+
+Not run again on the merged code: the failover ladder, the sharded cluster, TLS, the SRV emulation, the Elasticsearch faults and the ladders on 6.0 and 8.0.
 
 ### Defects
 
