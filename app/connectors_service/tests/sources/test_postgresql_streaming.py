@@ -153,6 +153,7 @@ class FakeReplicatedDatabase(FakeDatabase):
         self.identity_columns = {}
         self.persistence = {}
         self.generated_keys = set()
+        self.deferrable_keys = set()
         self.row_filters = []
         # Oids of a partitioned table and of what is below it, by the oid of the partitioned table.
         self.partitions = {}
@@ -200,6 +201,7 @@ class FakeReplicatedDatabase(FakeDatabase):
                     self.identity_columns.get(name),
                     self.persistence.get(name, "p"),
                     name in self.generated_keys,
+                    name in self.deferrable_keys,
                 )
                 for name in self.data
             ]
@@ -539,6 +541,33 @@ async def test_full_sync_refuses_an_unlogged_table(es, connector_index, database
 
     assert "it is unlogged" in await failed_full_sync(connector_index)
     assert database.executed == []
+
+
+async def test_full_sync_does_not_publish_a_table_with_a_deferrable_primary_key(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    database.deferrable_keys.add("a")
+    select(connector_index, streaming=["a"])
+
+    error = await failed_full_sync(connector_index)
+
+    assert 'ALTER TABLE "public"."a" REPLICA IDENTITY FULL' in error
+    # PostgreSQL would refuse updates and deletes of the published table.
+    assert database.executed == []
+
+
+async def test_full_sync_publishes_a_deferrable_primary_key_with_full_identity(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    database.deferrable_keys.add("a")
+    database.replica_identities["a"] = "f"
+    select(connector_index, streaming=["a"])
+
+    await full_sync(connector_index)
+
+    assert database.slot is not None
 
 
 async def test_full_sync_refuses_a_generated_primary_key(es, connector_index, database):
@@ -1396,6 +1425,34 @@ async def test_streaming_needs_a_full_sync_when_a_table_is_no_longer_the_one_it_
     assert reason in error
     assert streams(connector_index)[stream("a")]["state"] is None
     assert position(connector_index, "b") == "0/1000"
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        (lambda database: database.oids.update(a=555), "dropped and created again"),
+        (
+            lambda database: database.publication["tables"].discard(("public", "a")),
+            "does not contain the table anymore",
+        ),
+    ],
+)
+async def test_streaming_notices_a_table_that_changed_without_a_change_in_the_log(
+    es, connector_index, database, change, reason
+):
+    database.data = {"a": table(1), "b": table(1)}
+    await prepared(es, connector_index, database, "a", "b")
+    database.changes(Keepalive(0x1100, False), QUIET)
+    with patch("connectors.sources.postgresql.datasource.TABLE_CHECK_SECONDS", 0):
+        _, job_index, task = start_streaming(connector_index)
+        await streamed(connector_index, database, 0x1100)
+        change(database)
+        database.changes(Keepalive(0x1200, False), QUIET)
+        await task
+
+    assert reason in job_index.source["error"]
+    assert streams(connector_index)[stream("a")]["state"] is None
+    assert position(connector_index, "b") == "0/1100"
 
 
 @pytest.mark.parametrize(

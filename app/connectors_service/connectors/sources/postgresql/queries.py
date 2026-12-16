@@ -8,6 +8,8 @@ from connectors.sources.shared.database.generic_database import Queries
 
 POSITION_COLUMN = "_sync_position"
 KEY_COLUMN = "_sync_key"
+# Types with a NaN, which sorts above every number.
+NAN_TYPES = ("real", "double precision", "numeric")
 # pg_type.typcategory
 DATETIME_CATEGORY = "D"
 NUMERIC_CATEGORY = "N"
@@ -49,6 +51,22 @@ def _python_limits(type_):
         return "{c} < TIME '24\\:00\\:00'"
     if type_.startswith("time") and type_.endswith("with time zone"):
         return "CAST({c} AS time) < TIME '24\\:00\\:00'"
+    return None
+
+
+def _cursor_ceiling(type_):
+    """The highest value of a date or time type that is surely not in the future, `None` for other types.
+
+    A cursor that is saved above it hides every row that changes until then. Without a time zone the
+    values can be the wall clock of any place, and no clock is more than 14 hours ahead of UTC.
+    """
+    wall_clock = "(now() AT TIME ZONE 'UTC') + interval '14 hours'"
+    if type_.startswith("timestamp") and type_.endswith("with time zone"):
+        return "now()"
+    if type_.startswith("timestamp") and type_.endswith("without time zone"):
+        return wall_clock
+    if type_ == "date":
+        return f"CAST({wall_clock} AS date)"
     return None
 
 
@@ -177,13 +195,26 @@ class PostgreSQLQueries(Queries):
         return f"{ident(column.name)} IS NOT NULL"
 
     def cursor_high_water(self, **kwargs):
-        """Query to get the highest value of a column as text"""
-        column = ident(kwargs["column"].name)
+        """Query to get the highest value of a column as text, at most its ceiling"""
+        column = kwargs["column"]
+        name = ident(column.name)
+        ceiling = _cursor_ceiling(column.type)
+        value = f"LEAST({name}, {ceiling})" if ceiling else name
+        where = f"{name} IS NOT NULL"
+        if column.type.startswith(NAN_TYPES):
+            where += f" AND {name} <> 'NaN'"
         return (
             # Unnamed, the text would get the name of the column and ORDER BY would sort by it.
-            f'SELECT CAST({column} AS text) AS "{POSITION_COLUMN}" FROM {relation(kwargs["schema"], kwargs["table"])} '
-            f"WHERE {column} IS NOT NULL ORDER BY {column} DESC LIMIT 1"
+            f'SELECT CAST({value} AS text) AS "{POSITION_COLUMN}" FROM {relation(kwargs["schema"], kwargs["table"])} '
+            f"WHERE {where} ORDER BY {name} DESC LIMIT 1"
         )
+
+    def cursor_ceiling(self, column):
+        """Query to get the cursor value in `key_0`, or the ceiling of the column if that is lower. `None` for a type without one."""
+        ceiling = _cursor_ceiling(column.type)
+        if ceiling is None:
+            return None
+        return f'SELECT CAST(LEAST({self._position_value(column, 0)}, {ceiling}) AS text) AS "{POSITION_COLUMN}"'
 
     def rows_by_key(self, **kwargs):
         """Query to get one row per primary key in the array parameters `key_<n>`, which hold the keys as text.
@@ -218,8 +249,8 @@ class PostgreSQLQueries(Queries):
         )
 
     def table_identities(self, **kwargs):
-        """Query to get name, oid, replica identity, primary key columns, replica identity index columns, persistence
-        and whether the primary key has a generated column, for every table of the schema"""
+        """Query to get name, oid, replica identity, primary key columns, replica identity index columns, persistence,
+        whether the primary key has a generated column and whether it is deferrable, for every table of the schema"""
         index_columns = (
             "(SELECT array_agg(CAST(a.attname AS text) ORDER BY array_position(i.indkey, a.attnum)) "
             "FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
@@ -232,7 +263,8 @@ class PostgreSQLQueries(Queries):
         return (
             f"SELECT CAST(c.relname AS text), CAST(c.oid AS bigint), CAST(c.relreplident AS text), "
             f"{index_columns.format(flag='indisprimary')}, {index_columns.format(flag='indisreplident')}, "
-            f"CAST(c.relpersistence AS text), {generated_key} "
+            f"CAST(c.relpersistence AS text), {generated_key}, "
+            f"EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND NOT i.indimmediate) "
             f"FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
             f"WHERE n.nspname = {literal(kwargs['schema'])} AND c.relkind = 'r'"
         )

@@ -241,6 +241,16 @@ class PostgreSQLClient:
         _, rows = await self._page(query)  # pyright: ignore
         return rows[0][0] if rows else None
 
+    async def cursor_ceiling(self, column, value):
+        """The cursor value `value`, or the ceiling of the column if that is lower."""
+        query = self.queries.cursor_ceiling(column)
+        if query is None:
+            return value
+        _, rows = await self._page(  # pyright: ignore
+            query, self.queries.position_parameters([value])
+        )
+        return rows[0][0]
+
     async def table_pages(
         self, table, order_by, where=None, parameters=None, snapshot=None
     ):
@@ -427,11 +437,13 @@ class PostgreSQLClient:
         Returns:
             dictionary: Connection arguments
         """
+        # Positions are stored as text. In another date style a later sync could not read them, or would swap day and month.
+        connect_args: dict = {"server_settings": {"DateStyle": "ISO, MDY"}}
         if not self.ssl_enabled:
-            return {}
+            return connect_args
 
         pem_format = get_pem_format(key=self.ssl_ca)
         ctx = ssl.create_default_context()
         ctx.load_verify_locations(cadata=pem_format)
-        connect_args = {"ssl": ctx}
+        connect_args["ssl"] = ctx
         return connect_args

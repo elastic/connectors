@@ -88,6 +88,7 @@ class TableIdentity:
     identity_columns: tuple
     persistence: str = PERMANENT
     generated_key: bool = False
+    deferrable_key: bool = False
 
     def problem(self, schema):
         """Why the changes of the table can't be mapped to documents, `None` if they can."""
@@ -99,6 +100,14 @@ class TableIdentity:
             return f"Table '{self.table}' can't be streamed: it is unlogged, so its changes are not in the log PostgreSQL replicates."
         if self.generated_key:
             return f"Table '{self.table}' can't be streamed: its primary key has a generated column, which PostgreSQL does not publish."
+        if (
+            self.replica_identity == pgoutput.REPLICA_IDENTITY_DEFAULT
+            and self.deferrable_key
+        ):
+            return (
+                f"Table '{self.table}' can't be streamed: its primary key is deferrable, which PostgreSQL does not use as replica identity, "
+                f"so it would refuse updates and deletes of the table once it is published. Run: ALTER TABLE {name} REPLICA IDENTITY FULL"
+            )
         if self.replica_identity == pgoutput.REPLICA_IDENTITY_NOTHING:
             return f"Table '{self.table}' can't be streamed: it has REPLICA IDENTITY NOTHING, so PostgreSQL does not log which row an update or delete changed. {fix}"
         if self.replica_identity == pgoutput.REPLICA_IDENTITY_INDEX and not set(
@@ -225,6 +234,7 @@ class LogicalReplication:
             identity_columns,
             persistence,
             generated_key,
+            deferrable_key,
         ) in await self._rows(
             self._client.queries.table_identities(schema=self._client.schema)
         ):
@@ -236,6 +246,7 @@ class LogicalReplication:
                 tuple(identity_columns or ()),
                 persistence,
                 generated_key,
+                deferrable_key,
             )
         return identities
 

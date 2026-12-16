@@ -6,6 +6,7 @@
 import hashlib
 import json
 import math
+import time
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
@@ -89,6 +90,10 @@ QUERY_STREAM_PREFIX = "query:"
 CHECKPOINT_ROWS = 1000
 DEFAULT_CURSOR_OVERLAP = 300
 OVERLAP_CATEGORIES = (DATETIME_CATEGORY, NUMERIC_CATEGORY)
+# Cursor values, as text, that sort above every number. Saved as a position they would hide every row that changes later.
+NOT_A_CURSOR_POSITION = ("NaN", "Infinity")
+# How often a streaming sync checks that its tables are still the ones the full sync read.
+TABLE_CHECK_SECONDS = 60
 # State of a stream whose documents a full sync deleted, the next one forgets the stream.
 RETIRED = {"retired": True}
 CURSOR_NAMES = (
@@ -1057,6 +1062,7 @@ class PostgreSQLDataSource(BaseDataSource):
             logger_=self._logger,
         )
         events = self._change_stream.events()
+        checked = time.monotonic()
         try:
             async for event in events:
                 if isinstance(event, KeyBatch):
@@ -1066,6 +1072,10 @@ class PostgreSQLDataSource(BaseDataSource):
                     self._logger.info(f"Table '{event.table.name}' was truncated")
                     yield StreamTruncated(event.table.stream)
                 else:
+                    if time.monotonic() - checked >= TABLE_CHECK_SECONDS:
+                        # A table that was dropped, created again or taken out of the publication sends no change that says so.
+                        await self._streamed_tables()
+                        checked = time.monotonic()
                     lsn = format_lsn(event.lsn)
                     for table in tables:
                         yield Checkpoint(
@@ -1151,20 +1161,26 @@ class PostgreSQLDataSource(BaseDataSource):
             parameters = queries.position_parameters([last["value"], *last["pk"]])
 
         unsaved = 0
-        position = None
+        last_position = None
         async for doc, position in self._table_docs(
             table, key, order_by, where, parameters
         ):
             yield doc, None, OP_INDEX
+            if position[0] not in NOT_A_CURSOR_POSITION:
+                last_position = position
             unsaved += 1
-            if unsaved == CHECKPOINT_ROWS:
-                yield self._cursor_checkpoint(stream, cursor, position)
+            if unsaved == CHECKPOINT_ROWS and last_position is not None:
+                yield await self._cursor_checkpoint(stream, cursor, last_position)
                 unsaved = 0
-        if unsaved:
-            yield self._cursor_checkpoint(stream, cursor, position)
+        if unsaved and last_position is not None:
+            yield await self._cursor_checkpoint(stream, cursor, last_position)
 
-    def _cursor_checkpoint(self, stream, cursor, position):
+    async def _cursor_checkpoint(self, stream, cursor, position):
         value, *pk = position
+        ceiling = await self.postgresql_client.cursor_ceiling(cursor, value)
+        if ceiling != value:
+            # Rows above the ceiling are read again by every sync until the ceiling has passed them.
+            value, pk = ceiling, None
         return Checkpoint(
             stream, {"cursor": {"column": cursor.name, "value": value, "pk": pk}}
         )

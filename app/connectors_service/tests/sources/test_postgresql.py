@@ -238,6 +238,12 @@ def test_get_connect_args():
         client._get_connect_args()
 
 
+def test_sessions_print_dates_in_one_style_whatever_the_role_is_set_to():
+    assert create_client()._get_connect_args() == {
+        "server_settings": {"DateStyle": "ISO, MDY"}
+    }
+
+
 @pytest.mark.asyncio
 async def test_postgresql_ping():
     # Setup
@@ -1417,9 +1423,48 @@ def test_cursor_high_water_query():
     )
 
     assert query == (
-        'SELECT CAST("updated_at" AS text) AS "_sync_position" FROM ONLY "public"."emp_table" '
+        'SELECT CAST(LEAST("updated_at", now()) AS text) AS "_sync_position" FROM ONLY "public"."emp_table" '
         'WHERE "updated_at" IS NOT NULL ORDER BY "updated_at" DESC LIMIT 1'
     )
+
+
+@pytest.mark.parametrize(
+    "type_, value, where",
+    [
+        ("bigint", '"c"', '"c" IS NOT NULL'),
+        ("double precision", '"c"', '"c" IS NOT NULL AND "c" <> \'NaN\''),
+        ("numeric(10,2)", '"c"', '"c" IS NOT NULL AND "c" <> \'NaN\''),
+        (
+            "timestamp(3) without time zone",
+            "LEAST(\"c\", (now() AT TIME ZONE 'UTC') + interval '14 hours')",
+            '"c" IS NOT NULL',
+        ),
+        (
+            "date",
+            "LEAST(\"c\", CAST((now() AT TIME ZONE 'UTC') + interval '14 hours' AS date))",
+            '"c" IS NOT NULL',
+        ),
+    ],
+)
+def test_cursor_high_water_is_a_value_later_rows_can_pass(type_, value, where):
+    query = PostgreSQLQueries().cursor_high_water(
+        schema=SCHEMA, table=TABLE, column=Column("c", type_, "X", None)
+    )
+
+    assert query == (
+        f'SELECT CAST({value} AS text) AS "_sync_position" FROM ONLY "public"."emp_table" '
+        f'WHERE {where} ORDER BY "c" DESC LIMIT 1'
+    )
+
+
+def test_cursor_ceiling_query():
+    queries = PostgreSQLQueries()
+
+    assert queries.cursor_ceiling(UPDATED_AT) == (
+        "SELECT CAST(LEAST(CAST(CAST(:key_0 AS text) AS timestamp with time zone), now()) AS text) "
+        'AS "_sync_position"'
+    )
+    assert queries.cursor_ceiling(Column("version", "bigint", "N", None)) is None
 
 
 KEY = [Column("tenant", "text", "S", 0), Column("seq", "integer", "N", 1)]

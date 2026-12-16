@@ -79,6 +79,8 @@ class FakeDatabase:
         self.hidden = set()
         # Tables the user sees in information_schema and may not select from.
         self.unreadable = set()
+        # What the database takes for now, cursor values above it are in the future.
+        self.ceiling = None
         self.failing = {}
         self.query_results = {}
         self.read_ids = []
@@ -139,6 +141,11 @@ class FakeDatabase:
 
     async def unreadable_tables(self):
         return set(self.unreadable)
+
+    async def cursor_ceiling(self, column, value):
+        if self.ceiling is None or int(value) <= self.ceiling:
+            return value
+        return str(self.ceiling)
 
     async def table_pages(
         self, table, order_by, where=None, parameters=None, snapshot=None
@@ -831,6 +838,50 @@ async def test_incremental_sync_reads_the_rows_above_the_cursor(
     await incremental_sync(connector_index)
 
     assert database.read_ids == []
+
+
+async def test_incremental_sync_does_not_save_a_cursor_value_in_the_future(
+    es, connector_index, database
+):
+    database.data = {"a": FakeTable(row(1, 10), row(2, 20))}
+    await full_sync(connector_index)
+
+    a = database.data["a"].rows
+    a[0].update(name="from a fast clock", updated_at=900)
+    database.ceiling = 30
+    await incremental_sync(connector_index)
+
+    assert streams(connector_index)[stream("a")]["state"] == {"cursor": cursor("30")}
+
+    a[1].update(name="changed later", updated_at=40)
+    database.ceiling = 50
+    database.read_ids.clear()
+    await incremental_sync(connector_index)
+
+    # The row from the future is read again until the ceiling has passed it.
+    assert database.read_ids == ["a_2", "a_1"]
+    assert es.docs["xe_public_a_2"]["public_a_name"] == "changed later"
+    assert streams(connector_index)[stream("a")]["state"] == {"cursor": cursor("50")}
+
+
+async def test_incremental_sync_does_not_save_nan_as_cursor_value(
+    es, connector_index, database
+):
+    database.data = {"a": FakeTable(row(1, 10), row(2, 20))}
+    await full_sync(connector_index)
+
+    a = database.data["a"].rows
+    a[0].update(name="changed", updated_at=30)
+    with patch(
+        "connectors.sources.postgresql.datasource.NOT_A_CURSOR_POSITION", ("40",)
+    ):
+        a[1].update(name="not a number", updated_at=40)
+        await incremental_sync(connector_index)
+
+    assert es.docs["xe_public_a_2"]["public_a_name"] == "not a number"
+    assert streams(connector_index)[stream("a")]["state"] == {
+        "cursor": cursor("30", ["1"])
+    }
 
 
 async def test_incremental_sync_reads_rows_that_share_a_cursor_value_once(
