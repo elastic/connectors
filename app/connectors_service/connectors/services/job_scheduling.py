@@ -221,7 +221,7 @@ class JobSchedulingService(BaseService):
         if job is None:
             if not wanted:
                 if connector.id not in self._streaming_released:
-                    # Whatever an earlier streaming sync left on the backend has nothing to continue it.
+                    # A new job has no position, so nothing can continue what an earlier one left on the backend.
                     if await self._release(connector, source_klass):
                         self._streaming_released.add(connector.id)
                 return

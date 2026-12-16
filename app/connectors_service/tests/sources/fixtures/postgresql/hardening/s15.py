@@ -69,7 +69,7 @@ async def job_is(rig, *statuses, timeout=120):
 
 
 async def no_stranded_slot(rig, label, expected=1):
-    """Whatever happened, the connector holds at most the slot its stream reads."""
+    """The connector holds at most the slot its stream reads."""
 
     async def _settled():
         return len(await slots(rig)) <= expected

@@ -123,7 +123,7 @@ def stream_definition(name, key=None, cursor_field=None, sync_mode=SYNC_MODE_STR
 
 
 def wanted_definitions(connector):
-    """The definition of every stream the connector selects for streaming, `None` when it has no selection and streams whatever a full sync prepared."""
+    """The definition of every stream the connector selects for streaming, `None` for a connector without a selection, which streams the streams a full sync prepared."""
     selected = connector.selected_streams
     if not selected:
         return None

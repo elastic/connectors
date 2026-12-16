@@ -421,7 +421,7 @@ class Connector:
         return ((await self.streaming_job()) or {}).get("sync_health") or {}
 
     async def one_streaming_job(self, label):
-        """A connector has one streaming job document, whatever was restarted, taken over or changed."""
+        """A connector has one streaming job document after any restart, takeover or change."""
         jobs = await self.jobs("streaming")
         check(
             [job["id"] for job in jobs] == [self.streaming_job_id],

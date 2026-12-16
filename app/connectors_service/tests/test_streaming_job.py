@@ -243,12 +243,12 @@ async def test_lease_of_the_bridge_runs_on_the_clock_of_elasticsearch(jobs):
     taker = await read(jobs)
     taker._source["lease_expires_at"] = "2020-01-01T00:00:00+00:00"
 
-    # Whatever the worker that wants the job believes, Elasticsearch compares with its own clock.
+    # Elasticsearch compares the lease with its own clock.
     assert taker.lease_expired()
     assert await taker.take("B", lease_timeout=LEASE, claim=True) is None
 
 
-async def test_job_that_is_not_running_is_claimed_whatever_its_lease_says(jobs):
+async def test_job_that_is_not_running_is_claimed_while_its_lease_runs(jobs):
     job, owner = await claimed(jobs, "A")
     await job.owner_write(owner, doc={"status": "suspended"})
 
@@ -316,7 +316,7 @@ async def test_check_is_made_on_the_copy_the_write_is_sent_with(jobs):
 
 
 async def test_write_of_an_owner_names_the_worker_and_the_epoch_of_its_claim(jobs):
-    """Whatever the copy in memory says, Elasticsearch only applies the write to a document that names this claim."""
+    """Elasticsearch applies the write only to a document that names this claim."""
     job, owner = await claimed(jobs)
     # Another worker took the job and the copy in memory was not read again.
     jobs.docs[JOB_ID]["_source"].update(worker_id="B", write_epoch=5)
@@ -609,7 +609,7 @@ def test_definition_follows_name_key_cursor_field_and_sync_mode():
     assert len(set(wanted.values()) | {stream_definition("a")}) == 3
     assert stream_definition("a", ["id"]) != stream_definition("a", ["id", "tenant"])
     assert stream_definition("a", None, None, "full") != stream_definition("a")
-    # Without a selection the connector streams whatever a full sync prepared.
+    # Without a selection the connector streams the streams a full sync prepared.
     assert wanted_definitions(connector_with()) is None
 
 
