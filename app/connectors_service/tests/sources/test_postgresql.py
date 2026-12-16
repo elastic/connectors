@@ -37,6 +37,7 @@ from connectors_sdk.source import (
     STREAM_FIELD,
     Checkpoint,
     ConfigurableFieldValueError,
+    DataSourceConfiguration,
 )
 from connectors_sdk.utils import iso_utc
 from freezegun import freeze_time
@@ -53,7 +54,13 @@ from connectors.sources.postgresql import (
 from connectors.sources.postgresql.client import Column, TableSnapshot
 from connectors.sources.postgresql.datasource import id_values, primary_key
 from connectors.sources.postgresql.queries import POSITION_COLUMN
-from tests.sources.support import create_source
+from connectors.sources.shared.database.generic_database import QueryIdColumnsError
+from tests.sources.support import create_source as create_source_with_defaults
+
+
+def create_source(klass, **extras):
+    return create_source_with_defaults(klass, **({"deconflicted_ids": False} | extras))
+
 
 ADVANCED_SNIPPET = "advanced_snippet"
 POSTGRESQL_CONNECTION_STRING = (
@@ -1350,8 +1357,51 @@ def test_cursor_high_water_query():
 
     assert query == (
         'SELECT CAST("updated_at" AS text) AS "_sync_position" FROM "public"."emp_table" '
-        'WHERE "updated_at" IS NOT NULL ORDER BY "updated_at" DESC LIMIT 1'
+        'WHERE "updated_at" IS NOT NULL AND "updated_at" <= now() ORDER BY "updated_at" DESC LIMIT 1'
     )
+
+
+NOT_ABOVE_EVERY_NUMBER = (
+    "\"c\" IS NOT NULL AND CAST(\"c\" AS text) NOT IN ('NaN', 'Infinity')"
+)
+
+
+@pytest.mark.parametrize(
+    "type_, where",
+    [
+        ("bigint", '"c" IS NOT NULL'),
+        ("real", NOT_ABOVE_EVERY_NUMBER),
+        ("double precision", NOT_ABOVE_EVERY_NUMBER),
+        ("numeric(10,2)", NOT_ABOVE_EVERY_NUMBER),
+        (
+            "timestamp(3) without time zone",
+            "\"c\" IS NOT NULL AND \"c\" <= (now() AT TIME ZONE 'UTC') + interval '14 hours'",
+        ),
+        (
+            "date",
+            "\"c\" IS NOT NULL AND \"c\" <= CAST((now() AT TIME ZONE 'UTC') + interval '14 hours' AS date)",
+        ),
+    ],
+)
+def test_cursor_high_water_is_a_value_later_rows_can_pass(type_, where):
+    query = PostgreSQLQueries().cursor_high_water(
+        schema=SCHEMA, table=TABLE, column=Column("c", type_, "X", None)
+    )
+
+    assert query == (
+        'SELECT CAST("c" AS text) AS "_sync_position" FROM "public"."emp_table" '
+        f'WHERE {where} ORDER BY "c" DESC LIMIT 1'
+    )
+
+
+def test_cursor_ceiling_query():
+    queries = PostgreSQLQueries()
+
+    assert queries.cursor_ceiling(UPDATED_AT) == (
+        "SELECT CAST(LEAST(CAST(CAST(:key_0 AS text) AS timestamp with time zone), now()) AS text) "
+        'AS "_sync_position"'
+    )
+    assert queries.cursor_ceiling(Column("version", "bigint", "N", None)) is None
 
 
 KEY = [Column("tenant", "text", "S", 0), Column("seq", "integer", "N", 1)]
@@ -1472,6 +1522,28 @@ async def test_cursor_high_water(rows, expected):
     client = create_client(engine)
 
     assert await client.cursor_high_water(TABLE, UPDATED_AT) == expected
+
+
+@pytest.mark.asyncio
+async def test_cursor_ceiling_asks_the_database_what_is_in_the_future():
+    engine = FakeEngine([POSITION_COLUMN], [[("2024-05-01 00:00:00+00",)]])
+    client = create_client(engine)
+
+    ceiling = await client.cursor_ceiling(UPDATED_AT, "infinity")
+
+    assert ceiling == "2024-05-01 00:00:00+00"
+    assert engine.executed == [
+        (PostgreSQLQueries().cursor_ceiling(UPDATED_AT), {"key_0": "infinity"})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cursor_ceiling_of_a_type_without_one_is_the_value():
+    engine = FakeEngine([POSITION_COLUMN], [])
+    client = create_client(engine)
+
+    assert await client.cursor_ceiling(ID, "7") == "7"
+    assert engine.executed == []
 
 
 @pytest.mark.asyncio
@@ -1638,14 +1710,12 @@ async def test_get_docs_closes_the_query_when_the_id_column_is_missing():
         source.postgresql_client.engine = engine
         source.postgresql_client.get_table_primary_key = AsyncMock(return_value=[])
 
-        items = [
-            item
-            async for item in source.get_docs(
+        with pytest.raises(QueryIdColumnsError, match="does not return"):
+            async for _ in source.get_docs(
                 filtering=Filter({ADVANCED_SNIPPET: {"value": [rule]}})
-            )
-        ]
+            ):
+                pass
 
-    assert [(item.state, item.complete) for item in items] == [(None, False)]
     assert engine.open_connections == 0
 
 
@@ -1720,6 +1790,41 @@ async def test_advanced_rules_statement_timeout_configuration(configured, expect
         advanced_rules_statement_timeout=configured,
     ) as source:
         assert source.postgresql_client.advanced_rules_statement_timeout == expected
+
+
+@pytest.mark.asyncio
+async def test_advanced_rule_query_runs_for_a_job_configured_before_the_timeout_field():
+    configuration = PostgreSQLDataSource.get_default_configuration()
+    del configuration["advanced_rules_statement_timeout"]
+    for name, value in {
+        "host": "127.0.0.1",
+        "port": 9090,
+        "username": "admin",
+        "password": "changeme",
+        "database": "xe",
+        "tables": "*",
+        "schema": SCHEMA,
+    }.items():
+        configuration[name]["value"] = value
+    source = PostgreSQLDataSource(configuration=DataSourceConfiguration(configuration))
+    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    source.postgresql_client.engine = engine
+
+    try:
+        await source.validate_config()
+        rows = [
+            row async for row in source.postgresql_client.data_streamer(query=QUERY)
+        ]
+    finally:
+        await source.close()
+
+    assert source.postgresql_client.advanced_rules_statement_timeout == 0
+    assert rows == [COLUMNS] + QUERY_ROWS
+    assert engine.executed == [(QUERY, None)]
+
+
+def test_client_reads_a_missing_statement_timeout_as_no_timeout():
+    assert create_client(statement_timeout=None).advanced_rules_statement_timeout == 0
 
 
 @pytest.mark.parametrize("configured, expected", [(None, 300), (0, 0), (60, 60)])

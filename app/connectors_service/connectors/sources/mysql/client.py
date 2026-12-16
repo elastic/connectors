@@ -6,16 +6,16 @@
 import re
 
 import aiomysql
+from connectors_sdk.source import ConfigurableFieldValueError
 from connectors_sdk.utils import iso_utc
-from pymysql.constants import SERVER_STATUS
 
 from connectors.sources.mysql.common import (
     DEFAULT_FETCH_SIZE,
     MAX_POOL_SIZE,
+    QUERY_STREAM_WRITE_TIMEOUT,
     RETRIES,
     RETRY_INTERVAL,
 )
-from connectors.sources.shared.database.generic_database import encode_id_value
 from connectors.utils import (
     CancellableSleeps,
     RetryStrategy,
@@ -28,51 +28,6 @@ def strip_trailing_semicolons(query):
     """Drop the statement terminator, and any whitespace around it, from a custom
     query so that it can be wrapped in a subquery or extended with ORDER BY/LIMIT."""
     return re.sub(r"[\s;]+$", "", query)
-
-
-def _order_by_scan(backslash_escapes):
-    """Tokens that matter when looking for the ORDER BY of the query itself:
-    string literals, quoted identifiers and comments (skipped), parentheses and
-    ORDER BY. A backslash escapes a quote unless the server runs with the
-    NO_BACKSLASH_ESCAPES SQL mode. The content of an executable comment
-    (`/*! ... */`, `/*!80000 ... */`) is SQL, so only its delimiters are skipped."""
-    escape = r"|\\." if backslash_escapes else ""
-    single = r"\\'" if backslash_escapes else "'"
-    double = r'\\"' if backslash_escapes else '"'
-    return re.compile(
-        rf"'(?:[^{single}]{escape}|'')*'"
-        rf'|"(?:[^{double}]{escape}|"")*"'
-        r"|`(?:[^`]|``)*`"
-        r"|(?:--(?=\s)|\#)[^\n]*"
-        r"|/\*(?!!).*?\*/"
-        r"|(?P<open>\()"
-        r"|(?P<close>\))"
-        r"|(?P<order_by>\bORDER\s+BY\b)",
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-
-
-_ORDER_BY_SCAN = _order_by_scan(backslash_escapes=True)
-_ORDER_BY_SCAN_NO_BACKSLASH_ESCAPES = _order_by_scan(backslash_escapes=False)
-
-
-def has_top_level_order_by(query, backslash_escapes=True):
-    """Whether the query orders its own result.
-
-    An ORDER BY inside parentheses belongs to a subquery, a derived table or a
-    window definition (`ROW_NUMBER() OVER (ORDER BY ...)`) and doesn't order the
-    rows the query returns. One inside a string literal or a comment isn't SQL.
-    """
-    scan = _ORDER_BY_SCAN if backslash_escapes else _ORDER_BY_SCAN_NO_BACKSLASH_ESCAPES
-    depth = 0
-    for match in scan.finditer(query):
-        if match.group("open"):
-            depth += 1
-        elif match.group("close"):
-            depth = max(depth - 1, 0)
-        elif match.group("order_by") and depth == 0:
-            return True
-    return False
 
 
 class MySQLClient:
@@ -95,7 +50,10 @@ class MySQLClient:
         self.password = password
         self.database = database
         self.max_pool_size = max_pool_size
-        self.fetch_size = fetch_size
+        self.fetch_size = DEFAULT_FETCH_SIZE if fetch_size is None else fetch_size
+        if self.fetch_size <= 0:
+            msg = f"'Rows fetched per request' (fetch_size) is {self.fetch_size} and must be greater than 0. Set it to a positive number, or clear it to use the default of {DEFAULT_FETCH_SIZE}."
+            raise ConfigurableFieldValueError(msg)
         self.ssl_enabled = ssl_enabled
         self.ssl_certificate = ssl_certificate
         self.connection_pool = None
@@ -274,81 +232,52 @@ class MySQLClient:
                 )
                 break
 
-    def _backslash_escapes(self):
-        """Whether a backslash escapes a quote in string literals. The server
-        reports the NO_BACKSLASH_ESCAPES SQL mode in the status of every reply,
-        which is also what pymysql escapes parameters by."""
-        server_status = getattr(self.connection, "server_status", None) or 0
-        return not server_status & SERVER_STATUS.SERVER_STATUS_NO_BACKSLASH_ESCAPES
-
-    def _update_query_with_pagination_attributes(
-        self, query, offset, primary_key_columns
-    ):
-        updated_query = ""
-        # Paging with LIMIT/OFFSET needs a stable order, so add one unless the
-        # query already orders its result.
-        has_orderby = has_top_level_order_by(
-            query, backslash_escapes=self._backslash_escapes()
-        )
-        query = strip_trailing_semicolons(query)
-        # The newline keeps a trailing `-- comment` from swallowing the generated suffix
-        if has_orderby:
-            updated_query = f"{query}\nLIMIT {self.fetch_size} OFFSET {offset};"
-        else:
-            updated_query = f"{query}\nORDER BY {', '.join(primary_key_columns)} LIMIT {self.fetch_size} OFFSET {offset};"
-
-        return updated_query
-
     @retryable(
         retries=RETRIES,
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
-    async def yield_rows_for_query(self, query, primary_key_columns):
-        offset = 0
-        while True:
-            page_row_count = 0
-            async for row in self._fetchmany_in_batches(
-                query=self._update_query_with_pagination_attributes(
-                    query=query, offset=offset, primary_key_columns=primary_key_columns
-                )
-            ):
-                yield row
-                page_row_count += 1
+    async def _open_query_stream(self, query):
+        cursor = await self.connection.cursor(aiomysql.cursors.SSCursor)
+        try:
+            # The sink can hold us back for longer than the default net_write_timeout, after which the server ends the statement.
+            await cursor.execute(
+                f"SET SESSION net_write_timeout = {QUERY_STREAM_WRITE_TIMEOUT}"
+            )
+        except aiomysql.Error as error:
+            self._logger.warning(
+                f"Could not raise net_write_timeout for the advanced sync rule query: {error}"
+            )
+        await cursor.execute(strip_trailing_semicolons(query))
+        return cursor
 
-            if page_row_count < self.fetch_size:
-                break
-            offset += self.fetch_size
+    async def yield_rows_for_query(self, query):
+        """Reads the query once through an unbuffered cursor.
 
-    async def _fetchmany_in_batches(self, query):
-        async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-            await cursor.execute(query)
-
-            fetched_rows = 0
-            successful_batches = 0
-
-            try:
-                rows = await cursor.fetchall()
-
+        LIMIT/OFFSET pages are separate statements, and MySQL may order rows that
+        tie in the ORDER BY differently in each of them.
+        """
+        cursor = await self._open_query_stream(query)
+        complete = False
+        try:
+            while rows := await cursor.fetchmany(self.fetch_size):
                 for row in rows:
-                    yield row  # noqa: ASYNC119
-
-                fetched_rows += len(rows)
-                successful_batches += 1
-
+                    yield row
                 await self._sleeps.sleep(0)
-            except IndexError as e:
-                self._logger.exception(
-                    f"Fetched {fetched_rows} rows in {successful_batches} batches. Encountered exception {e} in batch {successful_batches + 1}."
-                )
-                raise
+            complete = True
+        finally:
+            if complete:
+                await cursor.close()
+            else:
+                # Closing the cursor would first read the rest of the result from the server.
+                self.connection.close()
 
 
-def row2doc(row, column_names, primary_key_columns, table, timestamp):
+def row2doc(row, column_names, primary_key_columns, table, timestamp, make_id=None):
     row = dict(zip(column_names, row, strict=True))
     row.update(
         {
-            "_id": generate_id(table, row, primary_key_columns),
+            "_id": (make_id or generate_id)(table, row, primary_key_columns),
             "_timestamp": timestamp or iso_utc(),
             "Table": table,
         }
@@ -371,5 +300,5 @@ def generate_id(tables, row, primary_key_columns):
 
     return (
         f"{'_'.join(sorted(tables))}_"
-        f"{'_'.join(encode_id_value(row.get(pk)) for pk in primary_key_columns)}"
+        f"{'_'.join([str(pk_value) for pk in primary_key_columns if (pk_value := row.get(pk)) is not None])}"
     )

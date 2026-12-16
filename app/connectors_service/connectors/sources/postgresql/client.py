@@ -76,7 +76,8 @@ class PostgreSQLClient:
         self.tables = tables
         self.retry_count = retry_count
         self.fetch_size = fetch_size
-        self.advanced_rules_statement_timeout = advanced_rules_statement_timeout
+        # A job queued before the field existed has no value for it.
+        self.advanced_rules_statement_timeout = advanced_rules_statement_timeout or 0
         self.ssl_enabled = ssl_enabled
         self.ssl_ca = ssl_ca
         self.queries = PostgreSQLQueries()
@@ -218,6 +219,16 @@ class PostgreSQLClient:
         )
         _, rows = await self._snapshot_page(query, None, snapshot)  # pyright: ignore
         return rows[0][0] if rows else None
+
+    async def cursor_ceiling(self, column, value):
+        """The cursor value `value`, or the ceiling of the column if that is lower."""
+        query = self.queries.cursor_ceiling(column)
+        if query is None:
+            return value
+        _, rows = await self._page(  # pyright: ignore
+            query, self.queries.position_parameters([value])
+        )
+        return rows[0][0]
 
     async def table_pages(
         self, table, order_by, where=None, parameters=None, snapshot=None
