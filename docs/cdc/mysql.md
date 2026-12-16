@@ -273,3 +273,11 @@ What depends on the inside of the library: the connector changes the column obje
 
 - `connectors_sdk.source.StreamingResyncRequired` takes an optional `streams`, for sources whose streams share one position. The job runner removes the position of all of them. Without `streams` it behaves as before.
 - `mysql-replication` in `pyproject.toml` and `NOTICE.txt`.
+
+## Decided changes
+
+Decided on 16 December 2026. The code on this branch does not do this yet.
+
+- **Document ids.** Deconflicted ids are behind a flag per connector, on for new connectors and off for existing ones. See [document ids](document-ids.md#decision).
+- **Position.** The streaming position moves from `sync_cursor` on the connector to the streaming job document `<connector_id>-streaming`. See [Streaming syncs](../STREAMING.md#decided-changes).
+- **Stopping a stream.** A stopped stream keeps its position for 24 hours by default, then releases what it holds on the server. Here nothing is held on the server; the position is lost on its own when the binary log is purged.

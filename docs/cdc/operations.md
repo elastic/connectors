@@ -277,6 +277,16 @@ A lower `streaming_takeover_timeout` recovers sooner after a crash. The fence ma
 - **Log noise.** A streaming job logged its counters every 100 documents, it logs them once a minute. Rejected documents are logged at most 10 times a minute. On an Elasticsearch without the streaming job type every created job logged a warning about the refused API call, now the first one does.
 - **Rejected documents per stream.** `streams.<stream>.rejected_document_count` on the job is still only filled for jobs with one stream. The record has the stream of every document.
 
+## Decided changes
+
+Decided on 16 December 2026. The code on this branch does not do this yet.
+
+- **Dead letter data stream.** The default stays a count and the last 100 rejected documents on the job. A connector can opt in to an append-only data stream that gets every rejected document, with configurable retention. It is a data stream, one per connector.
+- **Counters.** The document counters of a sync job become `long`, on existing indices too, once the upgrade is shown to work without breakage. Until then a streaming job counts per generation and stays within the integer range.
+- **Stopping a stream.** `scheduling.streaming.enabled` on the connector holds the intent. Canceling the streaming job sets it off and the job stays `canceled` until the flag is set on again. Changes to configuration, rules, pipeline or selection do not resume it.
+- **A stop is a pause with a deadline.** The position and what the source holds are kept for 24 hours by default. After that the source's resources are released and the position is cleared, so resuming takes new snapshots.
+- **Where the position lives.** See [Streaming syncs](../STREAMING.md#decided-changes).
+
 ## Not covered
 
 - A dead letter index. The record on the job holds 100 documents.

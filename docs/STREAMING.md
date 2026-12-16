@@ -24,6 +24,19 @@ Start one with `POST _connector/_sync_job {"id": "<connector id>", "job_type": "
 
 With `scheduling.streaming.enabled: true` on the connector document, the scheduler creates a streaming job whenever the connector has none, no content sync is waiting or running and a position is stored. The last content sync does not have to be completed: a full sync that fails leaves the positions of the last completed one in place. If the connector has selected streams, the position has to be that of a stream selected with the sync mode `streaming`. Disable the flag before canceling a job, otherwise the scheduler starts a new one. After a failed job the scheduler waits 15 seconds, doubled for every streaming job of the connector that failed in the last hour, up to 15 minutes.
 
+## Decided changes
+
+Decided on 16 December 2026. The code on this branch does not do this yet.
+
+- **One job per connector with a fixed id.** The streaming job is the document `<connector_id>-streaming` in the sync jobs index, for the life of the connector. It is created with `op_type=create`, so Elasticsearch refuses a second one.
+- **One position, on the job.** The job has one `position` for its reader. Each stream entry holds its selection hash, whether its first snapshot is done, the position of that snapshot, its status and its counters. Streaming checkpoints no longer write the connector document. Full and incremental syncs keep their position in `sync_cursor` on the connector.
+- **Lease and write epoch on the same document.** Claim, heartbeat and checkpoint are one write guarded by `if_seq_no` and `if_primary_term`. A worker that lost the lease can't save a position.
+- **Restartable.** For a streaming job `error` and `canceled` go back to `pending`. The restart delay is stored on the job, so it survives a service restart. `generation` counts the restarts.
+- **Changed settings.** The job is not canceled and created again. Its snapshot of the connector is refreshed, `generation` goes up and the reader restarts. Only a stream whose selection changed is read again.
+- **History.** The job keeps its last 20 status changes with their reason.
+- **Deletion.** Deleting the streaming job through the job API is refused unless forced. A missing document is created again with no position.
+- **Stopping.** See [Operating streaming syncs](cdc/operations.md#decided-changes).
+
 ## Changed settings
 
 A running job checks the connector every 5 seconds and ends when a setting it works with changed. Its last acknowledged positions are saved first.

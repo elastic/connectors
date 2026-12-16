@@ -172,6 +172,8 @@ db.getSiblingDB("admin").createRole({
 
 ### Document ids
 
+Decided on 16 December 2026. The code on this branch does not do this yet. The id scheme in this section is behind a flag per connector, on for new connectors and off for connectors that already exist. With the flag off the ids are the released ones, `str(_id)`. Turning it on for an existing connector is the upgrade described under Upgrading.
+
 Two documents of a collection never get the same Elasticsearch `_id`. The two exceptions are in [Limits](#limits), both are logged.
 
 | `_id` in MongoDB | Elasticsearch `_id` | Example |
@@ -319,3 +321,11 @@ Operation:
 
 - Takeover after a crash takes `service.streaming_takeover_timeout` (60 seconds). A full sync whose worker was killed is failed after `service.idle_job_timeout` (5 minutes) plus the interval of the job cleanup, then the next full sync continues it. Streaming is paused that long.
 - `scheduling.streaming.enabled` can only be set by writing to `.elastic-connectors`.
+
+## Decided changes
+
+Decided on 16 December 2026. The code on this branch does not do this yet.
+
+- **Document ids.** See the note under [Document ids](#document-ids).
+- **Position.** The resume token moves from `sync_cursor` on the connector to the streaming job document `<connector_id>-streaming`. See [Streaming syncs](../STREAMING.md#decided-changes).
+- **Stopping a stream.** A stopped stream keeps its resume token for 24 hours by default. Nothing is held on the server; the token is lost on its own when the oplog no longer covers it.
