@@ -92,7 +92,7 @@ Other ways out of the slow case: give the server memory for the collection and i
 A full sync stores no position, which means streaming can't start, when:
 
 - the server is not a replica set member or `mongos`,
-- the collection is a view or a time series collection,
+- the collection is a view, a time series collection, a `system.` collection or in the `admin`, `config` or `local` database,
 - advanced sync rules are active. The change stream has every change of the collection and can't continue a snapshot of what a rule selects,
 - the setting **Document ids with the BSON type** is off, see [Document ids](#document-ids),
 - streaming is not in use and the start position left the oplog before the sync ended, see [Oplog window](#oplog-window).
@@ -369,7 +369,7 @@ Streaming:
 - One collection per connector.
 - Streaming needs the setting **Document ids with the BSON type**. Connectors from before that setting have it off and have to change their ids first, see [Changing the setting](#changing-the-setting).
 - When the setting is turned off and on again and no full sync completed in between, and no streaming job ran while it was off, the stored position stays and streaming continues from it. Copies under released ids that an interrupted full sync wrote in between stay in the index until the next full sync.
-- Views and time series collections can't be streamed. Capped collections can, MongoDB 6.0 and later report the documents the cap removes.
+- Views, time series collections, `system.` collections and the collections of the `admin`, `config` and `local` databases can't be streamed: MongoDB opens no change stream on them. Discovery offers them the sync mode full only, and a streaming job on one fails once with the reason and removes its position. Capped collections can, MongoDB 6.0 and later report the documents the cap removes.
 - Advanced sync rules can't be combined with streaming.
 - A basic rule change applies to changes from then on. Documents that are already indexed keep their state until the next full sync.
 - `updateLookup` reads the document when the event is processed. Intermediate versions are never indexed.
