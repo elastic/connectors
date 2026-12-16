@@ -172,8 +172,15 @@ class Service:
         self.log_file = open(self.log_path, "a")
         env = dict(os.environ)
         env.update(self.env or {})
+        command = [os.path.join(SERVICE_DIR, ".venv/bin/elastic-ingest")]
+        if "PGH_KILL" in env:
+            # The service kills itself at a named point, see killpoint.py.
+            command = [
+                os.path.join(SERVICE_DIR, ".venv/bin/python"),
+                os.path.join(HERE, "killpoint.py"),
+            ]
         self.process = subprocess.Popen(
-            [os.path.join(SERVICE_DIR, ".venv/bin/elastic-ingest"), "-c", self.config],
+            [*command, "-c", self.config],
             stdout=self.log_file,
             stderr=subprocess.STDOUT,
             cwd=SERVICE_DIR,

@@ -39,7 +39,7 @@ PG_PORT = int(os.environ.get("PGH_PG_PORT", "19535"))
 SUPER = ("postgres", "changeme")
 CONN_USER = "pghc"
 CONN_PASSWORD = "c0nnector"
-LOGS = os.path.join(HERE, "logs")
+LOGS = os.environ.get("PGH_LOGS", os.path.join(HERE, "logs"))
 os.makedirs(LOGS, exist_ok=True)
 
 started = time.monotonic()

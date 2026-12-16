@@ -36,6 +36,60 @@ TIERS = {
 }
 
 
+async def collision(connector, admin, tables):
+    """Tables whose ids can collide are refused in every sync mode, and sync when they do not share an index."""
+    section("Two tables whose document ids can collide")
+    for job_type in ("full", "incremental"):
+        doc = await connector.sync(job_type, expect="error")
+        error = str(doc.get("error"))
+        check(
+            "DocumentIdCollisionError" in error
+            and "'user'" in error
+            and "'user_role'" in error,
+            f"the {job_type} sync names both tables: {error[:160]}",
+        )
+    check(
+        not await connector.index_docs([]),
+        "nothing was indexed by the refused syncs",
+    )
+    await connector.select({"user": "streaming", "user_role": "streaming"})
+    doc = await connector.sync("full", expect="error")
+    check(
+        not await admin.fetch(
+            "SELECT 1 FROM pg_replication_slots WHERE database = current_database()"
+        )
+        and not await admin.fetch("SELECT 1 FROM pg_publication"),
+        "the refused full sync of streamed tables created no slot and no publication",
+    )
+    by_name = {table.name: table for table in tables}
+    await connector.select({"user": "streaming"})
+    await connector.sync("full")
+    await connector.expect_clean(
+        admin, [by_name["user"]], "one of the two tables alone"
+    )
+    await connector.start_streaming()
+    await connector.select({"user": "streaming", "user_role": "full"})
+
+    async def _failed():
+        return [
+            job
+            for job in await connector.jobs("streaming", ("error",))
+            if "DocumentIdCollisionError" in str(job.get("error"))
+        ]
+
+    failed = await wait_for(
+        "the streaming job to refuse the second table", _failed, 180
+    )
+    check(bool(failed), "a streaming job refuses a selection whose ids can collide")
+    await connector.stop_streaming()
+    await connector.expect_clean(
+        admin, [by_name["user"]], "nothing was lost when the selection was refused"
+    )
+    other = Connector(f"{connector.cid}-b", connector.database, fetch_size=3)
+    await other.create()
+    return other
+
+
 async def main():
     db = f"shp_{TIER}"
     cid = f"pgh-s1-{TIER}"
@@ -53,9 +107,26 @@ async def main():
 
     connector = Connector(cid, db, fetch_size=3)
     await connector.create()
-    service = Service(f"s1-{TIER}", [cid]).start()
+    service = Service(
+        f"s1-{TIER}", [cid, f"{cid}-b"] if TIER == "coll" else [cid]
+    ).start()
     try:
         await connector.configure()
+        if TIER == "coll":
+            other = await collision(connector, admin, tables)
+            await other.configure()
+            await connector.select({"user": "full"})
+            await other.select({"user_role": "full"})
+            await connector.sync("full")
+            await other.sync("full")
+            by_name = {table.name: table for table in tables}
+            await connector.expect_clean(
+                admin, [by_name["user"]], "table user in its own index"
+            )
+            await other.expect_clean(
+                admin, [by_name["user_role"]], "table user_role in its own index"
+            )
+            return
 
         if "full" in PHASES:
             section("Full sync of every shape, pages of 3 rows")

@@ -68,8 +68,20 @@ def docker(*args, check_=True):
 class Rig:
     """One database, one connector, one service, writers and the delete monitor."""
 
-    def __init__(self, name, items=40000, es_url=None, **service_options):
+    def __init__(
+        self,
+        name,
+        items=40000,
+        es_url=None,
+        connector_port=None,
+        config=None,
+        service_class=Service,
+        **service_options,
+    ):
+        self.service_class = service_class
         self.name = name
+        self.connector_port = connector_port or PORT
+        self.config = config or {}
         self.db = f"f_{name}"
         self.cid = f"pgh-s5-{name}"
         self.items = items
@@ -83,9 +95,11 @@ class Rig:
         self.admin = await self.pool(h.SUPER[0], h.SUPER[1], create=True)
         self.owner = await self.pool(CONN_USER, CONN_PASSWORD)
         await self.owner.execute(ddl(self.items))
-        self.connector = Connector(self.cid, self.db, port=PORT)
+        self.connector = Connector(
+            self.cid, self.db, port=self.connector_port, **self.config
+        )
         await self.connector.create()
-        self.service = Service(
+        self.service = self.service_class(
             self.name and f"s5-{self.name}",
             [self.cid],
             es_url=self.es_url,

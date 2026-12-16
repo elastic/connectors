@@ -31,7 +31,7 @@ Environment: `PGH_ES` (Elasticsearch URL), `PGH_PG_PORT` (port of the server of 
 | `$PY probe_types.py` | In process: 88 column values of every type through the source and the JSON serializer |
 | `$PY s1.py types` | 51 tables: 38 key types, composite keys, replica identities, tables without key. Full syncs in pages of 3 rows, incremental syncs, streaming, each with inserts, updates, key updates, deletes and equal keys in another form |
 | `$PY s1.py names` | Table and column names with quotes, colons, dots, spaces, unicode, reserved words |
-| `$PY s1.py coll` | Two tables whose document ids collide. Fails: open defect |
+| `$PY s1.py coll` | Two tables whose document ids can collide: refused in every sync mode, synced by two connectors into two indices |
 | `$PY s2.py` | Partitions, sub-partitions, inheritance, views, materialized views, foreign and unlogged tables, row-level security, column privileges, generated and identity columns, partition detach and attach while streaming |
 | `$PY s3.py` | Change semantics while streaming: update storm, changes of one row in one transaction, key swaps, rollbacks, savepoints, more than 64 subtransactions, prepared transactions, 200,000-row transactions, COPY, TRUNCATE CASCADE and RESTART IDENTITY, a wrapping sequence, DDL, VACUUM FULL, CLUSTER, REINDEX, dropped, renamed, rekeyed and recreated tables, random concurrent writers on 40 keys |
 | `$PY s4.py` | Incremental syncs: cursor ties, late commits, numeric, text and date cursors, NULL and backwards cursors, values in the future, infinity, NaN, time zone and date style changes, a changed cursor column, advanced rules |
