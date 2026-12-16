@@ -28,6 +28,12 @@ from connectors_sdk.source import (
 )
 
 from connectors.es.sink import OP_INDEX
+from connectors.sources.shared.database.generic_database import (
+    ID_ANY,
+    ID_NUMBER,
+    check_query_ids,
+    check_table_ids,
+)
 
 TABLE_STREAM_PREFIX = "table:"
 QUERY_STREAM_PREFIX = "query:"
@@ -198,6 +204,40 @@ class CheckpointedSqlSource(BaseDataSource):
     async def _doc_factory(self, client, table, columns):
         """Returns the function that makes the document of a row from its column names and values."""
         raise NotImplementedError
+
+    def _id_prefix(self, tables):
+        """The text of the document ids of the rows of `tables` before their key values."""
+        raise NotImplementedError
+
+    def _id_columns(self, columns):
+        """The key columns in the order a document id has their values."""
+        return primary_key(columns)
+
+    def _id_values(self, column):
+        return ID_NUMBER if column.category == NUMERIC else ID_ANY
+
+    async def _check_table_ids(self, client, tables):
+        """Raises `DocumentIdCollisionError` if rows of two of the tables can get the same document id."""
+
+        async def key_values(table):
+            columns = await client.table_columns(table)
+            return [self._id_values(column) for column in self._id_columns(columns)]
+
+        await check_table_ids(
+            {table: self._id_prefix([table]) for table in tables}, key_values
+        )
+
+    def _check_query_ids(self, queries):
+        """Raises `DocumentIdCollisionError` if rows of two advanced rule queries can get the same document id.
+
+        `queries` are pairs of the tables of a rule and the number of its id columns.
+        """
+        check_query_ids(
+            [
+                (tables, self._id_prefix(tables), id_columns)
+                for tables, id_columns in queries
+            ]
+        )
 
     def _table_cursor_columns(self):
         cursor_columns = {}

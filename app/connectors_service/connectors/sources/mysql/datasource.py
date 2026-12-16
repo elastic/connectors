@@ -195,6 +195,15 @@ class MySqlDataSource(CheckpointedSqlSource):
         tables_can_be_hidden = False
         async with self.mysql_client() as client:
             if filtering and filtering.has_advanced_rules():
+                self._check_query_ids(
+                    [
+                        (
+                            rule.get("tables", []),
+                            await self._query_id_columns(client, rule),
+                        )
+                        for rule in filtering.get_advanced_rules()
+                    ]
+                )
                 for rule in filtering.get_advanced_rules():
                     tables = rule.get("tables", [])
                     query = rule.get("query", "")
@@ -216,6 +225,7 @@ class MySqlDataSource(CheckpointedSqlSource):
                 tables_can_be_hidden = is_wildcard(tables)
                 if tables_can_be_hidden:
                     tables = await client.get_all_table_names()
+                await self._check_table_ids(client, tables)
                 for table in tables:
                     read_streams.add(self._table_stream(table))
                     async for item in self._snapshot_table(client, table):
@@ -242,9 +252,26 @@ class MySqlDataSource(CheckpointedSqlSource):
             tables = configured_tables(self.tables)
             if is_wildcard(tables):
                 tables = await client.get_all_table_names()
+            await self._check_table_ids(client, tables)
             for table in tables:
                 async for item in self._incremental_table(client, table):
                     yield item  # noqa: ASYNC119
+
+    def _id_prefix(self, tables):
+        return "_".join(sorted(tables))
+
+    def _id_columns(self, columns):
+        return [column for column in columns if column.key_position is not None]
+
+    async def _query_id_columns(self, client, rule):
+        if rule.get("id_columns"):
+            return len(rule["id_columns"])
+        return sum(
+            [
+                len(await client.get_primary_key_column_names(table))
+                for table in rule.get("tables", [])
+            ]
+        )
 
     async def _doc_factory(self, client, table, columns):
         id_columns = [
