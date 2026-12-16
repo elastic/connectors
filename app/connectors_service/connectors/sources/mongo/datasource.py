@@ -29,7 +29,7 @@ from bson import (
     Regex,
     Timestamp,
 )
-from bson.binary import UUID_SUBTYPE
+from bson.binary import UUID_SUBTYPE, UuidRepresentation
 from bson.codec_options import CodecOptions
 from bson.int64 import Int64
 from connectors_sdk.catalog import (
@@ -77,6 +77,9 @@ EPOCH_MILLISECOND_CONVERSIONS = (
 )
 CLAMP_DATES = CodecOptions(datetime_conversion=DatetimeConversion.DATETIME_CLAMP)
 OUT_OF_RANGE_DATE_WARNINGS = 100
+AMBIGUOUS_ID_WARNINGS = 10
+# What the driver puts in place of bytes that are no UTF-8.
+REPLACEMENT_CHARACTER = "\ufffd"
 
 FULL_SYNC_CHECKPOINT_DOCUMENTS = 1000
 # How long a full sync that reads in `_id` order tries to continue a read that lost its server.
@@ -331,6 +334,7 @@ class MongoDataSource(BaseDataSource):
         self.collection = None
         self._out_of_range_dates = 0
         self._out_of_range_documents = 0
+        self._ambiguous_ids = 0
 
     @classmethod
     def get_default_configuration(cls):
@@ -567,6 +571,16 @@ class MongoDataSource(BaseDataSource):
 
     def _stream_doc(self, doc):
         doc_id = document_id(doc["_id"]) if "_id" in doc else None
+        if (
+            isinstance(doc.get("_id"), str)
+            and REPLACEMENT_CHARACTER in doc["_id"]
+            and self._ambiguous_ids < AMBIGUOUS_ID_WARNINGS
+        ):
+            self._ambiguous_ids += 1
+            self._logger.warning(
+                f"The _id '{doc_id}' of a document of '{self._stream_name()}' contains U+FFFD, which also stands for bytes that are no UTF-8. "
+                "Documents whose _id only differs in such bytes share one Elasticsearch document."
+            )
         doc = self.serialize(doc)
         if doc_id is not None:
             doc["_id"] = doc_id
@@ -780,6 +794,14 @@ class MongoDataSource(BaseDataSource):
 
             state = checkpoint.state if checkpoint is not None else None
             uuid_representation = collection.codec_options.uuid_representation
+            if uuid_representation not in (
+                UuidRepresentation.UNSPECIFIED,
+                UuidRepresentation.STANDARD,
+            ):
+                self._logger.warning(
+                    "With a legacy 'uuidRepresentation' in the connection string, a legacy UUID (binary subtype 3) and a UUID (subtype 4) "
+                    "with the same value as _id share one Elasticsearch document."
+                )
             if isinstance(state, dict) and "after" in state:
                 # The position stays the one from before the first read, a change stream from there has what every attempt missed.
                 position = state["cluster_time"]

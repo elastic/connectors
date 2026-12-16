@@ -132,7 +132,7 @@ db.getSiblingDB("admin").createRole({
 
 ### Document ids
 
-Two documents of a collection never get the same Elasticsearch `_id`:
+Two documents of a collection never get the same Elasticsearch `_id`. The two exceptions are in [Limits](#limits), both are logged.
 
 | `_id` in MongoDB | Elasticsearch `_id` | Example |
 | --- | --- | --- |
@@ -225,8 +225,9 @@ A failed streaming job is only started again when `scheduling.streaming.enabled`
 Data:
 
 - Embedded documents used as `_id` with the same fields in another order are different ids in MongoDB and in the index.
-- With a legacy `uuidRepresentation` in the connection string the driver hands out legacy UUIDs (binary subtype 3) as UUIDs. A legacy UUID and a UUID with the same value then share an id. Without the option they differ.
-- A string `_id` that is no UTF-8 is read with U+FFFD in place of the invalid bytes, for its Elasticsearch id and for the position a full sync continues from. Two such ids can collide, and a full sync that is interrupted exactly at such a document can continue at the wrong place.
+- With a legacy `uuidRepresentation` in the connection string the driver hands out legacy UUIDs (binary subtype 3) as UUIDs. A legacy UUID and a UUID with the same value then share an id, and a full sync logs a warning about the option. Without the option they differ.
+- A string `_id` that is no UTF-8 is read with U+FFFD in place of the invalid bytes, for its Elasticsearch id and for the position a full sync continues from. Two such ids can collide, and a full sync that is interrupted exactly at such a document can continue at the wrong place. The first 10 such ids of a job are logged as warnings.
+- Without streaming, a document that changes after a full sync read it is corrected by the next full sync, as before. An interrupted full sync makes that time longer: the part it read before the interruption is not read again.
 - A full sync reads with the read concern of the connection string, `local` by default. A write that is rolled back after the sync read it stays in the index until the next full sync. `readConcernLevel=majority` avoids it.
 - A collection that is dropped and created again while a full sync is interrupted is continued at the saved `_id`. With streaming the drop ends the stream and the next full sync repairs the index, without streaming the full sync after the next does.
 - The top-level fields `id`, `_timestamp`, `_sync_stream` and `_sync_snapshot` of a document are overwritten by the framework. A `_timestamp` that is not a date makes Elasticsearch reject the document.

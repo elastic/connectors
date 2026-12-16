@@ -2112,3 +2112,38 @@ async def test_full_sync_whose_position_was_lost_stores_none(lost_at_check):
             4: [[1700000000, 7], [1700000000, 7]],
         }[lost_at_check]
     )
+
+
+@pytest.mark.asyncio
+async def test_id_that_can_stand_for_invalid_utf8_is_warned_about():
+    async with create_mongo_source() as source:
+        source._logger = Mock()
+        for i in range(30):
+            source._stream_doc({"_id": f"a\ufffd{i}"})
+        source._stream_doc({"_id": "plain"})
+        source._stream_doc({"_id": 5, "text": "a\ufffdb"})
+
+    assert source._logger.warning.call_count == 10
+    assert "'a\ufffd0'" in source._logger.warning.call_args_list[0].args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "representation, warned",
+    [
+        (UuidRepresentation.UNSPECIFIED, False),
+        (UuidRepresentation.STANDARD, False),
+        (UuidRepresentation.PYTHON_LEGACY, True),
+    ],
+)
+async def test_legacy_uuid_representation_is_warned_about(representation, warned):
+    async with full_sync_source([{"_id": 1}]) as (source, collection):
+        collection.codec_options = CodecOptions(uuid_representation=representation)
+        source._logger = Mock()
+        async for _ in source.get_docs():
+            pass
+
+    assert warned == any(
+        "uuidRepresentation" in call.args[0]
+        for call in source._logger.warning.call_args_list
+    )
