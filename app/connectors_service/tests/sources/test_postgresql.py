@@ -34,6 +34,7 @@ from asyncpg.types import (
     Polygon,
 )
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
+from connectors_sdk.source import DataSourceConfiguration
 from connectors_sdk.utils import iso_utc
 from freezegun import freeze_time
 from sqlalchemy.exc import ProgrammingError
@@ -49,6 +50,7 @@ from connectors.sources.postgresql import (
     PostgreSQLDataSource,
     PostgreSQLQueries,
 )
+from connectors.sources.postgresql.client import TableSnapshot
 from connectors.sources.postgresql.datasource import id_values
 from connectors.sources.shared.database.generic_database import (
     DocumentIdCollisionError,
@@ -1696,6 +1698,8 @@ async def test_get_docs_reads_tables_without_counting_or_scanning_them():
     assert connection.queries == [
         queries.all_tables(database="xe", schema=SCHEMA),
         queries.table_primary_key(schema=SCHEMA, table=TABLE),
+        "SET LOCAL idle_in_transaction_session_timeout = 0",
+        queries.ping(),
         'SELECT * FROM "public"."emp_table" ORDER BY "ids" LIMIT 50',
     ]
     assert [doc["_timestamp"] for doc in docs] == [TIME, TIME]
@@ -1930,3 +1934,216 @@ async def test_get_docs_refuses_queries_whose_rows_can_get_the_same_id():
     assert "the query on orders and the query on orders, shipments" in str(error.value)
     assert "'xe_public_orders_shipments_1'" in str(error.value)
     source.fetch_documents_from_query.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_advanced_rule_query_runs_for_a_job_configured_before_the_timeout_field():
+    configuration = PostgreSQLDataSource.get_default_configuration()
+    del configuration["advanced_rules_statement_timeout"]
+    for name, value in {
+        "host": "127.0.0.1",
+        "port": 9090,
+        "username": "admin",
+        "password": "changeme",
+        "database": "xe",
+        "tables": "*",
+        "schema": SCHEMA,
+    }.items():
+        configuration[name]["value"] = value
+    source = PostgreSQLDataSource(configuration=DataSourceConfiguration(configuration))
+    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    source.postgresql_client.engine = engine
+
+    try:
+        await source.validate_config()
+        rows = [
+            row async for row in source.postgresql_client.data_streamer(query=QUERY)
+        ]
+    finally:
+        await source.close()
+
+    assert source.postgresql_client.advanced_rules_statement_timeout == 0
+    assert rows == [COLUMNS] + QUERY_ROWS
+    assert engine.executed == [(QUERY, None)]
+
+
+def test_client_reads_a_missing_statement_timeout_as_no_timeout():
+    assert create_client(statement_timeout=None).advanced_rules_statement_timeout == 0
+
+
+@pytest.mark.asyncio
+async def test_client_reads_a_table_without_a_snapshot_it_cannot_open():
+    client = create_client()
+    client.engine = Mock(connect=AsyncMock(side_effect=OSError("down")))
+
+    assert await client.table_snapshot() is None
+    assert "reading it without one" in str(client._logger.warning.call_args)
+
+    connection = AsyncMock()
+    connection.execute.side_effect = OSError("reset")
+    client.engine = Mock(connect=AsyncMock(return_value=connection))
+
+    assert await client.table_snapshot() is None
+    connection.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_client_opens_a_snapshot_that_may_stay_idle():
+    client = create_client()
+    connection = AsyncMock()
+    client.engine = Mock(connect=AsyncMock(return_value=connection))
+
+    snapshot = await client.table_snapshot()
+
+    assert snapshot.connection is connection
+    connection.execution_options.assert_awaited_once_with(
+        isolation_level="REPEATABLE READ", postgresql_readonly=True
+    )
+    assert [str(call.args[0]) for call in connection.execute.await_args_list] == [
+        "SET LOCAL idle_in_transaction_session_timeout = 0",
+        "SELECT 1+1",
+    ]
+    await snapshot.close()
+    await snapshot.close()
+    connection.close.assert_awaited_once()
+
+
+def snapshot_connection(*outcomes):
+    connection = AsyncMock()
+    connection.execute = AsyncMock(side_effect=outcomes)
+    return connection
+
+
+def page_result(*rows):
+    return Mock(
+        keys=Mock(return_value=["ids", "names"]),
+        fetchall=Mock(return_value=list(rows)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_reads_every_page_of_a_table_in_its_snapshot():
+    client = create_client(fetch_size=2)
+    client._page = AsyncMock()
+    connection = snapshot_connection(
+        page_result((1, "abcd"), (2, "xyz")), page_result((3, "def"))
+    )
+
+    rows = [
+        row
+        async for row in client.data_streamer(
+            table=TABLE, order_by_columns=["ids"], snapshot=TableSnapshot(connection)
+        )
+    ]
+
+    assert rows == [["ids", "names"], (1, "abcd"), (2, "xyz"), (3, "def")]
+    assert connection.execute.await_count == 2
+    assert connection.execute.await_args_list[1].args[1] == {"key_0": 2}
+    client._page.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_client_reads_on_without_a_table_snapshot_that_is_gone():
+    client = create_client()
+    client._page = AsyncMock(return_value=(["id"], [(2,)]))
+    connection = snapshot_connection(OSError("connection reset"))
+    snapshot = TableSnapshot(connection)
+
+    assert await client._snapshot_page("SELECT 1", None, snapshot) == (["id"], [(2,)])
+    assert await client._snapshot_page("SELECT 1", None, snapshot) == (["id"], [(2,)])
+
+    assert snapshot.connection is None
+    connection.close.assert_awaited_once()
+    assert connection.execute.await_count == 1
+    client._logger.warning.assert_called_once()
+    assert "reading the rest of the table as it is now" in str(
+        client._logger.warning.call_args
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_ends_a_table_snapshot_whose_statement_failed():
+    client = create_client()
+    client._page = AsyncMock()
+    connection = snapshot_connection(
+        ProgrammingError("SELECT", None, Exception("permission denied"))
+    )
+    snapshot = TableSnapshot(connection)
+
+    with pytest.raises(ProgrammingError):
+        await client._snapshot_page("SELECT 1", None, snapshot)
+
+    assert snapshot.connection is None
+    connection.close.assert_awaited_once()
+    client._page.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_client_keeps_a_table_snapshot_after_a_value_it_cannot_decode():
+    client = create_client()
+    connection = snapshot_connection(ValueError("year 10000 is out of range"))
+    snapshot = TableSnapshot(connection)
+
+    with pytest.raises(ValueError):
+        await client._snapshot_page("SELECT 1", None, snapshot)
+
+    assert snapshot.connection is connection
+
+
+@pytest.mark.asyncio
+async def test_client_ends_the_table_snapshots_that_are_open_when_it_closes():
+    client = create_client()
+    connections = [AsyncMock(), AsyncMock()]
+    client.engine = Mock(
+        connect=AsyncMock(side_effect=connections), dispose=AsyncMock()
+    )
+
+    read = await client.table_snapshot()
+    await read.close()
+    await client.table_snapshot()
+    await client.close()
+
+    assert [connection.close.await_count for connection in connections] == [1, 1]
+    assert client._table_snapshots == []
+    client.engine.dispose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [None, ProgrammingError("SELECT", None, Exception("denied"))]
+)
+async def test_get_docs_reads_a_table_in_one_snapshot_and_ends_it(failure):
+    connection = AsyncMock()
+    snapshot = TableSnapshot(connection)
+    used = []
+
+    async def data_streamer(table=None, order_by_columns=None, snapshot=None):
+        used.append(snapshot)
+        yield ["ids", "names"]
+        yield (1, "abcd")
+        if failure is not None:
+            raise failure
+
+    async with create_postgresql_source() as source:
+        client = source.postgresql_client
+        with (
+            patch.object(client, "get_tables_to_fetch", AsyncIterator([TABLE])),
+            patch.object(
+                client, "get_table_primary_key", AsyncMock(return_value=["ids"])
+            ),
+            patch.object(client, "table_snapshot", AsyncMock(return_value=snapshot)),
+            patch.object(client, "data_streamer", data_streamer),
+        ):
+            ids = []
+            try:
+                async for doc, _ in source.get_docs():
+                    ids.append(doc["_id"])
+            except ProgrammingError as error:
+                assert error is failure
+            else:
+                assert failure is None
+
+    assert ids == ["xe_public_emp_table_1"]
+    assert used == [snapshot]
+    assert snapshot.connection is None
+    connection.close.assert_awaited_once()

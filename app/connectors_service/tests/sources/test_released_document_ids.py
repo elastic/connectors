@@ -104,13 +104,13 @@ class Client:
             if row != list(BY_NAME[table].column_names):
                 yield row
 
-    async def begin_query_snapshot(self):
-        pass
+    async def table_snapshot(self):
+        return None
 
     async def get_column_names_for_query(self, query):
         return list(QUERY_TEXT[query].column_names)
 
-    async def yield_rows_for_query(self, query, primary_keys):
+    async def yield_rows_for_query(self, query):
         for row in QUERY_TEXT[query].rows:
             yield list(row)
 

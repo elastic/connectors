@@ -16,6 +16,7 @@ from connectors.sources.shared.database.generic_database import (
     ID_NUMBER,
     Row,
     SqlDocumentIds,
+    check_fetch_size,
     document_id_configuration,
     map_column_names,
 )
@@ -133,6 +134,7 @@ class OracleDataSource(SqlDocumentIds):
                 "required": False,
                 "type": "int",
                 "ui_restrictions": ["advanced"],
+                "validations": [{"type": "greater_than", "constraint": 0}],
             },
             "retry_count": {
                 "default_value": DEFAULT_RETRY_COUNT,
@@ -175,6 +177,10 @@ class OracleDataSource(SqlDocumentIds):
             },
             **document_id_configuration(order=14),
         }
+
+    async def validate_config(self):
+        await super().validate_config()
+        check_fetch_size(self.configuration["fetch_size"])
 
     async def close(self):
         self.oracle_client.close()

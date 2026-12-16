@@ -305,7 +305,6 @@ class MySqlDataSource(SqlDocumentIds):
                 )
 
     async def _yield_docs_custom_query(self, client, tables, query, id_columns):
-        await client.begin_query_snapshot()
         primary_key_columns = [
             await client.get_primary_key_column_names(table) for table in tables
         ]
@@ -331,7 +330,7 @@ class MySqlDataSource(SqlDocumentIds):
         if missing:
             raise QueryIdColumnsError.not_returned(tables, query, missing)
 
-        async for row in client.yield_rows_for_query(query, primary_key_columns):
+        async for row in client.yield_rows_for_query(query):
             yield row2doc(
                 row=row,
                 column_names=column_names,

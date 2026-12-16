@@ -42,6 +42,7 @@ from connectors.sources.shared.database.generic_database import (
     QueryIdColumnsError,
     Row,
     SqlDocumentIds,
+    check_fetch_size,
     document_id_configuration,
     hash_id,
     id_text,
@@ -163,6 +164,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
                 "required": False,
                 "type": "int",
                 "ui_restrictions": ["advanced"],
+                "validations": [{"type": "greater_than", "constraint": 0}],
             },
             "retry_count": {
                 "default_value": DEFAULT_RETRY_COUNT,
@@ -201,6 +203,10 @@ class PostgreSQLDataSource(SqlDocumentIds):
 
     def advanced_rules_validators(self):
         return [PostgreSQLAdvancedRulesValidator(self)]
+
+    async def validate_config(self):
+        await super().validate_config()
+        check_fetch_size(self.configuration["fetch_size"])
 
     async def close(self):
         await self.postgresql_client.close()
@@ -418,13 +424,22 @@ class PostgreSQLDataSource(SqlDocumentIds):
 
         if len(keys) > 1:
             await self._warn_ambiguous_key(table, self._key_id_values, order_by_columns)
-        async for row in self.yield_rows_for_query(
-            primary_key_columns=keys,
-            tables=[table],
-            order_by_columns=order_by_columns,
-        ):
-            doc_id = self._doc_id([table], row, keys, order_by_columns)
-            yield self.serialize(doc=self.row2doc(row=row, doc_id=doc_id, table=table))
+        # Read page by page without one, a row whose key moves behind the reader is missed and its document deleted.
+        snapshot = await self.postgresql_client.table_snapshot()
+        try:
+            async for row in self.yield_rows_for_query(
+                primary_key_columns=keys,
+                tables=[table],
+                order_by_columns=order_by_columns,
+                snapshot=snapshot,
+            ):
+                doc_id = self._doc_id([table], row, keys, order_by_columns)
+                yield self.serialize(
+                    doc=self.row2doc(row=row, doc_id=doc_id, table=table)
+                )
+        finally:
+            if snapshot is not None:
+                await snapshot.close()
 
     async def yield_rows_for_query(
         self,
@@ -432,10 +447,11 @@ class PostgreSQLDataSource(SqlDocumentIds):
         tables,
         query=None,
         order_by_columns=None,
+        snapshot=None,
     ):
         if query is None:
             streamer = self.postgresql_client.data_streamer(
-                table=tables[0], order_by_columns=order_by_columns
+                table=tables[0], order_by_columns=order_by_columns, snapshot=snapshot
             )
         else:
             streamer = self.postgresql_client.data_streamer(query=query)
