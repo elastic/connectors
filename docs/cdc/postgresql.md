@@ -152,7 +152,7 @@ When the replication connection fails or the server shuts down, the connector co
 | Another process reads the slot | `START_REPLICATION` fails with "replication slot is active". The job fails and is tried again. A full sync terminates the backend that still reads the slot of its connector before it replaces the slot |
 | A long transaction is open on the server | Changes of other transactions are still delivered. The WAL since the start of the long transaction is retained, as for every logical slot |
 | A transaction changes millions of rows | PostgreSQL decodes it at commit and spills to disk above `logical_decoding_work_mem`. The connector processes it in batches. The position moves when its commit is processed, so a job that restarts in the middle starts the transaction again |
-| A write is rejected by Elasticsearch | It is counted and skipped, the position moves on ([CHECKPOINTS.md](../CHECKPOINTS.md)). The next full sync writes the row again |
+| A write is rejected by Elasticsearch | It is skipped and recorded on the job, the position moves on ([operations.md](operations.md#rejected-documents)). The next full sync writes the row again |
 | The connector user loses `SELECT` on a streamed table | The next start asks for a full sync of that table |
 
 ## Operations
@@ -202,7 +202,7 @@ DROP PUBLICATION "elastic_my_connector_1a2b3c4d";
 - A numeric or other key whose driver value prints differently from its SQL text works, because both syncs build ids from the driver value. It is the reason the type of a key column can't change without a full sync.
 - Managed services were not tested. The checks accept `rds_replication` membership on Amazon RDS, the rest is expected to behave like PostgreSQL.
 - Several schemas need several connectors, as for full syncs. Each has its own slot.
-- Limits of the framework apply: takeover after a crash takes 60 seconds, a failing job is started again after a delay of 15 seconds to 15 minutes while the slot retains WAL, and a worker that can't reach Elasticsearch keeps the slot until it stops, so the worker that took its job over retries `retry_count` times and then fails ([README.md](README.md)).
+- Limits of the framework apply: takeover after a crash takes `service.streaming_takeover_timeout` (60 seconds), a failing job is started again after a delay of 15 seconds to 15 minutes while the slot retains WAL, and a worker that can't reach Elasticsearch keeps the slot until it stops, so the worker that took its job over retries `retry_count` times and then fails ([README.md](README.md)).
 
 ## Alternatives
 

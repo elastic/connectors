@@ -71,9 +71,13 @@ An incremental sync deletes one kind of document: when the source yields a docum
 
 ## Rejected writes
 
-If Elasticsearch finally rejects a write, and the sync stays below the `error_monitor` thresholds, the checkpoint moves past it. One bad document can't block a sync forever, but an incremental sync does not try it again until it changes or a full sync runs. The rejection is logged and counted in `bulk_item_responses.result_errors`.
+If Elasticsearch rejects a document, the sync skips it and the checkpoint moves past it. Bad documents can't block a sync forever, but an incremental sync does not try one again until it changes or a full sync runs. The rejection is logged, counted in `bulk_item_responses.result_errors` and recorded on the sync job in `rejected_documents`, and the checkpoint is saved after that record. The sync fails when more than `error_monitor.max_total_errors` operations were rejected within `error_monitor.error_window_seconds` and they are more than `error_monitor.max_error_rate` of its operations, when the index can't be written, and when operations still fail with 429 or a 5xx status after the retries. [cdc/operations.md](cdc/operations.md#rejected-documents) has the policy in full.
 
 The previous copy of that document is never deleted by the snapshot. The same goes for documents that were dropped for their size, dropped by the ingest pipeline or whose download failed. Their ids are stored with the snapshot. Above 10000 ids, or when no document in the index has the snapshot id although documents were written, the snapshot deletes nothing.
+
+## Jobs that lost their worker
+
+A sync of a checkpointing source stores a `worker_id` on its job and reports with it. When the job cleanup failed the job, because it did not report for `service.idle_job_timeout` seconds, a worker that comes back stops: it starts no bulk request once its last report is half that time old, its writes carry a version that a later sync outranks, and it can no longer save checkpoints. [cdc/operations.md](cdc/operations.md#write-path-fencing) describes the mechanism, which streaming syncs share.
 
 ## Stored state
 

@@ -5,6 +5,7 @@ A streaming sync applies the changes of a source to the index as they happen. Th
 - [STREAMING.md](../STREAMING.md) describes the `streaming` job type: how a job starts, stops and is taken over, and how it shares a connector with full syncs.
 - [CHECKPOINTS.md](../CHECKPOINTS.md) describes checkpoints, which carry the positions.
 - [postgresql.md](postgresql.md), [mssql.md](mssql.md), [mysql.md](mysql.md) and [mongodb.md](mongodb.md) describe the implementations.
+- [operations.md](operations.md) describes fencing, rejected documents, lag and health, and the settings.
 
 ## The contract in one example
 
@@ -31,7 +32,12 @@ class MyDataSource(BaseDataSource):
             else:
                 yield {"_id": change.id, STREAM_FIELD: "orders", **change.fields}, None, OP_INDEX
             if change.ends_transaction:
-                yield Checkpoint("orders", {"position": change.position}, complete=True)
+                yield Checkpoint(
+                    "orders",
+                    {"position": change.position},
+                    complete=True,
+                    source_time=change.committed_at,
+                )
 
     async def checkpoints_saved(self, checkpoints):
         await self.discard_history_before(checkpoints[0].state["position"])
@@ -46,7 +52,7 @@ class MyDataSource(BaseDataSource):
 | --- | --- |
 | `(document, lazy download, OP_INDEX)` | The document is written. `_id` is the id the full sync gives the same row, `STREAM_FIELD` names its stream. |
 | `(document, None, OP_DELETE)` | The document with this `_id` is deleted. Deleting a document that is not there is not an error. |
-| `Checkpoint(stream, state, complete=True)` | The position of `stream`. Everything yielded before it, in all streams, is covered by it. |
+| `Checkpoint(stream, state, complete=True, source_time=...)` | The position of `stream`. Everything yielded before it, in all streams, is covered by it. `source_time` is how far the source was read, see [Lag](#lag-source_time). |
 | `StreamTruncated(stream)` | Every document of `stream` is deleted, after the operations yielded before it were applied. Operations yielded after it are applied after the delete. |
 
 Rules for the source:
@@ -64,7 +70,15 @@ The framework saves the last acknowledged checkpoint of every stream to `sync_cu
 
 A full sync stores the first position: the state of its final checkpoint is where the first streaming job starts. The source has to take that position so that the stream contains every change the full sync did not read.
 
-A write that Elasticsearch finally rejects does not hold the position back, see "Rejected writes" in [CHECKPOINTS.md](../CHECKPOINTS.md).
+A document that Elasticsearch rejects does not hold the position back: it is skipped and recorded on the job, and the position is saved after the record. An index that can't be written and operations that keep failing with 429 or a 5xx status fail the job instead, with the position before them. See [operations.md](operations.md#rejected-documents).
+
+## Lag: `source_time`
+
+`source_time` on a checkpoint is the commit time of the last change yielded before it, or the current time of the backend when the backend has nothing more to send. It is a timezone-aware `datetime` or seconds since the epoch. The framework subtracts it from the current time once the checkpoint is acknowledged and publishes the result as the lag of the job, see [operations.md](operations.md#lag-and-health).
+
+- Take the time from the backend: a commit timestamp, or a message in which the backend says it is idle, such as a keepalive or a heartbeat. A source that uses its own clock while it waits reports no lag during an outage of the backend.
+- Leave it out when the source can't tell. The last value of the stream stays, so the lag grows until the source knows more.
+- It is not stored and not part of what makes two checkpoints equal.
 
 ## Acknowledged positions: `checkpoints_saved`
 
@@ -140,14 +154,14 @@ The framework hands the id of the connector to the source before it validates, d
 What it does not guarantee:
 
 - Exactly-once. Changes after the last saved position are applied again after a crash. A source has to make that harmless.
-- A single reader at every moment. A job that could not report for 60 seconds, because its worker hung or Elasticsearch did not answer, is taken over by another service. A service does not take over a job it runs itself. The first worker stops without writing positions or job state once it reads the `worker_id` of the other on the job, which it checks every 5 seconds. Until then both can read from the source, and when it can't reach Elasticsearch it reads on. A backend that allows one reader per position, as a replication slot does, refuses the second reader meanwhile: the source retries or the job fails and is started again.
+- A single reader at every moment. A job that could not report for `service.streaming_takeover_timeout` (60 seconds), because its worker hung or Elasticsearch did not answer, is taken over by another service. A service does not take over a job it runs itself. The first worker stops without writing positions or job state once it reads the `worker_id` of the other on the job, which it checks every 5 seconds, or at its next report or bulk request. Until then both can read from the source, and when it can't reach Elasticsearch it reads on. Only one of them writes: see [operations.md](operations.md#write-path-fencing). A backend that allows one reader per position, as a replication slot does, refuses the second reader meanwhile: the source retries or the job fails and is started again.
 - An immediate restart. A streaming job that fails for a reason other than a lost position is created again when `scheduling.streaming.enabled` is set, after the delay described in [STREAMING.md](../STREAMING.md): 15 seconds, doubled for every failure in the last hour, up to 15 minutes. What the backend keeps for the connector grows during that time.
 
 ## Checklist for a new source
 
 1. The full sync reads its start position before its first row, or reads at a snapshot that belongs to the position.
 2. Streaming yields the ids of the full sync. Test that with the same rows through both paths.
-3. Checkpoints at transaction boundaries and when idle. Reads that can be cancelled.
+3. Checkpoints at transaction boundaries and when idle, with a `source_time` from the backend. Reads that can be cancelled.
 4. `StreamingResyncRequired` when the history is gone, with a reason an operator can act on.
 5. `checkpoints_saved` if the backend keeps history per consumer.
 6. `release_streaming_resources` if streaming creates anything on the backend, with names derived from the connector id.

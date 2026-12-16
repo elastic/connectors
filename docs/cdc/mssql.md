@@ -279,7 +279,7 @@ The connector document has the position of every stream in `sync_cursor.checkpoi
 - The lag in the logs is measured against the last captured transaction of the database, not per table.
 - An idle database does not move the position, since there is no new LSN. The position stays valid because the cleanup job does not remove the last captured LSN.
 - A change table row without `__$command_id`, written by a SQL Server version that predates the column, fails the job.
-- The framework limits of [streaming syncs](../STREAMING.md) apply: takeover of a killed job after 60 seconds, a worker whose job was taken over can apply changes for up to 5 more seconds, error thresholds counted per job.
+- The framework limits of [streaming syncs](../STREAMING.md) apply: takeover of a killed job after `service.streaming_takeover_timeout` (60 seconds), and what [operations.md](operations.md#what-remains) lists for a worker whose job was taken over. The lag in `sync_health` is the lag behind the change tables, a stopped capture job does not show in it.
 
 ## Alternatives rejected
 
