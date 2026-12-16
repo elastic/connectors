@@ -1011,6 +1011,36 @@ class PostgreSQLDataSource(BaseDataSource):
         ):
             yield checkpoint
 
+    async def can_continue_full_sync(self):
+        """An interrupted full sync continues only while the replication slot it created can still deliver every change since.
+
+        Documents it wrote for rows that were deleted afterwards are otherwise in no slot, and a continued sync does not delete them.
+        """
+        positions = {
+            (
+                state["lsn"],
+                state.get("slot"),
+                state.get("system"),
+                state.get("timeline"),
+            )
+            for state in map(
+                self._streaming_state, self._streaming_selection().values()
+            )
+            if state is not None
+        }
+        if not positions:
+            return True
+        if len(positions) == 1:
+            ((lsn, slot, system, timeline),) = positions
+            if await self._replication.slot_serves(
+                slot, parse_lsn(lsn), system, timeline
+            ):
+                return True
+        self._logger.info(
+            "The replication slot of the interrupted full sync is gone or was read past its start, so the full sync starts over"
+        )
+        return False
+
     def _streaming_selection(self):
         """The streams of the tables that are selected with the sync mode `streaming`, by table."""
         return {

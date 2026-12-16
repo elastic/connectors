@@ -251,14 +251,24 @@ class SyncJobRunner:
 
             self.checkpoints = self._load_checkpoints()
             if self.checkpoints is not None:
-                if self.checkpoints.resumed:
-                    self.sync_job.log_info(
-                        f"Resuming the unfinished full sync {self.checkpoints.snapshot_id}"
-                    )
                 self.data_provider.set_checkpoints(
                     dict(self.checkpoints.streams),
                     synced_streams=self.checkpoints.synced_streams,
                 )
+                if self.checkpoints.resumed:
+                    if await self.data_provider.can_continue_full_sync():
+                        self.sync_job.log_info(
+                            f"Resuming the unfinished full sync {self.checkpoints.snapshot_id}"
+                        )
+                    else:
+                        self.sync_job.log_info(
+                            f"The data source can't continue the unfinished full sync {self.checkpoints.snapshot_id}, starting over"
+                        )
+                        self.checkpoints.start_over()
+                        self.data_provider.set_checkpoints(
+                            dict(self.checkpoints.streams),
+                            synced_streams=self.checkpoints.synced_streams,
+                        )
                 self._saved_streams = self._stored_streams()
                 continues = self.sync_job.job_type == JobType.STREAMING
                 if continues:
@@ -1081,6 +1091,22 @@ class SyncJobRunner:
             final["fields"] = self._rejected.to_doc() | {
                 SYNC_HEALTH: self._sync_health(sync_status)
             }
+
+        if (
+            self.checkpoints is not None
+            and self.sync_job.job_type != JobType.STREAMING
+            and sync_status == JobStatus.COMPLETED
+            and self.sync_orchestrator is not None
+            and self.data_provider
+        ):
+            # A job that is completed while the cursor still has its snapshot would be continued by the next full sync, which then reads nothing.
+            try:
+                await self._save_cursor(
+                    self.checkpoints.final_cursor(self.data_provider.sync_cursor())
+                )
+            except StaleWorkerError as e:
+                self.sync_job.log_warning(f"Not saving the sync cursor: {e}")
+                return
 
         if await self.reload_sync_job():
             if await self.reload_connector():

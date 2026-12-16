@@ -262,7 +262,7 @@ class PostgreSQLClient:
         return {table for [table] in rows}
 
     async def table_columns(self, table):
-        return [
+        columns = [
             Column(*row)
             async for row in fetch(
                 cursor_func=partial(
@@ -273,6 +273,8 @@ class PostgreSQLClient:
                 retry_count=self.retry_count,
             )
         ]
+        self._columns[table] = columns
+        return columns
 
     async def schema_columns(self):
         """The columns of every table of the schema the user may read, by table."""

@@ -804,6 +804,15 @@ class BaseDataSource:
         self._checkpoints = checkpoints
         self._synced_streams = synced_streams or {}
 
+    async def can_continue_full_sync(self):
+        """Whether an interrupted full sync can continue from the checkpoints the source was given.
+
+        Asked before a full sync that would continue. A source returns `False` when what it read before
+        the interruption can no longer be completed into one consistent copy, for example because the
+        backend lost the history between then and now. The full sync then starts over.
+        """
+        return True
+
     def checkpoint(self, stream):
         return self._checkpoints.get(stream)
 

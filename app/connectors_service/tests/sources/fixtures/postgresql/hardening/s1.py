@@ -16,6 +16,7 @@ import shapes
 from h import (
     CONN_PASSWORD,
     CONN_USER,
+    SUFFIX,
     Connector,
     Service,
     check,
@@ -85,7 +86,9 @@ async def collision(connector, admin, tables):
     await connector.expect_clean(
         admin, [by_name["user"]], "nothing was lost when the selection was refused"
     )
-    other = Connector(f"{connector.cid}-b", connector.database, fetch_size=3)
+    other = Connector(
+        f"{connector.cid.removesuffix(SUFFIX)}-b", connector.database, fetch_size=3
+    )
     await other.create()
     return other
 

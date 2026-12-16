@@ -1809,7 +1809,6 @@ async def test_get_docs_reads_tables_without_counting_or_scanning_them():
         queries.table_columns(schema=SCHEMA, table=TABLE),
         "SET LOCAL idle_in_transaction_session_timeout = 0",
         queries.ping(),
-        queries.table_columns(schema=SCHEMA, table=TABLE),
         queries.table_data(
             schema=SCHEMA,
             table=TABLE,

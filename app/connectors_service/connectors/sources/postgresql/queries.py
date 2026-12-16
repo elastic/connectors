@@ -3,6 +3,8 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+import re
+
 from connectors.sources.postgresql.replication import quote_identifier, quote_literal
 from connectors.sources.shared.database.generic_database import Queries
 
@@ -34,6 +36,7 @@ SMALL_TYPES = (
 CUT_TYPES = ("text", "citext")
 # pg_column_size is the stored size, which compression can make this much smaller than the value.
 COMPRESSION_GUARD = 100
+CHARACTER_LENGTH = re.compile(r"character(?: varying)?\((\d+)\)")
 
 
 def escape_colons(sql):
@@ -73,6 +76,12 @@ def _python_limits(type_):
     if type_.startswith("time") and type_.endswith("with time zone"):
         return "CAST({c} AS time) < TIME '24\\:00\\:00'"
     return None
+
+
+def _fits(type_, limit):
+    """Whether a character type with a length can't hold more than `limit` bytes."""
+    length = CHARACTER_LENGTH.fullmatch(type_)
+    return length is not None and int(length.group(1)) * 4 <= limit
 
 
 def _oversized(type_, name, limit):
@@ -209,6 +218,7 @@ class PostgreSQLQueries(Queries):
                 column in keep
                 or column.category in SMALL_CATEGORIES
                 or column.type in SMALL_TYPES
+                or _fits(column.type, limit)
             )
             limits = (
                 _python_limits(column.type) if in_range and column not in keep else None

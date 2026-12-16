@@ -16,7 +16,7 @@ import os
 import sys
 import time
 
-from f import FULL, INCREMENTAL, PORT, STREAMED, Rig
+from f import PORT, Rig
 from h import check, log, run, section
 from netproxy import Proxy
 
@@ -25,7 +25,6 @@ PROXY_PORT = int(os.environ.get("PGH_PROXY_PORT", "19691"))
 QUERY_TIMEOUT = 8
 NETWORK_TIMEOUT = 8
 WAL_SENDER_TIMEOUT = 10
-EVERYTHING = list(STREAMED | INCREMENTAL | FULL)
 
 
 def replication(link):
@@ -163,7 +162,8 @@ async def main():
             proxy.resume()
             await stop()
             await connector.wait_streaming(180)
-            await rig.clean(f"round {i}: after that full sync", EVERYTHING, timeout=180)
+            # The other tables changed while the full sync read them.
+            await rig.clean(f"round {i}: after that full sync", timeout=180)
 
             section(f"Round {i}: every connection stalls during a full sync")
             stop = rig.writers()

@@ -122,6 +122,13 @@ class SyncCheckpoints:
             if not self.resumed:
                 self._snapshot = Snapshot(id=uuid.uuid4().hex, fingerprint=fingerprint)
 
+    def start_over(self):
+        """Gives up the unfinished snapshot: the full sync reads everything again."""
+        self._snapshot = Snapshot(
+            id=uuid.uuid4().hex, fingerprint=self._snapshot.fingerprint
+        )
+        self.resumed = False
+
     @property
     def is_snapshot(self):
         return self._full

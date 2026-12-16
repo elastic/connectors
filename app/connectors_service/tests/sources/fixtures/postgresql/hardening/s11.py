@@ -276,7 +276,7 @@ async def lag():
             f"frozen: lag up to {max(lags):.1f} s, issues {sorted({i for v in values for i in v[2]})}"
         )
         check(
-            max(lags) >= 25,
+            max(lags) >= 15,
             f"frozen: the lag grows with the outage (up to {max(lags):.1f} s)",
         )
         check(

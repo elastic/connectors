@@ -292,11 +292,16 @@ class FakeReplicatedDatabase(FakeDatabase):
                 self.executed.append("drop slot" if name == NAME else "drop other slot")
                 return [("",)]
         assert query.startswith("SELECT pg_terminate_backend(")
-        (slot,) = [
+        readers = [
             slot
             for slot in self.slots.values()
             if query == queries.terminate_backend(pid=slot["active_pid"])
         ]
+        if not readers:
+            # A backend that reads no slot, such as one that waits to create one.
+            self.terminated.append(int(query.split("(")[1].rstrip(")")))
+            return [(True,)]
+        (slot,) = readers
         self.terminated.append(slot["active_pid"])
         slot["active_pid"] = None
         return [(True,)]
@@ -1562,6 +1567,14 @@ async def test_streaming_needs_a_full_sync_when_the_publication_is_dropped_while
             "rows_removed",
         ),
         (
+            {
+                "confirmed_flush_lsn": "0/1000",
+                "wal_status": "reserved",
+                "conflicting": True,
+            },
+            "set hot_standby_feedback = on",
+        ),
+        (
             {"confirmed_flush_lsn": "0/1001", "wal_status": "reserved"},
             "is at 0/1001, after the stored position 0/1000",
         ),
@@ -2553,6 +2566,7 @@ async def test_slot_that_waits_too_long_names_the_open_transactions(
     assert all("backend 77 of user 'app'" in warning for warning in warnings)
     assert [connection.closed for connection in database.connections] == [True]
     assert database.slots == {}
+    assert database.terminated == [4711]
 
 
 async def test_slot_is_created_once_the_open_transactions_ended(
@@ -2895,3 +2909,78 @@ async def test_client_says_what_did_not_answer_when_the_driver_times_out():
         await client.rows("SELECT 1")
     with pytest.raises(TimeoutError, match="PostgreSQL on .* did not answer"):
         await client.get_cursor("SELECT 1")
+
+
+def test_row_values_leave_short_character_columns_alone():
+    queries = PostgreSQLQueries()
+    key = Column("id", "integer", "N", 0)
+    short = Column("code", "character varying(10)", "S", None)
+    long = Column("body", "character varying(600000)", "S", None)
+
+    assert queries.row_values([key, short], [key], limit=1024 * 1024) is None
+    assert 'left(CAST("body" AS text), 1048576)' in queries.row_values(
+        [key, long], [key], limit=1024 * 1024
+    )
+
+
+async def test_stream_that_starts_ends_the_worker_that_still_reads_its_slot(database):
+    database.data = {"a": table(1)}
+    database.slot = {
+        "confirmed_flush_lsn": "0/1000",
+        "wal_status": "reserved",
+        "active_pid": 815,
+    }
+    changes = change_stream(database)
+
+    await changes._open()
+    changes.close()
+
+    assert database.terminated == [815]
+
+
+async def test_stream_that_reconnects_only_ends_its_own_lost_connection(database):
+    database.data = {"a": table(1)}
+    database.slot = {"confirmed_flush_lsn": "0/1000", "wal_status": "reserved"}
+    changes = change_stream(database)
+    await changes._open()
+    changes.close()
+    own = changes._backend_pid
+
+    database.slot["active_pid"] = 815
+    await changes._open()
+    changes.close()
+    assert database.terminated == []
+
+    database.slot["active_pid"] = own
+    await changes._open()
+    changes.close()
+    assert database.terminated == [own]
+
+
+def test_stream_connects_again_after_a_recovery_conflict(database):
+    database.data = {"a": table(1)}
+    changes = change_stream(database)
+    conflict = ReplicationServerError(
+        {"C": "40001", "M": "canceling statement due to conflict with recovery"}
+    )
+
+    assert changes._retryable(conflict)
+    assert not changes._retryable(ReplicationServerError({"C": "42601", "M": "syntax"}))
+
+
+async def test_full_sync_that_lost_its_slot_deletes_what_it_wrote_for_rows_that_are_gone(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2, 3, 4)}
+    select(connector_index, streaming=["a"])
+    await interrupt_full_sync(es, connector_index, database)
+    assert "xe_public_a_1" in es.docs
+    # The delete is in no slot: the slot of the interrupted sync is gone, the next one starts after it.
+    database.data["a"].rows.pop(0)
+    database.slot = None
+    database.next_lsn = 0x2000
+
+    await full_sync(connector_index)
+
+    assert set(es.docs) == {"xe_public_a_2", "xe_public_a_3", "xe_public_a_4"}
+    assert position(connector_index, "a") == "0/2000"

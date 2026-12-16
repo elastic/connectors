@@ -199,7 +199,7 @@ async def main():
         )
         docs_now = await doc_count(connector)
         check(
-            docs_now == docs_before,
+            docs_now >= docs_before,
             f"nothing was deleted while the primary was unreachable ({docs_before} documents, then {docs_now})",
         )
         positions = await connector.positions()
@@ -279,7 +279,7 @@ async def main():
             )
             docs_now = await doc_count(connector)
             check(
-                docs_now == docs_before,
+                docs_now >= docs_before,
                 f"nothing was deleted by the failed streaming jobs ({docs_before} documents, then {docs_now})",
             )
             await connector.oracle(

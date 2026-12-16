@@ -135,6 +135,10 @@ async def main():
         await asyncio.sleep(20)
         check(len(await _resync()) == 1, "one resync error, no restart loop")
         check(await doc_count(connector) == docs_before, "nothing was deleted")
+        # Without feedback the next slot is invalidated the same way.
+        await standby.execute("ALTER SYSTEM SET hot_standby_feedback = on")
+        await standby.execute("SELECT pg_reload_conf()")
+        await asyncio.sleep(15)
         doc = await full_sync_on_standby(connector, admin)
         check(
             doc["status"] == "completed",

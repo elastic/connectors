@@ -57,6 +57,8 @@ TOO_MANY_CONNECTIONS = "53300"
 CONFIGURATION_LIMIT_EXCEEDED = "53400"
 # Connection failures and shutdowns of the server.
 RETRYABLE_SQLSTATE_CLASSES = ("08", "57")
+# A standby ends a statement that is in the way of replaying the log. The check of the slot before the next start tells whether the slot survived.
+RECOVERY_CONFLICT = "40001"
 
 
 class StreamingSetupError(Exception):
@@ -406,8 +408,15 @@ class LogicalReplication:
             return f"replication slot '{name}' does not exist"
         reason = slot.get("invalidation_reason")
         if slot.get("wal_status") == "lost" or reason or slot.get("conflicting"):
+            if not reason:
+                # PostgreSQL 16 has no reason, only whether a standby invalidated the slot for a recovery conflict.
+                reason = (
+                    "the primary removed rows the slot on the standby needed, set hot_standby_feedback = on"
+                    if slot.get("conflicting")
+                    else "its WAL was removed"
+                )
             return (
-                f"replication slot '{name}' was invalidated ({reason or 'its WAL was removed'}), "
+                f"replication slot '{name}' was invalidated ({reason}), "
                 "PostgreSQL no longer has the changes it kept for the slot"
             )
         confirmed = slot.get("confirmed_flush_lsn")
@@ -501,6 +510,17 @@ class LogicalReplication:
             self._logger.debug(f"Could not look up what the slot waits for: {e}")
             return ""
 
+    async def _end_slot_creation(self, pid):
+        """Ends the backend that waits to create a slot. Closing its connection does not: it would create the slot once the wait is over, with nobody to read it."""
+        if pid is None:
+            return
+        try:
+            await self._rows(self._client.queries.terminate_backend(pid=int(pid)))
+        except Exception as e:
+            self._logger.warning(
+                f"Could not end backend {pid}, which still waits to create a replication slot: {e}"
+            )
+
     async def _wait_for_slot(self, connection, name, creation):
         """Waits until PostgreSQL created the slot, and says what it waits for meanwhile."""
         timeout = self._slot_creation_timeout
@@ -513,6 +533,7 @@ class LogicalReplication:
             waited = time.monotonic() - started
             if waited >= timeout:
                 blockers = await self._slot_blockers(connection.backend_pid)
+                await self._end_slot_creation(connection.backend_pid)
                 msg = (
                     f"PostgreSQL did not create replication slot '{name}' within {timeout} seconds. "
                     "A new slot waits for every transaction that was writing when it was requested"
@@ -580,34 +601,40 @@ class LogicalReplication:
             timeline,
         )
 
-    async def drop_slot(self, name):
-        slot = await self.slot(name)
-        if slot is None:
-            return False
+    async def end_reader(self, name, only_pid=None):
+        """Ends the backend that reads the slot, or only the backend `only_pid` if that is the one.
 
-        if slot.get("active_pid"):
-            # Only a job of this connector reads the slot, and one that still does was replaced.
-            self._logger.warning(
-                f"Replication slot '{name}' is still read by backend {slot['active_pid']}, terminating it"
+        Only a job of this connector reads the slot, and one that still does was replaced: its worker
+        hangs or lost its connection without the server noticing.
+        """
+        slot = await self.slot(name)
+        pid = slot.get("active_pid") if slot else None
+        if not pid or (only_pid is not None and int(pid) != only_pid):
+            return
+        self._logger.warning(
+            f"Replication slot '{name}' is still read by backend {pid}, terminating it"
+        )
+        try:
+            await self._rows(self._client.queries.terminate_backend(pid=int(pid)))
+        except ProgrammingError as e:
+            if sqlstate(e) != INSUFFICIENT_PRIVILEGE:
+                raise
+            msg = (
+                f"Replication slot '{name}' is read by backend {pid} of another user, which user '{self._client.user}' may not end. "
+                f"End it as an administrator: SELECT pg_terminate_backend({pid})"
             )
-            try:
-                await self._rows(
-                    self._client.queries.terminate_backend(pid=int(slot["active_pid"]))
-                )
-            except ProgrammingError as e:
-                if sqlstate(e) != INSUFFICIENT_PRIVILEGE:
-                    raise
-                msg = (
-                    f"Replication slot '{name}' is read by backend {slot['active_pid']} of another user, which user '{self._client.user}' may not end. "
-                    f"End it as an administrator: SELECT pg_terminate_backend({slot['active_pid']})"
-                )
-                raise StreamingSetupError(msg) from e
-            deadline = time.monotonic() + SLOT_RELEASE_TIMEOUT
-            while time.monotonic() < deadline:
-                slot = await self.slot(name)
-                if slot is None or not slot.get("active_pid"):
-                    break
-                await asyncio.sleep(0.2)
+            raise StreamingSetupError(msg) from e
+        deadline = time.monotonic() + SLOT_RELEASE_TIMEOUT
+        while time.monotonic() < deadline:
+            slot = await self.slot(name)
+            if slot is None or not slot.get("active_pid"):
+                break
+            await asyncio.sleep(0.2)
+
+    async def drop_slot(self, name):
+        if await self.slot(name) is None:
+            return False
+        await self.end_reader(name)
 
         try:
             await self._rows(self._client.queries.drop_replication_slot(name=name))
@@ -630,11 +657,12 @@ class LogicalReplication:
                     f"DROP PUBLICATION IF EXISTS {quote_identifier(self.name)}"
                 )
                 self._logger.info(f"Dropped publication '{self.name}'")
-            except ProgrammingError as e:
-                if sqlstate(e) != INSUFFICIENT_PRIVILEGE:
+            except DBAPIError as e:
+                if sqlstate(e) not in (INSUFFICIENT_PRIVILEGE, READ_ONLY_TRANSACTION):
                     raise
                 self._logger.warning(
-                    f"Publication '{self.name}' is no longer used and user '{self._client.user}' may not drop it. Run: DROP PUBLICATION {quote_identifier(self.name)}"
+                    f"Publication '{self.name}' is no longer used and user '{self._client.user}' can't drop it here. "
+                    f"Run as its owner, on the primary: DROP PUBLICATION {quote_identifier(self.name)}"
                 )
 
 
@@ -674,6 +702,8 @@ class ChangeStream:
         self._status_task = None
         self._network_timeout = network_timeout
         self._silence_limit = network_timeout
+        self._opened = False
+        self._backend_pid = None
         state = tables[0].state
         self._system = state.get("system")
         # The timeline the positions are on. It changes when the server was promoted after them.
@@ -705,6 +735,13 @@ class ChangeStream:
 
     async def _open(self):
         await self._replication.check_slot(self._slot, self._position, self.streams)
+        # A job that starts owns the stream, so whoever still reads the slot is a worker that was replaced.
+        # Later only the connection this job lost can be in the way: a replaced worker that wakes up must not end its successor.
+        if not self._opened:
+            await self._replication.end_reader(self._slot)
+        elif self._backend_pid is not None:
+            await self._replication.end_reader(self._slot, self._backend_pid)
+        self._opened = True
         if self._network_timeout:
             # The server answers a status update at least this often, also while it decodes a large transaction.
             self._silence_limit = max(
@@ -726,6 +763,7 @@ class ChangeStream:
         for table in self._tables.values():
             table.key_index = None
         self._connection = connection
+        self._backend_pid = connection.backend_pid
         self._status_task = asyncio.create_task(self._report_status())
 
     def close(self):
@@ -739,8 +777,9 @@ class ChangeStream:
     def _retryable(self, error):
         if isinstance(error, ReplicationServerError):
             state = error.sqlstate or ""
-            return (
-                state.startswith(RETRYABLE_SQLSTATE_CLASSES) or state == OBJECT_IN_USE
+            return state.startswith(RETRYABLE_SQLSTATE_CLASSES) or state in (
+                OBJECT_IN_USE,
+                RECOVERY_CONFLICT,
             )
         if isinstance(error, DBAPIError):
             return not isinstance(error, ProgrammingError)
