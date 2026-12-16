@@ -835,6 +835,97 @@ async def test_fetch_documents_when_custom_query_used_and_update_time_none(
     assert document["_timestamp"] is not None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "primary_key, id_columns, query_columns, message",
+    [
+        ([], None, ["id", "name"], "have no primary key"),
+        (["id"], None, ["name"], "does not return its id columns id"),
+        (["id"], ["sku"], ["id", "name"], "does not return its id columns sku"),
+    ],
+)
+async def test_fetch_documents_fails_when_a_custom_query_has_no_id_columns(
+    primary_key, id_columns, query_columns, message
+):
+    async with create_source(MySqlDataSource) as source:
+        await setup_mysql_source(source, DATABASE)
+        client = mocked_mysql_client(
+            pk_cols=[primary_key],
+            table_cols=query_columns,
+            last_update_times=[TIME],
+            documents=[(1, "one")],
+            custom_query=True,
+        )
+        source.mysql_client = as_async_context_manager_mock(client)
+
+        with pytest.raises(QueryIdColumnsError, match=message):
+            async for _ in source.fetch_documents(
+                tables=[TABLE_ONE],
+                query="SELECT * FROM table1",
+                id_columns=id_columns,
+            ):
+                pass
+
+        client.yield_rows_for_query.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_get_docs_fails_when_an_advanced_rule_query_has_no_id_columns():
+    filtering = Filter(
+        {
+            ADVANCED_SNIPPET: {
+                "value": [
+                    {"tables": [TABLE_ONE], "query": "SELECT id, name FROM table1"},
+                    {"tables": [TABLE_TWO], "query": "SELECT name FROM table2"},
+                ]
+            }
+        }
+    )
+    async with create_source(MySqlDataSource) as source:
+        await setup_mysql_source(source, DATABASE)
+        client = MagicMock()
+        client.get_primary_key_column_names = AsyncMock(return_value=["id"])
+        client.get_last_update_time = AsyncMock(return_value=None)
+        client.get_column_names_for_query = AsyncMock(
+            side_effect=[["id", "name"], ["name"]]
+        )
+        client.yield_rows_for_query = AsyncIterator([(1, "one"), (2, "two")])
+        source.mysql_client = as_async_context_manager_mock(client)
+
+        ids = []
+        with pytest.raises(QueryIdColumnsError, match="SELECT name FROM table2"):
+            async for item in source.get_docs(filtering=filtering):
+                if not isinstance(item, Checkpoint):
+                    ids.append(item[0]["_id"])
+
+    assert ids == [f"{TABLE_ONE}_1", f"{TABLE_ONE}_2"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_documents_fails_on_duplicate_column_names_before_reading_rows():
+    duplicate_column = aiomysql.OperationalError(1060, "Duplicate column name 'id'")
+    async with create_source(MySqlDataSource) as source:
+        await setup_mysql_source(source, DATABASE)
+        client = mocked_mysql_client(
+            pk_cols=[["id"], ["id"]],
+            last_update_times=[TIME, TIME],
+            documents=[],
+            custom_query=True,
+        )
+        client.get_column_names_for_query = AsyncMock(side_effect=duplicate_column)
+        source.mysql_client = as_async_context_manager_mock(client)
+
+        with pytest.raises(aiomysql.OperationalError, match="1060"):
+            async for _ in source.fetch_documents(
+                tables=[TABLE_ONE, TABLE_TWO],
+                query="SELECT a.id, b.id FROM table1 a JOIN table2 b ON b.a_id = a.id",
+                id_columns=["id"],
+            ):
+                pass
+
+        client.yield_rows_for_query.assert_not_called()
+
+
 async def setup_mysql_client():
     client = MySQLClient(
         host="host",
