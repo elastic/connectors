@@ -47,6 +47,8 @@ from connectors.sources.shared.database.generic_database import (
     check_document_ids,
     deconflicted_id,
     related_id_prefixes,
+    same_field_columns,
+    same_field_key_warning,
 )
 
 TABLE_STREAM_PREFIX = "table:"
@@ -186,7 +188,10 @@ class SqlDocumentIds(BaseDataSource):
         """The names a deconflicted id starts with, the ones the released ids start with."""
         raise NotImplementedError
 
-    def _deconflicted_id(self, tables, row, key_names):
+    def _deconflicted_id(self, tables, row, key_names, key_columns=None):
+        """`key_columns` are the key columns by the names of the database, for a `Row`."""
+        if key_columns is not None:
+            row, key_names = row.columns, key_columns
         return deconflicted_id(
             self._id_names(),
             tables,
@@ -201,6 +206,16 @@ class SqlDocumentIds(BaseDataSource):
         if names:
             seen.update(names)
             self._logger.warning(ambiguous_ids_warning(names))
+
+    def _warn_same_field_key(self, table, key_columns):
+        """Logs once per sync for a table whose rows share a released id because key columns get the same field name."""
+        if self._deconflicted_ids:
+            return
+        same_field = same_field_columns(key_columns)
+        warned = self.__dict__.setdefault("_same_field_keys", set())
+        if same_field and table not in warned:
+            warned.add(table)
+            self._logger.warning(same_field_key_warning(table, same_field))
 
     def _id_state(self):
         """What the stored state of a sync says about the ids of its documents."""
@@ -381,6 +396,7 @@ class CheckpointedSqlSource(SqlDocumentIds):
     def _warn_ambiguous_key(self, table, key):
         if self._deconflicted_ids:
             return
+        self._warn_same_field_key(table, [column.name for column in key])
         shape = IdShape(
             f"table '{table}'", "", tuple(self._id_values(column) for column in key)
         )

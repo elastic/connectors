@@ -70,6 +70,15 @@ Why this scheme:
 
 MySQL ids have no database, as the released ones. Two MySQL connectors on different databases with equal table names can't share an index with either setting. Whether the database is added is not decided.
 
+## Key columns whose names differ only in case
+
+The field names of a document are the column names in lower case. Two key columns such as `"Code"` and `code` in PostgreSQL, or in SQL Server with a case-sensitive collation and Oracle with quoted names, become one field, and the released ids are built from the fields.
+
+- **Released ids.** The id has the value of one of the two columns twice: with the key (`"Code"`, `code`) the rows (1, 7) and (2, 7) both get `db_public_t_7_7` and share a document. The release does the same. The sync logs a warning that names the table, the columns and the setting.
+- **Deconflicted ids.** The id is built from the values of the key columns by the names the database gives them, so the rows get `db_public_t_1_7` and `db_public_t_2_7`, in full, incremental and streaming syncs. The id columns of an advanced rule are looked up in the columns of the query by their exact name first and in another case otherwise.
+
+With both settings the document has one field for the two columns, with the value of one of them. MySQL keeps column names as they are and has no such columns.
+
 ## The setting
 
 | `deconflicted_ids` | Ids | Tables whose released ids can be equal |

@@ -81,6 +81,36 @@ def map_column_names(column_names, schema=None, tables=None):
     return [f"{prefix}{column}".lower() for column in column_names]
 
 
+class ColumnValues(dict):
+    """The values of a row by the column names the database gave.
+
+    A name that is not there is looked up in another case, as the id columns of a rule may be written in any case.
+    """
+
+    def get(self, name, default=None):
+        if name in self:
+            return self[name]
+        folded = name.lower()
+        return next(
+            (value for column, value in self.items() if column.lower() == folded),
+            default,
+        )
+
+
+class Row(dict):
+    """A row by the field names of its document. `columns` has it by the column names of the database, of which two can become one field name."""
+
+    def __init__(self, fields, columns, values):
+        super().__init__(zip(fields, values, strict=True))
+        self.columns = ColumnValues(zip(columns, values, strict=True))
+
+
+def same_field_columns(columns):
+    """The columns that share their field name with another one: field names are in lower case."""
+    names = [column.lower() for column in columns]
+    return [column for column in columns if names.count(column.lower()) > 1]
+
+
 def hash_id(tables, row, primary_key_columns):
     """Generates an id using table names as prefix in sorted order and primary key values.
 
@@ -275,6 +305,15 @@ def ambiguous_ids_warning(names):
     return (
         f"Rows of {'; '.join(names)} get the same document id for some key values: the id is the table name and the primary key values joined by '_', "
         "so a value that contains '_' reads like two values or like a part of a table name. One document then replaces the other. "
+        f"Turn on '{DECONFLICTED_IDS_LABEL}' to give every row its own id."
+    )
+
+
+def same_field_key_warning(table, columns):
+    """What a sync logs for a table whose key has the columns in `columns`, which get the same field name."""
+    return (
+        f"Rows of table '{table}' get the same document id when they only differ in one of the key columns {', '.join(columns)}: "
+        "the columns have the same name in lower case, so the id has the value of one of them for each. One document then replaces the other. "
         f"Turn on '{DECONFLICTED_IDS_LABEL}' to give every row its own id."
     )
 

@@ -94,6 +94,7 @@ from connectors.sources.shared.database.generic_database import (
     ID_UUID,
     IdShape,
     QueryIdColumnsError,
+    Row,
     ambiguous_key,
     ambiguous_pairs,
     check_document_ids,
@@ -746,9 +747,9 @@ class PostgreSQLDataSource(SqlDocumentIds):
     def _id_names(self):
         return [self.database, self.schema]
 
-    def _doc_id(self, tables, row, key_names):
+    def _doc_id(self, tables, row, key_names, key_columns=None):
         if self._deconflicted_ids:
-            return self._deconflicted_id(tables, row, key_names)
+            return self._deconflicted_id(tables, row, key_names, key_columns)
         return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
 
     def _id_prefix(self, tables):
@@ -760,14 +761,20 @@ class PostgreSQLDataSource(SqlDocumentIds):
         if self._deconflicted_ids:
             return tables
         readable = await self.postgresql_client.schema_columns()
+        keys = {
+            table: key
+            for table in tables
+            if (key := primary_key(readable.get(table, ())))
+        }
+        for table, key in keys.items():
+            self._warn_same_field_key(table, [column.name for column in key])
         shapes = [
             IdShape(
                 f"table '{table}'",
                 self._id_prefix([table]),
                 tuple(id_values(column) for column in key),
             )
-            for table in tables
-            if (key := primary_key(readable.get(table, ())))
+            for table, key in keys.items()
         ]
         check_document_ids(shapes)
         self._warn_ambiguous_ids(
@@ -803,10 +810,11 @@ class PostgreSQLDataSource(SqlDocumentIds):
             tables=[table],
         )
 
-    def _row_doc(self, table, column_names, values, key_names):
-        row = dict(zip(column_names, values, strict=True))
+    def _row_doc(self, table, row, key_names, key_columns):
         doc = self.row2doc(
-            row=row, doc_id=self._doc_id([table], row, key_names), table=table
+            row=row,
+            doc_id=self._doc_id([table], row, key_names, key_columns),
+            table=table,
         )
         doc[STREAM_FIELD] = self._table_stream(table)
         return self.serialize(doc=doc)
@@ -815,17 +823,19 @@ class PostgreSQLDataSource(SqlDocumentIds):
         self, table, key, order_by, where=None, parameters=None, snapshot=None
     ):
         """Yields the document and the position of every row of a table, in the order of the columns `order_by`."""
+        key_columns = [column.name for column in key]
         key_names = self._key_names(table, key)
         try:
-            async for column_names, rows in self.postgresql_client.table_pages(
+            async for columns, rows in self.postgresql_client.table_pages(
                 table, order_by, where, parameters, snapshot=snapshot
             ):
                 column_names = map_column_names(
-                    column_names=column_names, schema=self.schema, tables=[table]
+                    column_names=columns, schema=self.schema, tables=[table]
                 )
                 for *values, position in rows:
+                    row = Row(column_names, columns, values)
                     yield (
-                        self._row_doc(table, column_names, values, key_names),
+                        self._row_doc(table, row, key_names, key_columns),
                         position,
                     )
         except (InternalClientError, ProgrammingError) as exception:
@@ -922,28 +932,30 @@ class PostgreSQLDataSource(SqlDocumentIds):
         self._logger.info(
             f"Fetching records for {tables} tables using custom query: {query}"
         )
-        id_columns, _ = await self.get_primary_key(tables=tables)
+        id_columns, key_columns = await self.get_primary_key(tables=tables)
         if rule.get("id_columns"):
+            key_columns = rule["id_columns"]
             id_columns = map_column_names(
-                column_names=rule["id_columns"], schema=self.schema, tables=tables
+                column_names=key_columns, schema=self.schema, tables=tables
             )
         if not id_columns:
             raise QueryIdColumnsError.no_key(tables, query)
 
         streamer = self.postgresql_client.data_streamer(query)
         try:
+            columns = await anext(streamer)
             column_names = map_column_names(
-                column_names=await anext(streamer), schema=self.schema, tables=tables
+                column_names=columns, schema=self.schema, tables=tables
             )
             missing = set(id_columns) - set(column_names)
             if missing:
                 raise QueryIdColumnsError.not_returned(tables, query, missing)
 
             async for values in streamer:
-                row = dict(zip(column_names, values, strict=True))
+                row = Row(column_names, columns, values)
                 doc = self.row2doc(
                     row=row,
-                    doc_id=self._doc_id(tables, row, id_columns),
+                    doc_id=self._doc_id(tables, row, id_columns, key_columns),
                     table=tables,
                 )
                 doc[STREAM_FIELD] = stream
@@ -1227,26 +1239,32 @@ class PostgreSQLDataSource(SqlDocumentIds):
         Reading the row gives the same document as a full sync, whatever the types of its columns
         and whatever the change contained.
         """
+        key_columns = [column.name for column in table.key]
         key_names = self._key_names(table.name, table.key)
         width = len(key_names)
         for start in range(0, len(keys), KEY_BATCH_SIZE):
-            column_names, rows = await self.postgresql_client.rows_by_key(
+            columns, rows = await self.postgresql_client.rows_by_key(
                 table.name, table.key, keys[start : start + KEY_BATCH_SIZE]
             )
             column_names = map_column_names(
-                column_names=column_names, schema=self.schema, tables=[table.name]
+                column_names=columns, schema=self.schema, tables=[table.name]
             )
             exists = width + column_names.index(key_names[0])
             for row in rows:
-                key = dict(zip(key_names, row[:width], strict=True))
+                key = Row(key_names, key_columns, row[:width])
                 deleted = {
-                    "_id": self._doc_id([table.name], key, key_names),
+                    "_id": self._doc_id([table.name], key, key_names, key_columns),
                     STREAM_FIELD: table.stream,
                 }
                 if row[exists] is None:
                     yield deleted, None, OP_DELETE
                     continue
-                doc = self._row_doc(table.name, column_names, row[width:], key_names)
+                doc = self._row_doc(
+                    table.name,
+                    Row(column_names, columns, row[width:]),
+                    key_names,
+                    key_columns,
+                )
                 if doc["_id"] != deleted["_id"]:
                     # An update can store an equal key that prints differently, such as 1.0 as 1.00, and the id is built from the printed key.
                     yield deleted, None, OP_DELETE

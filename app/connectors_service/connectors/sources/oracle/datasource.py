@@ -10,6 +10,7 @@ from connectors.sources.oracle.client import OracleClient
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    Row,
     map_column_names,
 )
 from connectors.sources.shared.database.sql_source import (
@@ -198,9 +199,9 @@ class OracleDataSource(CheckpointedSqlSource):
     def _id_names(self):
         return [self.database]
 
-    def _doc_id(self, table, row, key_names):
+    def _doc_id(self, table, row, key_names, key_columns=None):
         if self._deconflicted_ids:
-            return self._deconflicted_id([table], row, key_names)
+            return self._deconflicted_id([table], row, key_names, key_columns)
         keys_value = "".join(
             f"{value}_" for key in key_names if (value := row.get(key)) is not None
         )
@@ -212,10 +213,8 @@ class OracleDataSource(CheckpointedSqlSource):
         return tables
 
     async def _doc_factory(self, client, table, columns):
-        keys = map_column_names(
-            column_names=[column.name for column in primary_key(columns)],
-            tables=[table],
-        )
+        key_columns = [column.name for column in primary_key(columns)]
+        keys = map_column_names(column_names=key_columns, tables=[table])
         try:
             last_update_time = await client.get_table_last_update_time(table=table)
         except Exception as e:
@@ -226,10 +225,10 @@ class OracleDataSource(CheckpointedSqlSource):
 
         def make_doc(column_names, values):
             names = map_column_names(column_names=column_names, tables=[table])
-            row = dict(zip(names, values, strict=True))
+            row = Row(names, column_names, values)
             row.update(
                 {
-                    "_id": self._doc_id(table, row, keys),
+                    "_id": self._doc_id(table, row, keys, key_columns),
                     "_timestamp": last_update_time or iso_utc(),
                     "Database": self.database,
                     "Table": table,

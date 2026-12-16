@@ -35,6 +35,7 @@ from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
     QueryIdColumnsError,
+    Row,
     configured_tables,
     hash_id,
     is_wildcard,
@@ -255,21 +256,24 @@ class MSSQLDataSource(CheckpointedSqlSource):
 
     async def get_primary_key(self, tables):
         self._logger.debug(f"Extracting primary keys for tables: {tables}")
-        primary_key_columns = []
-        for table in tables:
-            primary_key_columns.extend(
-                await self.mssql_client.get_table_primary_key(table)
-            )
-        primary_key_columns = sorted(primary_key_columns)
         return map_column_names(
-            column_names=primary_key_columns, schema=self.schema, tables=tables
+            column_names=await self._key_columns(tables),
+            schema=self.schema,
+            tables=tables,
         )
+
+    async def _key_columns(self, tables):
+        """The key columns by the names of the database, in the order `get_primary_key` has their field names."""
+        columns = []
+        for table in tables:
+            columns.extend(await self.mssql_client.get_table_primary_key(table))
+        return sorted(columns)
 
     async def yield_rows_for_query(self, primary_key_columns, tables, query):
         streamer = self.mssql_client.data_streamer(query=query)
-        column_names = await anext(streamer)
+        columns = await anext(streamer)
         column_names = map_column_names(
-            column_names=column_names, schema=self.schema, tables=tables
+            column_names=columns, schema=self.schema, tables=tables
         )
 
         missing = set(primary_key_columns) - set(column_names)
@@ -277,8 +281,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
             raise QueryIdColumnsError.not_returned(tables, query, missing)
 
         async for row in streamer:
-            row = dict(zip(column_names, row, strict=True))
-            yield row
+            yield Row(column_names, columns, row)
 
     def _table_stream(self, table):
         return f"{TABLE_STREAM_PREFIX}{self.schema}.{table}"
@@ -293,9 +296,9 @@ class MSSQLDataSource(CheckpointedSqlSource):
     def _id_names(self):
         return [self.database, self.schema]
 
-    def _doc_id(self, tables, row, key_names):
+    def _doc_id(self, tables, row, key_names, key_columns=None):
         if self._deconflicted_ids:
-            return self._deconflicted_id(tables, row, key_names)
+            return self._deconflicted_id(tables, row, key_names, key_columns)
         return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
 
     async def _doc_factory(self, client, table, columns):
@@ -311,29 +314,30 @@ class MSSQLDataSource(CheckpointedSqlSource):
 
     def _row_doc_factory(self, table, columns, last_update_time=None):
         # Document ids have always been built from the key columns in alphabetical order.
+        key_columns = sorted(
+            column.name for column in columns if column.key_position is not None
+        )
         keys = map_column_names(
-            column_names=sorted(
-                column.name for column in columns if column.key_position is not None
-            ),
-            schema=self.schema,
-            tables=[table],
+            column_names=key_columns, schema=self.schema, tables=[table]
         )
 
         def make_doc(column_names, values):
             names = map_column_names(
                 column_names=column_names, schema=self.schema, tables=[table]
             )
-            row = dict(zip(names, values, strict=True))
+            row = Row(names, column_names, values)
             return self.row2doc(
                 row=row,
-                doc_id=self._doc_id([table], row, keys),
+                doc_id=self._doc_id([table], row, keys, key_columns),
                 table=table,
                 timestamp=last_update_time or iso_utc(),
             )
 
         return make_doc
 
-    async def fetch_documents_from_query(self, tables, query, id_columns):
+    async def fetch_documents_from_query(
+        self, tables, query, id_columns, id_column_names=None
+    ):
         """Fetches all the data from the given query and format them in Elasticsearch documents
 
         Args:
@@ -348,7 +352,10 @@ class MSSQLDataSource(CheckpointedSqlSource):
         )
         try:
             docs_generator = self._yield_docs_custom_query(
-                tables=tables, query=query, id_columns=id_columns
+                tables=tables,
+                query=query,
+                id_columns=id_columns,
+                id_column_names=id_column_names,
             )
             async for doc in docs_generator:
                 yield doc
@@ -358,11 +365,17 @@ class MSSQLDataSource(CheckpointedSqlSource):
             )
             raise
 
-    async def _yield_docs_custom_query(self, tables, query, id_columns=None):
+    async def _yield_docs_custom_query(
+        self, tables, query, id_columns=None, id_column_names=None
+    ):
+        """`id_column_names` are the id columns of the rule as it has them, `id_columns` their field names."""
         primary_key_columns = await self.get_primary_key(tables=tables)
+        key_columns = None
+        if self._deconflicted_ids:
+            key_columns = await self._key_columns(tables)
 
         if id_columns:
-            primary_key_columns = id_columns
+            primary_key_columns, key_columns = id_columns, id_column_names
 
         if not primary_key_columns:
             raise QueryIdColumnsError.no_key(tables, query)
@@ -393,7 +406,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
             yield self.serialize(
                 doc=self.row2doc(
                     row=row,
-                    doc_id=self._doc_id(tables, row, primary_key_columns),
+                    doc_id=self._doc_id(tables, row, primary_key_columns, key_columns),
                     table=tables,
                     timestamp=last_update_time,
                 )
@@ -451,7 +464,10 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 async for item in self._snapshot_query(
                     stream,
                     self.fetch_documents_from_query(
-                        tables=tables, query=query, id_columns=id_columns
+                        tables=tables,
+                        query=query,
+                        id_columns=id_columns,
+                        id_column_names=rule.get("id_columns"),
                     ),
                 ):
                     yield item
