@@ -35,6 +35,7 @@ from bson.int64 import Int64
 from connectors_sdk.catalog import Field, SelectedStream, Stream
 from connectors_sdk.filtering.validation import Filter
 from connectors_sdk.source import (
+    DEFAULT_CONFIGURATION,
     STREAM_FIELD,
     Checkpoint,
     ConfigurableFieldValueError,
@@ -53,6 +54,7 @@ from pymongo.errors import (
     OperationFailure,
 )
 
+from connectors.dead_letter import framework_configuration
 from connectors.protocol import Connector
 from connectors.sources.mongo import MongoAdvancedRulesValidator, MongoDataSource
 from connectors.sources.mongo.datasource import (
@@ -3070,6 +3072,13 @@ def released_configuration():
     return configuration
 
 
+def configuration_of_a_new_connector():
+    configuration = MongoDataSource.get_simple_configuration()
+    for name, field in framework_configuration(MongoDataSource).items():
+        configuration[name] = DEFAULT_CONFIGURATION | field
+    return configuration
+
+
 async def prepared_configuration(configuration, **connector_fields):
     """What the service writes to the connector with this configuration when it first sees it, `None` if nothing."""
     connector_doc = {
@@ -3133,7 +3142,7 @@ async def test_connector_without_a_configuration_gets_typed_ids_turned_on():
     doc = await prepared_configuration({})
 
     assert doc["status"] == "needs_configuration"
-    assert doc["configuration"] == MongoDataSource.get_simple_configuration()
+    assert doc["configuration"] == configuration_of_a_new_connector()
     assert doc["configuration"]["typed_document_ids"]["value"] is True
 
 
@@ -3153,7 +3162,7 @@ async def test_connector_created_with_a_partial_configuration_gets_typed_ids_tur
 @pytest.mark.asyncio
 @pytest.mark.parametrize("value", [True, False])
 async def test_typed_ids_setting_of_a_connector_is_left_as_it_is(value):
-    configuration = MongoDataSource.get_simple_configuration()
+    configuration = configuration_of_a_new_connector()
     configuration["typed_document_ids"]["value"] = value
 
     assert await prepared_configuration(configuration) is None
