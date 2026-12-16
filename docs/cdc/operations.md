@@ -286,6 +286,7 @@ Decided on 16 December 2026. The code on this branch does not do this yet.
 - **Stopping a stream.** `scheduling.streaming.enabled` on the connector holds the intent. Canceling the streaming job sets it off and the job stays `canceled` until the flag is set on again. Changes to configuration, rules, pipeline or selection do not resume it.
 - **A stop is a pause with a deadline.** The position and what the source holds are kept for 24 hours by default. After that the source's resources are released and the position is cleared, so resuming takes new snapshots.
 - **Where the position lives.** See [Streaming syncs](../STREAMING.md#decided-changes).
+- **Through the connector API.** Health, lag and rejected documents become typed fields that `PUT _connector/_sync_job/{id}/_stats` accepts and `GET _connector/_sync_job/{id}` returns. Reading them from the `.elastic-connectors-sync-jobs` index, as the examples in this document do, is the bridge for an Elasticsearch without those fields.
 
 ## Not covered
 

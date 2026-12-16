@@ -36,6 +36,7 @@ Decided on 16 December 2026. The code on this branch does not do this yet.
 - **History.** The job keeps its last 20 status changes with their reason.
 - **Deletion.** Deleting the streaming job through the job API is refused unless forced. A missing document is created again with no position.
 - **Stopping.** See [Operating streaming syncs](cdc/operations.md#decided-changes).
+- **Through the connector API.** The streaming job, its checkpoints, the stream selection and the positions of full and incremental syncs are read and written through `_connector` endpoints, which are extended for it. Every change to the API is additive, so an older service and an older Kibana keep working. Direct writes to `.elastic-connectors*` remain only as a bridge for an Elasticsearch that does not have the endpoints, see [Elasticsearch without the job type](#elasticsearch-without-the-job-type).
 
 ## Changed settings
 
