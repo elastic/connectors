@@ -1642,6 +1642,7 @@ async def full_sync_source(
         with (
             mock.patch(f"{DATASOURCE}.FULL_SYNC_CHECKPOINT_DOCUMENTS", 2),
             mock.patch.object(OplogGuard, "check", AsyncMock()),
+            mock.patch.object(source, "_create_client", Mock(return_value=client)),
         ):
             yield source, collection
 
@@ -2001,11 +2002,7 @@ async def test_view_is_read_without_an_order_and_without_checkpoints():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
-    [
-        AutoReconnect("connection closed"),
-        CursorNotFound("cursor id 5 not found", 43),
-        ConfigurationError("Sessions are not supported by this MongoDB deployment"),
-    ],
+    [AutoReconnect("connection closed"), CursorNotFound("cursor id 5 not found", 43)],
 )
 async def test_read_that_loses_its_server_continues_after_the_last_document(failure):
     docs = [{"_id": i} for i in range(1, 6)]
@@ -2021,6 +2018,57 @@ async def test_read_that_loses_its_server_continues_after_the_last_document(fail
     assert items[-1] == Checkpoint(
         STREAM, {"cluster_time": [1700000000, 7]}, complete=True
     )
+
+
+NO_SESSIONS = ConfigurationError(
+    "Sessions are not supported by this MongoDB deployment"
+)
+
+
+@pytest.mark.asyncio
+async def test_read_on_a_connection_without_sessions_continues_with_a_new_client():
+    docs = [{"_id": i} for i in range(1, 6)]
+    async with full_sync_source(docs, failures=[None, NO_SESSIONS]) as (
+        source,
+        collection,
+    ):
+        client = source.client
+        session = client.start_session.return_value
+        session.operation_time = Timestamp(1700000050, 2)
+        session.cluster_time = {"clusterTime": Timestamp(1700000050, 3)}
+        with mock.patch(f"{DATASOURCE}.asyncio.sleep", AsyncMock()):
+            items = [item async for item in source.get_docs()]
+        closed = client.close.call_count
+        created = source._create_client.call_count
+
+    assert doc_ids(items) == ["int:1", "int:2", "int:3", "int:4", "int:5"]
+    assert collection.find_calls[2]["min"] == {"_id": 2}
+    # The driver keeps the connection it opened while the server was starting, only a new client has others.
+    assert (closed, created) == (1, 1)
+    assert client.start_session.await_count == 2
+    # The new session waits for what the old one had read.
+    session.advance_operation_time.assert_called_once_with(Timestamp(1700000050, 2))
+    session.advance_cluster_time.assert_called_once_with(
+        {"clusterTime": Timestamp(1700000050, 3)}
+    )
+
+
+@pytest.mark.asyncio
+async def test_change_stream_on_a_connection_without_sessions_continues_with_a_new_client():
+    docs = [{"_id": i} for i in range(1, 4)]
+    first = fake_changes([change("update", 1, {"n": 1})], NO_SESSIONS)
+    second = fake_changes([None, None])
+    async with tailing_source(docs, [first, second]) as (source, collection, session):
+        client = source.client
+        session.cluster_time = None
+        items = [item async for item in source.get_docs()]
+        closed = client.close.call_count
+
+    assert doc_ids(items) == ["int:1", "int:2", "int:1", "int:3"]
+    assert closed == 1
+    assert collection.watch.call_args_list[1].kwargs["resume_after"] == {
+        "_data": "update-1"
+    }
 
 
 @pytest.mark.asyncio

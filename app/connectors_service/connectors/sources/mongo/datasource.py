@@ -158,7 +158,7 @@ BSON_TYPE_NAMES = (
 )
 
 
-# A server that is starting has no sessions yet, which the driver reports as a configuration error.
+# A connection to a server that is starting supports no sessions, which the driver reports as a configuration error.
 CHUNK_RETRY_ERRORS = (
     ConnectionFailure,
     CursorNotFound,
@@ -360,16 +360,44 @@ def _token_time(token):
     return None if timestamp is None else timestamp.time
 
 
+class SessionRead:
+    """The collection and the causally consistent session a full sync reads with."""
+
+    def __init__(self, source):
+        self._source = source
+        self.collection = None
+        self.session = None
+
+    async def open(self):
+        client = self._source.get_client()
+        configuration = self._source.configuration
+        self.collection = client[configuration["database"]][configuration["collection"]]
+        self.session = await client.start_session(causal_consistency=True)
+
+    async def reopen(self):
+        """Replaces the client and its connections, and continues the session at the time the old one had reached.
+
+        The driver keeps a connection that it opened while the server was starting, and such a connection never supports sessions.
+        """
+        operation_time = self.session.operation_time
+        cluster_time = self.session.cluster_time
+        await self._source.close()
+        await self.open()
+        if cluster_time is not None:
+            self.session.advance_cluster_time(cluster_time)
+        if operation_time is not None:
+            self.session.advance_operation_time(operation_time)
+
+
 class ChangeTail:
     """The change stream a full sync reads between the chunks of its read.
 
     Its position moves with the sync, so the oplog only has to cover the time between two saved positions.
     """
 
-    def __init__(self, source, collection, session, start):
+    def __init__(self, source, read, start):
         self._source = source
-        self._collection = collection
-        self._session = session
+        self._read = read
         self._start = start
         self._changes = None
         self._failing_since = None
@@ -403,11 +431,11 @@ class ChangeTail:
                     if self.token is not None
                     else self._start
                 )
-                self._changes = self._collection.watch(
+                self._changes = self._read.collection.watch(
                     CHANGE_STREAM_PIPELINE,
                     full_document="updateLookup",
                     max_await_time_ms=TAIL_MAX_AWAIT_MS,
-                    session=self._session,
+                    session=self._read.session,
                     **start,
                 )
             while True:
@@ -460,6 +488,8 @@ class ChangeTail:
             self._source._logger.warning(
                 f"The change stream of '{stream}' failed during the full sync, opening it again: {e}"
             )
+            if isinstance(e, ConfigurationError):
+                await self._read.reopen()
 
 
 class MongoDataSource(BaseDataSource):
@@ -905,7 +935,7 @@ class MongoDataSource(BaseDataSource):
             docs.append(doc)
         return docs, False
 
-    async def _chunks(self, collection, session, find_options, after):
+    async def _chunks(self, read, find_options, after):
         """Yields the collection in `_id` order as chunks of documents with the `_id` of their last one, and reads a chunk again when the read loses its server."""
         failing_since = None
         attempt = 0
@@ -913,8 +943,8 @@ class MongoDataSource(BaseDataSource):
         while more:
             try:
                 docs, more = await self._chunk_after(
-                    collection,
-                    session,
+                    read.collection,
+                    read.session,
                     find_options,
                     after,
                     FULL_SYNC_CHECKPOINT_DOCUMENTS,
@@ -931,6 +961,8 @@ class MongoDataSource(BaseDataSource):
                     min(2**attempt, FULL_SYNC_RETRY_MAX_INTERVAL_SECONDS)
                 )
                 attempt += 1
+                if isinstance(e, ConfigurationError):
+                    await read.reopen()
                 continue
             failing_since = None
             attempt = 0
@@ -953,9 +985,6 @@ class MongoDataSource(BaseDataSource):
             raise MissingPrivilegeError(msg) from e
 
     async def _full_sync(self, filtering) -> AsyncIterator:
-        client = self.get_client()
-        db = client[self.configuration["database"]]
-        collection = db[self.configuration["collection"]]
         stream = self._stream_name()
 
         checkpoint = self.checkpoint(stream)
@@ -967,29 +996,36 @@ class MongoDataSource(BaseDataSource):
             return
 
         # In a causally consistent session a secondary that is behind waits until it has caught up with the start position.
-        session = await client.start_session(causal_consistency=True)
+        read = SessionRead(self)
+        await read.open()
         tail = None
         try:
-            operation_time = await self._operation_time(session)
+            operation_time = await self._operation_time(read.session)
             is_collection = await self._is_collection()
             find_options = self._ordered_find_options(filtering)
 
             # A view has no `_id` index to read along, and a query or pipeline of an advanced rule decides its own order.
             if not is_collection or find_options is None:
-                async for doc in self._unordered_docs(collection, filtering, session):
+                async for doc in self._unordered_docs(
+                    read.collection, filtering, read.session
+                ):
                     yield self._stream_doc(doc), None
                 yield Checkpoint(stream, None, complete=True)
                 return
 
             if self.read_order == READ_ORDER_NATURAL:
                 async for item in self._natural_order_sync(
-                    collection, session, find_options, filtering, operation_time
+                    read.collection,
+                    read.session,
+                    find_options,
+                    filtering,
+                    operation_time,
                 ):
                     yield item
                 return
 
             state = checkpoint.state if checkpoint is not None else None
-            uuid_representation = collection.codec_options.uuid_representation
+            uuid_representation = read.collection.codec_options.uuid_representation
             if uuid_representation not in (
                 UuidRepresentation.UNSPECIFIED,
                 UuidRepresentation.STANDARD,
@@ -1004,14 +1040,14 @@ class MongoDataSource(BaseDataSource):
                 position = state["cluster_time"]
                 token = state.get("resume_token")
                 after = decode_position(state["after"], uuid_representation)
-                read = state["read"]
+                count = state["read"]
                 self._logger.info(
-                    f"Continuing the full sync of '{stream}' after {read} documents, after the _id {state['after']}"
+                    f"Continuing the full sync of '{stream}' after {count} documents, after the _id {state['after']}"
                 )
             else:
                 position = operation_time
                 after = NO_ID
-                read = 0
+                count = 0
             if filtering is not None and filtering.has_advanced_rules():
                 # The change stream has every change of the collection, which can't continue a snapshot of what a rule selects.
                 position = None
@@ -1021,33 +1057,32 @@ class MongoDataSource(BaseDataSource):
             if position is not None and (token is not None or self._streaming_in_use()):
                 tail = ChangeTail(
                     self,
-                    collection,
-                    session,
+                    read,
                     {"resume_after": token}
                     if token is not None
                     else {"start_at_operation_time": Timestamp(*position)},
                 )
             elif position is not None:
                 try:
-                    total = await collection.estimated_document_count()
+                    total = await read.collection.estimated_document_count()
                 except PyMongoError:
                     total = None
-                guard = OplogGuard(collection, stream, position, total, self._logger)
-                await guard.check(read)
+                guard = OplogGuard(
+                    read.collection, stream, position, total, self._logger
+                )
+                await guard.check(count)
                 if guard.lost:
                     position = guard = None
 
             chunk_started = time.monotonic()
-            async for docs, last_id in self._chunks(
-                collection, session, find_options, after
-            ):
+            async for docs, last_id in self._chunks(read, find_options, after):
                 for doc in docs:
                     yield self._stream_doc(doc), None
-                read += len(docs)
+                count += len(docs)
                 state = {
                     "cluster_time": position,
                     "after": encode_position(last_id, uuid_representation),
-                    "read": read,
+                    "read": count,
                 }
                 if tail is not None:
                     # Every chunk that was read before one of these changes is already yielded, so a change never precedes an older copy of its document.
@@ -1057,11 +1092,12 @@ class MongoDataSource(BaseDataSource):
                     )
                     async for operation in tail.changes(seconds):
                         yield operation
-                    self._advance_session(session, tail.time)
+                    self._advance_session(read.session, tail.time)
                     state["resume_token"] = tail.token
                 yield Checkpoint(stream, state)
                 if guard is not None:
-                    await guard.check(read)
+                    guard.collection = read.collection
+                    await guard.check(count)
                     if guard.lost:
                         position = guard = None
                 chunk_started = time.monotonic()
@@ -1069,7 +1105,7 @@ class MongoDataSource(BaseDataSource):
             final_state = {"cluster_time": position} if position is not None else None
             if tail is not None:
                 # The read saw writes up to here, the index has all of them once the stream is past it.
-                read_until = session.operation_time
+                read_until = read.session.operation_time
                 async for operation in tail.changes(TAIL_END_SECONDS, read_until):
                     yield operation
                 if not tail.reached(read_until):
@@ -1080,13 +1116,14 @@ class MongoDataSource(BaseDataSource):
                 if tail.token is not None:
                     final_state = {"resume_token": tail.token}
             elif guard is not None:
-                await guard.check(read, force=True)
+                guard.collection = read.collection
+                await guard.check(count, force=True)
                 if guard.lost:
                     final_state = None
         finally:
             if tail is not None:
                 await tail.close()
-            await session.end_session()
+            await read.session.end_session()
 
         yield Checkpoint(stream, final_state, complete=True)
 
