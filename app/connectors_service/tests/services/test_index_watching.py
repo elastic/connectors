@@ -354,6 +354,7 @@ async def test_scheduler_wakes_up_when_streaming_is_turned_on_or_off(indices, se
     with (
         patch("connectors.es.index_watcher.ESClient", return_value=fake_client(es)),
         patch("connectors.es.index_watcher.VISIBILITY_DELAYS", (0,)),
+        patch("connectors.es.index_watcher.SMALLEST_MIN_INTERVAL", 0.01),
     ):
         running = asyncio.ensure_future(service.run())
         await asyncio.sleep(0.1)
