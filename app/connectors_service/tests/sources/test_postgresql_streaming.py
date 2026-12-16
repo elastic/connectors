@@ -2219,3 +2219,34 @@ async def test_full_sync_warns_when_an_unread_slot_can_fill_the_disk(
     data_source.set_logger(Mock())
     await data_source.discover()
     data_source._logger.warning.assert_not_called()
+
+
+async def test_change_stream_tells_how_far_the_server_was_read(database):
+    database.data = {"a": table(1)}
+    database.slot = {"confirmed_flush_lsn": "0/1000", "wal_status": "reserved"}
+    changes = change_stream(database)
+    database.changes(Keepalive(0x1100, False, 1_700_000_000.5))
+
+    events = changes.events()
+    caught_up = await anext(events)
+    await events.aclose()
+
+    assert caught_up == Position(0x1100)
+    assert caught_up.source_time == 1_700_000_000.5
+
+
+def test_commit_message_has_its_commit_time():
+    decoded = pgoutput.decode(commit(0x1100))
+    assert decoded.end_lsn == 0x1100
+    assert decoded.timestamp == pgoutput.POSTGRES_EPOCH
+
+
+async def test_change_stream_asks_the_server_for_its_clock(database):
+    database.data = {"a": table(1)}
+    database.slot = {"confirmed_flush_lsn": "0/1000", "wal_status": "reserved"}
+    changes = change_stream(database)
+    changes._connection = Mock()
+
+    changes._send_status(reply=True)
+
+    assert changes._connection.send_status.call_args.args[2] is True

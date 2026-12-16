@@ -958,3 +958,14 @@ async def test_streaming_hooks_do_nothing_by_default():
     await ds.release_streaming_resources()
 
     assert ds.connector_id == "connector-1"
+
+
+def test_checkpoint_source_time_is_not_part_of_its_identity():
+    """The time is a measurement, two checkpoints with the same position are the same checkpoint."""
+    checkpoint = Checkpoint(
+        "table", {"key": 1}, complete=True, source_time=1_700_000_000
+    )
+
+    assert checkpoint.source_time == 1_700_000_000
+    assert checkpoint == Checkpoint("table", {"key": 1}, complete=True)
+    assert Checkpoint("table", {"key": 1}).source_time is None

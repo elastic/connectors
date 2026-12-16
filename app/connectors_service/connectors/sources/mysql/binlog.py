@@ -1092,6 +1092,8 @@ class BinlogReader:
         self._max_rows = max_rows
         self._max_bytes = max_bytes
         self._stopped = threading.Event()
+        # When the server last said it has nothing to send.
+        self.idle_at = None
         self._stream = None
         self._thread = None
         self._buffer = None
@@ -1322,6 +1324,7 @@ class BinlogReader:
                             return
                         if isinstance(event, HeartbeatLogEvent):
                             failures = 0
+                            self.idle_at = time.time()
                         for item in translator.handle(
                             event, self._stream.log_file, self._stream.log_pos
                         ):

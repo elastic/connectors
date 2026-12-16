@@ -1101,7 +1101,10 @@ class PostgreSQLDataSource(BaseDataSource):
                     lsn = format_lsn(event.lsn)
                     for table in tables:
                         yield Checkpoint(
-                            table.stream, table.state | {"lsn": lsn}, complete=True
+                            table.stream,
+                            table.state | {"lsn": lsn},
+                            complete=True,
+                            source_time=event.source_time,
                         )
         finally:
             await events.aclose()

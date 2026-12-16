@@ -145,6 +145,39 @@ class TestESManagementClient:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "settings, raised",
+        [
+            ({"defaults": {"index.gc_deletes": "60s"}, "settings": {}}, True),
+            ({"defaults": {"index.gc_deletes": "60s"}}, True),
+            ({"settings": {"index.gc_deletes": "5m"}}, True),
+            ({"settings": {"index.gc_deletes": "500ms"}}, True),
+            ({"settings": {"index.gc_deletes": "1800s"}}, False),
+            ({"settings": {"index.gc_deletes": "1h"}}, False),
+            ({"settings": {"index.gc_deletes": "2d"}}, False),
+        ],
+    )
+    async def test_ensure_gc_deletes_only_raises_the_setting(
+        self, es_management_client, settings, raised
+    ):
+        index_name = "search-postgresql"
+        es_management_client.client.indices.get_settings = AsyncMock(
+            return_value={index_name: settings}
+        )
+        es_management_client.client.indices.put_settings = AsyncMock()
+
+        assert await es_management_client.ensure_gc_deletes(index_name, 1800) == (
+            [index_name] if raised else []
+        )
+
+        if raised:
+            es_management_client.client.indices.put_settings.assert_awaited_once_with(
+                index=index_name, settings={"index.gc_deletes": "1800s"}
+            )
+        else:
+            es_management_client.client.indices.put_settings.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_ensure_field_mappings_when_every_field_is_mapped(
         self, es_management_client
     ):

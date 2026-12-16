@@ -8,7 +8,13 @@ import os
 
 import pytest
 
-from connectors.config import _nest_configs, add_defaults, load_config
+from connectors.config import (
+    _nest_configs,
+    add_defaults,
+    idle_job_timeout,
+    load_config,
+    streaming_takeover_timeout,
+)
 
 HERE = os.path.dirname(__file__)
 FIXTURES_DIR = os.path.abspath(os.path.join(HERE, "fixtures"))
@@ -169,3 +175,25 @@ def test_service_lifecycle_intervals_are_consistent():
     assert service["preflight_idle"] >= 1
     assert service["max_concurrent_content_syncs"] >= 1
     assert 0 < service["max_file_download_size"] <= 1024**3
+
+
+def test_job_timeouts_have_defaults_and_a_minimum():
+    assert streaming_takeover_timeout({}) == 60
+    assert idle_job_timeout({}) == 300
+    assert streaming_takeover_timeout({"streaming_takeover_timeout": 12.5}) == 12.5
+    assert idle_job_timeout({"idle_job_timeout": 90}) == 90
+    # Below these a report that is a little late already costs the job.
+    assert streaming_takeover_timeout({"streaming_takeover_timeout": 1}) == 5
+    assert idle_job_timeout({"idle_job_timeout": 10}) == 60
+
+
+def test_job_timeout_defaults_are_consistent():
+    service = add_defaults({})["service"]
+
+    assert service["streaming_takeover_timeout"] == streaming_takeover_timeout({})
+    assert service["idle_job_timeout"] == idle_job_timeout({})
+    assert service["idle_job_timeout"] > service["streaming_takeover_timeout"]
+    assert (
+        service["streaming_lag_warning_threshold"]
+        > service["streaming_takeover_timeout"]
+    )

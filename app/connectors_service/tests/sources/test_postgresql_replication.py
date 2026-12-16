@@ -504,3 +504,15 @@ def test_decode_rejects_binary_values():
     binary = b"I" + struct.pack("!I", 5) + b"N" + struct.pack("!H", 1) + b"b"
     with pytest.raises(pgoutput.PgOutputError, match="Unsupported column value"):
         pgoutput.decode(binary + struct.pack("!I", 1) + b"x")
+
+
+async def test_keepalive_has_the_clock_of_the_server():
+    connected, _, _ = connection(
+        COPY_BOTH, message(b"d", b"k" + struct.pack("!QqB", 100, 2_500_000, 0))
+    )
+    await connected.start_replication("slot", 0x16B3748, "pub")
+
+    keepalive_message = await connected.receive(1)
+
+    assert keepalive_message == Keepalive(100, False)
+    assert keepalive_message.server_time == pgoutput.POSTGRES_EPOCH + 2.5

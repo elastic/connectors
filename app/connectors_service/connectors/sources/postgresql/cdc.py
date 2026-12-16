@@ -170,9 +170,13 @@ class Truncated:
 
 @dataclass(frozen=True)
 class Position:
-    """Every change committed before `lsn` was handed on."""
+    """Every change committed before `lsn` was handed on.
+
+    `source_time` is the commit time of the last of them, or the clock of the server when it had nothing more to send.
+    """
 
     lsn: int
+    source_time: float | None = field(default=None, compare=False)
 
 
 class LogicalReplication:
@@ -531,12 +535,14 @@ class ChangeStream:
             self._flushed = lsn
             self._send_status()
 
-    def _send_status(self):
+    def _send_status(self, reply=False):
         connection = self._connection
         if connection is None:
             return
         try:
-            connection.send_status(max(self._received, self._flushed), self._flushed)
+            connection.send_status(
+                max(self._received, self._flushed), self._flushed, reply
+            )
         except Exception as e:
             self._logger.debug(f"Could not send a standby status update: {e}")
 
@@ -544,7 +550,8 @@ class ChangeStream:
         # The server ends a connection that does not report for wal_sender_timeout, also while Elasticsearch is slow and nothing is read.
         while True:
             await asyncio.sleep(STATUS_INTERVAL)
-            self._send_status()
+            # The keepalive the server answers with has its clock, which tells how far behind the stream is.
+            self._send_status(reply=True)
 
     async def _open(self):
         await self._replication.check_slot(self._slot, self._position, self.streams)
@@ -629,6 +636,7 @@ class ChangeStream:
         changes = 0
         in_transaction = False
         received = self._position
+        source_time = None
         last_position = time.monotonic()
 
         while True:
@@ -647,7 +655,7 @@ class ChangeStream:
                 ):
                     self._position = received
                     last_position = time.monotonic()
-                    yield Position(received)
+                    yield Position(received, source_time)
                 continue
 
             self._received = max(self._received, message.wal_end)
@@ -655,6 +663,7 @@ class ChangeStream:
                 # Nothing that commits before the end of the WAL the server has read is still to come.
                 if not in_transaction:
                     received = max(received, message.wal_end)
+                    source_time = message.server_time
                 if message.reply_requested:
                     self._send_status()
                 continue
@@ -677,13 +686,14 @@ class ChangeStream:
             elif isinstance(change, pgoutput.Commit):
                 in_transaction = False
                 received = max(received, change.end_lsn)
+                source_time = change.timestamp
                 if time.monotonic() - last_position >= BUSY_POSITION_SECONDS:
                     for batch in self._drain(pending):
                         yield batch
                     changes = 0
                     self._position = received
                     last_position = time.monotonic()
-                    yield Position(received)
+                    yield Position(received, source_time)
             elif isinstance(change, pgoutput.Relation):
                 await self._relation(change)
             elif isinstance(change, pgoutput.Truncate):

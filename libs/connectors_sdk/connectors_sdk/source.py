@@ -6,6 +6,7 @@
 """Helpers to build sources + FQN-based Registry"""
 
 import asyncio
+import dataclasses
 import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -394,11 +395,18 @@ class Checkpoint:
 
     `state` is JSON-serializable and defined by the source. `complete` marks the
     stream as fully enumerated, which allows a full sync to delete its stale documents.
+
+    `source_time` is how far the source was read when a streaming sync yields the
+    checkpoint: the commit time of the last change before it, or the current time of
+    the backend when nothing is left to read. It is a timezone-aware `datetime` or
+    seconds since the epoch. The framework derives the lag of the sync from it and
+    does not store it.
     """
 
     stream: str
     state: Any
     complete: bool = False
+    source_time: Any = dataclasses.field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -754,7 +762,8 @@ class BaseDataSource:
 
         A checkpoint must be yielded every few seconds, also when nothing changed:
         operations are sent to Elasticsearch at the latest when a checkpoint follows them,
-        and the job can only be stopped cleanly at a checkpoint.
+        and the job can only be stopped cleanly at a checkpoint. Set `source_time` on
+        the checkpoints so the lag of the sync can be reported.
 
         Requires `streaming_sync_enabled` and `checkpointing_enabled`.
         """

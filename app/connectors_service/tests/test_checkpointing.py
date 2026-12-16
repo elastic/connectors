@@ -26,7 +26,14 @@ from connectors.es.sink import (
     Sink,
 )
 from connectors.protocol import Connector, JobStatus, JobType, SyncJob
-from connectors.protocol.connectors import ProtocolError
+from connectors.protocol.connectors import (
+    _CLAIM_SCRIPT,
+    _FENCED_CURSOR_SCRIPT,
+    _REGISTER_EPOCH_SCRIPT,
+    _REPORT_SCRIPT,
+    _RESERVE_EPOCH_SCRIPT,
+    ProtocolError,
+)
 from connectors.sync_job_runner import SyncJobRunner
 from tests.fake_sources import FakeCheckpointingSource
 
@@ -88,6 +95,10 @@ class FakeElasticsearch:
         self.transient_failures = {}
         self.removed_fields = ()
         self.mappings = {}
+        self.versions = {}
+        self.before_bulk = None
+        self.item_error = None
+        self.gc_deletes = 60
         self._held = {}
         self._failed = []
 
@@ -106,13 +117,18 @@ class FakeElasticsearch:
     def written_ids(self):
         return [doc_id for request in self.bulk_requests for _, doc_id in request]
 
-    async def bulk_insert(self, operations, pipeline):
+    async def bulk_insert(self, operations, pipeline, before_send=None):
+        if before_send is not None:
+            await before_send()
+        if self.before_bulk is not None:
+            await self.before_bulk()
         actions = []
         lines = iter(operations)
         for line in lines:
             ((op, meta),) = line.items()
-            actions.append((op, meta["_id"], None if op == OP_DELETE else next(lines)))
-        self.bulk_requests.append([(op, doc_id) for op, doc_id, _ in actions])
+            body = None if op == OP_DELETE else next(lines)
+            actions.append((op, meta["_id"], body, meta.get("version")))
+        self.bulk_requests.append([(op, doc_id) for op, doc_id, _, _ in actions])
 
         for action in actions:
             if action[1] in self._held:
@@ -123,14 +139,28 @@ class FakeElasticsearch:
         return {"items": [{action[0]: self._apply(action)} for action in actions]}
 
     def _apply(self, action):
-        op, doc_id, body = action
+        op, doc_id, body, version = action
         item = {"_id": doc_id, "_index": INDEX}
+        if self.item_error is not None:
+            return item | self.item_error
+        if version is not None:
+            current = self.versions.get(doc_id, 0)
+            if current > version:
+                return item | {
+                    "status": 409,
+                    "error": {
+                        "type": "version_conflict_engine_exception",
+                        "reason": f"[{doc_id}]: version conflict, current version [{current}] is higher than the one provided [{version}]",
+                    },
+                }
         if self.transient_failures.get(doc_id):
             self.transient_failures[doc_id] -= 1
             self._failed.append(action)
             return item | {"status": 429, "error": {"type": "es_rejected_execution"}}
         if op == OP_DELETE:
             found = self.docs.pop(doc_id, None) is not None
+            if version is not None:
+                self.versions[doc_id] = version
             return item | {
                 "status": 200 if found else 404,
                 "result": "deleted" if found else "not_found",
@@ -141,6 +171,8 @@ class FakeElasticsearch:
                 "error": {"type": "document_parsing_exception", "reason": "no"},
             }
 
+        if version is not None:
+            self.versions[doc_id] = version
         existed = doc_id in self.docs
         doc = body["doc"] if op == OP_UPDATE else body
         doc = {k: v for k, v in doc.items() if k not in self.removed_fields}
@@ -174,6 +206,11 @@ class FakeElasticsearch:
     async def ensure_checkpoint_fields_mapping(self, index):
         pass
 
+    async def ensure_gc_deletes(self, index, minimum):
+        raised = self.gc_deletes < minimum
+        self.gc_deletes = max(self.gc_deletes, minimum)
+        return [index] if raised else []
+
     async def ensure_field_mappings(self, index, properties):
         missing = {k: v for k, v in properties.items() if k not in self.mappings}
         self.mappings.update(missing)
@@ -192,6 +229,7 @@ class FakeIndex:
     def __init__(self, source):
         self.source = source
         self.updates = []
+        self.reports = []
         self.client = Mock(count=AsyncMock(return_value={"count": 0}))
         self.streaming_sync_running = AsyncMock(return_value=False)
 
@@ -206,6 +244,51 @@ class FakeIndex:
     async def update(self, doc_id, doc, if_seq_no=None, if_primary_term=None):
         self.updates.append(copy.deepcopy(doc))
         self._merge(self.source, copy.deepcopy(doc))
+
+    async def update_by_script(
+        self,
+        doc_id,
+        script,
+        if_seq_no=None,
+        if_primary_term=None,
+        source_includes=None,
+        retry_on_conflict=None,
+    ):
+        """Runs the scripts of `connectors.protocol.connectors` the way Elasticsearch does."""
+        code, params, source = script["source"], script["params"], self.source
+        applied = True
+        if code == _CLAIM_SCRIPT:
+            source.update(copy.deepcopy(params["doc"]), last_seen="now")
+        elif code == _REPORT_SCRIPT:
+            applied = (
+                source.get("worker_id") == params["worker_id"]
+                and source.get("status") in params["statuses"]
+            )
+            if applied:
+                source.update(copy.deepcopy(params["doc"]), last_seen="now")
+                self.reports.append(copy.deepcopy(params["doc"]))
+        elif code == _RESERVE_EPOCH_SCRIPT:
+            highest = max(
+                source.get("write_epoch_counter") or 0, source.get("write_epoch") or 0
+            )
+            source["write_epoch_counter"] = (
+                max(highest, params["floor"]) + params["step"]
+            )
+        elif code == _REGISTER_EPOCH_SCRIPT:
+            applied = (source.get("write_epoch") or 0) < params["epoch"]
+            if applied:
+                source["write_epoch"] = params["epoch"]
+        elif code == _FENCED_CURSOR_SCRIPT:
+            applied = source.get("write_epoch") == params["epoch"]
+            if applied:
+                self.updates.append({"sync_cursor": copy.deepcopy(params["cursor"])})
+                source["sync_cursor"] = copy.deepcopy(params["cursor"])
+        else:
+            raise NotImplementedError(code)
+        return {
+            "result": "updated" if applied else "noop",
+            "get": {"_source": {k: source.get(k) for k in source_includes or ()}},
+        }
 
     def _merge(self, target, doc):
         for key, value in doc.items():
@@ -929,8 +1012,10 @@ async def test_full_sync_fails_when_its_last_bulk_request_fails(
     es.seed(previously_synced("t", 99))
     es.rejected = ids("t", *range(1, 16))
 
-    _, job_index = await asyncio.wait_for(run_job(connector_index), timeout=10)
+    _, job_index = await asyncio.wait_for(
+        run_job(connector_index, error_monitor={"max_total_errors": 5}), timeout=10
+    )
 
     assert job_index.source["status"] == JobStatus.ERROR.value
-    assert "maximum consecutive errors" in job_index.source["error"]
+    assert "Elasticsearch rejected" in job_index.source["error"]
     assert set(es.docs) == ids("t", 99)

@@ -85,7 +85,7 @@ The Elasticsearch `_id` is the text of the document's `_id`: an ObjectId as its 
 | --- | --- |
 | Service stops (SIGINT, SIGTERM) | The job is suspended with its positions saved. The next service start continues it. |
 | Service is killed | The job stays `in_progress`. A service takes it over 60 seconds after its last report and continues from the saved position. |
-| Two service instances | One of them claims a job. A frozen worker that wakes up after its job was taken over stops without writing positions or job state. Up to 5 seconds can pass before it notices, see [Limits](#limits). |
+| Two service instances | One of them claims a job. A frozen worker that wakes up after its job was taken over stops without writing documents, positions or job state, see [operations.md](operations.md#write-path-fencing). |
 | Primary steps down, is killed or frozen | The driver and the connector open the stream again where it stopped. No job failed in 28 runs. |
 | A shard or `mongos` is down | The stream is opened again with a growing pause for up to 5 minutes, then the job fails. A full sync fails and deletes nothing. |
 | A full sync is requested while the source waits for its server | The streaming job is suspended after 30 seconds without a checkpoint, at its last acknowledged position. |
@@ -122,12 +122,11 @@ Streaming:
 - `updateLookup` reads the document when the event is processed. Intermediate versions are never indexed.
 - The oplog has to cover a full sync and the replay after it. A collection whose full sync outlasts the oplog can't be streamed, and nothing detects this beforehand.
 - A full sync with a read preference of secondary waits without a time limit for a secondary that does not catch up.
-- A worker that is frozen for more than 60 seconds and continues can still send the bulk requests it had in flight, up to 5 seconds of old changes, next to the worker that took its job over. Until the next full sync such a write can leave a stale or deleted document in the index. Preventing it needs a check on the write path in Elasticsearch.
-- The error thresholds count rejected documents over the life of a job, so a streaming job fails after 1000 rejections however long it ran.
-- A burst of documents that Elasticsearch rejects fails the job on every attempt until the mapping or the documents change.
-- Lag is not measured. `checkpointed_at` of the stream on the job says when the position was last saved.
+- A bulk request of a worker that lost its job can bring a document back when it arrives more than `index.gc_deletes` after the new worker deleted that document. The job sets that to 30 minutes. Everything else such a worker still holds is not sent or rejected by Elasticsearch, see [operations.md](operations.md#what-remains).
+- A document that Elasticsearch rejects is skipped and recorded on the job. It is missing or stale in the index until it changes again or a full sync runs, see [operations.md](operations.md#rejected-documents).
+- The lag in `sync_health` is an upper bound. The time of the stream is that of the newest oplog entry the server scanned, which on an idle replica set is up to 10 seconds old.
 
 Operation:
 
-- Takeover after a crash takes 60 seconds, and recovery from a full sync whose worker was killed takes the 5 minutes of the idle job cleanup. Streaming is paused that long.
+- Takeover after a crash takes `service.streaming_takeover_timeout` (60 seconds), and recovery from a full sync whose worker was killed takes `service.idle_job_timeout` (5 minutes) plus the interval of the job cleanup. Streaming is paused that long.
 - `scheduling.streaming.enabled` can only be set by writing to `.elastic-connectors`.

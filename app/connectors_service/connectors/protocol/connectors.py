@@ -13,6 +13,7 @@ Main classes are :
 
 """
 
+import math
 import socket
 from collections import UserDict
 from datetime import datetime, timezone
@@ -79,6 +80,44 @@ CONCRETE_JOBS_INDEX = JOBS_INDEX + "-v1"
 CONNECTORS_ACCESS_CONTROL_INDEX_PREFIX = ".search-acl-filter-"
 
 JOB_NOT_FOUND_ERROR = "Couldn't find the job"
+RUNNING_STATUSES = ("in_progress", "canceling")
+
+# `ctx._now` is the clock of Elasticsearch, which also decides when a job is silent for too long.
+_SCRIPT_NOW = "Instant.ofEpochMilli(ctx._now).toString()"
+_CLAIM_SCRIPT = (
+    f"ctx._source.putAll(params.doc); ctx._source.last_seen = {_SCRIPT_NOW};"
+)
+_REPORT_SCRIPT = (
+    "if (ctx._source.worker_id == params.worker_id && params.statuses.contains(ctx._source.status)) {"
+    f" ctx._source.putAll(params.doc); ctx._source.last_seen = {_SCRIPT_NOW};"
+    " } else { ctx.op = 'none' }"
+)
+_RESERVE_EPOCH_SCRIPT = (
+    "long n = ((Number) params.floor).longValue();"
+    " for (def v : [ctx._source.write_epoch_counter, ctx._source.write_epoch]) {"
+    " if (v != null && ((Number) v).longValue() > n) { n = ((Number) v).longValue() } }"
+    " ctx._source.write_epoch_counter = n + ((Number) params.step).longValue();"
+)
+_REGISTER_EPOCH_SCRIPT = (
+    "def e = ctx._source.write_epoch;"
+    " if (e == null || ((Number) e).longValue() < params.epoch) { ctx._source.write_epoch = params.epoch }"
+    " else { ctx.op = 'none' }"
+)
+_FENCED_CURSOR_SCRIPT = (
+    "def e = ctx._source.write_epoch;"
+    " if (e != null && ((Number) e).longValue() == params.epoch) { ctx._source.sync_cursor = params.cursor }"
+    " else { ctx.op = 'none' }"
+)
+
+
+# Other processes update these documents too, a scripted update that meets one of them is run again.
+SCRIPT_RETRIES = 5
+
+
+def _painless(source, **params):
+    return {"lang": "painless", "source": source, "params": params}
+
+
 UNKNOWN_ERROR = "unknown error"
 
 INDEXED_DOCUMENT_COUNT = "indexed_document_count"
@@ -403,23 +442,65 @@ class SyncJob(ESDocument):
     def worker_id(self):
         return self.get("worker_id")
 
-    async def claim_exclusively(self, worker_id):
+    @property
+    def lease_timeout(self):
+        return self.get("lease_timeout", default=0) or 0
+
+    def abandoned(self, threshold):
+        """Whether the job is silent for longer than `threshold` and than the timeout its worker declared."""
+        last_seen = self.get("last_seen")
+        if last_seen is None:
+            return True
+        silent = datetime.now(timezone.utc) - with_utc_tz(
+            parse_datetime_string(last_seen)
+        )
+        return silent.total_seconds() >= max(threshold, self.lease_timeout)
+
+    async def claim_exclusively(self, worker_id, write_epoch=None, lease_timeout=None):
         """Claims the job unless it changed since it was read, so one of the workers that found it gets it.
 
         Raises `elasticsearch.ConflictError` for the others."""
         doc = {
             "status": JobStatus.IN_PROGRESS.value,
             "started_at": iso_utc(),
-            "last_seen": iso_utc(),
             "worker_hostname": socket.gethostname(),
             "worker_id": worker_id,
+            "write_epoch": write_epoch,
+            "lease_timeout": lease_timeout,
         }
-        await self.index.update(
+        await self.index.update_by_script(
             doc_id=self.id,
-            doc=doc,
+            script=_painless(_CLAIM_SCRIPT, doc=doc),
             if_seq_no=self._seq_no,
             if_primary_term=self._primary_term,
         )
+
+    async def adopt(self, worker_id, write_epoch, lease_timeout):
+        """Marks a job that was claimed through the connector API as run by this worker."""
+        doc = {
+            "worker_id": worker_id,
+            "write_epoch": write_epoch,
+            "lease_timeout": lease_timeout,
+        }
+        await self.index.update_by_script(
+            doc_id=self.id,
+            script=_painless(_CLAIM_SCRIPT, doc=doc),
+            retry_on_conflict=SCRIPT_RETRIES,
+        )
+
+    async def report(self, worker_id, doc):
+        """Updates the job and its `last_seen` if this worker still runs it, returns `False` otherwise."""
+        response = await self.index.update_by_script(
+            doc_id=self.id,
+            script=_painless(
+                _REPORT_SCRIPT,
+                worker_id=worker_id,
+                statuses=list(RUNNING_STATUSES),
+                doc=doc,
+            ),
+            retry_on_conflict=SCRIPT_RETRIES,
+        )
+        return response["result"] != "noop"
 
     async def update_metadata(self, ingestion_stats=None, connector_metadata=None):
         try:
@@ -456,15 +537,17 @@ class SyncJob(ESDocument):
             self._wrap_errors("update stream checkpoint", e)
         return True
 
-    async def done(self, ingestion_stats=None, connector_metadata=None):
+    async def done(self, ingestion_stats=None, connector_metadata=None, fields=None):
         try:
             await self._terminate(
-                JobStatus.COMPLETED, None, ingestion_stats, connector_metadata
+                JobStatus.COMPLETED, None, ingestion_stats, connector_metadata, fields
             )
         except Exception as e:
             self._wrap_errors("terminate as completed", e)
 
-    async def fail(self, error, ingestion_stats=None, connector_metadata=None):
+    async def fail(
+        self, error, ingestion_stats=None, connector_metadata=None, fields=None
+    ):
         try:
             if isinstance(error, str):
                 message = error
@@ -475,29 +558,34 @@ class SyncJob(ESDocument):
             else:
                 message = str(error)
             await self._terminate(
-                JobStatus.ERROR, message, ingestion_stats, connector_metadata
+                JobStatus.ERROR, message, ingestion_stats, connector_metadata, fields
             )
         except Exception as e:
             self._wrap_errors("terminate as failed", e)
 
-    async def cancel(self, ingestion_stats=None, connector_metadata=None):
+    async def cancel(self, ingestion_stats=None, connector_metadata=None, fields=None):
         try:
             await self._terminate(
-                JobStatus.CANCELED, None, ingestion_stats, connector_metadata
+                JobStatus.CANCELED, None, ingestion_stats, connector_metadata, fields
             )
         except Exception as e:
             self._wrap_errors("terminate as canceled", e)
 
-    async def suspend(self, ingestion_stats=None, connector_metadata=None):
+    async def suspend(self, ingestion_stats=None, connector_metadata=None, fields=None):
         try:
             await self._terminate(
-                JobStatus.SUSPENDED, None, ingestion_stats, connector_metadata
+                JobStatus.SUSPENDED, None, ingestion_stats, connector_metadata, fields
             )
         except Exception as e:
             self._wrap_errors("terminate as suspended", e)
 
     async def _terminate(
-        self, status, error=None, ingestion_stats=None, connector_metadata=None
+        self,
+        status,
+        error=None,
+        ingestion_stats=None,
+        connector_metadata=None,
+        fields=None,
     ):
         ingestion_stats = filter_ingestion_stats(ingestion_stats)
         if connector_metadata is None:
@@ -513,6 +601,7 @@ class SyncJob(ESDocument):
         if status == JobStatus.CANCELED:
             doc["canceled_at"] = iso_utc()
         doc.update(ingestion_stats)
+        doc.update(fields or {})
         if len(connector_metadata) > 0:
             doc["metadata"] = connector_metadata
         await self.index.update(doc_id=self.id, doc=doc)
@@ -774,8 +863,43 @@ class Connector(ESDocument):
         doc = {"status": Status.CONNECTED.value, "error": None}
         await self.index.update(doc_id=self.id, doc=doc)
 
-    async def update_sync_cursor(self, cursor):
-        await self.index.update(doc_id=self.id, doc={"sync_cursor": cursor})
+    @property
+    def write_epoch(self):
+        return self.get("write_epoch")
+
+    async def reserve_write_epoch(self, floor=0, step=1):
+        """Returns an epoch that is higher than every epoch reserved for the connector before."""
+        response = await self.index.update_by_script(
+            doc_id=self.id,
+            script=_painless(_RESERVE_EPOCH_SCRIPT, floor=floor, step=step),
+            source_includes=["write_epoch_counter"],
+            retry_on_conflict=SCRIPT_RETRIES,
+        )
+        return response["get"]["_source"]["write_epoch_counter"]
+
+    async def register_write_epoch(self, write_epoch):
+        """Makes `write_epoch` the one that may save sync cursors, returns `False` if a higher one is registered."""
+        response = await self.index.update_by_script(
+            doc_id=self.id,
+            script=_painless(_REGISTER_EPOCH_SCRIPT, epoch=write_epoch),
+            retry_on_conflict=SCRIPT_RETRIES,
+        )
+        return response["result"] != "noop"
+
+    async def update_sync_cursor(self, cursor, write_epoch=None):
+        """With `write_epoch`, saves the cursor only while that epoch is registered and returns whether it did."""
+        if write_epoch is None:
+            await self.index.update(doc_id=self.id, doc={"sync_cursor": cursor})
+            return True
+        response = await self.index.update_by_script(
+            doc_id=self.id,
+            script=_painless(_FENCED_CURSOR_SCRIPT, epoch=write_epoch, cursor=cursor),
+            retry_on_conflict=SCRIPT_RETRIES,
+        )
+        return response["result"] != "noop"
+
+    async def update_sync_health(self, health):
+        await self.index.update(doc_id=self.id, doc={"sync_health": health})
 
     async def sync_done(self, job, cursor=None):
         job_status = JobStatus.ERROR if job is None else job.status
@@ -1046,6 +1170,11 @@ IDLE_JOBS_THRESHOLD = 60 * 5  # 5 minutes
 STALE_STREAMING_JOB_THRESHOLD = 60
 
 
+def _seconds(threshold):
+    """Elasticsearch date math takes whole seconds."""
+    return f"{math.ceil(threshold)}s"
+
+
 class SyncJobIndex(ESIndex):
     """
     Represents Elasticsearch index for sync jobs
@@ -1056,6 +1185,8 @@ class SyncJobIndex(ESIndex):
 
     def __init__(self, elastic_config):
         super().__init__(index_name=JOBS_INDEX, elastic_config=elastic_config)
+        # Set once the connector API refused the streaming job type, so it is not asked for every job.
+        self._streaming_job_type_refused = False
 
     def _create_object(self, doc_source):  # pyright: ignore[reportIncompatibleMethodOverride]
         """
@@ -1070,7 +1201,9 @@ class SyncJobIndex(ESIndex):
         )
 
     async def create(self, connector, trigger_method, job_type):
-        use_api = self.feature_use_connectors_api
+        use_api = self.feature_use_connectors_api and not (
+            job_type == JobType.STREAMING and self._streaming_job_type_refused
+        )
         if use_api:
             try:
                 response = await self.api.connector_sync_job_create(
@@ -1084,6 +1217,7 @@ class SyncJobIndex(ESIndex):
                     raise
                 # An Elasticsearch without the streaming job type rejects it in the API and accepts the document.
                 use_api = False
+                self._streaming_job_type_refused = True
 
         if not use_api:
             filtering = connector.filtering.get_active_filter().transform_filtering()
@@ -1159,7 +1293,7 @@ class SyncJobIndex(ESIndex):
         async for job in self.get_all_docs(query=query):
             yield job
 
-    async def idle_jobs(self, connector_ids):
+    async def idle_jobs(self, connector_ids, threshold=IDLE_JOBS_THRESHOLD):
         query = {
             "bool": {
                 "filter": [
@@ -1172,7 +1306,7 @@ class SyncJobIndex(ESIndex):
                             ]
                         }
                     },
-                    {"range": {"last_seen": {"lte": f"now-{IDLE_JOBS_THRESHOLD}s"}}},
+                    {"range": {"last_seen": {"lte": f"now-{_seconds(threshold)}"}}},
                 ],
                 # A streaming job without a worker is taken over, see `stale_streaming_jobs`.
                 "must_not": [{"term": {"job_type": JobType.STREAMING.value}}],
@@ -1180,27 +1314,25 @@ class SyncJobIndex(ESIndex):
         }
 
         async for job in self.get_all_docs(query=query):
-            yield job
+            if job.lease_timeout <= threshold or job.abandoned(threshold):
+                yield job
 
-    async def stale_streaming_jobs(self, connector_ids):
+    async def stale_streaming_jobs(
+        self, connector_ids, threshold=STALE_STREAMING_JOB_THRESHOLD
+    ):
         query = {
             "bool": {
                 "filter": [
                     {"terms": {"connector.id": connector_ids}},
                     {"term": {"job_type": JobType.STREAMING.value}},
                     {"term": {"status": JobStatus.IN_PROGRESS.value}},
-                    {
-                        "range": {
-                            "last_seen": {
-                                "lte": f"now-{STALE_STREAMING_JOB_THRESHOLD}s"
-                            }
-                        }
-                    },
+                    {"range": {"last_seen": {"lte": f"now-{_seconds(threshold)}"}}},
                 ]
             }
         }
         async for job in self.get_all_docs(query=query):
-            yield job
+            if job.lease_timeout <= threshold or job.abandoned(threshold):
+                yield job
 
     async def _has_jobs(self, connector_id, job_types, statuses, extra_filters=()):
         # The answer decides whether two jobs may write at the same time, so it can't come from a stale search.
@@ -1233,13 +1365,31 @@ class SyncJobIndex(ESIndex):
             ),
         )
 
-    async def streaming_sync_running(self, connector_id):
-        return await self._has_jobs(
+    async def streaming_sync_running(
+        self, connector_id, threshold=STALE_STREAMING_JOB_THRESHOLD
+    ):
+        statuses = (JobStatus.IN_PROGRESS, JobStatus.CANCELING)
+        if await self._has_jobs(
             connector_id,
             (JobType.STREAMING,),
-            (JobStatus.IN_PROGRESS, JobStatus.CANCELING),
-            [{"range": {"last_seen": {"gt": f"now-{STALE_STREAMING_JOB_THRESHOLD}s"}}}],
-        )
+            statuses,
+            [{"range": {"last_seen": {"gt": f"now-{_seconds(threshold)}"}}}],
+        ):
+            return True
+        # A worker that declared a longer timeout than this service uses still holds its lease.
+        query = {
+            "bool": {
+                "filter": [
+                    {"term": {"connector.id": connector_id}},
+                    {"term": {"job_type": JobType.STREAMING.value}},
+                    {"terms": {"status": [s.value for s in statuses]}},
+                ]
+            }
+        }
+        async for job in self.get_all_docs(query=query):
+            if job.lease_timeout > threshold and not job.abandoned(threshold):
+                return True
+        return False
 
     async def earlier_streaming_sync_exists(self, sync_job):
         """Two schedulers can create a streaming job for one connector at the same moment, the earlier one runs."""
