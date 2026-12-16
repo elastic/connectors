@@ -9,11 +9,11 @@ from functools import partial
 import aiomysql
 from connectors_sdk.source import ConfigurableFieldValueError
 from connectors_sdk.utils import iso_utc
-from pymysql.constants import SERVER_STATUS
 
 from connectors.sources.mysql.common import (
     DEFAULT_FETCH_SIZE,
     MAX_POOL_SIZE,
+    QUERY_STREAM_WRITE_TIMEOUT,
     RETRIES,
     RETRY_INTERVAL,
 )
@@ -31,60 +31,6 @@ def strip_trailing_semicolons(query):
     """Drop the statement terminator, and any whitespace around it, from a custom
     query so that it can be wrapped in a subquery or extended with ORDER BY/LIMIT."""
     return re.sub(r"[\s;]+$", "", query)
-
-
-def _order_by_scan(backslash_escapes):
-    """Tokens that matter when looking for the ORDER BY of the query itself:
-    string literals, quoted identifiers and comments (skipped), parentheses and
-    ORDER BY. A backslash escapes a quote unless the server runs with the
-    NO_BACKSLASH_ESCAPES SQL mode. The content of an executable comment
-    (`/*! ... */`, `/*!80000 ... */`) is SQL, so only its delimiters are skipped."""
-    escape = r"|\\." if backslash_escapes else ""
-    single = r"\\'" if backslash_escapes else "'"
-    double = r'\\"' if backslash_escapes else '"'
-    return re.compile(
-        rf"'(?:[^{single}]{escape}|'')*'"
-        rf'|"(?:[^{double}]{escape}|"")*"'
-        r"|`(?:[^`]|``)*`"
-        r"|(?:--(?=\s)|\#)[^\n]*"
-        r"|/\*(?!!).*?\*/"
-        r"|(?P<open>\()"
-        r"|(?P<close>\))"
-        r"|(?P<order_by>\bORDER\s+BY\b)",
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-
-
-_ORDER_BY_SCAN = _order_by_scan(backslash_escapes=True)
-_ORDER_BY_SCAN_NO_BACKSLASH_ESCAPES = _order_by_scan(backslash_escapes=False)
-
-
-def has_top_level_order_by(query, backslash_escapes=True):
-    """Whether the query orders its own result.
-
-    An ORDER BY inside parentheses belongs to a subquery, a derived table or a
-    window definition (`ROW_NUMBER() OVER (ORDER BY ...)`) and doesn't order the
-    rows the query returns. One inside a string literal or a comment isn't SQL.
-    """
-    scan = _ORDER_BY_SCAN if backslash_escapes else _ORDER_BY_SCAN_NO_BACKSLASH_ESCAPES
-    depth = 0
-    for match in scan.finditer(query):
-        if match.group("open"):
-            depth += 1
-        elif match.group("close"):
-            depth = max(depth - 1, 0)
-        elif match.group("order_by") and depth == 0:
-            return True
-    return False
-
-
-def as_derived_table(query):
-    # The newline keeps a trailing `-- comment` from swallowing the closing parenthesis
-    return f"({strip_trailing_semicolons(query)}\n) AS q"
-
-
-class QuerySnapshotLostError(RuntimeError):
-    """A failed page can no longer be read in the original transaction."""
 
 
 class MySQLClient:
@@ -171,7 +117,10 @@ class MySQLClient:
     )
     async def get_column_names_for_query(self, query):
         async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-            await cursor.execute(f"SELECT q.* FROM {as_derived_table(query)} LIMIT 0")
+            # The newline keeps a trailing `-- comment` from swallowing the closing parenthesis
+            await cursor.execute(
+                f"SELECT q.* FROM ({strip_trailing_semicolons(query)}\n) as q LIMIT 0"
+            )
 
             return [f"{column[0]}" for column in cursor.description]
 
@@ -263,82 +212,45 @@ class MySQLClient:
             await cursor.execute(query, parameters or None)
             return [column[0] for column in cursor.description], await cursor.fetchall()
 
-    async def begin_query_snapshot(self):
-        """Start the rule's transaction on a fresh connection before reading its metadata."""
-        async with self.connection.cursor() as cursor:
-            await cursor.execute(
-                "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"
-            )
-            await cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")
-
-    def _backslash_escapes(self):
-        """Whether a backslash escapes a quote in string literals. The server
-        reports the NO_BACKSLASH_ESCAPES SQL mode in the status of every reply,
-        which is also what pymysql escapes parameters by."""
-        server_status = getattr(self.connection, "server_status", None) or 0
-        return not server_status & SERVER_STATUS.SERVER_STATUS_NO_BACKSLASH_ESCAPES
-
-    def _update_query_with_pagination_attributes(
-        self, query, offset, primary_key_columns, limit
-    ):
-        updated_query = ""
-        # Paging with LIMIT/OFFSET needs a stable order, so add one unless the
-        # query already orders its result.
-        has_orderby = has_top_level_order_by(
-            query, backslash_escapes=self._backslash_escapes()
-        )
-        query = strip_trailing_semicolons(query)
-        # The newline keeps a trailing `-- comment` from swallowing the generated suffix
-        if has_orderby:
-            updated_query = f"{query}\nLIMIT {limit} OFFSET {offset};"
-        else:
-            updated_query = f"{query}\nORDER BY {', '.join(primary_key_columns)} LIMIT {limit} OFFSET {offset};"
-
-        return updated_query
-
     @retryable(
         retries=RETRIES,
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
-        skipped_exceptions=[QuerySnapshotLostError],
     )
-    async def _fetch_query_rows(self, query):
+    async def _open_query_stream(self, query):
+        cursor = await self.connection.cursor(aiomysql.cursors.SSCursor)
         try:
-            async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-                await cursor.execute(query)
-                return await cursor.fetchall()
-        except Exception as read_error:
-            # An error can roll back the transaction. PING refreshes its status
-            # without running another SELECT or reconnecting to a new session.
-            msg = "Cannot retry the MySQL query because its transaction snapshot was lost."
-            try:
-                await self.connection.ping(reconnect=False)
-            except Exception as ping_error:
-                raise QuerySnapshotLostError(msg) from ping_error
-            if not self.connection.get_transaction_status():
-                raise QuerySnapshotLostError(msg) from read_error
-            raise
-
-    async def yield_rows_for_query(self, query, primary_key_columns):
-        # We count through the same derived table as the column lookup, so a query that passed the lookup can be counted.
-        [(row_count,)] = await self._fetch_query_rows(
-            f"SELECT COUNT(*) FROM {as_derived_table(query)}"
-        )
-        for offset in range(0, row_count, self.fetch_size):
-            limit = min(self.fetch_size, row_count - offset)
-            page_query = self._update_query_with_pagination_attributes(
-                query=query,
-                offset=offset,
-                primary_key_columns=primary_key_columns,
-                limit=limit,
+            # The sink can hold us back for longer than the default net_write_timeout, after which the server ends the statement.
+            await cursor.execute(
+                f"SET SESSION net_write_timeout = {QUERY_STREAM_WRITE_TIMEOUT}"
             )
-            rows = await self._fetch_query_rows(page_query)
-            if len(rows) != limit:
-                msg = f"Incomplete MySQL query result at offset {offset} (expected {limit}, received {len(rows)})."
-                raise RuntimeError(msg)
-            for row in rows:
-                yield row
-            await self._sleeps.sleep(0)
+        except aiomysql.Error as error:
+            self._logger.warning(
+                f"Could not raise net_write_timeout for the advanced sync rule query: {error}"
+            )
+        await cursor.execute(strip_trailing_semicolons(query))
+        return cursor
+
+    async def yield_rows_for_query(self, query):
+        """Reads the query once through an unbuffered cursor.
+
+        LIMIT/OFFSET pages are separate statements, and MySQL may order rows that
+        tie in the ORDER BY differently in each of them.
+        """
+        cursor = await self._open_query_stream(query)
+        complete = False
+        try:
+            while rows := await cursor.fetchmany(self.fetch_size):
+                for row in rows:
+                    yield row
+                await self._sleeps.sleep(0)
+            complete = True
+        finally:
+            if complete:
+                await cursor.close()
+            else:
+                # Closing the cursor would first read the rest of the result from the server.
+                self.connection.close()
 
 
 def row2doc(row, column_names, primary_key_columns, table, timestamp, make_id=None):
