@@ -39,10 +39,16 @@ from connectors.protocol import (
     Status,
     SyncJob,
     SyncJobIndex,
+    content_execution_wake_up_query,
+    job_execution_wake_up_query,
+    scheduling_wake_up_query,
+    streaming_execution_wake_up_query,
+    supported_connectors_query,
 )
 from connectors.protocol.connectors import ProtocolError
 from connectors.utils import ACCESS_CONTROL_INDEX_PREFIX, iso_utc
 from tests.commons import AsyncIterator
+from tests.es.test_index_watcher import matches
 
 HERE = os.path.dirname(__file__)
 FIXTURES_DIR = os.path.abspath(os.path.join(HERE, "..", "fixtures"))
@@ -2614,3 +2620,145 @@ async def test_streaming_job_queries(get_all_docs, set_env):
     assert [job async for job in sync_job_index.stale_streaming_jobs(["1"])] == [stale]
     filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
     assert {"range": {"last_seen": {"lte": "now-60s"}}} in filters
+
+
+def test_scheduling_wake_up_query_without_supported_connectors():
+    assert scheduling_wake_up_query([], []) is None
+    assert scheduling_wake_up_query() is None
+
+
+@pytest.mark.parametrize(
+    "native_service_types, connector_ids",
+    [(["mongodb"], []), ([], ["1"]), (["mongodb"], ["1"])],
+)
+def test_scheduling_wake_up_query_matches_connectors_to_act_on(
+    native_service_types, connector_ids
+):
+    query = scheduling_wake_up_query(native_service_types, connector_ids)
+
+    supported, state = query["bool"]["filter"]
+    assert supported == supported_connectors_query(native_service_types, connector_ids)
+    assert state == {
+        "bool": {
+            "should": [
+                {"terms": {"status": ["created", "configured"]}},
+                {"term": {"filtering.draft.validation.state": "edited"}},
+            ],
+            "minimum_should_match": 1,
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "job_types, expected",
+    [
+        (["full", "incremental"], ["full", "incremental"]),
+        ("access_control", ["access_control"]),
+    ],
+)
+def test_job_execution_wake_up_query_leaves_out_running_jobs(job_types, expected):
+    assert job_execution_wake_up_query(job_types, ["mongodb"], ["1", "2"]) == {
+        "bool": {
+            "filter": [
+                {"terms": {"job_type": expected}},
+                {
+                    "bool": {
+                        "should": [
+                            {"terms": {"connector.service_type": ["mongodb"]}},
+                            {"terms": {"connector.id": ["1", "2"]}},
+                        ],
+                        "minimum_should_match": 1,
+                    }
+                },
+            ],
+            "must_not": [{"terms": {"status": ["in_progress", "canceling"]}}],
+        }
+    }
+
+
+def test_job_execution_wake_up_query_for_connector_ids_only():
+    query = job_execution_wake_up_query(["full"], [], ["1"])
+
+    assert query["bool"]["filter"][1]["bool"]["should"] == [
+        {"terms": {"connector.id": ["1"]}}
+    ]
+
+
+def test_job_execution_wake_up_query_without_supported_connectors():
+    assert job_execution_wake_up_query(["full"], [], []) is None
+    assert job_execution_wake_up_query(["full"]) is None
+
+
+def job(job_type, status, connector_id="1", service_type="mongodb"):
+    return {
+        "_id": f"{connector_id}-{job_type}",
+        "job_type": job_type,
+        "status": status,
+        "connector": {"id": connector_id, "service_type": service_type},
+    }
+
+
+@pytest.mark.parametrize(
+    "job_type, status, wakes_up",
+    [
+        ("streaming", "pending", True),
+        ("streaming", "suspended", True),
+        ("streaming", "in_progress", False),
+        ("streaming", "canceling", False),
+        ("streaming", "canceled", False),
+        ("streaming", "error", False),
+        ("full", "completed", True),
+        ("incremental", "completed", True),
+        ("full", "canceled", True),
+        ("full", "error", True),
+        ("full", "pending", False),
+        ("full", "suspended", False),
+        ("full", "in_progress", False),
+        ("full", "canceling", False),
+        ("access_control", "completed", False),
+        ("access_control", "pending", False),
+    ],
+)
+def test_streaming_execution_wakes_up_for_its_jobs_and_ended_content_jobs(
+    job_type, status, wakes_up
+):
+    query = streaming_execution_wake_up_query([], ["1"])
+
+    assert matches(query, job(job_type, status)) is wakes_up
+    assert not matches(query, job(job_type, status, connector_id="2"))
+
+
+def test_streaming_execution_wake_up_query_for_native_service_types():
+    query = streaming_execution_wake_up_query(["mongodb"], [])
+
+    assert matches(query, job("streaming", "pending", connector_id="7"))
+    assert not matches(query, job("streaming", "pending", service_type="mysql"))
+    assert streaming_execution_wake_up_query([], []) is None
+    assert streaming_execution_wake_up_query() is None
+
+
+@pytest.mark.parametrize(
+    "job_type, status, wakes_up",
+    [
+        ("full", "pending", True),
+        ("incremental", "suspended", True),
+        ("full", "completed", True),
+        ("full", "in_progress", False),
+        ("full", "canceling", False),
+        ("streaming", "suspended", True),
+        ("streaming", "canceled", True),
+        ("streaming", "error", True),
+        ("streaming", "pending", False),
+        ("streaming", "in_progress", False),
+        ("streaming", "canceling", False),
+        ("access_control", "pending", False),
+    ],
+)
+def test_content_execution_wakes_up_for_a_streaming_job_that_stopped(
+    job_type, status, wakes_up
+):
+    query = content_execution_wake_up_query([], ["1"])
+
+    assert matches(query, job(job_type, status)) is wakes_up
+    assert not matches(query, job(job_type, status, connector_id="2"))
+    assert content_execution_wake_up_query([], []) is None

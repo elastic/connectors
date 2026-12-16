@@ -69,6 +69,11 @@ __all__ = [
     "Sort",
     "SyncJob",
     "CONNECTORS_ACCESS_CONTROL_INDEX_PREFIX",
+    "content_execution_wake_up_query",
+    "job_execution_wake_up_query",
+    "streaming_execution_wake_up_query",
+    "scheduling_wake_up_query",
+    "supported_connectors_query",
 ]
 
 
@@ -152,6 +157,202 @@ class ProtocolError(Exception):
     pass
 
 
+def supported_connectors_query(native_service_types=None, connector_ids=None):
+    if native_service_types is None:
+        native_service_types = []
+    if connector_ids is None:
+        connector_ids = []
+
+    if len(native_service_types) == 0 and len(connector_ids) == 0:
+        return None
+
+    native_connectors_query = {
+        "bool": {
+            "must_not": [{"term": {"deleted": True}}],
+            "filter": [
+                {"terms": {"service_type": native_service_types}},
+                {"term": {"is_native": False}},
+            ],
+        }
+    }
+
+    custom_connectors_query = {
+        "bool": {
+            "must_not": [{"term": {"deleted": True}}],
+            "filter": [
+                {"terms": {"_id": connector_ids}},
+            ],
+        }
+    }
+    if len(native_service_types) > 0 and len(connector_ids) > 0:
+        return {"bool": {"should": [native_connectors_query, custom_connectors_query]}}
+    if len(native_service_types) > 0:
+        return native_connectors_query
+    return custom_connectors_query
+
+
+def scheduling_wake_up_query(native_service_types=None, connector_ids=None):
+    """Matches the connectors the scheduler has something to do for right away.
+
+    These are new connectors, connectors whose configuration changed and connectors
+    with edited sync rules. Handling them moves them out of that state.
+    """
+    supported = supported_connectors_query(native_service_types, connector_ids)
+    if supported is None:
+        return None
+
+    return {
+        "bool": {
+            "filter": [
+                supported,
+                {
+                    "bool": {
+                        "should": [
+                            {
+                                "terms": {
+                                    "status": [
+                                        Status.CREATED.value,
+                                        Status.CONFIGURED.value,
+                                    ]
+                                }
+                            },
+                            {
+                                "term": {
+                                    "filtering.draft.validation.state": FilteringValidationState.EDITED.value
+                                }
+                            },
+                        ],
+                        "minimum_should_match": 1,
+                    }
+                },
+            ]
+        }
+    }
+
+
+def job_execution_wake_up_query(
+    job_types, native_service_types=None, connector_ids=None
+):
+    """Matches the jobs that can be started and the ones that ended, which frees their connector and a slot."""
+    if not isinstance(job_types, list):
+        job_types = [str(job_types)]
+
+    connectors = []
+    if native_service_types:
+        connectors.append({"terms": {"connector.service_type": native_service_types}})
+    if connector_ids:
+        connectors.append({"terms": {"connector.id": connector_ids}})
+    if not connectors:
+        return None
+
+    return {
+        "bool": {
+            "filter": [
+                {"terms": {"job_type": job_types}},
+                {"bool": {"should": connectors, "minimum_should_match": 1}},
+            ],
+            "must_not": [
+                {
+                    "terms": {
+                        "status": [
+                            JobStatus.IN_PROGRESS.value,
+                            JobStatus.CANCELING.value,
+                        ]
+                    }
+                }
+            ],
+        }
+    }
+
+
+def _jobs_of_connectors(native_service_types, connector_ids):
+    connectors = []
+    if native_service_types:
+        connectors.append({"terms": {"connector.service_type": native_service_types}})
+    if connector_ids:
+        connectors.append({"terms": {"connector.id": connector_ids}})
+    if not connectors:
+        return None
+    return {"bool": {"should": connectors, "minimum_should_match": 1}}
+
+
+def _jobs_in(job_types, statuses):
+    return {
+        "bool": {
+            "filter": [
+                {"terms": {"job_type": [job_type.value for job_type in job_types]}},
+                {"terms": {"status": [status.value for status in statuses]}},
+            ]
+        }
+    }
+
+
+def content_execution_wake_up_query(native_service_types=None, connector_ids=None):
+    """Adds the streaming jobs that stopped, which lets a waiting content sync of their connector start."""
+    query = job_execution_wake_up_query(
+        [JobType.FULL.value, JobType.INCREMENTAL.value],
+        native_service_types,
+        connector_ids,
+    )
+    if query is None:
+        return None
+
+    stopped_streaming = _jobs_in(
+        [JobType.STREAMING],
+        [JobStatus.SUSPENDED, JobStatus.CANCELED, JobStatus.ERROR],
+    )
+    return {
+        "bool": {
+            "should": [
+                query,
+                {
+                    "bool": {
+                        "filter": [
+                            _jobs_of_connectors(native_service_types, connector_ids),
+                            stopped_streaming,
+                        ]
+                    }
+                },
+            ],
+            "minimum_should_match": 1,
+        }
+    }
+
+
+def streaming_execution_wake_up_query(native_service_types=None, connector_ids=None):
+    """Matches the streaming jobs that can be started and the content jobs that ended, which a streaming job waits for."""
+    connectors = _jobs_of_connectors(native_service_types, connector_ids)
+    if connectors is None:
+        return None
+
+    return {
+        "bool": {
+            "filter": [
+                connectors,
+                {
+                    "bool": {
+                        "should": [
+                            _jobs_in(
+                                [JobType.STREAMING],
+                                [JobStatus.PENDING, JobStatus.SUSPENDED],
+                            ),
+                            _jobs_in(
+                                [JobType.FULL, JobType.INCREMENTAL],
+                                [
+                                    JobStatus.COMPLETED,
+                                    JobStatus.CANCELED,
+                                    JobStatus.ERROR,
+                                ],
+                            ),
+                        ],
+                        "minimum_should_match": 1,
+                    }
+                },
+            ]
+        }
+    }
+
+
 class ConnectorIndex(ESIndex):
     def __init__(self, elastic_config):
         logger.debug(f"ConnectorIndex connecting to {elastic_config['host']}")
@@ -220,40 +421,9 @@ class ConnectorIndex(ESIndex):
         )
 
     async def supported_connectors(self, native_service_types=None, connector_ids=None):
-        if native_service_types is None:
-            native_service_types = []
-        if connector_ids is None:
-            connector_ids = []
-
-        if len(native_service_types) == 0 and len(connector_ids) == 0:
+        query = supported_connectors_query(native_service_types, connector_ids)
+        if query is None:
             return
-
-        native_connectors_query = {
-            "bool": {
-                "must_not": [{"term": {"deleted": True}}],
-                "filter": [
-                    {"terms": {"service_type": native_service_types}},
-                    {"term": {"is_native": False}},
-                ],
-            }
-        }
-
-        custom_connectors_query = {
-            "bool": {
-                "must_not": [{"term": {"deleted": True}}],
-                "filter": [
-                    {"terms": {"_id": connector_ids}},
-                ],
-            }
-        }
-        if len(native_service_types) > 0 and len(connector_ids) > 0:
-            query = {
-                "bool": {"should": [native_connectors_query, custom_connectors_query]}
-            }
-        elif len(native_service_types) > 0:
-            query = native_connectors_query
-        else:
-            query = custom_connectors_query
 
         async for connector in self.get_all_docs(query=query):
             yield connector

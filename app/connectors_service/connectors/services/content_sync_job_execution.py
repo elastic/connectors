@@ -6,7 +6,7 @@
 
 from functools import cached_property
 
-from connectors.protocol import JobStatus, JobType
+from connectors.protocol import JobStatus, JobType, content_execution_wake_up_query
 from connectors.services.job_execution import JobExecutionService
 
 
@@ -31,6 +31,9 @@ class ContentSyncJobExecutionService(JobExecutionService):
     @cached_property
     def max_concurrency(self):
         return self.service_config.get("max_concurrent_content_syncs")
+
+    def _wake_up_query(self, native_service_types, connector_ids):
+        return content_execution_wake_up_query(native_service_types, connector_ids)
 
     def should_execute(self, connector, sync_job):
         if connector.last_sync_status == JobStatus.IN_PROGRESS:
