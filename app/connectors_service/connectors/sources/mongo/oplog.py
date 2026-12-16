@@ -8,7 +8,7 @@
 from dataclasses import dataclass
 
 from bson import Timestamp
-from pymongo.errors import OperationFailure, PyMongoError
+from pymongo.errors import OperationFailure
 
 CHANGE_STREAM_HISTORY_LOST = 286
 MAX_TIME_MS_EXPIRED = 50
@@ -29,7 +29,7 @@ class OplogWindow:
 
 
 async def oplog_window(client):
-    """The first and last entry of the oplog. Raises `PyMongoError` when the user may not read it or the server has none, like `mongos`."""
+    """The first and last entry of the oplog. Raises `OperationFailure` when the user may not read it or the server has none, like `mongos`."""
     oplog = client["local"]["oplog.rs"]
     first = await oplog.find_one(
         sort=[("$natural", 1)], projection={"ts": 1, "o.msg": 1}
@@ -37,7 +37,7 @@ async def oplog_window(client):
     last = await oplog.find_one(sort=[("$natural", -1)], projection={"ts": 1})
     if first is None or last is None:
         msg = "local.oplog.rs is empty"
-        raise PyMongoError(msg)
+        raise OperationFailure(msg)
     initiation = (first.get("o") or {}).get("msg") == INITIATION_MESSAGE
     return OplogWindow(first["ts"], last["ts"], truncated=not initiation)
 

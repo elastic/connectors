@@ -1505,6 +1505,8 @@ class FakeCollection:
     """A collection whose `find` follows `sort`, `min` and an `_id` filter. `failures` are raised in order, each after as many documents of one `find`."""
 
     name = DEFAULT_COLLECTION
+    # The scan of a clustered collection from a lower bound includes the MaxKey document, one of the `_id` index ends before it.
+    clustered = False
 
     def __init__(self, docs, failures=()):
         self.docs = docs
@@ -1526,7 +1528,8 @@ class FakeCollection:
             docs = [
                 doc
                 for doc in docs
-                if not isinstance(doc["_id"], MaxKey) and doc["_id"] >= bound
+                if (self.clustered and isinstance(doc["_id"], MaxKey))
+                or (not isinstance(doc["_id"], MaxKey) and doc["_id"] >= bound)
             ]
         failure = self.failures.pop(0) if self.failures and not query else None
         return self._cursor(docs, failure)
@@ -1655,6 +1658,20 @@ async def test_resume_reads_the_max_key_document_the_index_scan_ends_before():
 
     assert doc_ids(items) == ["b", 'maxKey:{"$maxKey":1}']
     assert collection.find_calls[1]["filter"] == {"_id": MaxKey()}
+
+
+@pytest.mark.asyncio
+async def test_resume_reads_the_max_key_document_of_a_clustered_collection_once():
+    docs = [{"_id": "a"}, {"_id": "b"}, {"_id": MaxKey()}]
+    saved = Checkpoint(
+        STREAM, {"cluster_time": None, "after": position_of("a"), "read": 1}
+    )
+    async with full_sync_source(docs, saved) as (source, collection):
+        collection.clustered = True
+        items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["b", 'maxKey:{"$maxKey":1}']
+    assert len(collection.find_calls) == 1
 
 
 @pytest.mark.asyncio
@@ -2147,3 +2164,20 @@ async def test_legacy_uuid_representation_is_warned_about(representation, warned
         "uuidRepresentation" in call.args[0]
         for call in source._logger.warning.call_args_list
     )
+
+
+@pytest.mark.asyncio
+async def test_oplog_check_that_loses_its_server_is_repeated(clock):
+    guard, collection, logger = oplog_guard(
+        1500, 5000, required=True, probe=[HISTORY_LOST]
+    )
+    oplog = collection.database.client.__getitem__.return_value.__getitem__.return_value
+    entries = [{"ts": Timestamp(1500, 1)}, {"ts": Timestamp(5000, 1)}]
+    oplog.find_one = AsyncMock(side_effect=[AutoReconnect("primary is gone"), *entries])
+
+    await guard.check(read=0)
+    assert not guard.lost
+    logger.info.assert_not_called()
+    clock[0] = 60
+    with pytest.raises(SnapshotRestartRequired):
+        await guard.check(read=10)

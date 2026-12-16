@@ -177,6 +177,7 @@ class OplogGuard:
         self._warned = None
         self._oplog_readable = True
         self._can_probe = True
+        self._estimated = False
         self._started = time.monotonic()
         self._read_at_start = None
 
@@ -191,23 +192,29 @@ class OplogGuard:
             and now - self._checked < OPLOG_CHECK_SECONDS
         ):
             return
-        first_check = self._checked is None
+        first_check = not self._estimated
         self._checked = now
 
-        window = await self._window()
-        if window is None:
-            if (
-                force
-                or self._probed is None
-                or now - self._probed >= OPLOG_PROBE_SECONDS
-            ):
-                await self._probe(None)
-            return
-        if window.first > self.position:
-            # The server decides, the comparison only says when to ask.
-            await self._probe(window)
-            if self.lost:
+        try:
+            window = await self._window()
+            if window is None:
+                if (
+                    force
+                    or self._probed is None
+                    or now - self._probed >= OPLOG_PROBE_SECONDS
+                ):
+                    await self._probe(None)
                 return
+            if window.first > self.position:
+                # The server decides, the comparison only says when to ask.
+                await self._probe(window)
+                if self.lost:
+                    return
+        except PyMongoError as e:
+            # The read of the collection deals with a server that is away, the next check asks again.
+            self._logger.debug(f"Could not check the oplog: {e}")
+            return
+        self._estimated = True
         self._estimate(window, read, first_check)
 
     async def _window(self):
@@ -215,7 +222,7 @@ class OplogGuard:
             return None
         try:
             return await oplog_window(self.collection.database.client)
-        except PyMongoError as e:
+        except OperationFailure as e:
             self._oplog_readable = False
             self._logger.info(
                 f"Not estimating whether the oplog covers this full sync, local.oplog.rs can't be read: {e}. "
@@ -231,7 +238,7 @@ class OplogGuard:
         try:
             if await change_stream_can_start(self.collection, self.position):
                 return
-        except PyMongoError as e:
+        except OperationFailure as e:
             self._can_probe = False
             self._logger.info(
                 f"Can't check whether a change stream of '{self.stream}' can start at the position of this full sync: {e}"
