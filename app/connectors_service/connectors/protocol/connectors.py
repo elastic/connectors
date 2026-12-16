@@ -644,7 +644,7 @@ class Connector(ESDocument):
 
     @property
     def selected_streams(self):
-        return self.get("selected_streams", default=[]) or []
+        return self.get("selected_streams")
 
     async def heartbeat(self, interval, force=False):
         if (

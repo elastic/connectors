@@ -494,7 +494,7 @@ class PostgreSQLDataSource(BaseDataSource):
     def _selected_tables(self):
         """The selected streams of this schema by table, `None` when the configuration decides what to sync."""
         selected = self.selected_streams()
-        if not selected:
+        if selected is None:
             return None
         prefix = self._table_stream("")
         return {
