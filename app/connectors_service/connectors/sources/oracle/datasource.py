@@ -13,9 +13,14 @@ from connectors.sources.oracle.client import OracleClient
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    ID_ANY,
+    ID_NUMBER,
+    check_table_ids,
     encode_id_value,
     map_column_names,
 )
+
+NUMERIC_TYPES = ("NUMBER", "FLOAT", "BINARY_FLOAT", "BINARY_DOUBLE")
 
 DEFAULT_PROTOCOL = "TCP"
 DEFAULT_ORACLE_HOME = ""
@@ -241,16 +246,26 @@ class OracleDataSource(BaseDataSource):
             )
             raise
 
+    async def _key_id_values(self, table):
+        types = await self.oracle_client.get_table_primary_key_types(table)
+        return [
+            ID_NUMBER if types.get(column) in NUMERIC_TYPES else ID_ANY
+            for column in await self.oracle_client.get_table_primary_key(table)
+        ]
+
     async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch databases, tables and rows in async manner.
 
         Yields:
             dictionary: Row dictionary containing meta-data of the row.
         """
-        table_count = 0
-        async for table in self.oracle_client.get_tables_to_fetch():
-            table_count += 1
+        tables = [table async for table in self.oracle_client.get_tables_to_fetch()]
+        await check_table_ids(
+            {table: f"{self.database}_{table}" for table in tables},
+            self._key_id_values,
+        )
+        for table in tables:
             async for row in self.fetch_documents(table=table):
                 yield row, None
-        if table_count < 1:
+        if not tables:
             self._logger.warning(f"Fetched 0 tables for the database '{self.database}'")

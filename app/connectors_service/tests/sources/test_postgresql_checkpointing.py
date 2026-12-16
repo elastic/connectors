@@ -1047,3 +1047,62 @@ async def test_incremental_sync_deletes_a_row_that_stopped_matching_the_basic_ru
     assert es.docs == {}
     assert job_index.source["deleted_document_count"] == 1
     assert runner.sync_orchestrator.error_monitor.total_error_count == 0
+
+
+ORDER_COLUMNS = {"year": "integer", "id": "integer", "updated_at": "integer"}
+
+
+def order_table(*keys):
+    return FakeTable(
+        *({"year": year, "id": id_, "updated_at": 1} for year, id_ in keys),
+        key=("year", "id"),
+        columns=ORDER_COLUMNS,
+    )
+
+
+@pytest.mark.parametrize("job_type", [JobType.FULL, JobType.INCREMENTAL])
+async def test_sync_of_tables_whose_rows_can_get_the_same_id_is_refused(
+    es, connector_index, database, job_type
+):
+    database.data = {
+        "orders": order_table((2024, 5)),
+        "orders_2024": table(5),
+        "users": table(1),
+    }
+    es.seed(legacy("kept"))
+
+    _, job_index = await run_job(connector_index, job_type=job_type)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    error = job_index.source["error"]
+    assert "table 'orders' and table 'orders_2024'" in error
+    assert "'xe_public_orders_2024_1'" in error
+    assert "separate connectors into separate indices" in error
+    assert database.read_ids == []
+    assert set(es.docs) == {"kept"}
+
+
+async def test_tables_with_related_names_are_synced_when_their_ids_differ(
+    es, connector_index, database
+):
+    database.data = {"orders": order_table((2024, 5)), "orders_archive": table(5)}
+
+    await full_sync(connector_index)
+
+    assert set(es.docs) == {"xe_public_orders_2024_5"} | ids("orders_archive", 5)
+
+
+async def test_sync_of_queries_whose_rows_can_get_the_same_id_is_refused(
+    es, connector_index, database
+):
+    database.data = {"a": order_table((2024, 5)), "b": table(5)}
+    es.seed(legacy("kept"))
+    both = {"tables": ["a", "b"], "query": "SELECT * FROM a, b", "id_columns": ["id"]}
+
+    _, job_index = await run_job(
+        connector_index, filtering=advanced_rules(RULE_A, both)
+    )
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "the query on a and the query on a, b" in job_index.source["error"]
+    assert set(es.docs) == {"kept"}

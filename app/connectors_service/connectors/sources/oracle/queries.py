@@ -37,6 +37,10 @@ class OracleQueries(Queries):
         # up under the name Oracle resolves that identifier to.
         return f"SELECT cols.column_name FROM all_constraints cons, all_cons_columns cols WHERE cols.table_name = '{_dictionary_name(kwargs['table'])}' AND cons.constraint_type = 'P' AND cons.constraint_name = cols.constraint_name AND cons.owner = UPPER('{kwargs['user']}') AND cons.owner = cols.owner ORDER BY cols.table_name, cols.position"
 
+    def table_primary_key_types(self, **kwargs):
+        """Query to get name and type of the primary key columns"""
+        return f"SELECT cols.column_name, tabcols.data_type FROM all_constraints cons, all_cons_columns cols, all_tab_columns tabcols WHERE cols.table_name = '{_dictionary_name(kwargs['table'])}' AND cons.constraint_type = 'P' AND cons.constraint_name = cols.constraint_name AND cons.owner = UPPER('{kwargs['user']}') AND cons.owner = cols.owner AND tabcols.owner = cols.owner AND tabcols.table_name = cols.table_name AND tabcols.column_name = cols.column_name"
+
     def table_data(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get the table data"""
         return f"SELECT * FROM {kwargs['table']}"

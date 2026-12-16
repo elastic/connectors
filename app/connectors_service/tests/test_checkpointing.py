@@ -900,3 +900,83 @@ async def test_full_sync_does_not_delete_filtered_documents_one_by_one(
 
     assert set(es.docs) == ids("t", 1)
     assert es.bulk_requests == [[(OP_INDEX, "t-1")], [(OP_DELETE, "t-2")]]
+
+
+async def test_snapshot_ends_before_its_job_is_marked_as_completed(
+    es, connector_index, source, monkeypatch
+):
+    source.tables = {"t": rows(1, 2)}
+    seen = []
+    done = SyncJob.done
+
+    async def _done(self, *args, **kwargs):
+        seen.append(copy.deepcopy(checkpoint_state(connector_index)))
+        await done(self, *args, **kwargs)
+
+    monkeypatch.setattr(SyncJob, "done", _done)
+    await run_job(connector_index)
+
+    assert seen == [
+        {
+            "streams": [{"stream": "t", "state": {"key": 2}, "complete": True}],
+            "snapshot": None,
+        }
+    ]
+
+
+async def test_full_sync_reads_everything_after_a_service_that_stopped_as_its_job_completed(
+    es, connector_index, source, monkeypatch
+):
+    source.tables = {"t": rows(1, 2, 3, 4)}
+    es.hold("t-3")
+    persisted = []
+    done = SyncJob.done
+
+    async def _done_then_stop(self, *args, **kwargs):
+        await done(self, *args, **kwargs)
+        persisted.append(copy.deepcopy(connector_index.source))
+
+    monkeypatch.setattr(SyncJob, "done", _done_then_stop)
+    runner, job_index = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: "t" in snapshot_streams(connector_index))
+    es._held.pop("t-3").set_result(None)
+    await job
+    connector_index.source.clear()
+    connector_index.source.update(persisted[0] | {"last_sync_status": "error"})
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+
+    source.tables = {"t": rows(2, 3, 4, 5)}
+    es.bulk_requests.clear()
+    await run_job(connector_index)
+
+    assert sorted(es.written_ids()) == ["t-1", "t-2", "t-3", "t-4", "t-5"]
+    assert set(es.docs) == ids("t", 2, 3, 4, 5)
+
+
+async def test_job_fails_when_its_final_cursor_is_not_saved(
+    es, connector_index, source, monkeypatch
+):
+    source.tables = {"t": rows(1, 2)}
+    update_sync_cursor = Connector.update_sync_cursor
+    elasticsearch_is_gone = [True]
+
+    async def _lose_final_cursor(self, cursor):
+        if elasticsearch_is_gone[0] and cursor[CHECKPOINT_KEY]["snapshot"] is None:
+            msg = "Elasticsearch is gone"
+            raise ConnectionError(msg)
+        await update_sync_cursor(self, cursor)
+
+    monkeypatch.setattr(Connector, "update_sync_cursor", _lose_final_cursor)
+    _, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "Elasticsearch is gone" in job_index.source["error"]
+    assert "t" in snapshot_streams(connector_index)
+
+    elasticsearch_is_gone[0] = False
+    _, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert checkpoint_state(connector_index)["snapshot"] is None

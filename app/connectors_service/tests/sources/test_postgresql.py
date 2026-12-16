@@ -51,7 +51,7 @@ from connectors.sources.postgresql import (
     PostgreSQLQueries,
 )
 from connectors.sources.postgresql.client import Column
-from connectors.sources.postgresql.datasource import primary_key
+from connectors.sources.postgresql.datasource import id_values, primary_key
 from connectors.sources.postgresql.queries import POSITION_COLUMN
 from tests.sources.support import create_source
 
@@ -1755,3 +1755,23 @@ async def test_validate_config_rejects_malformed_table_cursor_columns(
     ) as source:
         with pytest.raises(ConfigurableFieldValueError, match="table:column"):
             await source.validate_config()
+
+
+@pytest.mark.parametrize(
+    "type_, category, text, expected",
+    [
+        ("integer", "N", "2024", True),
+        ("integer", "N", "archive", False),
+        ("numeric(10,2)", "N", "1.50", True),
+        ("numeric(10,2)", "N", "archive", False),
+        ("boolean", "B", "True", True),
+        ("timestamp with time zone", "D", "2024-01-01 00:00:00+00:00", True),
+        ("timestamp with time zone", "D", "archive", False),
+        ("character(2)", "S", "abc", False),
+        ("text", "S", "archive", True),
+        ("integer[]", "A", "archive", True),
+        ("some_domain", "N", "archive", True),
+    ],
+)
+def test_id_values_of_a_key_column_type(type_, category, text, expected):
+    assert id_values(Column("key", type_, category, 0)).can_be(text) is expected

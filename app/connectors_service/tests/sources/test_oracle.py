@@ -6,13 +6,17 @@
 """Tests the Oracle Database source class methods"""
 
 from contextlib import contextmanager
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from asyncpg.exceptions._base import InternalClientError
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.sources.oracle import OracleClient, OracleDataSource, OracleQueries
+from connectors.sources.shared.database.generic_database import (
+    DocumentIdCollisionError,
+)
+from tests.commons import AsyncIterator
 from tests.sources.support import create_source
 from tests.sources.test_generic_database import mock_sync_db_engine
 
@@ -300,3 +304,87 @@ async def test_get_docs_reads_an_empty_table_without_error():
             ids = [doc["_id"] async for doc, _ in source.get_docs()]
 
     assert ids == ["xe_emp_table_1_", "xe_emp_table_2_"]
+
+
+def mock_keys(client, keys):
+    """`keys` maps a table to the name and type of its key columns."""
+    client.get_table_primary_key = AsyncMock(
+        side_effect=lambda table: list(keys[table])
+    )
+    client.get_table_primary_key_types = AsyncMock(
+        side_effect=lambda table: dict(keys[table])
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_docs_refuses_tables_whose_rows_can_get_the_same_id():
+    async with create_source(OracleDataSource, sid="xe") as source:
+        client = source.oracle_client
+        client.get_tables_to_fetch = Mock(
+            return_value=AsyncIterator(["ORDERS", "ORDERS_2024", "USERS"])
+        )
+        mock_keys(
+            client,
+            {
+                "ORDERS": {"YEAR": "NUMBER", "NUM": "NUMBER"},
+                "ORDERS_2024": {"ID": "NUMBER"},
+            },
+        )
+        source.fetch_documents = Mock()
+
+        with pytest.raises(DocumentIdCollisionError) as error:
+            async for _ in source.get_docs():
+                pass
+
+    assert "table 'ORDERS' and table 'ORDERS_2024'" in str(error.value)
+    assert "'xe_ORDERS_2024_1'" in str(error.value)
+    source.fetch_documents.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "keys, collide",
+    [
+        (
+            {
+                "ORDERS": {"YEAR": "NUMBER", "NUM": "NUMBER"},
+                "ORDERS_OLD": {"ID": "NUMBER"},
+            },
+            False,
+        ),
+        (
+            {
+                "ORDERS": {"CODE": "VARCHAR2", "NUM": "NUMBER"},
+                "ORDERS_OLD": {"ID": "NUMBER"},
+            },
+            True,
+        ),
+        ({"ORDERS": {}, "ORDERS_2024": {"ID": "NUMBER"}}, False),
+    ],
+)
+async def test_get_docs_compares_table_names_with_key_column_types(keys, collide):
+    async with create_source(OracleDataSource, sid="xe") as source:
+        source.oracle_client.get_tables_to_fetch = Mock(
+            return_value=AsyncIterator(list(keys))
+        )
+        mock_keys(source.oracle_client, keys)
+        source.fetch_documents = Mock(
+            side_effect=lambda table: AsyncIterator([{"_id": table}])
+        )
+
+        if collide:
+            with pytest.raises(DocumentIdCollisionError):
+                async for _ in source.get_docs():
+                    pass
+        else:
+            docs = [doc async for doc, _ in source.get_docs()]
+            assert docs == [{"_id": table} for table in keys]
+
+
+def test_primary_key_types_query_reads_the_key_columns_of_one_table():
+    query = OracleQueries().table_primary_key_types(user="admin", table="orders")
+
+    assert query.startswith("SELECT cols.column_name, tabcols.data_type FROM ")
+    assert "cols.table_name = 'ORDERS'" in query
+    assert "cons.constraint_type = 'P'" in query
+    assert "cons.owner = UPPER('admin')" in query

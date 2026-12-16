@@ -15,6 +15,10 @@ from connectors.sources.mysql.common import (
 )
 from connectors.sources.mysql.validator import MySQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
+    ID_ANY,
+    ID_NUMBER,
+    check_query_ids,
+    check_table_ids,
     configured_tables,
     is_wildcard,
 )
@@ -22,6 +26,18 @@ from connectors.utils import (
     CancellableSleeps,
     RetryStrategy,
     retryable,
+)
+
+NUMERIC_TYPES = (
+    "tinyint",
+    "smallint",
+    "mediumint",
+    "int",
+    "bigint",
+    "year",
+    "decimal",
+    "float",
+    "double",
 )
 
 
@@ -185,6 +201,7 @@ class MySqlDataSource(BaseDataSource):
         """
         if filtering and filtering.has_advanced_rules():
             advanced_rules = filtering.get_advanced_rules()
+            await self._check_query_ids(advanced_rules)
 
             for query_info in advanced_rules:
                 tables = query_info.get("tables", [])
@@ -228,7 +245,29 @@ class MySqlDataSource(BaseDataSource):
             async for doc in docs_generator:
                 yield self.serialize(doc=doc)  # noqa: ASYNC119
 
+    async def _check_query_ids(self, rules):
+        queries = []
+        async with self.mysql_client() as client:
+            for rule in rules:
+                tables = rule.get("tables", [])
+                id_columns = rule.get("id_columns") or [
+                    column
+                    for table in tables
+                    for column in await client.get_primary_key_column_names(table)
+                ]
+                queries.append((tables, "_".join(sorted(tables)), len(id_columns)))
+        check_query_ids(queries)
+
     async def _yield_all_docs_from_tables(self, client, tables):
+        async def key_id_values(table):
+            types = await client.get_primary_key_column_types(table)
+            return [
+                ID_NUMBER if types.get(column) in NUMERIC_TYPES else ID_ANY
+                for column in await client.get_primary_key_column_names(table)
+            ]
+
+        await check_table_ids({table: table for table in tables}, key_id_values)
+
         for table in tables:
             primary_key_columns = await client.get_primary_key_column_names(table)
 

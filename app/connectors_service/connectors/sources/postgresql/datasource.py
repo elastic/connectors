@@ -5,6 +5,7 @@
 #
 import hashlib
 import json
+import re
 from ipaddress import (
     IPv4Address,
     IPv4Interface,
@@ -45,8 +46,17 @@ from connectors.sources.postgresql.validator import PostgreSQLAdvancedRulesValid
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    ID_ANY,
+    ID_BOOLEAN,
+    ID_INTEGER,
+    ID_NUMBER,
+    ID_TEMPORAL,
+    ID_UUID,
+    check_query_ids,
+    check_table_ids,
     configured_tables,
     hash_id,
+    id_text,
     is_wildcard,
     map_column_names,
 )
@@ -58,11 +68,35 @@ DEFAULT_CURSOR_OVERLAP = 300
 OVERLAP_CATEGORIES = (DATETIME_CATEGORY, NUMERIC_CATEGORY)
 # State of a stream whose documents a full sync deleted, the next one forgets the stream.
 RETIRED = {"retired": True}
+INTEGER_TYPES = ("smallint", "integer", "bigint")
+FLOAT_TYPES = ("real", "double precision", "numeric")
+CHARACTER_TYPE = re.compile(r"character(?: varying)?\((\d+)\)")
 
 
 def primary_key(columns):
     key = [column for column in columns if column.key_position is not None]
     return sorted(key, key=lambda column: column.key_position)
+
+
+def id_values(column):
+    """The text a key column can put into a document id."""
+    type_ = column.type
+    if type_ in INTEGER_TYPES:
+        return ID_INTEGER
+    if type_ == "boolean":
+        return ID_BOOLEAN
+    if type_ == "uuid":
+        return ID_UUID
+    if type_.endswith("[]"):
+        return ID_ANY
+    if type_.startswith(FLOAT_TYPES):
+        return ID_NUMBER
+    if column.category == DATETIME_CATEGORY:
+        return ID_TEMPORAL
+    limited = CHARACTER_TYPE.fullmatch(type_)
+    if limited:
+        return id_text(int(limited.group(1)))
+    return ID_ANY
 
 
 class PostgreSQLDataSource(BaseDataSource):
@@ -333,6 +367,32 @@ class PostgreSQLDataSource(BaseDataSource):
     def _table_stream(self, table):
         return f"{TABLE_STREAM_PREFIX}{self.schema}.{table}"
 
+    def _id_prefix(self, tables):
+        return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
+
+    async def _key_id_values(self, table):
+        columns = await self.postgresql_client.table_columns(table)
+        return [id_values(column) for column in primary_key(columns)]
+
+    async def _tables(self):
+        """The tables to sync, after a check that no two of them can give rows the same document id."""
+        tables = [table async for table in self.postgresql_client.get_tables_to_fetch()]
+        await check_table_ids(
+            {table: self._id_prefix([table]) for table in tables},
+            self._key_id_values,
+        )
+        return tables
+
+    async def _check_query_ids(self, rules):
+        queries = []
+        for rule in rules:
+            tables = rule.get("tables")
+            id_columns = (
+                rule.get("id_columns") or (await self.get_primary_key(tables=tables))[0]
+            )
+            queries.append((tables, self._id_prefix(tables), len(id_columns)))
+        check_query_ids(queries)
+
     def _query_stream(self, rule):
         digest = hashlib.sha256(json.dumps(rule, sort_keys=True).encode()).hexdigest()
         return f"{QUERY_STREAM_PREFIX}{digest[:16]}"
@@ -530,6 +590,7 @@ class PostgreSQLDataSource(BaseDataSource):
             self._logger.info(
                 f"Fetching records from the database using advanced sync rules: {advanced_rules}"
             )
+            await self._check_query_ids(advanced_rules)
             for rule in advanced_rules:
                 read_streams.add(self._query_stream(rule))
                 async for item in self._snapshot_query(rule):
@@ -539,7 +600,7 @@ class PostgreSQLDataSource(BaseDataSource):
             tables_can_be_hidden = is_wildcard(
                 configured_tables(self.postgresql_client.tables)
             )
-            async for table in self.postgresql_client.get_tables_to_fetch():
+            for table in await self._tables():
                 read_streams.add(self._table_stream(table))
                 async for item in self._snapshot_table(table):
                     yield item
@@ -566,7 +627,7 @@ class PostgreSQLDataSource(BaseDataSource):
             )
             return
 
-        async for table in self.postgresql_client.get_tables_to_fetch():
+        for table in await self._tables():
             async for item in self._incremental_table(table):
                 yield item
 
