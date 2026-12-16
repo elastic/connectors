@@ -77,9 +77,8 @@ def object_name(connector_id):
 
 
 def encode(value):
-    if value is None:
-        return "%null"
-    return str(value).replace("%", "%25").replace("_", "%5F")
+    """A key value as the released ids have it."""
+    return str(value)
 
 
 es = AsyncElasticsearch(ES_URL, request_timeout=900)

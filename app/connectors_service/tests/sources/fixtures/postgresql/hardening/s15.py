@@ -6,9 +6,10 @@
 """Scenario 15, document ids: which connectors get deconflicted ids, tables whose released ids collide,
 and the setting changed on a connector with data.
 
-python s15.py [default] [collide] [schemas] [switch] [upgrade]
+python s15.py [default] [collide] [schemas] [switch] [upgrade] [released]
 
-`upgrade` needs PGH_OLD_SERVICE_DIR: `app/connectors_service` of a checkout from before the setting, with its own `.venv`.
+`upgrade` and `released` need PGH_OLD_SERVICE_DIR: `app/connectors_service` of a checkout from before the setting, with its own `.venv`.
+For `released` that is a checkout of the release.
 """
 
 import asyncio
@@ -579,6 +580,277 @@ async def upgrade():
         await admin.close()
 
 
+SCHEMA = "sales_eu"
+LONG_KEY = "k" * 480
+
+
+def released_key(name, type_, *keys):
+    spare = [keys[-1], keys[-1]]
+    return Shape(
+        name,
+        f"id {type_} NOT NULL",
+        ["id"],
+        [(key,) for key in (*keys, *spare)],
+        schema=SCHEMA,
+    )
+
+
+# One table per key type, and names and values with what the released ids do not encode.
+# No interval: the released service fails the sync of a table that has one.
+RELEASED = [
+    released_key("emp_table", "bigint", "0", "1", "-42", "9223372036854775807"),
+    released_key(
+        "text",
+        "text",
+        "''",
+        "'1'",
+        "'ABC-123'",
+        "'a_b'",
+        "'_'",
+        "'a__b_'",
+        "'100%'",
+        "'%5F'",
+        "'%null'",
+        "'None'",
+        "'a,b'",
+        "'a b/c:d#e&f=g'",
+        "'éß漢🙂'",
+        # With `ids_rel_sales_eu_text_` in front these are 511, 512 and 513 bytes long.
+        f"'{LONG_KEY}{'k' * 9}'",
+        f"'{LONG_KEY}{'k' * 8}é'",
+        f"'{LONG_KEY}{'k' * 9}é'",
+    ),
+    released_key("decimal", "numeric", "10.50", "-0.001", "1E+3", "7"),
+    released_key("float", "double precision", "1.5", "-0.25", "1e20", "3"),
+    released_key("bool", "boolean", "false", "true"),
+    released_key("date", "date", "'2024-02-29'", "'0001-01-01'"),
+    released_key(
+        "timestamp",
+        "timestamp",
+        "'2024-02-29 12:30:15'",
+        "'2024-02-29 12:30:15.25'",
+    ),
+    released_key(
+        "timestamp_tz",
+        "timestamptz",
+        "'2024-02-29 12:30:15+00'",
+        "'2024-02-29 12:30:15.25+02'",
+    ),
+    released_key("time", "time", "'12:30:15'", "'23:59:59.999999'"),
+    released_key(
+        "uuid",
+        "uuid",
+        "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'",
+        "'00000000-0000-0000-0000-000000000000'",
+    ),
+    released_key("bytes", "bytea", "''", "'\\x00ff'", "'a_b'"),
+    Shape(
+        "order_items",
+        "zone text NOT NULL, id integer NOT NULL",
+        ["zone", "id"],
+        [("'eu'", "7"), ("'eu_west'", "7"), ("''", "5"), ("'x'", "1"), ("'x'", "1")],
+        schema=SCHEMA,
+    ),
+    Shape(
+        "pair",
+        "b text NOT NULL, a text NOT NULL",
+        ["b", "a"],
+        [
+            ("'a_b'", "'c'"),
+            ("'a'", "'b_c'"),
+            ("'1,2'", "'3'"),
+            ("'x%'", "'y'"),
+            ("''", "''"),
+            ("'z'", "'z'"),
+            ("'z'", "'z'"),
+        ],
+        schema=SCHEMA,
+    ),
+    Shape(
+        "wide",
+        "region text NOT NULL, year integer NOT NULL, month integer NOT NULL",
+        ["region", "year", "month"],
+        [
+            ("'eu'", "2024", "12"),
+            ("'us_east'", "2024", "1"),
+            ("'x'", "1", "1"),
+            ("'x'", "1", "1"),
+        ],
+        schema=SCHEMA,
+    ),
+    Shape(
+        "orders",
+        "year integer NOT NULL, id integer NOT NULL",
+        ["year", "id"],
+        [("2024", "5"), ("2023", "5"), ("1", "1"), ("1", "1")],
+        schema=SCHEMA,
+    ),
+]
+RELEASED_RULES = [
+    {"tables": ["emp_table"], "query": f'SELECT * FROM "{SCHEMA}"."emp_table"'},
+    {
+        "tables": ["orders", "order_items"],
+        "query": "SELECT * FROM (VALUES (1, 42, 'a'), (NULL, 1, 'b'), (1, NULL, 'c'), (NULL::int, NULL::int, 'd')) AS t (order_id, item_id, name)",
+        "id_columns": ["order_id", "item_id"],
+    },
+    {
+        "tables": ["pair"],
+        "query": "SELECT * FROM (VALUES ('eu_west', '7'), ('eu', 'west_7'), ('', NULL)) AS t (zone, id)",
+        "id_columns": ["zone", "id"],
+    },
+]
+
+
+async def released():
+    section("A connector synced by the released service, then by this one")
+    db = "ids_rel"
+    admin = await fresh_database(db)
+    owner = await asyncpg.create_pool(
+        dsn(db, CONN_USER, CONN_PASSWORD), min_size=1, max_size=4
+    )
+    await owner.execute(
+        f'CREATE SEQUENCE IF NOT EXISTS public.rid_seq; CREATE SCHEMA "{SCHEMA}"'
+    )
+    created = await shapes.create(owner, RELEASED)
+    tables = [shape.table() for shape in created]
+    rows = sum(
+        [await admin.fetchval(f"SELECT count(*) FROM {t.sql()}") for t in tables]
+    )
+    connector = Connector("pgh-s15-rel", db, schema=SCHEMA, fetch_size=3)
+    queries = Connector("pgh-s15-relq", db, schema=SCHEMA, fetch_size=3)
+    cids = ["pgh-s15-rel", "pgh-s15-relq"]
+    for each in (connector, queries):
+        del each.values[FIELD]
+        await each.create()
+    new_service_dir = h.SERVICE_DIR
+    h.SERVICE_DIR = os.environ["PGH_OLD_SERVICE_DIR"]
+    service = Service("s15-released-old", cids).start()
+    h.SERVICE_DIR = new_service_dir
+    try:
+        await connector.configure()
+        await queries.configure()
+        await queries.set_rules(advanced=RELEASED_RULES)
+        await connector.sync("full")
+        await queries.sync("full")
+        before = await ids(connector)
+        before_queries = await ids(queries)
+        # Two rows of `pair` share an id in the release.
+        check(
+            len(before) == rows - 1,
+            f"the released service wrote {len(before)} documents for {rows} rows of {len(tables)} tables",
+        )
+        check(
+            len(before_queries) == 9,
+            f"the released service wrote {len(before_queries)} documents for the 3 queries: {sorted(before_queries)}",
+        )
+        hashed = [doc_id for doc_id in before if "_" not in doc_id]
+        check(
+            len(hashed) == 1,
+            f"one id of more than 512 bytes was hashed by the framework: {hashed}",
+        )
+        service.stop()
+
+        service = Service("s15-released-new", cids).start()
+        for each in (connector, queries):
+            check(
+                await prepared(each) is False,
+                f"{each.cid}: the service with the setting adds {FIELD} false",
+            )
+            each.values[FIELD] = False
+        doc = await connector.sync("full")
+        after = await ids(connector)
+        check(
+            after == before and doc["deleted_document_count"] == 0,
+            f"tables, setting off: {len(before - after)} ids gone, {len(after - before)} new, {doc['deleted_document_count']} documents deleted",
+        )
+        doc = await queries.sync("full")
+        after_queries = await ids(queries)
+        check(
+            after_queries == before_queries and doc["deleted_document_count"] == 0,
+            f"queries, setting off: {len(before_queries - after_queries)} ids gone, {len(after_queries - before_queries)} new, {doc['deleted_document_count']} documents deleted",
+        )
+        warned = service.grep("get the same document id for some key values")
+        check(
+            len(warned) == 1 and "table 'pair'" in warned[0],
+            f"one warning names the table whose rows share an id: {[line[-330:] for line in warned]}",
+        )
+
+        async def _catalog():
+            return ((await connector.raw()).get("catalog") or {}).get("streams")
+
+        await wait_for("catalog", _catalog, 400)
+        await connector.reconfigure(cursor_column="u", cursor_overlap=0)
+        await connector.select({shape.name: ("incremental", "u") for shape in created})
+        await asyncio.sleep(3)
+        await connector.sync("full")
+        for shape in created:
+            await owner.execute(
+                f"UPDATE {shape.sql()} SET v = 'incremental', u = clock_timestamp()"
+            )
+        doc = await connector.sync("incremental")
+        check(
+            await ids(connector) == before
+            and doc["indexed_document_count"] >= rows - 1,
+            f"incremental sync, setting off: the same {len(before)} ids after every row changed ({doc['indexed_document_count']} indexed)",
+        )
+
+        await connector.select({shape.name: "streaming" for shape in created})
+        await connector.sync("full")
+        await connector.start_streaming()
+        for shape in created:
+            await owner.execute(f"UPDATE {shape.sql()} SET v = 'streamed'")
+
+        fields = ["table", *[t.field("v") for t in tables]]
+
+        async def _all_streamed():
+            docs = await connector.index_docs(fields)
+            return all(
+                source.get(f"{SCHEMA}_{source['table']}_v") == "streamed"
+                for _, _, source in docs
+            )
+
+        await wait_for("every document to have the streamed change", _all_streamed, 120)
+        check(
+            await ids(connector) == before,
+            f"streaming, setting off: updates of every row went to the same {len(before)} ids",
+        )
+        deletable = [shape for shape in created if shape.name != "pair"]
+        for shape in deletable:
+            await owner.execute(
+                f"DELETE FROM {shape.sql()} WHERE rid = (SELECT max(rid) FROM {shape.sql()})"
+            )
+
+        async def _deleted():
+            return len(await ids(connector)) == len(before) - len(deletable)
+
+        await wait_for("the documents of the deleted rows to be gone", _deleted, 120)
+        left = await ids(connector)
+        check(
+            left < before,
+            f"streaming, setting off: deletes removed {len(before - left)} documents, one per deleted row, and added none",
+        )
+        await connector.stop_streaming()
+
+        await connector.reconfigure(**{FIELD: True})
+        await asyncio.sleep(3)
+        doc = await connector.sync("full")
+        await connector.expect_clean(admin, tables, "setting on: full sync")
+        now = await ids(connector)
+        rows = sum(
+            [await admin.fetchval(f"SELECT count(*) FROM {t.sql()}") for t in tables]
+        )
+        check(
+            len(now) == rows
+            and doc["deleted_document_count"] == len(left)
+            and not now & left,
+            f"setting on: {len(now)} documents for {rows} rows, {doc['deleted_document_count']} documents with released ids deleted",
+        )
+    finally:
+        service.stop()
+        await owner.close()
+        await admin.close()
+
+
 async def main():
     for part in PARTS:
         await {
@@ -587,6 +859,7 @@ async def main():
             "schemas": schemas,
             "switch": switch,
             "upgrade": upgrade,
+            "released": released,
         }[part]()
 
 
