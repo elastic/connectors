@@ -6,9 +6,10 @@
 """Helpers to build sources + FQN-based Registry"""
 
 import asyncio
+import dataclasses
 import re
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
@@ -405,7 +406,7 @@ class Checkpoint:
     stream: str
     state: Any
     complete: bool = False
-    source_time: Any = field(default=None, compare=False)
+    source_time: Any = dataclasses.field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

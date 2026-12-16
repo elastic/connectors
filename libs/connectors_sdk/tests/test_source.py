@@ -962,7 +962,9 @@ async def test_streaming_hooks_do_nothing_by_default():
 
 def test_checkpoint_source_time_is_not_part_of_its_identity():
     """The time is a measurement, two checkpoints with the same position are the same checkpoint."""
-    checkpoint = Checkpoint("table", {"key": 1}, complete=True, source_time=1_700_000_000)
+    checkpoint = Checkpoint(
+        "table", {"key": 1}, complete=True, source_time=1_700_000_000
+    )
 
     assert checkpoint.source_time == 1_700_000_000
     assert checkpoint == Checkpoint("table", {"key": 1}, complete=True)
