@@ -18,7 +18,7 @@ from connectors.checkpoints import SNAPSHOT_FIELD
 from connectors.es.sink import BULK_RESPONSES, RESULT_ERROR
 from connectors.protocol import Connector, JobStatus, JobType, SyncJob
 from connectors.sources.postgresql import PostgreSQLDataSource, PostgreSQLQueries
-from connectors.sources.postgresql.client import Column
+from connectors.sources.postgresql.client import Column, TableSnapshot
 from connectors.sources.shared.database.generic_database import (
     configured_tables,
     is_wildcard,
@@ -66,6 +66,16 @@ def table(*ids, **kwargs):
     return FakeTable(*(row(id_) for id_ in ids), **kwargs)
 
 
+class FakeTableSnapshot(TableSnapshot):
+    def __init__(self, number):
+        super().__init__(connection=None)
+        self.number = number
+        self.closed = False
+
+    async def close(self):
+        self.closed = True
+
+
 class FakeDatabase:
     """Stands in for `PostgreSQLClient` with tables in memory.
 
@@ -84,6 +94,9 @@ class FakeDatabase:
         self.user = "admin"
         self.tables = None
         self.fetch_size = None
+        self.table_snapshots = []
+        self.page_snapshots = []
+        self.high_water_snapshots = []
 
     def client(self, **kwargs):
         self.tables = kwargs["tables"]
@@ -98,6 +111,11 @@ class FakeDatabase:
 
     async def ping(self):
         pass
+
+    async def table_snapshot(self):
+        snapshot = FakeTableSnapshot(len(self.table_snapshots))
+        self.table_snapshots.append(snapshot)
+        return snapshot
 
     async def get_tables_to_fetch(self, is_filtering=False):
         tables = configured_tables(self.tables)
@@ -119,7 +137,8 @@ class FakeDatabase:
             if column.key_position is not None
         ]
 
-    async def cursor_high_water(self, table, column):
+    async def cursor_high_water(self, table, column, snapshot=None):
+        self.high_water_snapshots.append(getattr(snapshot, "number", None))
         values = [
             row[column.name]
             for row in self.data[table].rows
@@ -127,7 +146,10 @@ class FakeDatabase:
         ]
         return str(max(values)) if values else None
 
-    async def table_pages(self, table, order_by, where=None, parameters=None):
+    async def table_pages(
+        self, table, order_by, where=None, parameters=None, snapshot=None
+    ):
+        self.page_snapshots.append(getattr(snapshot, "number", None))
         if table in self.failing:
             raise self.failing[table]
 
@@ -1047,3 +1069,125 @@ async def test_incremental_sync_deletes_a_row_that_stopped_matching_the_basic_ru
     assert es.docs == {}
     assert job_index.source["deleted_document_count"] == 1
     assert runner.sync_orchestrator.error_monitor.total_error_count == 0
+
+
+ORDER_COLUMNS = {"year": "integer", "id": "integer", "updated_at": "integer"}
+
+
+def order_table(*keys):
+    return FakeTable(
+        *({"year": year, "id": id_, "updated_at": 1} for year, id_ in keys),
+        key=("year", "id"),
+        columns=ORDER_COLUMNS,
+    )
+
+
+@pytest.mark.parametrize("job_type", [JobType.FULL, JobType.INCREMENTAL])
+async def test_sync_of_tables_whose_rows_can_get_the_same_id_is_refused(
+    es, connector_index, database, job_type
+):
+    database.data = {
+        "orders": order_table((2024, 5)),
+        "orders_2024": table(5),
+        "users": table(1),
+    }
+    es.seed(legacy("kept"))
+
+    _, job_index = await run_job(connector_index, job_type=job_type)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    error = job_index.source["error"]
+    assert "table 'orders' and table 'orders_2024'" in error
+    assert "'xe_public_orders_2024_1'" in error
+    assert "separate connectors into separate indices" in error
+    assert database.read_ids == []
+    assert set(es.docs) == {"kept"}
+
+
+async def test_tables_with_related_names_are_synced_when_their_ids_differ(
+    es, connector_index, database
+):
+    database.data = {"orders": order_table((2024, 5)), "orders_archive": table(5)}
+
+    await full_sync(connector_index)
+
+    assert set(es.docs) == {"xe_public_orders_2024_5"} | ids("orders_archive", 5)
+
+
+async def test_sync_of_queries_whose_rows_can_get_the_same_id_is_refused(
+    es, connector_index, database
+):
+    database.data = {"a": order_table((2024, 5)), "b": table(5)}
+    es.seed(legacy("kept"))
+    both = {"tables": ["a", "b"], "query": "SELECT * FROM a, b", "id_columns": ["id"]}
+
+    _, job_index = await run_job(
+        connector_index, filtering=advanced_rules(RULE_A, both)
+    )
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "the query on a and the query on a, b" in job_index.source["error"]
+    assert set(es.docs) == {"kept"}
+
+
+async def test_full_sync_reads_every_table_in_a_snapshot_of_its_own(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2, 3), "b": table(1), "empty": table()}
+
+    await full_sync(connector_index)
+
+    assert database.page_snapshots == [0, 1, 2]
+    assert database.high_water_snapshots == [0, 1, 2]
+    assert all(snapshot.closed for snapshot in database.table_snapshots)
+
+
+async def test_full_sync_ends_the_snapshot_of_a_table_it_cannot_read(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    database.failing = {"a": PERMISSION_DENIED}
+
+    _, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert [snapshot.closed for snapshot in database.table_snapshots] == [True]
+
+
+async def test_interrupted_full_sync_reads_the_rest_of_a_table_in_a_new_snapshot(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2, 3, 4, 5), "b": table(1)}
+    es.hold("xe_public_a_3")
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: stream("a") in snapshot_streams(connector_index))
+    await crash(job, connector_index, es)
+    database.read_ids.clear()
+
+    await full_sync(connector_index)
+
+    assert database.read_ids == ["a_3", "a_4", "a_5", "b_1"]
+    assert database.page_snapshots == [0, 1, 2]
+    assert all(snapshot.closed for snapshot in database.table_snapshots)
+    assert set(es.docs) == ids("a", 1, 2, 3, 4, 5) | ids("b", 1)
+
+
+async def test_incremental_sync_opens_no_snapshot(es, connector_index, database):
+    database.data = {"a": table(1, 2)}
+    await full_sync(connector_index)
+    database.table_snapshots.clear()
+
+    await incremental_sync(connector_index)
+
+    assert database.table_snapshots == []
+
+
+async def test_table_without_a_primary_key_opens_no_snapshot(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, key=())}
+
+    await full_sync(connector_index)
+
+    assert database.table_snapshots == []

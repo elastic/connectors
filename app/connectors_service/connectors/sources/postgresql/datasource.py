@@ -5,6 +5,7 @@
 #
 import hashlib
 import json
+import re
 from ipaddress import (
     IPv4Address,
     IPv4Interface,
@@ -45,8 +46,17 @@ from connectors.sources.postgresql.validator import PostgreSQLAdvancedRulesValid
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    ID_ANY,
+    ID_BOOLEAN,
+    ID_INTEGER,
+    ID_NUMBER,
+    ID_TEMPORAL,
+    ID_UUID,
+    check_query_ids,
+    check_table_ids,
     configured_tables,
     hash_id,
+    id_text,
     is_wildcard,
     map_column_names,
 )
@@ -58,11 +68,35 @@ DEFAULT_CURSOR_OVERLAP = 300
 OVERLAP_CATEGORIES = (DATETIME_CATEGORY, NUMERIC_CATEGORY)
 # State of a stream whose documents a full sync deleted, the next one forgets the stream.
 RETIRED = {"retired": True}
+INTEGER_TYPES = ("smallint", "integer", "bigint")
+FLOAT_TYPES = ("real", "double precision", "numeric")
+CHARACTER_TYPE = re.compile(r"character(?: varying)?\((\d+)\)")
 
 
 def primary_key(columns):
     key = [column for column in columns if column.key_position is not None]
     return sorted(key, key=lambda column: column.key_position)
+
+
+def id_values(column):
+    """The text a key column can put into a document id."""
+    type_ = column.type
+    if type_ in INTEGER_TYPES:
+        return ID_INTEGER
+    if type_ == "boolean":
+        return ID_BOOLEAN
+    if type_ == "uuid":
+        return ID_UUID
+    if type_.endswith("[]"):
+        return ID_ANY
+    if type_.startswith(FLOAT_TYPES):
+        return ID_NUMBER
+    if column.category == DATETIME_CATEGORY:
+        return ID_TEMPORAL
+    limited = CHARACTER_TYPE.fullmatch(type_)
+    if limited:
+        return id_text(int(limited.group(1)))
+    return ID_ANY
 
 
 class PostgreSQLDataSource(BaseDataSource):
@@ -333,6 +367,32 @@ class PostgreSQLDataSource(BaseDataSource):
     def _table_stream(self, table):
         return f"{TABLE_STREAM_PREFIX}{self.schema}.{table}"
 
+    def _id_prefix(self, tables):
+        return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
+
+    async def _key_id_values(self, table):
+        columns = await self.postgresql_client.table_columns(table)
+        return [id_values(column) for column in primary_key(columns)]
+
+    async def _tables(self):
+        """The tables to sync, after a check that no two of them can give rows the same document id."""
+        tables = [table async for table in self.postgresql_client.get_tables_to_fetch()]
+        await check_table_ids(
+            {table: self._id_prefix([table]) for table in tables},
+            self._key_id_values,
+        )
+        return tables
+
+    async def _check_query_ids(self, rules):
+        queries = []
+        for rule in rules:
+            tables = rule.get("tables")
+            id_columns = (
+                rule.get("id_columns") or (await self.get_primary_key(tables=tables))[0]
+            )
+            queries.append((tables, self._id_prefix(tables), len(id_columns)))
+        check_query_ids(queries)
+
     def _query_stream(self, rule):
         digest = hashlib.sha256(json.dumps(rule, sort_keys=True).encode()).hexdigest()
         return f"{QUERY_STREAM_PREFIX}{digest[:16]}"
@@ -357,7 +417,9 @@ class PostgreSQLDataSource(BaseDataSource):
         await super().validate_config()
         self._table_cursor_columns()
 
-    async def _table_docs(self, table, key, order_by, where=None, parameters=None):
+    async def _table_docs(
+        self, table, key, order_by, where=None, parameters=None, snapshot=None
+    ):
         """Yields the document and the position of every row of a table, in the order of the columns `order_by`."""
         stream = self._table_stream(table)
         key_names = map_column_names(
@@ -367,7 +429,7 @@ class PostgreSQLDataSource(BaseDataSource):
         )
         try:
             async for column_names, rows in self.postgresql_client.table_pages(
-                table, order_by, where, parameters
+                table, order_by, where, parameters, snapshot=snapshot
             ):
                 column_names = map_column_names(
                     column_names=column_names, schema=self.schema, tables=[table]
@@ -408,34 +470,41 @@ class PostgreSQLDataSource(BaseDataSource):
 
         state = (checkpoint.state if checkpoint is not None else None) or {}
         position = state.get("pk")
-        if "cursor" in state:
-            cursor_state = state["cursor"]
-        else:
-            # Rows that change while the table is read get a cursor value above this one, so the first incremental sync starts here.
-            cursor_state = await self._cursor_high_water(table, columns)
-
         where, parameters = None, None
         if position is not None:
             queries = self.postgresql_client.queries
             where = queries.after(key)
             parameters = queries.position_parameters(position)
 
+        # Read page by page without one, a row whose key moves behind the reader is missed and its document deleted.
+        snapshot = await self.postgresql_client.table_snapshot()
         unsaved = 0
-        async for doc, position in self._table_docs(table, key, key, where, parameters):
-            yield doc, None
-            unsaved += 1
-            if unsaved == CHECKPOINT_ROWS:
-                yield Checkpoint(stream, {"pk": position, "cursor": cursor_state})
-                unsaved = 0
+        try:
+            if "cursor" in state:
+                cursor_state = state["cursor"]
+            else:
+                # Read in the snapshot of the rows, the first incremental sync starts at the changes they don't have.
+                cursor_state = await self._cursor_high_water(table, columns, snapshot)
+            async for doc, position in self._table_docs(
+                table, key, key, where, parameters, snapshot=snapshot
+            ):
+                yield doc, None
+                unsaved += 1
+                if unsaved == CHECKPOINT_ROWS:
+                    yield Checkpoint(stream, {"pk": position, "cursor": cursor_state})
+                    unsaved = 0
+        finally:
+            if snapshot is not None:
+                await snapshot.close()
         yield Checkpoint(
             stream, {"pk": position, "cursor": cursor_state}, complete=True
         )
 
-    async def _cursor_high_water(self, table, columns):
+    async def _cursor_high_water(self, table, columns, snapshot=None):
         cursor = self._cursor_column(table, columns)
         if cursor is None:
             return None
-        value = await self.postgresql_client.cursor_high_water(table, cursor)
+        value = await self.postgresql_client.cursor_high_water(table, cursor, snapshot)
         return {"column": cursor.name, "value": value, "pk": None}
 
     async def _snapshot_query(self, rule):
@@ -530,6 +599,7 @@ class PostgreSQLDataSource(BaseDataSource):
             self._logger.info(
                 f"Fetching records from the database using advanced sync rules: {advanced_rules}"
             )
+            await self._check_query_ids(advanced_rules)
             for rule in advanced_rules:
                 read_streams.add(self._query_stream(rule))
                 async for item in self._snapshot_query(rule):
@@ -539,7 +609,7 @@ class PostgreSQLDataSource(BaseDataSource):
             tables_can_be_hidden = is_wildcard(
                 configured_tables(self.postgresql_client.tables)
             )
-            async for table in self.postgresql_client.get_tables_to_fetch():
+            for table in await self._tables():
                 read_streams.add(self._table_stream(table))
                 async for item in self._snapshot_table(table):
                     yield item
@@ -566,7 +636,7 @@ class PostgreSQLDataSource(BaseDataSource):
             )
             return
 
-        async for table in self.postgresql_client.get_tables_to_fetch():
+        for table in await self._tables():
             async for item in self._incremental_table(table):
                 yield item
 

@@ -947,3 +947,83 @@ async def test_keyset_pages_continue_after_the_position_of_the_last_row():
         (["id", "name"], [(3, "c", ["3"])]),
     ]
     assert statements == [(None, None), (queries.after(order_by), {"key_0": "2"})]
+
+
+def colliding_tables():
+    user = FakeTable(
+        {"code": "role", "id": 5, "name": "a", "updated_at": 1},
+        key=("code", "id"),
+        columns={"code": str} | COLUMNS,
+    )
+    return {"user": user, "user_role": table(5)}
+
+
+@pytest.mark.parametrize("job_type", [JobType.FULL, JobType.INCREMENTAL])
+async def test_sync_fails_before_it_reads_tables_whose_ids_can_collide(
+    es, sync, database, job_type
+):
+    database.data = colliding_tables()
+    assert sync.id("user", "role", 5) == sync.id("user_role", 5)
+
+    job_index = await sync.run_job(job_type=job_type)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "table 'user' and table 'user_role'" in job_index.source["error"]
+    assert database.read_ids == []
+    assert es.docs == {}
+
+
+async def test_tables_whose_keys_share_no_id_are_synced(es, sync, database):
+    database.data = colliding_tables()
+    database.data["user"] = FakeTable(
+        {"code": 7, "id": 5, "name": "a", "updated_at": 1},
+        key=("code", "id"),
+        columns={"code": int} | COLUMNS,
+    )
+
+    await sync.full()
+
+    assert set(es.docs) == {sync.id("user", 7, 5), sync.id("user_role", 5)}
+
+
+async def test_columns_are_only_read_for_tables_with_related_names(es, sync, database):
+    database.data = {"a": table(1), "b": table(1), "c": table(1), "c_d": table(1)}
+    read = []
+    table_columns = database.table_columns
+
+    async def _table_columns(table_name):
+        read.append(table_name)
+        return await table_columns(table_name)
+
+    database.table_columns = _table_columns
+    with patch.object(
+        sync.dialect.source, "_snapshot_table", side_effect=RuntimeError("stop")
+    ):
+        job_index = await sync.run_job()
+
+    assert "stop" in job_index.source["error"]
+    assert read == ["c", "c_d"]
+
+
+async def test_queries_whose_ids_can_collide_fail_the_sync(es, sync, database):
+    if not sync.dialect.advanced_rules:
+        pytest.skip("no advanced rules")
+    database.data = {"a": table(1), "b": table(1), "a_b": table(1)}
+    database.query_results = {
+        "select 1": (["id", "name"], [(1, "one")]),
+        "select 2": (["id", "name"], [(1, "two")]),
+    }
+    rules = [
+        {"tables": ["a", "b"], "query": "select 1", "id_columns": ["id"]},
+        {"tables": ["a_b"], "query": "select 2"},
+    ]
+    filtering = {
+        "advanced_snippet": {"value": rules},
+        "rules": [],
+    }
+
+    job_index = await sync.run_job(filtering=filtering)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "the query on a, b and the query on a_b" in job_index.source["error"]
+    assert es.docs == {}

@@ -190,6 +190,14 @@ class OracleDataSource(CheckpointedSqlSource):
             msg = f"Can't connect to Oracle on {self.oracle_client.host}"
             raise Exception(msg) from e
 
+    def _id_prefix(self, tables):
+        return f"{self.database}_{'_'.join(sorted(tables))}"
+
+    async def _tables(self):
+        tables = [table async for table in self.oracle_client.get_tables_to_fetch()]
+        await self._check_table_ids(self.oracle_client, tables)
+        return tables
+
     async def _doc_factory(self, client, table, columns):
         keys = map_column_names(
             column_names=[column.name for column in primary_key(columns)],
@@ -226,7 +234,7 @@ class OracleDataSource(CheckpointedSqlSource):
             The document of every row, and checkpoints from which an interrupted sync continues.
         """
         read_streams = set()
-        async for table in self.oracle_client.get_tables_to_fetch():
+        for table in await self._tables():
             read_streams.add(self._table_stream(table))
             async for item in self._snapshot_table(self.oracle_client, table):
                 yield item
@@ -244,6 +252,6 @@ class OracleDataSource(CheckpointedSqlSource):
         Yields:
             The document of every such row, and checkpoints from which the next incremental sync continues.
         """
-        async for table in self.oracle_client.get_tables_to_fetch():
+        for table in await self._tables():
             async for item in self._incremental_table(self.oracle_client, table):
                 yield item
