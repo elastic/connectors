@@ -47,7 +47,7 @@ spec:
       description: "Your Connector Service to ingest data into Elasticsearch"
     spec:
       # gh-readonly-queue/<base>/* are the temporary branches GitHub merge queue builds for PRs targeting <base>
-      branch_configuration: "main gh-readonly-queue/main/* gh-readonly-queue/mq-sandbox/*"
+      branch_configuration: "main gh-readonly-queue/main/*"
       pipeline_file: ".buildkite/pipeline.yml"
       repository: "elastic/connectors"
       # merge_group lets Buildkite build GitHub merge queue entries; the other three are the events the webhook already had.
