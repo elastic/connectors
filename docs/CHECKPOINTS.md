@@ -36,6 +36,7 @@ class MyDataSource(BaseDataSource):
 - `self.synced_streams()` returns the checkpoints of the last sync by stream. A full sync uses it to decide about a stream it no longer reads: a complete checkpoint has its documents deleted, an incomplete one keeps them.
 - `self._sync_cursor` still works and is written when a sync completes.
 - Raise `SnapshotRestartRequired` from `get_docs` when an interrupted full sync can't be continued. The job fails, nothing is deleted, and the next full sync starts a new snapshot.
+- `get_docs` may also yield `(doc, None, operation)` with `index` or `delete` for a change the source read next to the snapshot, for example from a change stream it follows while it reads. Such a document is written or deleted like in an incremental sync, an indexed one belongs to the snapshot, and one that stopped matching the basic rules is deleted. The source has to yield every row it read before the change happened first.
 
 A checkpoint covers everything yielded before it, in all streams. Yield one per page, not per document.
 
