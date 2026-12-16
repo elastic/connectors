@@ -421,6 +421,17 @@ class SyncJobRunner:
             DELETED_DOCUMENT_COUNT: ingestion_stats.get(DELETED_DOCUMENT_COUNT, 0),
         }
 
+        if (
+            self.checkpoints is not None
+            and sync_status == JobStatus.COMPLETED
+            and self.sync_orchestrator is not None
+            and self.data_provider
+        ):
+            # A job that is completed while the cursor still has its snapshot would be continued by the next full sync, which then reads nothing.
+            await self.connector.update_sync_cursor(
+                self.checkpoints.final_cursor(self.data_provider.sync_cursor())
+            )
+
         if await self.reload_sync_job():
             if await self.reload_connector():
                 persisted_stats[
