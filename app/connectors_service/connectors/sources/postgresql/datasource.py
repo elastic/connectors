@@ -94,6 +94,8 @@ from connectors.sources.shared.database.generic_database import (
     ID_UUID,
     IdShape,
     QueryIdColumnsError,
+    ambiguous_key,
+    ambiguous_pairs,
     check_document_ids,
     configured_tables,
     hash_id,
@@ -758,15 +760,20 @@ class PostgreSQLDataSource(SqlDocumentIds):
         if self._deconflicted_ids:
             return tables
         readable = await self.postgresql_client.schema_columns()
-        check_document_ids(
+        shapes = [
+            IdShape(
+                f"table '{table}'",
+                self._id_prefix([table]),
+                tuple(id_values(column) for column in key),
+            )
+            for table in tables
+            if (key := primary_key(readable.get(table, ())))
+        ]
+        check_document_ids(shapes)
+        self._warn_ambiguous_ids(
             [
-                IdShape(
-                    f"table '{table}'",
-                    self._id_prefix([table]),
-                    tuple(id_values(column) for column in key),
-                )
-                for table in tables
-                if (key := primary_key(readable.get(table, ())))
+                *(shape.name for shape in shapes if ambiguous_key(shape)),
+                *(f"{first} and {second}" for first, second in ambiguous_pairs(shapes)),
             ]
         )
         return tables

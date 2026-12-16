@@ -10,7 +10,6 @@ from connectors.sources.oracle.client import OracleClient
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
-    encode_id_value,
     map_column_names,
 )
 from connectors.sources.shared.database.sql_source import (
@@ -202,7 +201,9 @@ class OracleDataSource(CheckpointedSqlSource):
     def _doc_id(self, table, row, key_names):
         if self._deconflicted_ids:
             return self._deconflicted_id([table], row, key_names)
-        keys_value = "".join(f"{encode_id_value(row.get(key))}_" for key in key_names)
+        keys_value = "".join(
+            f"{value}_" for key in key_names if (value := row.get(key)) is not None
+        )
         return f"{self.database}_{table}_{keys_value}"
 
     async def _tables(self):

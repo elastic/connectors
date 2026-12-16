@@ -17,7 +17,6 @@ from connectors.sources.mysql.common import (
     RETRY_INTERVAL,
 )
 from connectors.sources.mysql.queries import MySQLQueries
-from connectors.sources.shared.database.generic_database import encode_id_value
 from connectors.sources.shared.database.sql_source import keyset_pages
 from connectors.utils import (
     CancellableSleeps,
@@ -407,5 +406,5 @@ def generate_id(tables, row, primary_key_columns):
 
     return (
         f"{'_'.join(sorted(tables))}_"
-        f"{'_'.join(encode_id_value(row.get(pk)) for pk in primary_key_columns)}"
+        f"{'_'.join([str(pk_value) for pk in primary_key_columns if (pk_value := row.get(pk)) is not None])}"
     )

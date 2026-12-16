@@ -4,6 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import asyncio
+import functools
 import hashlib
 import re
 from abc import ABC, abstractmethod
@@ -80,14 +81,6 @@ def map_column_names(column_names, schema=None, tables=None):
     return [f"{prefix}{column}".lower() for column in column_names]
 
 
-def encode_id_value(value):
-    """`_` joins the values of a document id, so `_` and `%` are percent-encoded inside a value.
-    NULL becomes `%null`, which no encoded value equals."""
-    if value is None:
-        return "%null"
-    return str(value).replace("%", "%25").replace("_", "%5F")
-
-
 def hash_id(tables, row, primary_key_columns):
     """Generates an id using table names as prefix in sorted order and primary key values.
 
@@ -102,7 +95,7 @@ def hash_id(tables, row, primary_key_columns):
 
     return (
         f"{'_'.join(sorted(tables))}_"
-        f"{'_'.join(encode_id_value(row.get(pk)) for pk in primary_key_columns)}"
+        f"{'_'.join([str(pk_value) for pk in primary_key_columns if (pk_value := row.get(pk)) is not None])}"
     )
 
 
@@ -146,16 +139,17 @@ class DocumentIdCollisionError(Exception):
 
 @dataclass(frozen=True)
 class IdValues:
-    """The text the values of a key column can have in a document id, encoded as `encode_id_value` does."""
+    """The text the values of a key column can have in a released document id, which is `str` of the value."""
 
     pattern: re.Pattern
     samples: tuple
     max_length: int | None = None
+    # A value can contain `_`, so it can read as several parts of an id.
+    splits: bool = False
 
     def can_be(self, text):
         return self.pattern.fullmatch(text) is not None and (
-            self.max_length is None
-            or len(text.replace("%25", "%").replace("%5F", "_")) <= self.max_length
+            self.max_length is None or len(text) <= self.max_length
         )
 
     def shared(self, other):
@@ -170,7 +164,7 @@ class IdValues:
         )
 
 
-ID_ANY = IdValues(re.compile(r"%null|(?:[^%_]|%25|%5F)*", re.DOTALL), ("1", "a"))
+ID_ANY = IdValues(re.compile(r"[^_]*", re.DOTALL), ("1", "a"), splits=True)
 ID_INTEGER = IdValues(re.compile(r"-?\d+"), ("1",))
 ID_NUMBER = IdValues(
     re.compile(
@@ -190,12 +184,12 @@ ID_UUID = IdValues(
 
 def id_text(max_length):
     """The values of a character column of at most `max_length` characters."""
-    return IdValues(ID_ANY.pattern, ID_ANY.samples, max_length)
+    return IdValues(ID_ANY.pattern, ID_ANY.samples, max_length, splits=True)
 
 
 @dataclass(frozen=True)
 class IdShape:
-    """How the document ids of one table or query are built: `prefix`, then the values of `key`, joined by `_`."""
+    """How the released document ids of one table or query are built: `prefix`, then the values of `key`, joined by `_`."""
 
     name: str
     prefix: str
@@ -203,7 +197,7 @@ class IdShape:
 
 
 def _shared_id(first, second):
-    """A document id that rows of both shapes can get, `None` if no two rows can."""
+    """A document id that rows of both shapes can get from key values without `_`, `None` if no two rows can."""
     left = [*first.prefix.split("_"), *first.key]
     right = [*second.prefix.split("_"), *second.key]
     if len(left) != len(right):
@@ -222,6 +216,67 @@ def _shared_id(first, second):
             return None
         parts.append(part)
     return "_".join(parts)
+
+
+def _same_part(one, other):
+    if isinstance(one, str) and isinstance(other, str):
+        return one == other
+    if isinstance(one, str):
+        return other.splits or other.can_be(one)
+    if isinstance(other, str):
+        return one.splits or one.can_be(other)
+    return one.splits or other.splits or one.shared(other) is not None
+
+
+def _can_share_id(first, second):
+    """Whether rows of both shapes can get the same id when a key value with `_` reads as several parts."""
+    left = [*first.prefix.split("_"), *first.key]
+    right = [*second.prefix.split("_"), *second.key]
+
+    def splits(item):
+        return not isinstance(item, str) and item.splits
+
+    @functools.cache
+    def reachable(i, j):
+        """Both sides have written the same parts, the last one from item `i - 1` and item `j - 1`."""
+        if i == len(left) and j == len(right):
+            return True
+        steps = []
+        if i < len(left) and j < len(right):
+            steps.append((i + 1, j + 1))
+        if i < len(left) and j > 0 and splits(right[j - 1]):
+            steps.append((i + 1, j))
+        if j < len(right) and i > 0 and splits(left[i - 1]):
+            steps.append((i, j + 1))
+        return any(
+            _same_part(left[a - 1], right[b - 1]) and reachable(a, b) for a, b in steps
+        )
+
+    return reachable(0, 0)
+
+
+def ambiguous_key(shape):
+    """Whether two rows of the shape can get the same id: with two columns that can hold `_`, `a_b` and `c` read as `a` and `b_c`."""
+    return sum(values.splits for values in shape.key) > 1
+
+
+def ambiguous_pairs(shapes):
+    """The names of the shapes whose rows can get the same id only when a key value contains `_`, in pairs."""
+    return [
+        (first.name, second.name)
+        for index, first in enumerate(shapes)
+        for second in shapes[index + 1 :]
+        if _shared_id(first, second) is None and _can_share_id(first, second)
+    ]
+
+
+def ambiguous_ids_warning(names):
+    """What a sync logs for the tables in `names`, whose rows share an id for some key values."""
+    return (
+        f"Rows of {'; '.join(names)} get the same document id for some key values: the id is the table name and the primary key values joined by '_', "
+        "so a value that contains '_' reads like two values or like a part of a table name. One document then replaces the other. "
+        f"Turn on '{DECONFLICTED_IDS_LABEL}' to give every row its own id."
+    )
 
 
 def related_id_prefixes(prefixes):

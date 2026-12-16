@@ -162,14 +162,6 @@ async def test_get_docs():
             assert await read_docs(source.get_docs()) == expected_response
 
 
-async def fetch_document_ids(keys, rows):
-    async with create_source(OracleDataSource, sid="xe") as source:
-        with mock_tables(source, {"emp_table": rows}, keys=tuple(keys)):
-            docs = await read_docs(source.get_docs())
-
-    return [doc["_id"] for doc in docs]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "keys, rows, expected_ids",
@@ -185,20 +177,11 @@ async def fetch_document_ids(keys, rows):
 async def test_fetch_documents_keeps_zero_primary_key_values_in_id(
     keys, rows, expected_ids
 ):
-    assert await fetch_document_ids(keys, rows) == expected_ids
+    async with create_source(OracleDataSource, sid="xe") as source:
+        with mock_tables(source, {"emp_table": rows}, keys=tuple(keys)):
+            docs = await read_docs(source.get_docs())
 
-
-@pytest.mark.asyncio
-async def test_fetch_documents_gives_rows_with_underscores_in_keys_their_own_id():
-    ids = await fetch_document_ids(
-        ["ids", "names"], [(1, "2_3"), ("1_2", 3), ("50%", "a")]
-    )
-
-    assert ids == [
-        "xe_emp_table_1_2%5F3_",
-        "xe_emp_table_1%5F2_3_",
-        "xe_emp_table_50%25_a_",
-    ]
+    assert [doc["_id"] for doc in docs] == expected_ids
 
 
 @pytest.mark.parametrize(

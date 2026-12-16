@@ -41,6 +41,9 @@ from connectors.sources.shared.database.generic_database import (
     ID_ANY,
     ID_NUMBER,
     IdShape,
+    ambiguous_ids_warning,
+    ambiguous_key,
+    ambiguous_pairs,
     check_document_ids,
     deconflicted_id,
     related_id_prefixes,
@@ -190,6 +193,14 @@ class SqlDocumentIds(BaseDataSource):
             [row.get(name) for name in key_names],
             self._id_suffix,
         )
+
+    def _warn_ambiguous_ids(self, names):
+        """Logs once per sync for the tables in `names`, whose rows share a released id for some key values."""
+        seen = self.__dict__.setdefault("_ambiguous_ids", set())
+        names = [name for name in names if name not in seen]
+        if names:
+            seen.update(names)
+            self._logger.warning(ambiguous_ids_warning(names))
 
     def _id_state(self):
         """What the stored state of a sync says about the ids of its documents."""
@@ -363,6 +374,18 @@ class CheckpointedSqlSource(SqlDocumentIds):
                     )
                 )
         check_document_ids(shapes)
+        self._warn_ambiguous_ids(
+            f"{first} and {second}" for first, second in ambiguous_pairs(shapes)
+        )
+
+    def _warn_ambiguous_key(self, table, key):
+        if self._deconflicted_ids:
+            return
+        shape = IdShape(
+            f"table '{table}'", "", tuple(self._id_values(column) for column in key)
+        )
+        if ambiguous_key(shape):
+            self._warn_ambiguous_ids([shape.name])
 
     def _check_query_ids(self, queries):
         """Raises `DocumentIdCollisionError` if rows of two advanced rule queries can get the same document id.
@@ -503,6 +526,7 @@ class CheckpointedSqlSource(SqlDocumentIds):
                 yield Checkpoint(stream, None)
             return
 
+        self._warn_ambiguous_key(table, self._id_columns(columns))
         state = (checkpoint.state if checkpoint is not None else None) or {}
         position = state.get("pk")
         if "cursor" in state:
@@ -612,6 +636,7 @@ class CheckpointedSqlSource(SqlDocumentIds):
             )
             return
 
+        self._warn_ambiguous_key(table, self._id_columns(columns))
         checkpoint = self.checkpoint(stream)
         state = (checkpoint.state if checkpoint is not None else None) or {}
         last = state.get("cursor") or {}
