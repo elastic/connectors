@@ -26,9 +26,10 @@ class RejectedDocuments:
     Arguments:
     - `stored` -- the sync job document of a job that continues, which may hold an earlier record
     - `window` -- seconds over which `recent_count` looks back
+    - `dead_letter` -- a `DeadLetterQueue` that also gets every rejected document -- default: `None`
     """
 
-    def __init__(self, logger_, stored=None, window=300):
+    def __init__(self, logger_, stored=None, window=300, dead_letter=None):
         stored = stored or {}
         self._logger = logger_
         self.count = stored.get(REJECTED_DOCUMENT_COUNT) or 0
@@ -39,8 +40,14 @@ class RejectedDocuments:
         self._log_minute = None
         self._logged = 0
         self.version = 0
+        self._dead_letter = dead_letter
+        if dead_letter is not None:
+            dead_letter.on_change = self._changed
 
-    def add(self, doc_id, operation, stream, error, status=None):
+    def _changed(self):
+        self.version += 1
+
+    def add(self, doc_id, operation, stream, error, status=None, document=None):
         error = error if isinstance(error, dict) else {"reason": str(error)}
         reason = str(error.get("reason", ""))
         cause = error.get("caused_by")
@@ -60,6 +67,8 @@ class RejectedDocuments:
         self.version += 1
         self._recent.add()
         self._log(entry)
+        if self._dead_letter is not None:
+            self._dead_letter.offer(entry, document, error)
 
     def _log(self, entry):
         minute = int(time.monotonic() // 60)
@@ -80,7 +89,19 @@ class RejectedDocuments:
         return self._recent.total()
 
     def to_doc(self):
-        return {
+        doc = {
             REJECTED_DOCUMENT_COUNT: self.count,
             REJECTED_DOCUMENTS: list(self._recorded),
         }
+        if self._dead_letter is not None:
+            doc.update(self._dead_letter.to_doc())
+        return doc
+
+    async def settle(self):
+        """A position that covers a rejected document is saved after its dead letter entry had a chance to be written."""
+        if self._dead_letter is not None:
+            await self._dead_letter.drain()
+
+    async def close(self):
+        if self._dead_letter is not None:
+            await self._dead_letter.close()
