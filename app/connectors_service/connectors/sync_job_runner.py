@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import time
+import uuid
 
 import elasticsearch
 from connectors_sdk.config import DataSourceFrameworkConfig
@@ -56,6 +57,9 @@ from connectors.utils import truncate_id
 
 UTF_8 = "utf-8"
 
+BASIC_RULE_FIELDS = ("id", "policy", "field", "rule", "value", "order")
+# How long a streaming job that has to make way for a content sync waits for the next checkpoint of its source.
+STREAMING_STOP_TIMEOUT = 30
 JOB_REPORTING_INTERVAL = 10
 JOB_CHECK_INTERVAL = 5
 ES_ID_SIZE_LIMIT = 512
@@ -97,6 +101,22 @@ class ConnectorJobCanceledError(Exception):
 
 
 class StreamPositionMovedError(Exception):
+    pass
+
+
+class StreamingJobTakenOverError(Exception):
+    pass
+
+
+class StreamingSettingsChangedError(Exception):
+    pass
+
+
+class StreamingSelectionChangedError(Exception):
+    pass
+
+
+class StreamingStopTimeoutError(Exception):
     pass
 
 
@@ -146,6 +166,9 @@ class SyncJobRunner:
         self._saved_streams = []
         self._selection = None
         self._stopping = False
+        self._stopping_since = 0.0
+        # Tells this run of a streaming job apart from a worker that takes the job over.
+        self._worker_id = uuid.uuid4().hex
         self.running = False
         self._enable_bulk_operations_logging = self.bulk_options.get(
             "enable_operations_logging"
@@ -171,20 +194,12 @@ class SyncJobRunner:
                 else None
             )
             self._start_time = time.time()
-            await self.sync_job.claim(sync_cursor=sync_cursor)
-
-            self.sync_job.log_debug("Successfully claimed the sync job.")
-
-            # The job is in progress by now, so a content sync that starts later waits for it.
-            if (
-                job_type == JobType.STREAMING
-                and await self._content_sync_waiting_or_running()
-            ):
-                self.sync_job.log_info(
-                    "A content sync is waiting or running, suspending the streaming sync until it is done"
-                )
-                await self._sync_done(sync_status=JobStatus.SUSPENDED)
-                return
+            if job_type == JobType.STREAMING:
+                if not await self._claim_streaming_sync():
+                    return
+            else:
+                await self.sync_job.claim(sync_cursor=sync_cursor)
+                self.sync_job.log_debug("Successfully claimed the sync job.")
 
             self.data_provider = self.source_klass(
                 configuration=self.sync_job.configuration
@@ -260,6 +275,7 @@ class SyncJobRunner:
                     ConnectorJobNotRunningError,
                     ConnectorNotFoundError,
                     ConnectorJobNotFoundError,
+                    StreamingJobTakenOverError,
                 ):
                     raise
                 except _RETRIABLE_INGESTION_STATS_ERRORS as e:
@@ -277,9 +293,30 @@ class SyncJobRunner:
             if job_type == JobType.STREAMING and sync_error is None:
                 sync_status = JobStatus.SUSPENDED
             await self._sync_done(sync_status=sync_status, sync_error=sync_error)
+        except StreamingJobTakenOverError:
+            self.sync_job.log_warning(
+                "Another worker took over the streaming sync, stopping without saving positions."
+            )
+            await self._stop_tasks()
+        except StreamingSettingsChangedError:
+            self.sync_job.log_info(
+                "The configuration, sync rules or pipeline of the connector changed, ending the streaming sync. The next one uses them."
+            )
+            await self._sync_done(sync_status=JobStatus.CANCELED)
+        except StreamingSelectionChangedError:
+            # The selection is read from the connector when a job starts, so the same job continues with it.
+            self.sync_job.log_info(
+                "The selected streams changed, suspending the streaming sync to continue with the new selection."
+            )
+            await self._sync_done(sync_status=JobStatus.SUSPENDED)
         except StreamPositionMovedError:
             self.sync_job.log_warning(
                 "Another job moved the stream positions, suspending to continue from there."
+            )
+            await self._sync_done(sync_status=JobStatus.SUSPENDED)
+        except StreamingStopTimeoutError:
+            self.sync_job.log_warning(
+                f"The source did not reach a checkpoint within {STREAMING_STOP_TIMEOUT} seconds, suspending the streaming sync at its last one."
             )
             await self._sync_done(sync_status=JobStatus.SUSPENDED)
         except asyncio.CancelledError:
@@ -405,26 +442,89 @@ class SyncJobRunner:
                 exc_info=True,
             )
 
+    async def _claim_streaming_sync(self):
+        """Claims the job for this worker and ends it when it has to wait or was replaced."""
+        try:
+            await self.sync_job.claim_exclusively(self._worker_id)
+        except elasticsearch.ConflictError:
+            self.sync_job.log_info(
+                "Another worker claimed the streaming sync, leaving it alone"
+            )
+            return False
+        self.sync_job.log_debug("Successfully claimed the sync job.")
+
+        if await self.sync_job.index.earlier_streaming_sync_exists(self.sync_job):
+            self.sync_job.log_info(
+                "The connector already has a streaming sync, canceling this one"
+            )
+            await self._sync_done(sync_status=JobStatus.CANCELED)
+            return False
+
+        if self._settings_changed():
+            raise StreamingSettingsChangedError
+
+        # The job is in progress by now, so a content sync that starts later waits for it.
+        if await self._content_sync_waiting_or_running():
+            self.sync_job.log_info(
+                "A content sync is waiting or running, suspending the streaming sync until it is done"
+            )
+            await self._sync_done(sync_status=JobStatus.SUSPENDED)
+            return False
+        return True
+
+    def _settings_changed(self):
+        """A job is created with a copy of the connector's settings, which a streaming job would use forever."""
+
+        def settings(configuration, filtering, pipeline):
+            # Elasticsearch formats the dates of a rule its own way in the copy, so only what a rule does is compared.
+            return json.dumps(
+                [
+                    {key: configuration[key] for key in configuration.to_dict()},
+                    [
+                        [rule.get(field) for field in BASIC_RULE_FIELDS]
+                        for rule in filtering.basic_rules
+                    ],
+                    filtering.get_advanced_rules(),
+                    dict(pipeline),
+                ],
+                sort_keys=True,
+                default=str,
+            )
+
+        return settings(
+            self.sync_job.configuration, self.sync_job.filtering, self.sync_job.pipeline
+        ) != settings(
+            self.connector.configuration,
+            self.connector.filtering.get_active_filter(),
+            self.connector.pipeline,
+        )
+
     async def _streaming_tick(self):
         """Saves the acknowledged positions and makes way for a content sync."""
+        if self._settings_changed():
+            raise StreamingSettingsChangedError
+
+        if self.connector.selected_streams != self._selection:
+            raise StreamingSelectionChangedError
+
         if self._stored_streams() != self._saved_streams:
             raise StreamPositionMovedError
 
+        # A source that waits for its server yields no checkpoint to stop at.
+        if (
+            self._stopping
+            and time.monotonic() - self._stopping_since >= STREAMING_STOP_TIMEOUT
+        ):
+            raise StreamingStopTimeoutError
+
         try:
             await self._save_streaming_checkpoints()
-            if (
-                not self._stopping
-                and self.connector.selected_streams != self._selection
-            ):
-                self.sync_job.log_info(
-                    "The selected streams changed, stopping at the next checkpoint to continue with the new selection"
-                )
-                self._stopping = True
             if not self._stopping and await self._content_sync_waiting_or_running():
                 self.sync_job.log_info(
                     "A content sync is waiting, stopping at the next checkpoint"
                 )
                 self._stopping = True
+                self._stopping_since = time.monotonic()
         except _RETRIABLE_INGESTION_STATS_ERRORS as e:
             self.sync_job.log_warning(
                 f"Failed to save stream positions; will retry. Error: {e}",
@@ -628,7 +728,7 @@ class SyncJobRunner:
             checkpoints=self.checkpoints,
         )
 
-    async def _sync_done(self, sync_status, sync_error=None):
+    async def _stop_tasks(self):
         if self.job_reporting_task is not None and not self.job_reporting_task.done():
             self.job_reporting_task.cancel()
             try:
@@ -639,6 +739,23 @@ class SyncJobRunner:
             await (
                 self.sync_orchestrator.cancel()
             )  # in case the extractor/sink tasks are still running
+
+    def _owned_by_another_worker(self):
+        return (
+            self.sync_job.job_type == JobType.STREAMING
+            and self.sync_job.worker_id not in (None, self._worker_id)
+        )
+
+    async def _taken_over(self):
+        return await self.reload_sync_job() and self._owned_by_another_worker()
+
+    async def _sync_done(self, sync_status, sync_error=None):
+        await self._stop_tasks()
+        if await self._taken_over():
+            self.sync_job.log_warning(
+                "Another worker took over the streaming sync, leaving its state alone."
+            )
+            return
 
         ingestion_stats = (
             {}
@@ -887,7 +1004,7 @@ class SyncJobRunner:
             await asyncio.sleep(interval)
 
             try:
-                if not await self.reload_sync_job():
+                if not await self.reload_sync_job() or self._owned_by_another_worker():
                     break
 
                 result = self.sync_orchestrator.ingestion_stats()
@@ -913,6 +1030,9 @@ class SyncJobRunner:
 
         if not await self.reload_sync_job():
             raise ConnectorJobNotFoundError(self.sync_job.id)
+
+        if self._owned_by_another_worker():
+            raise StreamingJobTakenOverError
 
         if self.sync_job.status == JobStatus.CANCELING:
             raise ConnectorJobCanceledError

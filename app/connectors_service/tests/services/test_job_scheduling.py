@@ -637,9 +637,14 @@ def streaming_connector(
     return connector
 
 
-async def keep_streaming_alive(connector, sync_job_index_mock, streaming_job_exists):
+async def keep_streaming_alive(
+    connector, sync_job_index_mock, streaming_job_exists, failures=()
+):
     sync_job_index_mock.streaming_sync_exists = AsyncMock(
         return_value=streaming_job_exists
+    )
+    sync_job_index_mock.recent_streaming_failures = AsyncMock(
+        return_value=list(failures)
     )
     sync_job_index_mock.content_sync_waiting_or_running = AsyncMock(return_value=False)
     service = JobSchedulingService(load_config(CONFIG_FILE))
@@ -693,7 +698,6 @@ async def test_streaming_sync_is_only_created_for_a_selection_with_a_streaming_s
     "position, last_sync_status, streaming_job_exists",
     [
         (None, JobStatus.COMPLETED, False),
-        ({"offset": 1}, JobStatus.ERROR, False),
         ({"offset": 1}, JobStatus.COMPLETED, True),
     ],
 )
@@ -816,3 +820,42 @@ async def test_sources_without_streaming_are_not_asked_to_release_anything(
     await service._release_streaming_resources(connector, data_source)
 
     data_source.release_streaming_resources.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_streaming_sync_is_created_again_after_a_full_sync_failed(
+    sync_job_index_mock, set_env
+):
+    """The position of the last completed full sync is still stored."""
+    connector = streaming_connector({"offset": 1}, JobStatus.ERROR)
+    await keep_streaming_alive(connector, sync_job_index_mock, False)
+
+    sync_job_index_mock.create.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "seconds_since_failures, created",
+    [
+        # one failure: 15 seconds
+        ([10], False),
+        ([20], True),
+        # three failures: 60 seconds
+        ([40, 100, 200], False),
+        ([70, 100, 200], True),
+        # the delay stops growing at 15 minutes
+        ([800, *range(900, 920)], False),
+        ([1000, *range(1100, 1120)], True),
+    ],
+)
+async def test_failed_streaming_sync_is_created_again_after_a_growing_delay(
+    sync_job_index_mock, seconds_since_failures, created, set_env
+):
+    now = datetime.now(tz=timezone.utc)
+    failures = [now - timedelta(seconds=seconds) for seconds in seconds_since_failures]
+
+    await keep_streaming_alive(
+        streaming_connector({"offset": 1}), sync_job_index_mock, False, failures
+    )
+
+    assert sync_job_index_mock.create.await_count == int(created)

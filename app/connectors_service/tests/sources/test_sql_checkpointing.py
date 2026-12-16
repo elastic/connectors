@@ -42,6 +42,7 @@ from tests.test_checkpointing import (
     FakeElasticsearch,
     FakeIndex,
     checkpoint_state,
+    connector_settings,
     crash,
     real_sleep,
     snapshot_streams,
@@ -346,6 +347,9 @@ class Sync:
             }
         )
         job_index.streaming_sync_running = AsyncMock(return_value=False)
+        connector_settings(
+            self.connector_index, self.configuration(**config), filtering
+        )
         runner = SyncJobRunner(
             source_klass=self.dialect.source,
             sync_job=SyncJob(job_index, {"_id": "job", "_source": job_index.source}),

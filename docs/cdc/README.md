@@ -4,7 +4,7 @@ A streaming sync applies the changes of a source to the index as they happen. Th
 
 - [STREAMING.md](../STREAMING.md) describes the `streaming` job type: how a job starts, stops and is taken over, and how it shares a connector with full syncs.
 - [CHECKPOINTS.md](../CHECKPOINTS.md) describes checkpoints, which carry the positions.
-- [postgresql.md](postgresql.md) describes the PostgreSQL implementation on logical replication.
+- [postgresql.md](postgresql.md), [mssql.md](mssql.md), [mysql.md](mysql.md) and [mongodb.md](mongodb.md) describe the implementations.
 
 ## The contract in one example
 
@@ -52,7 +52,8 @@ class MyDataSource(BaseDataSource):
 Rules for the source:
 
 - Yield a checkpoint only where the stream can continue without losing or splitting a unit of work. For a database log that is the end of a transaction.
-- Yield a checkpoint every few seconds, also when nothing changed. Operations are sent to Elasticsearch when a checkpoint follows them or a bulk request is full, and a job can only stop cleanly at a checkpoint.
+- Yield a checkpoint every few seconds, also when nothing changed. Operations are sent to Elasticsearch when a checkpoint follows them or a bulk request is full, and a job that makes way for a content sync stops at a checkpoint.
+- The generator can be closed anywhere, not only at a checkpoint: when the job is suspended or canceled, when the settings of the connector changed, and when a content sync waits and no checkpoint came for 30 seconds. The job then continues from the last saved position, so a source must not block the event loop in a read and must close its connections when the generator is closed.
 - Repeating operations is allowed. After a crash the job continues from the last saved position and yields everything after it again.
 - Operations on one document id are applied in the order they were yielded.
 - A source with one position for several streams, such as one log position for all tables of a database, stores it in the state of every stream and yields a checkpoint for every stream each time. The state of a stream is replaced as a whole, so the source merges its position into whatever else the state holds.
@@ -110,7 +111,7 @@ The framework calls it in two situations.
 - the connector has selected streams and none has the sync mode `streaming`, or
 - the connector has no selected streams and `scheduling.streaming.enabled` is not set.
 
-It is called once per connector and service process, and again after streaming was on in between. A running streaming job notices a changed selection within seconds, stops at its next checkpoint and is started again with the new selection. If nothing is selected for streaming anymore it fails, and the scheduler's next pass releases the resources.
+It is called once per connector and service process, and again after streaming was on in between. A running streaming job notices a changed selection within seconds, is suspended and resumed with the new selection, see "Changed settings" in [STREAMING.md](../STREAMING.md). If nothing is selected for streaming anymore it fails, and the scheduler's next pass releases the resources.
 
 **The connector was deleted while one of its jobs ran.** A full, incremental or streaming job that finds its connector document gone, or marked as deleted by the connector API, ends in `error` and calls the method before it closes the source. A streaming job that was suspended at that moment notices when a service resumes it.
 
@@ -119,7 +120,7 @@ What the framework cannot detect, and what therefore leaves resources behind:
 | Situation | Why | What to do |
 | --- | --- | --- |
 | The connector is deleted while it has no job that runs or is resumed later: the streaming job was canceled or failed, streaming is paused, or the service never runs again | The scheduler does not visit deleted connectors, and no job is left to notice | Remove the resources by hand. Sources name them after the connector id, see the page of the source |
-| The configuration is changed to another server or database | The method runs with the current configuration, the old server is unknown | Turn streaming off, wait for the release, then change the configuration. Otherwise remove the resources on the old server by hand |
+| The configuration is changed to another server or database | The running job ends as `canceled` and the method runs with the current configuration, the old server is unknown | Turn streaming off, wait for the release, then change the configuration. Otherwise remove the resources on the old server by hand |
 | The service is shut down for good, or no service serves the connector anymore | No process is left to call the method | Turn streaming off first, or remove the resources by hand |
 | A connector with a stream selected for streaming has `scheduling.streaming.enabled` cleared and its streaming job canceled | This is a pause: the resources are what lets streaming continue without a full sync | Select another sync mode for the streams to turn streaming off. A source should document what a pause costs on the backend |
 | The release itself fails, for example because the backend is down | It is logged and tried again on the next scheduler pass, but only while the service runs and the connector exists | Check the log |
@@ -139,14 +140,14 @@ The framework hands the id of the connector to the source before it validates, d
 What it does not guarantee:
 
 - Exactly-once. Changes after the last saved position are applied again after a crash. A source has to make that harmless.
-- Fencing between services. A job that could not report for 60 seconds, because its worker hung or Elasticsearch did not answer, is taken over by another service while the first worker may continue. A service does not take over a job it runs itself. A source whose backend allows one reader per position, as a replication slot does, is protected by the backend: the second reader fails, which ends the job in `error` for both.
-- A restart policy. A streaming job that fails for a reason other than a lost position is created again on the next scheduler pass when `scheduling.streaming.enabled` is set, without backoff.
+- A single reader at every moment. A job that could not report for 60 seconds, because its worker hung or Elasticsearch did not answer, is taken over by another service. A service does not take over a job it runs itself. The first worker stops without writing positions or job state once it reads the `worker_id` of the other on the job, which it checks every 5 seconds. Until then both can read from the source, and when it can't reach Elasticsearch it reads on. A backend that allows one reader per position, as a replication slot does, refuses the second reader meanwhile: the source retries or the job fails and is started again.
+- An immediate restart. A streaming job that fails for a reason other than a lost position is created again when `scheduling.streaming.enabled` is set, after the delay described in [STREAMING.md](../STREAMING.md): 15 seconds, doubled for every failure in the last hour, up to 15 minutes. What the backend keeps for the connector grows during that time.
 
 ## Checklist for a new source
 
 1. The full sync reads its start position before its first row, or reads at a snapshot that belongs to the position.
 2. Streaming yields the ids of the full sync. Test that with the same rows through both paths.
-3. Checkpoints at transaction boundaries and when idle.
+3. Checkpoints at transaction boundaries and when idle. Reads that can be cancelled.
 4. `StreamingResyncRequired` when the history is gone, with a reason an operator can act on.
 5. `checkpoints_saved` if the backend keeps history per consumer.
 6. `release_streaming_resources` if streaming creates anything on the backend, with names derived from the connector id.

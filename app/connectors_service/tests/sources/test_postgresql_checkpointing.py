@@ -30,6 +30,7 @@ from tests.test_checkpointing import (
     FakeElasticsearch,
     FakeIndex,
     checkpoint_state,
+    connector_settings,
     crash,
     real_sleep,
     snapshot_streams,
@@ -286,6 +287,7 @@ def create_job(
             },
         }
     )
+    connector_settings(connector_index, configuration(**config), filtering)
     runner = SyncJobRunner(
         source_klass=PostgreSQLDataSource,
         sync_job=SyncJob(job_index, {"_id": "job", "_source": job_index.source}),

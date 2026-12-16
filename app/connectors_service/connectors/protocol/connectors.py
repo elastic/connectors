@@ -399,6 +399,28 @@ class SyncJob(ESDocument):
         except Exception as e:
             self._wrap_errors("claim job", e)
 
+    @property
+    def worker_id(self):
+        return self.get("worker_id")
+
+    async def claim_exclusively(self, worker_id):
+        """Claims the job unless it changed since it was read, so one of the workers that found it gets it.
+
+        Raises `elasticsearch.ConflictError` for the others."""
+        doc = {
+            "status": JobStatus.IN_PROGRESS.value,
+            "started_at": iso_utc(),
+            "last_seen": iso_utc(),
+            "worker_hostname": socket.gethostname(),
+            "worker_id": worker_id,
+        }
+        await self.index.update(
+            doc_id=self.id,
+            doc=doc,
+            if_seq_no=self._seq_no,
+            if_primary_term=self._primary_term,
+        )
+
     async def update_metadata(self, ingestion_stats=None, connector_metadata=None):
         try:
             ingestion_stats = filter_ingestion_stats(ingestion_stats)
@@ -1218,6 +1240,53 @@ class SyncJobIndex(ESIndex):
             (JobStatus.IN_PROGRESS, JobStatus.CANCELING),
             [{"range": {"last_seen": {"gt": f"now-{STALE_STREAMING_JOB_THRESHOLD}s"}}}],
         )
+
+    async def earlier_streaming_sync_exists(self, sync_job):
+        """Two schedulers can create a streaming job for one connector at the same moment, the earlier one runs."""
+        await self.client.indices.refresh(
+            index=self.index_name, expand_wildcards="hidden"
+        )
+        query = {
+            "bool": {
+                "filter": [
+                    {"term": {"connector.id": sync_job.connector_id}},
+                    {"term": {"job_type": JobType.STREAMING.value}},
+                    {
+                        "terms": {
+                            "status": [
+                                JobStatus.PENDING.value,
+                                JobStatus.SUSPENDED.value,
+                                JobStatus.IN_PROGRESS.value,
+                                JobStatus.CANCELING.value,
+                            ]
+                        }
+                    },
+                ]
+            }
+        }
+        mine = (sync_job.get("created_at", default=""), sync_job.id)
+        async for job in self.get_all_docs(query=query):
+            if (job.get("created_at", default=""), job.id) < mine:
+                return True
+        return False
+
+    async def recent_streaming_failures(self, connector_id):
+        """When the streaming jobs of a connector failed during the last hour, latest first."""
+        query = {
+            "bool": {
+                "filter": [
+                    {"term": {"connector.id": connector_id}},
+                    {"term": {"job_type": JobType.STREAMING.value}},
+                    {"term": {"status": JobStatus.ERROR.value}},
+                    {"range": {"completed_at": {"gt": "now-1h"}}},
+                ]
+            }
+        }
+        sort = [{"completed_at": Sort.DESC.value}]
+        return [
+            with_utc_tz(parse_datetime_string(job.get("completed_at")))
+            async for job in self.get_all_docs(query=query, sort=sort)
+        ]
 
     async def streaming_sync_exists(self, connector_id):
         return await self._has_jobs(

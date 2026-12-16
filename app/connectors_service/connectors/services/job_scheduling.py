@@ -12,7 +12,7 @@ Event loop
 """
 
 import functools
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from connectors_sdk.catalog import SYNC_MODE_STREAMING
 
@@ -23,7 +23,6 @@ from connectors.es.index import DocumentNotFoundError
 from connectors.protocol import (
     ConnectorIndex,
     DataSourceError,
-    JobStatus,
     JobTriggerMethod,
     JobType,
     ServiceTypeNotConfiguredError,
@@ -33,6 +32,10 @@ from connectors.protocol import (
 )
 from connectors.services.base import BaseService
 from connectors.utils import ConcurrentTasks, get_source_klass
+
+# Seconds before a failed streaming sync is started again, doubled with every failure in the last hour.
+STREAMING_RESTART_DELAY = 15
+STREAMING_RESTART_MAX_DELAY = 900
 
 
 class JobSchedulingService(BaseService):
@@ -228,7 +231,8 @@ class JobSchedulingService(BaseService):
             if stream.get("state") is not None
             and (not selected or stream.get("stream") in streaming)
         ]
-        if connector.last_sync_status != JobStatus.COMPLETED or not positions:
+        # A position is only stored by a completed full sync, and a later one that fails leaves it valid.
+        if not positions:
             connector.log_debug("Streaming sync waits for a completed full sync")
             return
 
@@ -238,6 +242,20 @@ class JobSchedulingService(BaseService):
             connector.id
         ):
             return
+
+        failures = await self.sync_job_index.recent_streaming_failures(  # pyright: ignore
+            connector.id
+        )
+        if failures:
+            delay = min(
+                STREAMING_RESTART_DELAY * 2 ** (len(failures) - 1),
+                STREAMING_RESTART_MAX_DELAY,
+            )
+            if datetime.now(tz=timezone.utc) - failures[0] < timedelta(seconds=delay):
+                connector.log_debug(
+                    f"Streaming sync failed {len(failures)} times in the last hour, waiting {delay} seconds before the next attempt"
+                )
+                return
 
         connector.log_info("Creating a streaming sync...")
         await self.sync_job_index.create(  # pyright: ignore

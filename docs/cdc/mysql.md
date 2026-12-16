@@ -184,7 +184,7 @@ The connector registers with the host name `elastic-connectors`, so `SHOW REPLIC
 | Elasticsearch slow or down | The buffer fills, the thread waits, the server stops sending. If that lasts longer than `net_write_timeout` (60 seconds by default) the server closes the connection and the reader connects again later | |
 | A value can't be decoded | Job fails, position kept. The job fails again at the same change when it is restarted | Report it. A full sync moves the position past the change |
 
-With `scheduling.streaming.enabled` the scheduler creates a streaming job at every pass while any table of the connector has stored state, without a backoff. A job that failed with its position kept therefore fails again every pass until its cause is fixed. The same happens after every followed table lost its position while tables that are not streamed, for example ones selected as `incremental`, still have state: every pass creates a job that fails with "Run a full sync" until a full sync ran.
+With `scheduling.streaming.enabled` the scheduler creates a streaming job while any table of the connector has stored state, after a failure with a delay that grows from 15 seconds to 15 minutes. A job that failed with its position kept therefore fails again at that pace until its cause is fixed. The same happens after every followed table lost its position while tables that are not streamed, for example ones selected as `incremental`, still have state: every attempt creates a job that fails with "Run a full sync" until a full sync ran.
 
 ## Operations
 

@@ -275,11 +275,11 @@ The connector document has the position of every stream in `sync_cursor.checkpoi
 - A renamed column is a dropped and an added column to the capture instance: the new name is `null` until a second capture instance exists. A renamed table is a new stream and needs a full sync.
 - SQL Server limits captured values to `max text repl size` (65536 bytes by default) and fails the writing statement above that. This is a server setting to raise, the connector is not involved.
 - `_timestamp` of a document written by the stream is the time it was read, not the commit time.
-- When one table needs a full sync the whole job fails, and the other tables are not streamed until it is started again. With `scheduling.streaming.enabled` the scheduler then creates a new job on every pass, which fails the same way until the full sync ran. The framework has no backoff.
+- When one table needs a full sync the whole job fails, and the other tables are not streamed until it is started again. With `scheduling.streaming.enabled` the scheduler then creates a new job after a delay that grows from 15 seconds to 15 minutes, which fails the same way until the full sync ran.
 - The lag in the logs is measured against the last captured transaction of the database, not per table.
 - An idle database does not move the position, since there is no new LSN. The position stays valid because the cleanup job does not remove the last captured LSN.
 - A change table row without `__$command_id`, written by a SQL Server version that predates the column, fails the job.
-- The framework limits of [streaming syncs](../STREAMING.md) apply: takeover of a killed job after 60 seconds, no fencing of a hung worker, error thresholds counted per job.
+- The framework limits of [streaming syncs](../STREAMING.md) apply: takeover of a killed job after 60 seconds, a worker whose job was taken over can apply changes for up to 5 more seconds, error thresholds counted per job.
 
 ## Alternatives rejected
 

@@ -62,6 +62,8 @@ A full sync that is interrupted continues from its saved checkpoints ([CHECKPOIN
 
 If the slot can't be kept, the resumed sync creates a new one and reads the streamed tables from their first row again. Rows that were read before the new slot starts could otherwise have changes that are in no slot.
 
+A streaming job that runs between a failed full sync and its resume has a position from before the new slot. It fails with "Run a full sync" and the positions are removed, so streaming is down until the full sync completed.
+
 The same fallback applies when the replication connection is lost during a full sync: the remaining pages are read without the snapshot and a warning is logged.
 
 ### Streaming: keys from the log, rows from the table
@@ -200,7 +202,7 @@ DROP PUBLICATION "elastic_my_connector_1a2b3c4d";
 - A numeric or other key whose driver value prints differently from its SQL text works, because both syncs build ids from the driver value. It is the reason the type of a key column can't change without a full sync.
 - Managed services were not tested. The checks accept `rds_replication` membership on Amazon RDS, the rest is expected to behave like PostgreSQL.
 - Several schemas need several connectors, as for full syncs. Each has its own slot.
-- Limits of the framework apply: takeover after a crash takes 60 seconds, a failing job is started again without backoff, and a hung worker is only fenced by the slot ([README.md](README.md)).
+- Limits of the framework apply: takeover after a crash takes 60 seconds, a failing job is started again after a delay of 15 seconds to 15 minutes while the slot retains WAL, and a worker that can't reach Elasticsearch keeps the slot until it stops, so the worker that took its job over retries `retry_count` times and then fails ([README.md](README.md)).
 
 ## Alternatives
 
