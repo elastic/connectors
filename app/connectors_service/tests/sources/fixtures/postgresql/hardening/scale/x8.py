@@ -24,6 +24,9 @@ from h import (
 )
 
 ROWS = int(sys.argv[1]) if len(sys.argv) > 1 else 1_500_000
+# Seconds a writer waits between two updates of 300 rows. Without a wait three writers produce what the server lets them:
+# 70 MiB of WAL per second on an idle machine, which passes max_slot_wal_keep_size before the full sync has ended.
+PAUSE = float(sys.argv[2]) if len(sys.argv) > 2 else 0.02
 MB = 1024 * 1024
 samples = []
 
@@ -36,7 +39,7 @@ async def writer(stop, n):
                 "UPDATE big SET v = md5(random()::text) WHERE k IN (SELECT (random() * $1)::bigint FROM generate_series(1, 300))",
                 ROWS,
             )
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(PAUSE)
     finally:
         await c.close()
 

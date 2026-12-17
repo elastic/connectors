@@ -53,18 +53,13 @@ async def main():
                 stop = rig.writers()
                 await asyncio.sleep(2)
                 service.stop()
-                if after_full:
-                    # The streaming job that follows this full sync drops the slot of the one before.
-                    service.env = None
-                    service.start()
-                    await connector.sync("full")
-                    service.stop()
                 since = service.log_size()
                 service.env = {"PGH_KILL": point}
                 service.start()
-                if job_type == "full":
+                if job_type == "full" or after_full:
+                    # The streaming job that follows a full sync drops the slot of the one before, right after it.
                     await connector.create_job("full")
-                hit = await died(service, 240)
+                hit = await died(service, 360 if after_full else 240)
                 check(
                     hit and bool(service.grep("KILLPOINT", since)),
                     f"{label}: the service was killed at the point",

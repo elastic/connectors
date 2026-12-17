@@ -11,6 +11,7 @@ stream: missing, resurrected, stale, duplicate and wrong-id documents.
 
 import asyncio
 import hashlib
+import importlib.util
 import os
 import random
 import re
@@ -679,11 +680,41 @@ class Connector:
         return clean, diffs
 
 
+def _state_of_the_streaming_job():
+    """Where the stream is, is read from the streaming job as the harness of the directory above reads it."""
+    path = os.path.join(HERE, "..", "h.py")
+    spec = importlib.util.spec_from_file_location("hardening_h", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    for name in (
+        "streaming_job_id",
+        "streaming_job",
+        "set_streaming",
+        "stop_streaming",
+        "positions",
+        "saved_lsn",
+        "slot_name",
+        "slot_row",
+    ):
+        setattr(Connector, name, getattr(module.Connector, name))
+
+    async def stop_streaming(self, timeout=120):
+        # The scenarios here turn streaming off around a full sync, whose snapshots a job without retention would give up.
+        await module.Connector.stop_streaming(self, timeout, pause_retention=3600)
+
+    Connector.stop_streaming = stop_streaming
+    return module
+
+
+_parent = _state_of_the_streaming_job()
+
+
 async def run(main):
     try:
         await main()
     finally:
         await es.close()
+        await _parent.es.close()
     print()
     if failures:
         print(f"FAILED: {len(failures)} checks")

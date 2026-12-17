@@ -33,6 +33,7 @@ from h import (
 from xs import expect_agg, statements
 
 PHASES = sys.argv[1:] or ["ramp", "unrelated", "overrun", "backpressure"]
+# `overload` is the last step of the ramp alone, with the time the connector needs to apply what is left.
 ROWS = 2_000_000
 CONTAINER = os.environ.get("PGH_X_CONTAINER", "pgh-x-pg17")
 SCRIPTS = {
@@ -226,19 +227,27 @@ async def step(name, proc, seconds, connector, admin, service, probe, sample=10)
 
 
 async def settle(connector, admin, probe, label, timeout=900):
+    """Waits until the slot is read to its end and changes arrive within seconds. Returns whether that happened in time."""
     t0 = time.monotonic()
+    caught_up, lag = False, None
     while time.monotonic() - t0 < timeout:
         lag = await admin.fetchval(
             "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::float8 FROM pg_replication_slots WHERE slot_name = $1",
-            connector.slot,
+            await connector.slot_name(),
         )
         probe.take()
         await asyncio.sleep(3)
         avg, _ = probe.take()
         if lag is not None and lag < 5e6 and avg is not None and avg < 3:
+            caught_up = True
             break
-    log(f"{label}: caught up {time.monotonic() - t0:.0f}s after the load stopped")
-    return time.monotonic() - t0
+    waited = time.monotonic() - t0
+    log(
+        f"{label}: caught up {waited:.0f}s after the load stopped"
+        if caught_up
+        else f"{label}: still behind {waited:.0f}s after the load stopped, the slot is {(lag or 0) / 1e6:.0f} MB behind"
+    )
+    return caught_up
 
 
 async def main():
@@ -323,7 +332,15 @@ async def main():
                         probe,
                     )
                 )
-                await settle(connector, admin, probe, f"after bulk {rate} tx/s")
+                # The last step writes far more than the connector applies, and what is left takes it most of an hour.
+                caught_up = await settle(
+                    connector,
+                    admin,
+                    probe,
+                    f"after bulk {rate} tx/s",
+                    timeout=4800 if rate == 100 else 900,
+                )
+            check(caught_up, "the stream caught up after the heaviest step")
             await expect_agg(
                 connector, admin, [("load", ["k"])], "after the ramp", timeout=600
             )
@@ -334,6 +351,33 @@ async def main():
             )
             section("Statements of the connector role in the last step")
             await statements(admin, limit=5)
+
+        if "overload" in PHASES:
+            section("150 seconds of far more changes than the connector applies")
+            proc = pgbench(["bulk.sql"], 100, 150, clients=4)
+            results.append(
+                await step(
+                    "bulk 100 tx/s x 1000 rows",
+                    proc,
+                    150,
+                    connector,
+                    admin,
+                    service,
+                    probe,
+                )
+            )
+            caught_up = await settle(
+                connector, admin, probe, "after the overload", timeout=4800
+            )
+            check(caught_up, "the stream caught up after the overload")
+            await expect_agg(
+                connector, admin, [("load", ["k"])], "after the overload", timeout=600
+            )
+            jobs = await connector.jobs("streaming")
+            check(
+                len(jobs) == 1 and jobs[0]["status"] == "in_progress",
+                f"one streaming job ran through the overload ({[(j['status'], str(j.get('error'))[:200]) for j in jobs]})",
+            )
 
         if "unrelated" in PHASES or "overrun" in PHASES:
             await admin.execute("ALTER SYSTEM SET max_slot_wal_keep_size = '512MB'")
@@ -451,13 +495,21 @@ async def main():
             )
             await asyncio.sleep(20)
             rss0 = service.rss_mb()
+            # Which slot the stream reads is on the job document, which nobody can read while Elasticsearch is stopped.
+            slot_name = await connector.slot_name()
             es_stop(True)
             peak = rss0
             try:
                 for _ in range(90):
                     await asyncio.sleep(1)
                     peak = max(peak, service.rss_mb())
-                slot = await connector.slot_row(admin)
+                slot = dict(
+                    await admin.fetchrow(
+                        "SELECT confirmed_flush_lsn::text AS confirmed, restart_lsn::text AS restart, wal_status, active, "
+                        "pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint AS retained FROM pg_replication_slots WHERE slot_name = $1",
+                        slot_name,
+                    )
+                )
             finally:
                 es_stop(False)
             log(

@@ -55,9 +55,9 @@ async def measure(connector, admin, owner, label, seconds=90):
     )
     took = time.monotonic() - t1
     log(
-        f"{label}: {n} changes in {seconds}s; position saved {len(saves)} times (interval setting 2s), longest gap {max(gaps) if gaps else None and 0:.1f}s; slot confirmed {len(confirms)} times; sync_cursor {len(json.dumps(raw['sync_cursor'])) / 1024:.0f} KiB, one update of it takes {took * 1000:.0f} ms; slot {slot}"
+        f"{label}: {n} changes in {seconds}s; position saved {len(saves)} times (interval setting 2s), longest gap {max(gaps, default=0):.1f}s; slot confirmed {len(confirms)} times; sync_cursor {len(json.dumps(raw['sync_cursor'])) / 1024:.0f} KiB, one update of it takes {took * 1000:.0f} ms; slot {slot}"
     )
-    return len(saves)
+    return len(saves), n
 
 
 async def main():
@@ -85,11 +85,19 @@ async def main():
             await connector.sync("full", timeout=3600)
             await connector.start_streaming(timeout=300)
             await asyncio.sleep(15)
-            saves = await measure(connector, admin, owner, label)
-            check(
-                saves >= 15,
-                f"{label}: the position is saved about every 2 to 5 seconds ({saves} saves in 90s)",
-            )
+            saves, changes = await measure(connector, admin, owner, label)
+            if streamed == 600:
+                check(
+                    saves >= 15,
+                    f"{label}: the position is saved about every 2 to 5 seconds ({saves} saves in 90s)",
+                )
+            else:
+                # The writer goes through all tables in turn, and the position moves with a change of a streamed one.
+                rounds = changes // 600
+                check(
+                    saves >= rounds,
+                    f"{label}: the position is saved whenever a streamed table changed ({saves} saves for {rounds} rounds through the tables)",
+                )
             log(
                 f"service rss {service.rss_mb():.0f} MB, cpu {__import__('subprocess').run(['ps', '-o', '%cpu=', '-p', str(service.process.pid)], capture_output=True, text=True).stdout.strip()}%"
             )

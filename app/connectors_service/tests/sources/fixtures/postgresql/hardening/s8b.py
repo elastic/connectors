@@ -28,6 +28,13 @@ SVC_DIR = os.environ["PGH_SVC_DIR"]
 ES_FROM_CONTAINER = os.environ.get(
     "PGH_ES_FROM_CONTAINER", "http://host.docker.internal:19650"
 )
+# What the service in the container gets from the environment of the scenario.
+PASSED_ON = [
+    part
+    for name in ("ALLOW_ES_VERSION_MISMATCH",)
+    if name in os.environ
+    for part in ("-e", f"{name}={os.environ[name]}")
+]
 NETWORK_TIMEOUT = 8
 QUERY_TIMEOUT = 600
 
@@ -43,6 +50,7 @@ class ContainerService(Service):
             [
                 "docker",
                 "exec",
+                *PASSED_ON,
                 SVC,
                 "sh",
                 "-c",

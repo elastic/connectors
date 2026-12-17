@@ -10,6 +10,7 @@ stream: missing, resurrected, stale, duplicate and wrong-id documents.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import random
@@ -119,9 +120,13 @@ async def fresh_database(name, port=None, owner=CONN_USER):
     c = await super_conn(port=port)
     try:
         if not await c.fetchval("SELECT 1 FROM pg_roles WHERE rolname = $1", CONN_USER):
-            await c.execute(
-                f"CREATE ROLE {CONN_USER} LOGIN REPLICATION PASSWORD '{CONN_PASSWORD}'"
-            )
+            # Scenarios that start next to each other on a new server all find no role.
+            with contextlib.suppress(
+                asyncpg.DuplicateObjectError, asyncpg.UniqueViolationError
+            ):
+                await c.execute(
+                    f"CREATE ROLE {CONN_USER} LOGIN REPLICATION PASSWORD '{CONN_PASSWORD}'"
+                )
         for row in await c.fetch(
             "SELECT slot_name, active_pid FROM pg_replication_slots WHERE database = $1",
             name,
