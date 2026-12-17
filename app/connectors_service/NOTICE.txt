@@ -7856,8 +7856,8 @@ SOFTWARE.
 
 
 tabulate
-0.9.0
-MIT License
+0.10.0
+MIT
 Copyright (c) 2011-2020 Sergey Astanin and contributors
 
 Permission is hereby granted, free of charge, to any person obtaining
