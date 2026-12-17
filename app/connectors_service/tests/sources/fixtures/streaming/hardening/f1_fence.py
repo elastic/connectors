@@ -34,9 +34,12 @@ PROXY_PORT = h.port(3)
 CONTROL = os.path.join(h.WORK, "run", f"esproxy-{PROXY_PORT}.json")
 STOPPED = (
     "no longer runs the sync job",
+    "no longer runs the streaming sync",
     "Another worker took over",
     "took the sync job over",
+    "took the streaming job over",
 )
+CLAIM = ("worker_id", "write_epoch")
 
 
 def arg(name, default, cast=int):
@@ -68,6 +71,19 @@ def log_since(service, offset):
 
 def owner_runs(service, offset):
     return log_since(service, offset).count("Executing streaming sync")
+
+
+def claim(conn):
+    job = conn.streaming_job() or {}
+    return {k: job.get(k) for k in (*CLAIM, "status")}
+
+
+def content_writes(conn):
+    """Write operations the index applied, counted by Elasticsearch."""
+    indexing = h.es.indices.stats(index=conn.index, metric="indexing")["_all"][
+        "primaries"
+    ]["indexing"]
+    return indexing["index_total"] + indexing["delete_total"]
 
 
 def main():
@@ -108,7 +124,7 @@ def main():
     open(b.log_path, "w").close()
     passed = 0
     try:
-        conn.configure()
+        conn.configure(streaming=True)
         conn.full_sync()
         if "--gc-deletes" in sys.argv:
             h.es.indices.put_settings(
@@ -116,7 +132,6 @@ def main():
                 settings={"index.gc_deletes": arg("--gc-deletes", "60s", str)},
             )
             label += ".gc_deletes"
-        conn.set_keep_alive(True)
         h.wait_for(
             "streaming job",
             lambda: [j for j in conn.jobs("streaming") if j["status"] == "in_progress"],
@@ -135,6 +150,7 @@ def main():
             writer.start()
             time.sleep(rng.uniform(4, 9))
             bulk_before = proxy_stats()["bulk"]
+            claim_of_a = claim(conn)
             if mode == "freeze":
                 a.pause()
                 faults()
@@ -143,16 +159,23 @@ def main():
             h.log(f"#{i} A is out")
             h.wait_for(
                 "B to take the job over",
-                lambda b_offset=b_offset: owner_runs(b, b_offset) > 0,
+                lambda b_offset=b_offset, claim_of_a=claim_of_a: (
+                    owner_runs(b, b_offset) > 0
+                    and claim(conn)["worker_id"] != claim_of_a["worker_id"]
+                ),
                 takeover + 90,
             )
-            h.log(f"#{i} B took over")
+            claim_of_b = claim(conn)
+            h.log(f"#{i} B took over: {claim_of_a} -> {claim_of_b}")
             time.sleep(rng.uniform(3, 8))
             applied = writer.stop()
             before = h.wait_converged(conn, timeout=180, label=f"#{i} before A returns")
             detail["converged_before"] = bool(before and before.ok)
             if hold:
                 time.sleep(hold)
+            # The position of B is saved every second while idle, so the document is read again right before A returns.
+            job_before = conn.streaming_job()
+            writes_before = content_writes(conn)
             returned_at = time.monotonic()
             if mode == "freeze":
                 a.resume()
@@ -172,6 +195,26 @@ def main():
             time.sleep(6)
             after = h.check(conn)
             a_log = log_since(a, a_offset)
+            job_after = conn.streaming_job()
+            # Nothing writes to MongoDB since B converged, so B sends no operations and every applied write is one of A.
+            detail.update(
+                claim_of_a=claim_of_a,
+                claim_of_b=claim_of_b,
+                claim_after={k: job_after.get(k) for k in (*CLAIM, "status")},
+                b_took_a_higher_epoch=(
+                    claim_of_b["worker_id"] != claim_of_a["worker_id"]
+                    and claim_of_b["write_epoch"] > claim_of_a["write_epoch"]
+                ),
+                job_still_names_b=all(
+                    job_after.get(k) == claim_of_b[k] == job_before.get(k)
+                    for k in CLAIM
+                )
+                and job_after["status"] == "in_progress",
+                generation_kept=job_after.get("generation")
+                == job_before.get("generation"),
+                content_writes_after_a_returned=content_writes(conn) - writes_before,
+                restart_count=(job_after.get("restart") or {}).get("count"),
+            )
             detail.update(
                 applied=sum(v for k, v in applied.items() if k != "errors"),
                 bulk_of_a_after_freeze=proxy_stats()["bulk"] - bulk_before,
@@ -186,7 +229,15 @@ def main():
                     if getattr(after, k)
                 },
             )
-            ok = detail["converged_before"] and after.ok
+            ok = (
+                detail["converged_before"]
+                and after.ok
+                and detail["b_took_a_higher_epoch"]
+                and detail["job_still_names_b"]
+                and detail["generation_kept"]
+                and detail["content_writes_after_a_returned"] == 0
+                and not detail.get("a_never_noticed")
+            )
             passed += ok
             h.record(label, ok, **detail)
 

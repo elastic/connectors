@@ -70,9 +70,8 @@ def setup(name, service=None, bulk=None, proxied=False):
         f"{name}-a", [conn.id], idling=2, checkpoint_interval=1, service=service, bulk=bulk,
         es_url=f"http://localhost:{PROXY_PORT}" if proxied else None,
     ).start(truncate_log=True)  # fmt: skip
-    conn.configure()
+    conn.configure(streaming=True)
     conn.full_sync()
-    conn.set_keep_alive(True)
     return topology, conn, svc
 
 
@@ -194,19 +193,20 @@ def scenario_breaker():
     topology, conn, svc = setup("f2b", bulk=bulk)
     try:
         job_id = running_job(conn)
-        conn.set_keep_alive(False)
+        failures = failure_count(conn)
         poison(conn, 300)
-        job = conn_wait_stopped(conn, job_id)
-        doc = job_doc(job_id)
+        job = conn_wait_failed(conn, failures)
         detail = {
             "status": job["status"],
-            "error": (job.get("error") or "")[:260],
-            "rejected_document_count": doc.get("rejected_document_count"),
+            "error": last_error(job)[:260],
+            "restart": job.get("restart"),
+            "rejected_document_count": job.get("rejected_document_count"),
+            "job_id": job_id,
         }
         h.record(
             label,
-            job["status"] == "error"
-            and "Elasticsearch rejected" in (job.get("error") or ""),
+            "Elasticsearch rejected" in last_error(job)
+            and job["restart"].get("next_attempt_at") is not None,
             **detail,
         )
     finally:
@@ -214,18 +214,25 @@ def scenario_breaker():
         topology.remove()
 
 
-def conn_wait_stopped(conn, job_id, timeout=120):
+def failure_count(conn):
+    return ((conn.streaming_job() or {}).get("restart") or {}).get("count") or 0
+
+
+def last_error(job):
+    return (job.get("restart") or {}).get("last_error") or ""
+
+
+def conn_wait_failed(conn, failures, timeout=120):
+    """The streaming job once it failed again. The scheduler restarts it, so its status may already have moved on from `error`."""
     return h.wait_for(
-        f"job {job_id} to stop",
-        lambda: next(
-            (
-                j
-                for j in conn.jobs("streaming")
-                if j["id"] == job_id
-                and j["status"] in ("error", "canceled", "suspended")
-            ),
-            None,
-        ),
+        "the streaming job to fail",
+        lambda: (
+            lambda job: (
+                job
+                if ((job.get("restart") or {}).get("count") or 0) > failures
+                else None
+            )
+        )(conn.streaming_job()),
         timeout,
     )
 
@@ -237,15 +244,19 @@ def scenario_blocked():
         job_id = running_job(conn)
         good(conn, 5, 0)
         h.wait_converged(conn, timeout=60, label="before the block")
+        failures = failure_count(conn)
         h.es.indices.put_settings(
             index=conn.index, settings={"index.blocks.write": True}
         )
         good(conn, 50, 100)
-        job = conn_wait_stopped(conn, job_id)
+        job = conn_wait_failed(conn, failures)
+        blocked = h.check(conn)
         detail = {
             "status": job["status"],
-            "error": (job.get("error") or "")[:260],
+            "error": last_error(job)[:260],
+            "restart": job.get("restart"),
             "rejected_document_count": job_doc(job_id).get("rejected_document_count"),
+            "missing_while_blocked": len(blocked.missing),
         }
         h.es.indices.put_settings(
             index=conn.index, settings={"index.blocks.write": False}
@@ -256,8 +267,10 @@ def scenario_blocked():
         # The position moves with every idle checkpoint before the blocked changes, so what counts is that none of them is missing afterwards.
         h.record(
             label,
-            job["status"] == "error"
-            and "can't be written" in (job.get("error") or "")
+            "can't be written" in last_error(job)
+            and detail["missing_while_blocked"] == 50
+            and not detail["rejected_document_count"]
+            and detail["jobs"] == ["in_progress"]
             and detail["converged_after"],
             **detail,
         )
@@ -326,6 +339,7 @@ def scenario_lag():
         )
         writer.stop()
 
+        # The health of a streaming job is on its job document, the connector document has none.
         # Elasticsearch takes 1.5 seconds per bulk request of 50 operations: 33 operations per second against 400 written.
         faults(bulk_delay=1.5)
         writer = h.Writer(conn.coll, rate=400, seed=6)
@@ -340,7 +354,7 @@ def scenario_lag():
         diff = h.wait_converged(conn, timeout=120, label="after Elasticsearch was slow")
         h.record(
             f"{label}.slow_elasticsearch",
-            slow["max"] is not None and slow["max"] > 10 and "lagging" in slow["issues"] and "lagging" in slow["connector_issues"]
+            slow["max"] is not None and slow["max"] > 10 and "lagging" in slow["issues"] and "sync_health" not in connector_doc(conn)
             and behind_warnings >= 1 and recovered["max"] is not None and recovered["max"] < 15 and bool(diff and diff.ok),
             slow=slow, recovered=recovered, written=sum(v for k, v in applied.items() if k != "errors"),
             behind_warnings=behind_warnings, caught_up_logged=svc.log_count("Streaming sync caught up"),

@@ -49,6 +49,19 @@ def log_since(service, offset):
         return f.read()
 
 
+def claim(conn):
+    job = conn.streaming_job() or {}
+    return {k: job.get(k) for k in ("worker_id", "write_epoch", "status")}
+
+
+def content_writes(conn):
+    """Write operations the index applied, counted by Elasticsearch."""
+    indexing = h.es.indices.stats(index=conn.index, metric="indexing")["_all"][
+        "primaries"
+    ]["indexing"]
+    return indexing["index_total"] + indexing["delete_total"]
+
+
 def main():
     iterations = int(sys.argv[1])
     idle = arg("--idle", 60)
@@ -85,9 +98,8 @@ def main():
     open(b.log_path, "w").close()
     passed = 0
     try:
-        conn.configure()
+        conn.configure(streaming=True)
         conn.full_sync()
-        conn.set_keep_alive(True)
         h.wait_for(
             "streaming job",
             lambda: [j for j in conn.jobs("streaming") if j["status"] == "in_progress"],
@@ -99,6 +111,7 @@ def main():
             conn.coll.update_many({}, {"$inc": {"v": 1}})
             h.wait_converged(conn, timeout=120, label=f"#{i} before the full sync")
             faults(bulk_delay=1.0)
+            claim_of_a = claim(conn)
             full_id = conn.create_job("full")
             h.wait_for(
                 "A to run the full sync",
@@ -111,6 +124,7 @@ def main():
             a.pause()
             faults()
             frozen_at = time.monotonic()
+            b_offset = os.path.getsize(b.log_path)
             b.start()
             failed = conn.wait_job(
                 full_id, ("error", "completed", "canceled"), idle + 400
@@ -120,12 +134,14 @@ def main():
             )
             h.wait_for(
                 "B to stream",
-                lambda: (
-                    [j for j in conn.jobs("streaming") if j["status"] == "in_progress"]
-                    and "Executing streaming sync" in log_since(b, 0)
+                lambda b_offset=b_offset, claim_of_a=claim_of_a: (
+                    "Executing streaming sync" in log_since(b, b_offset)
+                    and claim(conn)["status"] == "in_progress"
+                    and claim(conn)["worker_id"] != claim_of_a["worker_id"]
                 ),
                 240,
             )
+            claim_of_b = claim(conn)
             writer = h.Writer(
                 conn.coll, rate=400, seed=2000 + i, mix=(1, 6, 1, 3), keep=7000
             )
@@ -134,6 +150,7 @@ def main():
             time.sleep(rng.uniform(10, 15))
             applied = writer.stop()
             before = h.wait_converged(conn, timeout=240, label=f"#{i} before A returns")
+            writes_before = content_writes(conn)
             a.resume()
             try:
                 h.wait_for(
@@ -159,10 +176,20 @@ def main():
                 "a_stopped_as_stale": a_log.count("no longer runs the sync job") + a_log.count("took the sync job over"),
                 "rejected_by_version": a_log.count("because a later claim of the connector wrote it"),
                 "full_job_status_after": job["status"], "connector_last_sync_status": conn.doc().get("last_sync_status"),
+                "claim_of_a": claim_of_a, "claim_of_b": claim_of_b, "claim_after": claim(conn),
+                "content_writes_after_a_returned": content_writes(conn) - writes_before,
                 "after": after.summary(),
                 "samples": {k: getattr(after, k)[:2] for k in ("missing", "resurrected", "stale") if getattr(after, k)},
             }  # fmt: skip
-            ok = detail["converged_before"] and after.ok and job["status"] == "error"
+            # Nothing writes to MongoDB since B converged, so every write the index applied after that is one of A.
+            ok = (
+                detail["converged_before"]
+                and after.ok
+                and job["status"] == "error"
+                and claim_of_b["write_epoch"] > claim_of_a["write_epoch"]
+                and detail["claim_after"] == claim_of_b
+                and detail["content_writes_after_a_returned"] == 0
+            )
             passed += ok
             h.record(label, ok, **detail)
             b.stop()
