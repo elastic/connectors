@@ -3,6 +3,7 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+import time
 from functools import cached_property
 
 from connectors.config import streaming_takeover_timeout
@@ -12,6 +13,7 @@ from connectors.services.job_execution import JobExecutionService
 from connectors.streaming_state import (
     has_streaming_streams,
     plan_refresh,
+    restart_delay,
     streaming_enabled,
 )
 from connectors.utils import get_source_klass
@@ -28,6 +30,8 @@ class StreamingSyncJobExecutionService(JobExecutionService):
         super().__init__(config, "streaming_sync_job_execution_service")
         # The tasks of the jobs this service started, by job id.
         self._job_tasks = {}
+        # The claims that failed in a row and the time of the next attempt, by job id.
+        self._failed_claims = {}
 
     @cached_property
     def display_name(self):
@@ -68,6 +72,22 @@ class StreamingSyncJobExecutionService(JobExecutionService):
             job, streaming_takeover_timeout(self.service_config)
         )
 
+    async def _poll(self, native_service_types, connector_ids):
+        self.logger.debug(
+            f"Polling every {self.idling} seconds for {self.display_name}"
+        )
+        # The streaming job of a connector is read by an id that comes from the connector, so the connectors are read first.
+        supported_connector_ids = await self._read_supported_connector_ids(
+            native_service_types, connector_ids
+        )
+        if len(supported_connector_ids) == 0:
+            self.logger.debug(
+                f"There's no supported connectors found with native service types [{', '.join(native_service_types)}] or connector ids [{', '.join(connector_ids)}]"
+            )
+            return
+        async for sync_job in self._jobs_to_run(sorted(supported_connector_ids)):
+            await self._sync(sync_job)
+
     async def _jobs_to_run(self, connector_ids):
         async for sync_job in self.sync_job_index.streaming_jobs(connector_ids):
             if sync_job.status in CLAIMABLE:
@@ -98,6 +118,12 @@ class StreamingSyncJobExecutionService(JobExecutionService):
         ):
             sync_job.log_debug("A content sync is waiting or running, skip the job...")
             return
+        _, retry_at = self._failed_claims.get(sync_job.id, (0, 0))
+        if time.monotonic() < retry_at:
+            sync_job.log_debug(
+                f"The last claim failed, the next attempt is in {int(retry_at - time.monotonic()) + 1} seconds"
+            )
+            return
         running = set(self.sync_job_pool.tasks)
         await super()._sync(sync_job)
         self._job_tasks = {
@@ -105,3 +131,19 @@ class StreamingSyncJobExecutionService(JobExecutionService):
         }
         for task in set(self.sync_job_pool.tasks) - running:
             self._job_tasks[sync_job.id] = task
+
+    def _job_started(self, sync_job, sync_job_runner, task):
+        task.add_done_callback(
+            lambda _: self._claim_ended(sync_job, sync_job_runner.streaming_claim)
+        )
+
+    def _claim_ended(self, sync_job, claimed):
+        if claimed:
+            self._failed_claims.pop(sync_job.id, None)
+        elif claimed is False:
+            failures = self._failed_claims.get(sync_job.id, (0, 0))[0] + 1
+            delay = restart_delay(failures)
+            self._failed_claims[sync_job.id] = (failures, time.monotonic() + delay)
+            sync_job.log_warning(
+                f"Could not claim the streaming sync {failures} times in a row, the next attempt is in {delay} seconds"
+            )

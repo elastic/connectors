@@ -267,8 +267,21 @@
 #service.service_types: []
 #
 #
-##  The interval (in seconds) to poll connectors from Elasticsearch.
-#service.idling: 30
+##  The interval (in seconds) to poll connectors and sync jobs from Elasticsearch.
+##    A requested sync starts and a changed connector is picked up within this time.
+#service.idling: 3
+#
+#
+##  The time (in seconds) to wait before the next poll when a poll failed.
+##    A connector whose scheduling failed and a sync job that failed to start
+##    are skipped for this time while the other connectors and jobs keep being polled.
+##    `service.idling` is used when it is longer.
+#service.idling_after_error: 30
+#
+#
+##  The interval (in seconds) to validate the configuration of a connector and ping its data source.
+##    A changed configuration and edited sync rules are validated on the next poll.
+#service.data_source_check_interval: 30
 #
 #
 ##  Whether the service wakes up as soon as a connector or sync job it has to act on is written,
@@ -291,6 +304,11 @@
 ##  The interval (in seconds) to discover the streams of a connected connector again.
 ##    The streams are also discovered when the connector has no catalog and when its configuration changes.
 #service.catalog_discovery_interval: 300
+#
+#
+##  The number of discoveries in a row a stream can be missing from before it leaves the catalog.
+##    Until then its entry stays, marked as unreadable.
+#service.catalog_missing_stream_discoveries: 3
 #
 #
 ##  The maximum number of retries for pre-flight check.

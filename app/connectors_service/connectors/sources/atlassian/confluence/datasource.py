@@ -1069,4 +1069,6 @@ class ConfluenceDataSource(BaseDataSource):
 
                 async for item in self._consumer():
                     yield item
-            await self.fetchers.join()
+            # A page, blog post or attachment listing that failed part-way must
+            # fail the sync; otherwise a full sync deletes what it did not reach.
+            await self.fetchers.join(raise_on_error=True)

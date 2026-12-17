@@ -11,6 +11,7 @@ from google.protobuf import json_format
 from google.protobuf.struct_pb2 import Struct
 
 from connectors.agent.config import ConnectorsAgentConfigurationWrapper
+from connectors.config import add_defaults
 from connectors.es.client import ESClient
 
 CONNECTOR_ID = "test-connector"
@@ -508,3 +509,11 @@ def test_agent_config_waits_for_changes_by_default():
 
     assert config_wrapper.get()["service"]["wait_for_changes"] is True
     assert config_wrapper.get()["service"]["wait_for_changes_min_interval"] == 1
+
+
+def test_agent_config_uses_the_service_polling_defaults():
+    service = prepare_config_wrapper().get()["service"]
+    defaults = add_defaults({})["service"]
+
+    for setting in ("idling", "idling_after_error", "data_source_check_interval"):
+        assert service[setting] == defaults[setting]

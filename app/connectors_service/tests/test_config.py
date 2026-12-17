@@ -233,3 +233,17 @@ def test_waiting_for_changes_can_be_turned_off():
     service = add_defaults({"service": {"wait_for_changes": False}})["service"]
 
     assert service["wait_for_changes"] is False
+
+
+def test_service_polls_every_few_seconds_by_default():
+    service = add_defaults({})["service"]
+
+    assert service["idling"] == 3
+    assert service["idling_after_error"] == 30
+    assert service["data_source_check_interval"] == 30
+
+
+def test_explicit_idling_is_kept():
+    service = add_defaults({"service": {"idling": 30}})["service"]
+
+    assert service["idling"] == 30

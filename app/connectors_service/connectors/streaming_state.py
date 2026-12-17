@@ -342,8 +342,12 @@ def plan_refresh(job, connector, source_klass, forget=False):
             refresh.streams[name] = None
             refresh.result.pop(name, None)
             removed.append(name)
+    discovered = _catalog_keys(connector)
     for name, definition in wanted.items():
         stream = job.streams.get(name)
+        if stream is not None and name not in discovered:
+            # A catalog without the stream does not say that its key changed.
+            definition = stream.get("definition") or definition
         entry = None
         if stream is None and not (unseen and name in states):
             added.append(name)
