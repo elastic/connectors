@@ -1534,29 +1534,44 @@ class SyncJobIndex(ESIndex):
 
             return api_response["_id"]
 
-    async def pending_jobs(self, connector_ids, job_types):
-        """Yields the pending and suspended jobs of `connector_ids`, of every connector when it is None."""
-        if not job_types:
-            return
+    def _pending_jobs_query(self, job_types, connector_ids=None):
         if not isinstance(job_types, list):
             job_types = [str(job_types)]
-        query = {
-            "bool": {
-                "must": [
-                    {
-                        "terms": {
-                            "status": [
-                                JobStatus.PENDING.value,
-                                JobStatus.SUSPENDED.value,
-                            ]
-                        }
-                    },
-                    {"terms": {"job_type": job_types}},
-                ]
-            }
-        }
+        must = [
+            {
+                "terms": {
+                    "status": [
+                        JobStatus.PENDING.value,
+                        JobStatus.SUSPENDED.value,
+                    ]
+                }
+            },
+            {"terms": {"job_type": job_types}},
+        ]
         if connector_ids is not None:
-            query["bool"]["must"].insert(1, {"terms": {"connector.id": connector_ids}})
+            must.insert(1, {"terms": {"connector.id": connector_ids}})
+        return {"bool": {"must": must}}
+
+    async def has_pending_jobs(self, job_types):
+        """Whether any connector has a pending or suspended job, in one search that returns no documents."""
+        if not job_types:
+            return False
+        response = await self._retrier.execute_with_retry(
+            partial(
+                self.client.search,
+                index=self.index_name,
+                query=self._pending_jobs_query(job_types),
+                size=0,
+                terminate_after=1,
+                expand_wildcards="hidden",
+            )
+        )
+        return response["hits"]["total"]["value"] > 0
+
+    async def pending_jobs(self, connector_ids, job_types):
+        if not job_types:
+            return
+        query = self._pending_jobs_query(job_types, connector_ids)
         sort = [{"created_at": Sort.ASC.value}]
         async for job in self.get_all_docs(query=query, sort=sort):
             yield job
