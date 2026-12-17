@@ -15,6 +15,7 @@ from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import UUID
 
+import aiofiles.os
 import bson
 import pytest
 from bson import (
@@ -48,6 +49,10 @@ from connectors_sdk.source import (
 )
 from connectors_sdk.utils import hash_id
 from elastic_transport import JsonSerializer
+from pymongo import AsyncMongoClient
+from pymongo.asynchronous.client_session import AsyncClientSession
+from pymongo.asynchronous.collection import AsyncCollection
+from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import (
     AutoReconnect,
     ConfigurationError,
@@ -55,6 +60,7 @@ from pymongo.errors import (
     ExecutionTimeout,
     OperationFailure,
 )
+from pymongo.read_preferences import ReadPreference
 
 from connectors.catalog import CatalogPublisher
 from connectors.dead_letter import framework_configuration
@@ -119,6 +125,18 @@ def read_timeouts():
 
     with mock.patch(f"{DATASOURCE}.pymongo.timeout", timeout):
         yield seconds, running
+
+
+class AsyncCursorMock(AsyncIterator):
+    def __init__(self, items, reusable=False):
+        super().__init__(items=items, reusable=reusable)
+        self.closed = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        self.closed = True
 
 
 @asynccontextmanager
@@ -344,7 +362,7 @@ def build_resp():
     class Docs(dict):
         def __init__(self):
             self["cursor"] = self
-            self["id"] = "1234"
+            self["id"] = 0
             self["firstBatch"] = [doc1, doc2]
             self["nextBatch"] = []
 
@@ -368,15 +386,7 @@ async def test_get_docs():
 
 
 @pytest.mark.asyncio
-@mock.patch(
-    "pymongo.synchronous.topology.Topology._select_servers_loop",
-    lambda *x: [mock.MagicMock()],
-)
-@mock.patch(
-    "pymongo.synchronous.mongo_client.MongoClient._run_operation",
-    lambda *xi, **kw: build_resp(),
-)
-async def test_ping_when_called_then_does_not_raise(*args):
+async def test_ping_when_called_then_does_not_raise():
     admin_mock = Mock()
     command_mock = AsyncMock()
     admin_mock.command = command_mock
@@ -389,6 +399,8 @@ async def test_ping_when_called_then_does_not_raise(*args):
     async with create_mongo_source() as source:
         with mock.patch.object(source, "get_client", return_value=MockedClient()):
             await source.ping()
+
+        command_mock.assert_awaited_once_with("ping")
 
 
 @pytest.mark.asyncio
@@ -420,9 +432,8 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_find_present():
             client_mock = mock_client.return_value = mongo_client()
             database_mock = client_mock.__getitem__.return_value
 
-            collection_mock = MagicMock()
-            collection_mock.find = AsyncIterator(items=[{"_id": 1}])
-            database_mock.__getitem__.return_value = collection_mock
+            collection_mock = database_mock.__getitem__.return_value
+            collection_mock.find = AsyncCursorMock(items=[{"_id": 1}])
 
             async for _ in source.get_docs(filtering):
                 pass
@@ -431,6 +442,7 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_find_present():
             assert find_call_kwargs[0] == filtering.get_advanced_rules().get("find") | {
                 "session": client_mock.start_session.return_value
             }
+            assert collection_mock.find.closed
 
 
 @pytest.mark.asyncio
@@ -480,17 +492,18 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_aggregate_present(
             client_mock = mock_client.return_value = mongo_client()
             database_mock = client_mock.__getitem__.return_value
 
-            collection_mock = MagicMock()
-            collection_mock.aggregate = AsyncIterator(items=[{"_id": 1}])
-            database_mock.__getitem__.return_value = collection_mock
+            cursor_mock = AsyncCursorMock(items=[{"_id": 1}])
+            collection_mock = database_mock.__getitem__.return_value
+            collection_mock.aggregate.return_value = cursor_mock
 
             async for _ in source.get_docs(filtering):
                 pass
 
-            aggregate_call_kwargs = collection_mock.aggregate.call_kwargs
-            assert aggregate_call_kwargs[0] == filtering.get_advanced_rules().get(
-                "aggregate"
-            ) | {"session": client_mock.start_session.return_value}
+            collection_mock.aggregate.assert_awaited_once_with(
+                **filtering.get_advanced_rules().get("aggregate"),
+                session=client_mock.start_session.return_value,
+            )
+            assert cursor_mock.closed
 
 
 class Unserializable:
@@ -499,28 +512,32 @@ class Unserializable:
 
 
 def mongo_client(ping_response=None, collection_type="collection"):
-    client = MagicMock()
-    client.admin.command = AsyncMock(return_value=ping_response or {})
-    client.start_session = AsyncMock()
-    client.__getitem__.return_value.list_collections = AsyncMock(
-        return_value=AsyncIterator(
-            items=[{"name": DEFAULT_COLLECTION, "type": collection_type}],
-            reusable=True,
-        )
+    """A client with the methods of `AsyncMongoClient`, so awaiting one that is no coroutine fails and so does a missing `await`."""
+    client = MagicMock(spec=AsyncMongoClient)
+    client.admin = MagicMock(spec=AsyncDatabase)
+    client.admin.command.return_value = ping_response or {}
+    database = client.__getitem__.return_value = MagicMock(spec=AsyncDatabase)
+    database.__getitem__.return_value = MagicMock(spec=AsyncCollection)
+    database.list_collections.return_value = AsyncCursorMock(
+        items=[{"name": DEFAULT_COLLECTION, "type": collection_type}],
+        reusable=True,
     )
+    client.start_session.return_value = MagicMock(spec=AsyncClientSession)
     return client
 
 
-def future_with_result(result):
-    future = asyncio.Future()
-    future.set_result(result)
-
-    return future
+def patch_async(target, **kwargs):
+    return mock.patch(target, new_callable=AsyncMock, **kwargs)
 
 
-LIST_DATABASE_NAMES = "motor.motor_asyncio.AsyncIOMotorClient.list_database_names"
-LIST_COLLECTION_NAMES = "motor.motor_asyncio.AsyncIOMotorDatabase.list_collection_names"
-VALIDATE_COLLECTION = "motor.motor_asyncio.AsyncIOMotorDatabase.validate_collection"
+LIST_DATABASE_NAMES = (
+    "pymongo.asynchronous.mongo_client.AsyncMongoClient.list_database_names"
+)
+LIST_COLLECTION_NAMES = (
+    "pymongo.asynchronous.database.AsyncDatabase.list_collection_names"
+)
+VALIDATE_COLLECTION = "pymongo.asynchronous.database.AsyncDatabase.validate_collection"
+CLIENT_CLASS = "connectors.sources.mongo.datasource.AsyncMongoClient"
 
 
 @pytest.mark.asyncio
@@ -529,10 +546,8 @@ async def test_validate_config_when_database_name_invalid_then_raises_exception(
     configured_database_name = "something"
 
     with (
-        mock.patch(LIST_COLLECTION_NAMES, return_value=future_with_result([])),
-        mock.patch(
-            LIST_DATABASE_NAMES, return_value=future_with_result(server_database_names)
-        ),
+        patch_async(LIST_COLLECTION_NAMES, return_value=[]),
+        patch_async(LIST_DATABASE_NAMES, return_value=server_database_names),
     ):
         async with create_mongo_source(
             database=configured_database_name,
@@ -558,14 +573,12 @@ async def test_validate_config_when_collection_name_invalid_then_raises_exceptio
     configured_collection_name = "third"
 
     with (
-        mock.patch(
-            LIST_DATABASE_NAMES, return_value=future_with_result(server_database_names)
-        ),
-        mock.patch(
+        patch_async(LIST_DATABASE_NAMES, return_value=server_database_names),
+        patch_async(
             LIST_COLLECTION_NAMES,
             side_effect=[
-                future_with_result([]),
-                future_with_result(server_collection_names),
+                [],
+                server_collection_names,
             ],
         ),
     ):
@@ -585,14 +598,14 @@ async def test_validate_config_when_collection_name_invalid_then_raises_exceptio
 @pytest.mark.asyncio
 async def test_validate_config_when_collection_lookup_unauthorized_and_collection_not_listed():
     with (
-        mock.patch(
+        patch_async(
             LIST_COLLECTION_NAMES,
             side_effect=[
                 OperationFailure("Unauthorized"),
-                future_with_result(["first"]),
+                ["first"],
             ],
         ),
-        mock.patch(LIST_DATABASE_NAMES, return_value=future_with_result(["hello"])),
+        patch_async(LIST_DATABASE_NAMES, return_value=["hello"]),
     ):
         async with create_mongo_source(database="hello", collection="second") as source:
             with pytest.raises(ConfigurableFieldValueError) as e:
@@ -605,14 +618,14 @@ async def test_validate_config_when_collection_lookup_unauthorized_and_collectio
 @pytest.mark.asyncio
 async def test_validate_config_when_collection_lookup_unauthorized_and_collection_listed():
     with (
-        mock.patch(
+        patch_async(
             LIST_COLLECTION_NAMES,
             side_effect=[
                 OperationFailure("Unauthorized"),
-                future_with_result(["first", "second"]),
+                ["first", "second"],
             ],
         ),
-        mock.patch(LIST_DATABASE_NAMES, return_value=future_with_result(["hello"])),
+        patch_async(LIST_DATABASE_NAMES, return_value=["hello"]),
     ):
         async with create_mongo_source(database="hello", collection="second") as source:
             await source.validate_config()
@@ -628,7 +641,7 @@ async def test_validate_config_when_collection_lookup_unauthorized_and_collectio
             id="databases-not-listable",
         ),
         pytest.param(
-            [future_with_result(["hello"])],
+            [["hello"]],
             [OperationFailure("Unauthorized"), OperationFailure("Unauthorized")],
             id="collections-not-listable",
         ),
@@ -638,8 +651,8 @@ async def test_validate_config_when_collection_access_unauthorized(
     list_database_names, list_collection_names
 ):
     with (
-        mock.patch(LIST_COLLECTION_NAMES, side_effect=list_collection_names),
-        mock.patch(LIST_DATABASE_NAMES, side_effect=list_database_names),
+        patch_async(LIST_COLLECTION_NAMES, side_effect=list_collection_names),
+        patch_async(LIST_DATABASE_NAMES, side_effect=list_database_names),
     ):
         async with create_mongo_source(database="hello", collection="second") as source:
             with pytest.raises(ConfigurableFieldValueError) as e:
@@ -656,12 +669,12 @@ async def test_validate_config_when_configuration_valid_then_does_not_raise():
     configured_collection_name = "second"
 
     with (
-        mock.patch(
+        patch_async(
             LIST_COLLECTION_NAMES,
-            return_value=future_with_result([configured_collection_name]),
+            return_value=[configured_collection_name],
         ) as list_collection_names,
-        mock.patch(LIST_DATABASE_NAMES) as list_database_names,
-        mock.patch(VALIDATE_COLLECTION) as validate_collection,
+        patch_async(LIST_DATABASE_NAMES) as list_database_names,
+        patch_async(VALIDATE_COLLECTION) as validate_collection,
     ):
         async with create_mongo_source(
             database=configured_database_name,
@@ -898,14 +911,8 @@ async def test_ssl_successful_connection(mock_ssl, certificate_value, tls_insecu
         ssl_enabled=True, ssl_ca=certificate_value, tls_insecure=tls_insecure
     ) as source:
         with (
-            mock.patch(
-                "motor.motor_asyncio.AsyncIOMotorClient.list_database_names",
-                return_value=future_with_result(["db"]),
-            ),
-            mock.patch(
-                "motor.motor_asyncio.AsyncIOMotorDatabase.list_collection_names",
-                return_value=future_with_result(["col"]),
-            ),
+            patch_async(LIST_DATABASE_NAMES, return_value=["db"]),
+            patch_async(LIST_COLLECTION_NAMES, return_value=["col"]),
         ):
             await source.validate_config()
 
@@ -931,9 +938,7 @@ async def test_one_client_serves_ping_validate_config_and_get_docs():
     database.list_collection_names = AsyncMock(return_value=[DEFAULT_COLLECTION])
     database.__getitem__.return_value = FakeCollection([{"_id": "one"}])
 
-    with mock.patch(
-        "connectors.sources.mongo.datasource.AsyncIOMotorClient", return_value=client
-    ) as client_class:
+    with mock.patch(CLIENT_CLASS, return_value=client) as client_class:
         async with create_mongo_source() as source:
             await source.ping()
             await source.validate_config()
@@ -952,25 +957,20 @@ async def test_one_client_serves_ping_validate_config_and_get_docs():
 
 @pytest.mark.asyncio
 async def test_close_closes_the_client_once():
-    client = MagicMock()
-    client.admin.command = AsyncMock()
+    client = mongo_client()
 
-    with mock.patch(
-        "connectors.sources.mongo.datasource.AsyncIOMotorClient", return_value=client
-    ):
+    with mock.patch(CLIENT_CLASS, return_value=client):
         async with create_mongo_source() as source:
             await source.ping()
             await source.close()
             await source.close()
 
-    client.close.assert_called_once()
+    client.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_close_creates_no_client():
-    with mock.patch(
-        "connectors.sources.mongo.datasource.AsyncIOMotorClient"
-    ) as client_class:
+    with mock.patch(CLIENT_CLASS) as client_class:
         async with create_mongo_source() as source:
             await source.close()
 
@@ -984,17 +984,8 @@ class FakeChangeStream:
         self.polls = list(polls)
         self.error = error
         self.alive = True
+        self.resume_token = None
         self.closed = False
-        self._opened = bool(polls) or error is None
-        self._resume_token = None
-
-    @property
-    def resume_token(self):
-        # Motor only has a token once the stream was opened.
-        if not self._opened:
-            msg = "'NoneType' object has no attribute 'resume_token'"
-            raise AttributeError(msg)
-        return self._resume_token
 
     async def try_next(self):
         if not self.polls:
@@ -1004,7 +995,7 @@ class FakeChangeStream:
             return None
         change = self.polls.pop(0)
         position = change["_id"] if change else f"idle-{len(self.polls)}"
-        self._resume_token = {"_data": position}
+        self.resume_token = {"_data": position}
         return change
 
 
@@ -1266,7 +1257,7 @@ async def test_full_sync_ends_with_the_position_it_started_at(ping_response, pos
         Checkpoint(STREAM, position, complete=True),
     ]
     # The read waits for the start position on a secondary that is behind.
-    client.start_session.assert_awaited_once_with(causal_consistency=True)
+    client.start_session.assert_called_once_with(causal_consistency=True)
     session = client.start_session.return_value
     client.admin.command.assert_awaited_once_with("ping", session=session)
     assert collection.find_calls == [
@@ -1294,7 +1285,7 @@ async def test_discover_returns_the_collection_as_one_stream(ping_response, mode
     client = mongo_client(ping_response)
     collection = client.__getitem__.return_value.__getitem__.return_value
     collection.with_options.return_value = collection
-    collection.find = AsyncIterator(
+    collection.find = AsyncCursorMock(
         items=[
             {"_id": ObjectId(), "title": "a", "views": 1, "tags": ["x"]},
             {"_id": ObjectId(), "title": None, "views": 1.5, "meta": {"a": True}},
@@ -1422,7 +1413,7 @@ async def test_internal_collections_are_not_streamed(database, collection_name):
     client = mongo_client({"operationTime": Timestamp(1700000000, 7)})
     collection = client.__getitem__.return_value.__getitem__.return_value
     collection.with_options.return_value = collection
-    collection.find = AsyncIterator(items=[{"_id": 1}], reusable=True)
+    collection.find = AsyncCursorMock(items=[{"_id": 1}], reusable=True)
 
     async with create_mongo_source(
         database=database, collection=collection_name
@@ -1455,7 +1446,7 @@ async def test_views_and_time_series_collections_are_not_streamed(collection_typ
     client = mongo_client({"operationTime": Timestamp(1700000000, 7)}, collection_type)
     collection = client.__getitem__.return_value.__getitem__.return_value
     collection.with_options.return_value = collection
-    collection.find = AsyncIterator(items=[{"_id": 1}], reusable=True)
+    collection.find = AsyncCursorMock(items=[{"_id": 1}], reusable=True)
 
     async with create_mongo_source() as source:
         source.client = client
@@ -1470,7 +1461,7 @@ async def test_views_and_time_series_collections_are_not_streamed(collection_typ
 async def test_discover_reads_dates_the_configured_conversion_refuses():
     client = mongo_client()
     collection = client.__getitem__.return_value.__getitem__.return_value
-    collection.with_options.return_value.find = AsyncIterator(items=[])
+    collection.with_options.return_value.find = AsyncCursorMock(items=[])
 
     async with create_mongo_source() as source:
         source.client = client
@@ -1706,10 +1697,12 @@ class FakeCollection:
         self.failures = list(failures)
         self.find_calls = []
         self.cursors = []
+        self.find_cursors = []
         self.codec_options = CodecOptions()
         self.estimated_document_count = AsyncMock(return_value=len(docs))
-        self.database = MagicMock()
-        self.aggregate = AsyncIterator(items=[], reusable=True)
+        self.database = MagicMock(spec=AsyncDatabase)
+        self.aggregate = AsyncMock(return_value=AsyncCursorMock(items=[]))
+        self.watch = AsyncMock(spec=AsyncCollection.watch)
 
     def _scan(self, query, kwargs):
         docs = [copy.deepcopy(doc) for doc in self.docs]
@@ -1728,7 +1721,9 @@ class FakeCollection:
     def find(self, query=None, **kwargs):
         query = query or kwargs.get("filter")
         self.find_calls.append({"filter": query} | kwargs if query else kwargs)
-        return self._cursor(self._scan(query, kwargs))
+        cursor = AsyncCursorMock(items=self._scan(query, kwargs))
+        self.find_cursors.append(cursor)
+        return cursor
 
     def find_raw_batches(self, **kwargs):
         self.find_calls.append(kwargs)
@@ -1742,10 +1737,6 @@ class FakeCollection:
         )
         self.cursors.append(cursor)
         return cursor
-
-    async def _cursor(self, docs):
-        for doc in docs:
-            yield doc
 
 
 @asynccontextmanager
@@ -1955,7 +1946,7 @@ async def test_advanced_rules_are_resumed_when_they_read_the_whole_collection(
     docs = [{"_id": i} for i in range(1, 6)]
     filtering = Filter({"advanced_snippet": {"value": rule}})
     async with full_sync_source(docs) as (source, collection):
-        collection.aggregate = AsyncIterator(items=copy.deepcopy(docs))
+        collection.aggregate.return_value = AsyncCursorMock(items=copy.deepcopy(docs))
         session = source.client.start_session.return_value
         items = [item async for item in source.get_docs(filtering)]
 
@@ -2089,10 +2080,17 @@ async def test_every_read_of_a_full_sync_has_a_time_limit(read_timeouts, read_or
                 running()
                 yield raw
 
+        # `watch` of the async client is the read that opens the stream.
+        async def watch(*args, **kwargs):
+            running()
+            return changes
+
+        collection.watch.side_effect = watch
         with mock.patch.object(FakeRawCursor, "__aiter__", answers):
             async for _ in source.get_docs():
                 pass
 
+    assert collection.watch.await_count == (1 if read_order == "_id" else 0)
     assert len(seconds) >= 3
     assert set(seconds) == {READ_TIMEOUT_SECONDS}
 
@@ -2102,21 +2100,27 @@ async def test_every_read_of_a_change_stream_has_a_time_limit(read_timeouts):
     seconds, running = read_timeouts
     async with streaming_source(
         [change("insert", 1, {"n": 1}), None], {"resume_token": {"_data": "s"}}
-    ) as (source, _, changes):
+    ) as (source, collection, changes):
         poll = changes.try_next
 
         async def try_next():
             running()
             return await poll()
 
+        # `watch` of the async client is the read that opens the stream.
+        async def watch(*args, **kwargs):
+            running()
+            return changes
+
         changes.try_next = try_next
+        collection.watch.side_effect = watch
         docs = source.get_docs_streaming()
         async for item in docs:
             if isinstance(item, StreamPosition):
                 break
         await docs.aclose()
 
-    assert seconds == [READ_TIMEOUT_SECONDS, READ_TIMEOUT_SECONDS]
+    assert seconds == [READ_TIMEOUT_SECONDS] * 3
 
 
 @pytest.mark.asyncio
@@ -2139,8 +2143,9 @@ async def test_chunk_that_runs_into_its_time_limit_is_read_again():
 async def test_view_is_read_without_an_order_and_without_checkpoints():
     docs = [{"_id": i} for i in range(1, 6)]
     async with full_sync_source(docs) as (source, collection):
-        source.client.__getitem__.return_value.list_collections = AsyncMock(
-            return_value=AsyncIterator(items=[{"name": "col", "type": "view"}])
+        database = source.client.__getitem__.return_value
+        database.list_collections.return_value = AsyncCursorMock(
+            items=[{"name": "col", "type": "view"}]
         )
         items = [item async for item in source.get_docs()]
 
@@ -2195,7 +2200,7 @@ async def test_read_on_a_connection_without_sessions_continues_with_a_new_client
     assert collection.find_calls[2]["min"] == {"_id": 2}
     # The driver keeps the connection it opened while the server was starting, only a new client has others.
     assert (closed, created) == (1, 1)
-    assert client.start_session.await_count == 2
+    assert client.start_session.call_count == 2
     # The new session waits for what the old one had read.
     session.advance_operation_time.assert_called_once_with(Timestamp(1700000050, 2))
     session.advance_cluster_time.assert_called_once_with(
@@ -2486,14 +2491,12 @@ async def test_probe_that_runs_into_its_time_limit_found_the_position():
 
 @pytest.mark.asyncio
 async def test_oplog_window_knows_an_oplog_that_was_never_truncated():
-    client = MagicMock()
+    client = mongo_client()
     oplog = client.__getitem__.return_value.__getitem__.return_value
-    oplog.find_one = AsyncMock(
-        side_effect=[
-            {"ts": Timestamp(100, 1), "o": {"msg": "initiating set"}},
-            {"ts": Timestamp(400, 3)},
-        ]
-    )
+    oplog.find_one.side_effect = [
+        {"ts": Timestamp(100, 1), "o": {"msg": "initiating set"}},
+        {"ts": Timestamp(400, 3)},
+    ]
 
     assert await oplog_window(client) == OplogWindow(
         Timestamp(100, 1), Timestamp(400, 3), truncated=False
@@ -2518,7 +2521,7 @@ async def test_full_sync_reads_the_change_stream_when_streaming_is_in_use(
 ):
     synced = {STREAM: Checkpoint(STREAM, last_state, complete=True)}
     async with full_sync_source([{"_id": 1}], synced=synced) as (source, collection):
-        collection.watch = Mock(return_value=fake_changes([None]))
+        collection.watch.return_value = fake_changes([None])
         source.client.start_session.return_value.operation_time = None
         if selected_mode is not None:
             source.set_selected_streams(
@@ -2534,7 +2537,7 @@ async def test_full_sync_reads_the_change_stream_when_streaming_is_in_use(
 async def test_full_sync_reads_the_change_stream_when_the_streaming_job_has_a_position():
     synced = {STREAM: Checkpoint(STREAM, {"cluster_time": [1, 1]}, complete=True)}
     async with full_sync_source([{"_id": 1}], synced=synced) as (source, collection):
-        collection.watch = Mock(return_value=fake_changes([None]))
+        collection.watch.return_value = fake_changes([None])
         source.client.start_session.return_value.operation_time = None
         source.set_streaming_position({"resume_token": {"_data": "saved"}})
         items = [item async for item in source.get_docs()]
@@ -2575,7 +2578,7 @@ async def tailing_source(docs, streams, checkpoint=None, read_until=None, **conf
         source,
         collection,
     ):
-        collection.watch = Mock(side_effect=list(streams))
+        collection.watch.side_effect = list(streams)
         session = source.client.start_session.return_value
         session.operation_time = read_until
         with mock.patch(f"{DATASOURCE}.asyncio.sleep", AsyncMock()):
@@ -2639,7 +2642,7 @@ async def test_interrupted_full_sync_continues_its_change_stream_after_the_saved
         },
     )
     async with full_sync_source(docs, saved) as (source, collection):
-        collection.watch = Mock(return_value=fake_changes([None]))
+        collection.watch.return_value = fake_changes([None])
         source.client.start_session.return_value.operation_time = None
         items = [item async for item in source.get_docs()]
 
@@ -2674,7 +2677,7 @@ async def test_interrupted_full_sync_does_not_repeat_changes_a_streaming_sync_ap
         },
     )
     async with full_sync_source(docs, saved) as (source, collection):
-        collection.watch = Mock(return_value=fake_changes([None]))
+        collection.watch.return_value = fake_changes([None])
         source.client.start_session.return_value.operation_time = None
         if streamed is not None:
             source.set_streaming_position({"resume_token": {"_data": streamed}})
@@ -2912,7 +2915,7 @@ async def test_streaming_checkpoints_carry_the_time_of_the_resume_token():
 
         async def try_next():
             polled = await poll()
-            changes._resume_token = {"_data": "8269000000000000012B"}
+            changes.resume_token = {"_data": "8269000000000000012B"}
             return polled
 
         changes.try_next = try_next
@@ -2940,7 +2943,7 @@ async def test_streaming_position_of_a_token_with_type_bits_is_json():
 
         async def try_next():
             polled = await poll()
-            changes._resume_token = dict(TYPE_BITS_TOKEN)
+            changes.resume_token = dict(TYPE_BITS_TOKEN)
             return polled
 
         changes.try_next = try_next
@@ -2977,7 +2980,7 @@ async def test_full_sync_stores_and_continues_from_a_token_with_type_bits():
     async with full_sync_source(docs, saved) as (source, collection):
         changes = fake_changes([None])
         changes._resume_token = dict(TYPE_BITS_TOKEN)
-        collection.watch = Mock(return_value=changes)
+        collection.watch.return_value = changes
         source.client.start_session.return_value.operation_time = None
         items = [item async for item in source.get_docs()]
 
@@ -3248,7 +3251,7 @@ async def test_discover_without_typed_ids_offers_no_streaming():
     client = mongo_client({"operationTime": Timestamp(1700000000, 7)})
     collection = client.__getitem__.return_value.__getitem__.return_value
     collection.with_options.return_value = collection
-    collection.find = AsyncIterator(items=[{"_id": 1}])
+    collection.find = AsyncCursorMock(items=[{"_id": 1}])
 
     async with create_mongo_source(typed_document_ids=False) as source:
         source.client = client
@@ -3273,7 +3276,7 @@ async def test_turning_typed_ids_on_needs_a_full_sync_before_streaming():
 
     docs = [{"_id": 1}, {"_id": 2}]
     async with full_sync_source(docs, synced=synced) as (source, collection):
-        collection.watch = Mock(return_value=fake_changes([None, None]))
+        collection.watch.return_value = fake_changes([None, None])
         source.client.start_session.return_value.operation_time = None
         source.set_selected_streams(
             [SelectedStream(name=STREAM, sync_mode="streaming")]
@@ -3293,7 +3296,7 @@ async def test_turning_typed_ids_off_writes_the_released_ids_and_ends_streaming(
         source,
         collection,
     ):
-        collection.watch = Mock()
+        collection.watch.reset_mock()
         items = [item async for item in source.get_docs()]
 
         with pytest.raises(StreamingResyncRequired):
@@ -3516,3 +3519,202 @@ async def test_every_path_gives_an_overlong_id_the_same_typed_id(value):
     ]
     assert doc_ids(full) == [expected, expected]
     assert full[1][2] == "delete"
+
+
+CA_PEM = "-----BEGIN CERTIFICATE----- Valid-Certificate -----END CERTIFICATE-----"
+
+
+@pytest.mark.asyncio
+@mock.patch("ssl.SSLContext.load_verify_locations", return_value=True)
+async def test_close_closes_the_client_before_it_removes_the_ca_file(mock_ssl):
+    closed_with_file = []
+    original_close = AsyncMongoClient.close
+
+    async def tracked_close(self):
+        closed_with_file.append(await aiofiles.os.path.exists(cert_path))
+        await original_close(self)
+
+    async with create_mongo_source(ssl_enabled=True, ssl_ca=CA_PEM) as source:
+        with mock.patch.object(AsyncMongoClient, "close", tracked_close):
+            client = source.get_client()
+            assert isinstance(client, AsyncMongoClient)
+            cert_path = client._init_kwargs["tlsCAFile"]
+            # A client with a `mongodb+srv` host reads the file again when it first connects.
+            assert await aiofiles.os.path.exists(cert_path)
+            await source.close()
+
+        assert closed_with_file == [True]
+        assert not await aiofiles.os.path.exists(cert_path)
+        assert source.client is None
+
+
+@pytest.mark.asyncio
+@mock.patch("ssl.SSLContext.load_verify_locations", return_value=True)
+async def test_a_client_that_can_not_be_created_leaves_no_ca_file(mock_ssl):
+    created = []
+
+    failure = ConfigurationError("bad host")
+
+    def failing_client(host, **params):
+        created.append(params["tlsCAFile"])
+        raise failure
+
+    async with create_mongo_source(ssl_enabled=True, ssl_ca=CA_PEM) as source:
+        with (
+            mock.patch(CLIENT_CLASS, side_effect=failing_client),
+            pytest.raises(ConfigurationError),
+        ):
+            source.get_client()
+
+        assert len(created) == 1
+        assert not await aiofiles.os.path.exists(created[0])
+        assert source.client is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rule, collection_type, closed",
+    [
+        (None, "collection", "chunk"),
+        (None, "view", "find"),
+        ({"find": {"filter": {"a": 1}}}, "collection", "find"),
+        ({"aggregate": {"pipeline": []}}, "collection", "aggregate"),
+    ],
+    ids=["chunks", "view", "find", "aggregate"],
+)
+async def test_get_docs_closes_cursor_and_session_on_early_exit(
+    rule, collection_type, closed
+):
+    filtering = None if rule is None else Filter({"advanced_snippet": {"value": rule}})
+    docs = [{"_id": i} for i in range(1, 6)]
+    async with full_sync_source(docs) as (source, collection):
+        database = source.client.__getitem__.return_value
+        database.list_collections.return_value = AsyncCursorMock(
+            items=[{"name": DEFAULT_COLLECTION, "type": collection_type}]
+        )
+        collection.aggregate.return_value = AsyncCursorMock(items=copy.deepcopy(docs))
+        items = source.get_docs(filtering)
+        first_doc, _ = await anext(items)
+        assert first_doc["_id"] == "int:1"
+        await items.aclose()
+        # The event loop closes the generators inside `get_docs` once nothing refers to them.
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        if closed == "chunk":
+            (cursor,) = collection.cursors
+            cursor.close.assert_awaited_once()
+        elif closed == "find":
+            (cursor,) = collection.find_cursors
+            assert cursor.closed
+        else:
+            assert collection.aggregate.return_value.closed
+        source.client.start_session.return_value.end_session.assert_awaited_once()
+        source.client.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_client_preserves_uri_options():
+    uri = (
+        "mongodb://127.0.0.1:27021/?readPreference=secondary"
+        "&retryReads=true&serverSelectionTimeoutMS=5000"
+        "&connectTimeoutMS=4000&socketTimeoutMS=6000&timeoutMS=7000"
+    )
+    async with create_mongo_source(host=uri) as source:
+        client = source.get_client()
+        assert client.options.read_preference == ReadPreference.SECONDARY
+        assert client.options.retry_reads is True
+        assert client.options.server_selection_timeout == 5.0
+        assert client.options.pool_options.connect_timeout == 4.0
+        assert client.options.pool_options.socket_timeout == 6.0
+        assert client.options.timeout == 7.0
+
+
+@pytest.mark.asyncio
+async def test_get_client_accepts_srv_uri():
+    uri = "mongodb+srv://cluster0.example.com/?retryWrites=true&w=majority"
+    async with create_mongo_source(host=uri, ssl_enabled=True) as source:
+        client = source.get_client()
+        assert isinstance(client, AsyncMongoClient)
+        assert client._resolve_srv_info["is_srv"] is True
+
+
+@pytest.mark.asyncio
+async def test_change_stream_that_can_not_be_opened_needs_a_resync():
+    failure = OperationFailure("Resume of change stream was not possible", 286)
+    async with streaming_source([], {"resume_token": {"_data": "start"}}) as (
+        source,
+        collection,
+        changes,
+    ):
+        # `watch` of the async client opens the stream, so the server refuses the position there.
+        collection.watch.side_effect = failure
+        with pytest.raises(StreamingResyncRequired, match="can't be resumed"):
+            async for _ in source.get_docs_streaming():
+                pass
+
+    collection.watch.assert_awaited_once()
+    changes.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_change_stream_that_can_not_be_opened_is_opened_again():
+    failure = AutoReconnect("connection closed")
+    async with streaming_source(
+        [change("insert", 1, {}), None], {"resume_token": {"_data": "start"}}
+    ) as (source, collection, changes):
+        collection.watch.side_effect = [failure, changes]
+        with (
+            mock.patch(f"{DATASOURCE}.asyncio.sleep", AsyncMock()) as sleep,
+            pytest.raises(StreamingResyncRequired, match="was closed"),
+        ):
+            items = []
+            async for item in source.get_docs_streaming():
+                items.append(item)
+
+    assert items[0][0]["_id"] == "int:1"
+    assert [
+        call.kwargs["resume_after"] for call in collection.watch.await_args_list
+    ] == [{"_data": "start"}, {"_data": "start"}]
+    sleep.assert_awaited_once_with(1)
+    changes.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure, error",
+    [
+        (
+            OperationFailure("Resume of change stream was not possible", 286),
+            SnapshotRestartRequired,
+        ),
+        (
+            OperationFailure("not authorized on db to execute command", 13),
+            MissingPrivilegeError,
+        ),
+    ],
+)
+async def test_change_stream_of_a_full_sync_that_can_not_be_opened(failure, error):
+    docs = [{"_id": i} for i in range(1, 4)]
+    async with tailing_source(docs, [failure]) as (source, collection, _):
+        with pytest.raises(error):
+            async for _ in source.get_docs():
+                pass
+
+    collection.watch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_change_stream_of_a_full_sync_is_opened_again_when_it_can_not_be_opened():
+    docs = [{"_id": i} for i in range(1, 4)]
+    opened = fake_changes([change("update", 1, {"n": 1}), None, None])
+    async with tailing_source(docs, [AutoReconnect("connection closed"), opened]) as (
+        source,
+        collection,
+        _,
+    ):
+        items = [item async for item in source.get_docs()]
+
+    assert doc_ids(items) == ["int:1", "int:2", "int:3", "int:1"]
+    assert collection.watch.await_count == 2
+    opened.close.assert_awaited_once()

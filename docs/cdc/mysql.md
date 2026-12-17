@@ -283,7 +283,7 @@ The reader converts the values of a row image to what `aiomysql` returns for a `
 
 | | |
 | --- | --- |
-| Licence | Apache License 2.0. Compatible with redistribution in this repository, which is under the Elastic License 2.0 and already ships Apache-2.0 dependencies such as `motor` and `pymongo`. Listed in `NOTICE.txt`. The wheel has no licence file, so `NOTICE.txt` shows the licence name without its text, as `pip-licenses` generates it |
+| Licence | Apache License 2.0. Compatible with redistribution in this repository, which is under the Elastic License 2.0 and already ships Apache-2.0 dependencies such as `pymongo`. Listed in `NOTICE.txt`. The wheel has no licence file, so `NOTICE.txt` shows the licence name without its text, as `pip-licenses` generates it |
 | Dependencies | `PyMySQL` (already a dependency, MIT) and `packaging` (already installed, Apache-2.0 or BSD-2-Clause). Pure Python, no compiled code |
 | Maintenance | 59 releases since May 2013. Eight between November 2025 and August 2026 (1.0.10 to 1.0.17), the last on 2026-08-06 |
 | Protocol | `COM_BINLOG_DUMP` and `COM_BINLOG_DUMP_GTID`, checksums, heartbeats, the optional metadata of `binlog_row_metadata=FULL` |
