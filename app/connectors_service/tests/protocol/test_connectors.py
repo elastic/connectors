@@ -2224,21 +2224,18 @@ async def test_pending_jobs(
 
 
 @pytest.mark.asyncio
-@patch("connectors.protocol.SyncJobIndex.get_all_docs")
-async def test_pending_jobs_of_any_connector(get_all_docs, set_env):
-    get_all_docs.return_value = AsyncIterator([Mock()])
+@pytest.mark.parametrize("total, expected", [(0, False), (1, True)])
+async def test_has_pending_jobs(total, expected, set_env):
     config = load_config(CONFIG)
     sync_job_index = SyncJobIndex(elastic_config=config["elasticsearch"])
+    sync_job_index.client.search = AsyncMock(
+        return_value={"hits": {"total": {"value": total}, "hits": []}}
+    )
 
-    jobs = [
-        job
-        async for job in sync_job_index.pending_jobs(
-            connector_ids=None, job_types=[JobType.FULL.value]
-        )
-    ]
+    assert await sync_job_index.has_pending_jobs([JobType.FULL.value]) is expected
 
-    assert len(jobs) == 1
-    get_all_docs.assert_called_with(
+    sync_job_index.client.search.assert_awaited_once_with(
+        index=sync_job_index.index_name,
         query={
             "bool": {
                 "must": [
@@ -2254,8 +2251,23 @@ async def test_pending_jobs_of_any_connector(get_all_docs, set_env):
                 ]
             }
         },
-        sort=[{"created_at": Sort.ASC.value}],
+        size=0,
+        terminate_after=1,
+        expand_wildcards="hidden",
     )
+    await sync_job_index.close()
+
+
+@pytest.mark.asyncio
+async def test_has_pending_jobs_without_job_types(set_env):
+    config = load_config(CONFIG)
+    sync_job_index = SyncJobIndex(elastic_config=config["elasticsearch"])
+    sync_job_index.client.search = AsyncMock()
+
+    assert await sync_job_index.has_pending_jobs([]) is False
+
+    sync_job_index.client.search.assert_not_awaited()
+    await sync_job_index.close()
 
 
 @pytest.mark.asyncio
