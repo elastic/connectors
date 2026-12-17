@@ -205,6 +205,8 @@ class Service:
             stderr=subprocess.STDOUT,
             cwd=SERVICE_DIR,
             env=env,
+            # A scenario that runs in the background has SIGINT ignored, and a service that inherits that loses a SIGINT sent while it starts.
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
         )
         log(f"service {self.name} started, pid {self.process.pid}")
         return self

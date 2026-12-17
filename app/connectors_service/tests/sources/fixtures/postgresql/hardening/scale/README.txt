@@ -1,6 +1,6 @@
 Scale and duration scenarios of the PostgreSQL hardening run.
 
-Servers: postgres:17 on 19535 (PGH_PG_PORT) with wal_level=logical, max_slot_wal_keep_size=8GB and
+Servers: postgres:17 on 19535 (PGH_PG_PORT) with wal_level=logical, max_slot_wal_keep_size=16GB (the last step of the ramp retains 8 GB) and
 shared_preload_libraries=pg_stat_statements, and an Elasticsearch with the streaming job type on 19540 (PGH_ES).
 
   ../../../../../../.venv/bin/python seed_big.py     10 million and 2 million rows
