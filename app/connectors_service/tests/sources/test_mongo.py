@@ -1123,6 +1123,7 @@ async def test_discover_returns_the_collection_as_one_stream(ping_response, mode
 async def test_collection_that_cannot_be_read_keeps_its_published_catalog():
     client = mongo_client({"operationTime": Timestamp(1700000000, 7)})
     collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.with_options.return_value = collection
     collection.find = Mock(side_effect=OperationFailure("not authorized", code=13))
     stream = {"name": STREAM, "primary_key": ["_id"]}
     connector = Mock()
