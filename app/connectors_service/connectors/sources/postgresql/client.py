@@ -587,6 +587,8 @@ class PostgreSQLClient:
                             text(f"SET TRANSACTION SNAPSHOT {quote_literal(snapshot)}")
                         )
                     except DBAPIError as e:
+                        if e.connection_invalidated:
+                            raise
                         raise SnapshotLostError from e
                 result = await connection.execute(text(query), parameters or {})
                 return list(result.keys()), result.fetchall()
@@ -598,7 +600,7 @@ class PostgreSQLClient:
         return rows
 
     async def execute(self, statement):
-        async with self.engine.connect() as connection:  # pyright: ignore
+        async with self._connection() as connection:
             await connection.execution_options(isolation_level="AUTOCOMMIT")
             # Not `text()`, which would read a colon in a quoted name as a parameter.
             await connection.exec_driver_sql(statement)
