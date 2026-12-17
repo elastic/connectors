@@ -231,7 +231,7 @@ Documents whose ids have the same text share one Elasticsearch document, and the
 Full syncs work as in earlier versions. Streaming is refused, for every collection: a stream that deletes `1` would delete the document of `"1"`, and ruling that out for a collection means knowing the type and the length of every `_id` it has and will get. With the setting off:
 
 - a full sync stores no position and never reads the change stream,
-- a streaming job fails at once with "streaming needs the setting 'Document ids with the BSON type', which is off", writes nothing and removes the stored position,
+- the streaming job is not started and writes nothing: without a position no stream has a snapshot, so the job waits as `pending`, and the scheduler puts "streaming needs the setting 'Document ids with the BSON type', which is off" into its `error` field, its events and the log,
 - the catalog offers the stream with the sync mode `full` only.
 
 #### New and existing connectors
@@ -270,7 +270,7 @@ Off to on:
 
 On to off:
 
-- The streaming job restarts its reader, fails with the message above and its position is cleared.
+- The streaming job is suspended because the configuration changed, its position is cleared and its stream goes back to `snapshot: pending`. It then waits as `pending` with the message above in `error`.
 - The next full sync writes every document under its released id, deletes the documents with the typed ids when it ends and stores no position. Documents whose released ids are equal end up as one document, and the documents that are never indexed with released ids are deleted.
 - Turning it on again is "off to on".
 
@@ -339,7 +339,7 @@ With `DATETIME_AUTO` a field holds text in most documents and a number in a few.
 | The saved token of a full sync that reads the change stream leaves the oplog while the sync is interrupted | The full sync fails, nothing is deleted, the next one starts from the beginning. |
 | The collection is dropped or renamed while a full sync reads its change stream | The same. |
 | The user lacks `find` or `changeStream`, or the role is revoked | The sync fails at once and names the action. Nothing is deleted. A streaming job is started again with the delay below and continues when the privilege is back. |
-| Elasticsearch rejects a document (mapping conflict, depth, field limit) | The document is skipped and counted, the previous copy stays. After 10 rejections in a row or 15% of the last 100 the job fails. |
+| Elasticsearch rejects a document (mapping conflict, depth, field limit) | The document is skipped and recorded on the job, the previous copy stays. The job fails when more than 1000 operations were rejected within 5 minutes and they are more than 15% of its operations in that time, see [operations.md](operations.md#rejected-documents). |
 | Collection dropped or renamed, database dropped | The job fails with "Run a full sync", `position` is cleared and the stream goes back to `snapshot: pending`. The next completed full sync takes a new snapshot. |
 | Resume token no longer in the oplog | Same. |
 | Sync rules, pipeline or the password change | The reader is suspended and continues from its position with the new settings, in a new generation of the job. |
@@ -371,7 +371,7 @@ Streaming:
 - One collection per connector.
 - Streaming needs the setting **Document ids with the BSON type**. Connectors from before that setting have it off and have to change their ids first, see [Changing the setting](#changing-the-setting).
 - When the setting is turned off and on again and no full sync completed in between, and no streaming job ran while it was off, the stored position stays and streaming continues from it. Copies under released ids that an interrupted full sync wrote in between stay in the index until the next full sync.
-- Views, time series collections, `system.` collections and the collections of the `admin`, `config` and `local` databases can't be streamed: MongoDB opens no change stream on them. Discovery offers them the sync mode full only, and a streaming job on one fails once with the reason and removes its position. Capped collections can, MongoDB 6.0 and later report the documents the cap removes.
+- Views, time series collections, `system.` collections and the collections of the `admin`, `config` and `local` databases can't be streamed: MongoDB opens no change stream on them. Discovery offers them the sync mode full only, their full sync stores no position, and the streaming job of such a connector waits as `pending` and is never started. Capped collections can, MongoDB 6.0 and later report the documents the cap removes.
 - Advanced sync rules can't be combined with streaming.
 - A basic rule change applies to changes from then on. Documents that are already indexed keep their state until the next full sync.
 - `updateLookup` reads the document when the event is processed. Intermediate versions are never indexed.

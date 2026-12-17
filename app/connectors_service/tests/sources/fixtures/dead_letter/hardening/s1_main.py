@@ -430,29 +430,34 @@ async def main():
 
         log("--- 7. feature off again")
         total_before, _, _ = await c.dead_letters()
+        generation = (await c.jobs("streaming"))[0]["generation"]
         await c.reconfigure(dead_letter_enabled=False)
 
-        async def _new_job():
+        async def _continued():
             jobs = await c.jobs("streaming", ("in_progress",))
-            return jobs[0] if jobs and jobs[0]["id"] != stream_job["id"] else None
+            return jobs[0] if jobs and jobs[0]["generation"] > generation else None
 
-        new_job = await wait_for(
-            "a streaming job with the new configuration", _new_job, 180
+        await wait_for(
+            "the streaming job to continue with the new configuration", _continued, 180
         )
         await pool.execute(
             "INSERT INTO items SELECT g, 'v' || g, 'off-' || g, null FROM generate_series(3001, 3005) g"
         )
 
+        # The counters of a streaming job start again with every generation.
         async def _five():
-            doc = await c.job(new_job["id"])
-            return doc if (doc.get("rejected_document_count") or 0) >= 5 else None
+            doc = await c.job(stream_job["id"])
+            return doc if (doc.get("rejected_document_count") or 0) == 5 else None
 
-        doc = await wait_for("5 rejections on the new streaming job", _five, 120)
+        doc = await wait_for(
+            "5 rejections in the new generation of the streaming job", _five, 120
+        )
         total, _, _ = await c.dead_letters()
         check(total == total_before, f"off again: no new entries ({total})")
+        counters = ("dead_letter_document_count", "dead_letter_failed_count")
         check(
-            not [k for k in doc if k.startswith("dead_letter")],
-            "off again: no dead letter fields on the new job",
+            not any(doc.get(key) for key in counters),
+            f"off again: the job counts no dead letter entries in its new generation ({[doc.get(key) for key in counters]})",
         )
         check(
             await c.stream_exists() == [c.stream_name],
