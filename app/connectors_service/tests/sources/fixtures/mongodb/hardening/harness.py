@@ -27,7 +27,7 @@ import uuid
 
 import bson
 from bson import ObjectId
-from elasticsearch import Elasticsearch
+from elasticsearch import ConflictError, Elasticsearch
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 
@@ -453,10 +453,17 @@ class Service:
 
 def api(method, path, body=None, ignore=()):
     client = es.options(ignore_status=list(ignore)) if ignore else es
-    return client.perform_request(
-        method, path, body=body,
-        headers={"accept": "application/json", "content-type": "application/json"},
-    ).body  # fmt: skip
+    for attempt in range(6):
+        try:
+            return client.perform_request(
+                method, path, body=body,
+                headers={"accept": "application/json", "content-type": "application/json"},
+            ).body  # fmt: skip
+        except ConflictError:
+            # The connector API updates a document the service writes at the same time.
+            if attempt == 5:
+                raise
+            time.sleep(0.5)
 
 
 class Conn:
@@ -630,6 +637,7 @@ class Conn:
             id=self.id,
             doc={"selected_streams": [{"name": self.stream, "sync_mode": sync_mode}]},
             refresh=True,
+            retry_on_conflict=8,
         )
 
     def set_keep_alive(self, enabled=True):
@@ -638,6 +646,8 @@ class Conn:
             id=self.id,
             doc={"scheduling": {"streaming": {"enabled": enabled}}},
             refresh=True,
+            # The service writes the connector document at the same time.
+            retry_on_conflict=8,
         )
 
     def set_filtering(self, advanced=None, rules=None):
@@ -658,6 +668,7 @@ class Conn:
             id=self.id,
             doc={"filtering": [{"domain": "DEFAULT", "active": body, "draft": body}]},
             refresh=True,
+            retry_on_conflict=8,
         )
 
 
