@@ -91,6 +91,36 @@ def bson_type_name(value):
     )
 
 
+BINARY_KEY = "$binary"
+
+
+def _stored_token(token):
+    """A resume token as JSON, for the position that is saved.
+
+    The token of a change to a document whose `_id` is a number has the type of that number as binary `_typeBits`.
+    """
+    if not isinstance(token, dict):
+        return token
+    return {
+        key: {BINARY_KEY: base64.b64encode(value).decode("ascii")}
+        if isinstance(value, bytes)
+        else value
+        for key, value in token.items()
+    }
+
+
+def _resume_token(stored):
+    """The token as the server gave it, from what `_stored_token` made of it."""
+    if not isinstance(stored, dict):
+        return stored
+    return {
+        key: base64.b64decode(value[BINARY_KEY])
+        if isinstance(value, dict) and set(value) == {BINARY_KEY}
+        else value
+        for key, value in stored.items()
+    }
+
+
 class MongoDataSource(BaseDataSource):
     """MongoDB"""
 
@@ -478,7 +508,7 @@ class MongoDataSource(BaseDataSource):
         changes = collection.watch(
             full_document="updateLookup",
             max_await_time_ms=CHANGE_STREAM_MAX_AWAIT_MS,
-            resume_after=state.get("resume_token"),
+            resume_after=_resume_token(state.get("resume_token")),
             start_at_operation_time=Timestamp(*cluster_time) if cluster_time else None,
         )
         unsaved_changes = 0
@@ -502,7 +532,9 @@ class MongoDataSource(BaseDataSource):
                     >= CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS
                 )
                 if idle or unsaved_changes >= CHANGE_STREAM_CHECKPOINT_CHANGES:
-                    yield Checkpoint(stream, {"resume_token": token}, complete=True)
+                    yield Checkpoint(
+                        stream, {"resume_token": _stored_token(token)}, complete=True
+                    )
                     unsaved_changes = 0
                     last_checkpoint = time.monotonic()
         except OperationFailure as e:

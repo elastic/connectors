@@ -14,6 +14,7 @@ from connectors_sdk.source import (
 from elasticsearch import ApiError
 
 from connectors.catalog import (
+    NOT_DISCOVERED,
     CatalogPublisher,
     selection_fingerprint,
     supports_discovery,
@@ -61,10 +62,11 @@ def data_source():
     return DiscoveringSource(configuration=DataSourceConfiguration({}))
 
 
-def connector(catalog=None, host="db"):
+def connector(catalog=None, host="db", selected_streams=None):
     connector = Mock()
     connector.id = "1"
     connector.catalog = catalog
+    connector.selected_streams = selected_streams
     connector.configuration = DataSourceConfiguration({"host": {"value": host}})
     connector.index.api.connector_update_catalog = AsyncMock()
     connector.index.update = AsyncMock()
@@ -171,6 +173,157 @@ async def test_failed_catalog_write_does_not_raise(data_source):
 
     assert not await CatalogPublisher().publish(connector_, data_source)
 
+    connector_.index.update.assert_not_awaited()
+
+
+ITEMS = {
+    "name": "table:public.items",
+    "fields": [{"name": "sku", "type": "text"}],
+    "primary_key": ["sku"],
+    "supported_sync_modes": ["full"],
+}
+SEEN_AT = "2026-12-15T19:15:03+00:00"
+
+
+def published(connector_):
+    return connector_.index.api.connector_update_catalog.await_args[0][1]
+
+
+async def refresh(data_source, catalog, selected_streams=None, limit=3):
+    """One discovery that returns `orders` only, on top of the given catalog."""
+    connector_ = connector(catalog=catalog, selected_streams=selected_streams)
+    publisher = CatalogPublisher(interval=0, missing_stream_discoveries=limit)
+    assert await publisher.publish(connector_, data_source)
+    return connector_
+
+
+async def test_stream_missing_from_a_discovery_stays_in_the_catalog_as_unreadable(
+    data_source,
+):
+    connector_ = await refresh(
+        data_source, {"discovered_at": SEEN_AT, "streams": [*STREAMS, ITEMS]}
+    )
+
+    assert published(connector_)["streams"] == [
+        *STREAMS,
+        ITEMS
+        | {
+            "unreadable": {
+                "reason": NOT_DISCOVERED,
+                "last_seen_at": SEEN_AT,
+                "missed_discoveries": 1,
+            }
+        },
+    ]
+    assert "table:public.items" in connector_.log_warning.call_args[0][0]
+
+
+async def test_missing_stream_is_dropped_after_the_configured_number_of_discoveries(
+    data_source,
+):
+    catalog = {"discovered_at": SEEN_AT, "streams": [*STREAMS, ITEMS]}
+    selected = [{"name": "table:public.items", "sync_mode": "full"}]
+
+    missed = []
+    for _ in range(3):
+        catalog = published(await refresh(data_source, catalog, selected))
+        missed.append(
+            [
+                (stream["unreadable"]["missed_discoveries"])
+                for stream in catalog["streams"]
+                if "unreadable" in stream
+            ]
+        )
+
+    assert missed == [[1], [2], []]
+    assert catalog["streams"] == STREAMS
+
+
+async def test_number_of_discoveries_a_missing_stream_is_kept_for_is_configurable(
+    data_source,
+):
+    catalog = {"discovered_at": SEEN_AT, "streams": [*STREAMS, ITEMS]}
+
+    assert published(await refresh(data_source, catalog, limit=1))["streams"] == STREAMS
+
+    for _ in range(4):
+        catalog = published(await refresh(data_source, catalog, limit=5))
+    assert catalog["streams"][1]["unreadable"]["missed_discoveries"] == 4
+    assert catalog["streams"][1]["unreadable"]["last_seen_at"] == SEEN_AT
+
+
+async def test_missing_stream_that_is_discovered_again_is_readable_again(data_source):
+    catalog = published(
+        await refresh(
+            data_source, {"discovered_at": SEEN_AT, "streams": [*STREAMS, ITEMS]}
+        )
+    )
+    data_source.discover.return_value = Catalog(
+        [
+            *CATALOG.streams,
+            Stream("table:public.items", [Field("sku", "text")], ["sku"]),
+        ]
+    )
+
+    assert published(await refresh(data_source, catalog))["streams"] == [
+        *STREAMS,
+        ITEMS,
+    ]
+
+
+async def test_missing_stream_the_user_deselected_is_dropped_at_once(data_source):
+    connector_ = await refresh(
+        data_source,
+        {"discovered_at": SEEN_AT, "streams": [*STREAMS, ITEMS]},
+        selected_streams=[{"name": "table:public.orders", "sync_mode": "full"}],
+    )
+
+    assert published(connector_)["streams"] == STREAMS
+
+
+async def test_stream_missing_after_the_configuration_changed_is_dropped_at_once(
+    data_source,
+):
+    publisher = CatalogPublisher(interval=0)
+    catalog = {"discovered_at": SEEN_AT, "streams": [*STREAMS, ITEMS]}
+    assert await publisher.publish(connector(catalog=catalog), data_source)
+    reconfigured = connector(catalog=catalog, host="other")
+
+    assert await publisher.publish(reconfigured, data_source)
+
+    assert published(reconfigured)["streams"] == STREAMS
+
+
+async def test_discovery_of_fewer_streams_than_selected_keeps_them_and_the_selection(
+    data_source,
+):
+    data_source.discover.return_value = Catalog([])
+    selected = [
+        {"name": "table:public.orders", "sync_mode": "full"},
+        {"name": "table:public.items", "sync_mode": "full"},
+    ]
+    connector_ = await refresh(
+        data_source,
+        {"discovered_at": SEEN_AT, "streams": [*STREAMS, ITEMS]},
+        selected_streams=selected,
+    )
+
+    assert [stream["name"] for stream in published(connector_)["streams"]] == [
+        "table:public.orders",
+        "table:public.items",
+    ]
+    assert all("unreadable" in stream for stream in published(connector_)["streams"])
+    assert connector_.selected_streams == selected
+    connector_.index.update.assert_not_awaited()
+
+
+async def test_failed_discovery_leaves_the_catalog_as_it_is(data_source):
+    data_source.discover.side_effect = Exception("permission denied")
+    connector_ = connector(catalog={"discovered_at": SEEN_AT, "streams": STREAMS})
+
+    assert not await CatalogPublisher().publish(connector_, data_source)
+
+    connector_.index.api.connector_update_catalog.assert_not_awaited()
     connector_.index.update.assert_not_awaited()
 
 

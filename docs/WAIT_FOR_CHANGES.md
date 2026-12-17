@@ -1,6 +1,6 @@
 # Waiting for changes in the connector indices
 
-The connector service polls `.elastic-connectors` and `.elastic-connectors-sync-jobs` every `service.idling` seconds. Between two polls it asks Elasticsearch to tell it when a connector or a sync job is written, and polls right away when one of them is a document it has to act on. A requested sync then starts within about a second, where it otherwise takes up to `service.idling` seconds.
+The connector service polls `.elastic-connectors` and `.elastic-connectors-sync-jobs` every `service.idling` seconds. Between two polls it asks Elasticsearch to tell it when a connector or a sync job is written, and polls right away when one of them is a document it has to act on. A requested sync then starts within about a second, where it otherwise takes up to `service.idling` seconds. `service.idling` is 3 seconds unless it is set.
 
 This needs the `POST _connector/_wait` endpoint in Elasticsearch. The service checks once whether Elasticsearch has it. Without the endpoint the service sleeps `service.idling` seconds between polls, as it always did.
 
@@ -36,7 +36,7 @@ The scheduler wakes up for the states it acts on right away: a new connector get
 
 The job execution services wake up for a job they can start (new or suspended) and for a job that ended, because that frees its connector and a slot for the next pending job. Progress and heartbeat writes of running jobs keep the status `in_progress` and are ignored.
 
-A service's connectors are the ones in its `connectors` configuration, and with `service.service_types` the connectors of those types. A sync job only names its connector, so a job execution service that handles service types remembers the connectors it found in its polls and in the answers.
+A service's connectors are the ones in its `connectors` configuration, and with `service.service_types` the connectors of those types. A sync job only names its connector, so a job execution service remembers which connectors are its own. A poll searches the pending jobs first and reads the connectors only when there is one, so the service learns about connectors from the answers, from the polls that found a job, and by reading its connectors once when an answer has a job of a connector it has not seen. The jobs of a connector that turned out to be another service's do not wake it up again.
 
 The job cleanup service works on a timer and does not wait for changes.
 
@@ -58,7 +58,9 @@ The regular poll finds what depends on time passing: a streaming job whose worke
 |---|---|---|
 | `service.wait_for_changes` | `true` | Turns waiting for changes on or off |
 | `service.wait_for_changes_min_interval` | `1` | Minimum seconds between two wake-ups caused by a change, and between two requests |
-| `service.idling` | `30` | Longest time between two polls, as before |
+| `service.idling` | `3` | Longest time between two polls, and the time the service sleeps when it can't wait for changes |
+| `service.idling_after_error` | `30` | Seconds the service waits after a poll that failed. It does not ask for changes during that time |
+| `service.data_source_check_interval` | `30` | Seconds between two checks of a connector's data source. A wake-up does not check it more often, except for a changed configuration and edited sync rules |
 
 ## Fallback
 

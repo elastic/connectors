@@ -739,6 +739,43 @@ async def test_turned_off_sleeps_without_a_client(es, es_client, logs):
 
 
 @pytest.mark.asyncio
+async def test_sleeps_through_the_sleep_of_its_service(es, es_client, logs):
+    sleep = AsyncMock()
+    watcher = IndexWatcher({}, {"wait_for_changes": False}, None, logs, sleep=sleep)
+
+    assert await watcher.wait(3) is WakeUp.FALLBACK
+
+    sleep.assert_awaited_once_with(3)
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_sleeps_what_is_left_of_the_interval_after_a_request_that_failed(
+    es, es_client, logs
+):
+    slept = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
+    es.errors = [api_error(503, "unavailable_shards_exception", "no shard")]
+    watcher = IndexWatcher(
+        {},
+        {"wait_for_changes_min_interval": MIN_INTERVAL},
+        Watch(relevant=pending_job),
+        logs,
+        sleep=sleep,
+    )
+
+    assert await watcher.wait(3) is WakeUp.FALLBACK
+
+    assert len(es.requests) == 1
+    [left] = slept
+    assert 2.5 < left <= 3
+    await watcher.close()
+
+
+@pytest.mark.asyncio
 async def test_zero_idling_returns_without_holding_a_request(es, es_client, logs):
     watcher = await started_watcher(logs)
     asked = len(es.requests)

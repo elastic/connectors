@@ -6,11 +6,12 @@
 """Discovery of PostgreSQL tables as streams, and sync jobs that follow the selected streams."""
 
 import asyncio
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from connectors_sdk.source import STREAM_FIELD, DataSourceConfiguration
 
+from connectors.catalog import CatalogPublisher
 from connectors.protocol import JobStatus
 from connectors.sources.postgresql import PostgreSQLDataSource
 from connectors.sources.postgresql.client import Column
@@ -181,6 +182,39 @@ async def test_discover_offers_incremental_only_with_an_orderable_column(databas
     assert catalog[stream("labels")].supported_sync_modes == ["full"]
     assert catalog[stream("events")].supported_sync_modes == ["full", "incremental"]
     assert catalog[stream("events")].default_cursor_field is None
+
+
+async def test_table_that_is_briefly_unreadable_stays_in_the_published_catalog(
+    database,
+):
+    database.data = {"orders": table(), "items": table()}
+    connector = Mock()
+    connector.id = "1"
+    connector.catalog = None
+    connector.selected_streams = [full("orders"), full("items")]
+    connector.configuration = DataSourceConfiguration(configuration())
+    connector.index.api.connector_update_catalog = AsyncMock()
+    publisher = CatalogPublisher(interval=0)
+
+    async def publish():
+        assert await publisher.publish(connector, source())
+        connector.catalog = connector.index.api.connector_update_catalog.await_args[0][
+            1
+        ]
+        return {stream_["name"]: stream_ for stream_ in connector.catalog["streams"]}
+
+    readable = await publish()
+    seen_at = connector.catalog["discovered_at"]
+    database.hidden = {"items"}
+    hidden = await publish()
+    database.hidden = set()
+    restored = await publish()
+
+    assert list(hidden) == [stream("orders"), stream("items")]
+    assert hidden[stream("items")]["unreadable"]["missed_discoveries"] == 1
+    assert hidden[stream("items")]["unreadable"]["last_seen_at"] == seen_at
+    assert hidden[stream("items")]["primary_key"] == ["id"]
+    assert restored == readable
 
 
 @pytest.mark.parametrize(
