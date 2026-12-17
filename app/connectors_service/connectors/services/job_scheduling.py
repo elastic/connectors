@@ -356,7 +356,7 @@ class JobSchedulingService(BaseService):
             generation = refresh.new_generation(generation + 1)
             doc.update(refresh.doc)
         if doc or refresh.streams:
-            written = await job.take(
+            written = await job.manage(
                 SCHEDULER,
                 doc=doc,
                 streams=refresh.streams or None,
@@ -387,7 +387,7 @@ class JobSchedulingService(BaseService):
             return
         stored = job.get("error")
         if unavailable is not None and stored != unavailable:
-            if await job.take(
+            if await job.manage(
                 SCHEDULER,
                 doc={"error": unavailable},
                 event=event(
@@ -400,7 +400,7 @@ class JobSchedulingService(BaseService):
             and stored is not None
             and stored != job.restart.get("last_error")
         ):
-            await job.take(SCHEDULER, doc={"error": None})
+            await job.manage(SCHEDULER, doc={"error": None})
 
     def _holds_position(self, job):
         return job.position is not None or any(
@@ -414,7 +414,7 @@ class JobSchedulingService(BaseService):
         if self._holds_position(job):
             # Written before the release, so no worker continues from a position the backend no longer has.
             snapshot_id, _, _ = completed_snapshot(connector)
-            await job.take(
+            await job.manage(
                 SCHEDULER,
                 doc={"position": None, "checkpointed_at": None},
                 streams={
@@ -432,7 +432,7 @@ class JobSchedulingService(BaseService):
                 "The streaming sync was not turned on again in time. Releasing its position and what the data source holds for it, it needs a full sync to start again."
             )
         if await self._release(connector, source_klass):
-            await job.take(SCHEDULER, doc={"release_at": None})
+            await job.manage(SCHEDULER, doc={"release_at": None})
 
     def _log_waiting_for_setup(self, connector, message):
         now = time.monotonic()
