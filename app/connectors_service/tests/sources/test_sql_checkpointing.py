@@ -18,6 +18,7 @@ from connectors_sdk.catalog import Field, Stream
 from connectors_sdk.source import STREAM_FIELD, Checkpoint, DataSourceConfiguration
 from sqlalchemy.exc import ProgrammingError
 
+from connectors.catalog import NOT_DISCOVERED, CatalogPublisher
 from connectors.protocol import Connector, JobStatus, JobType
 from connectors.sources.mssql import MSSQLDataSource, MSSQLQueries
 from connectors.sources.mysql import MySqlDataSource
@@ -1136,6 +1137,47 @@ async def test_mysql_discovers_the_tables_with_a_primary_key_as_streams(mysql):
             supported_sync_modes=["full"],
         ),
     ]
+
+
+async def test_mysql_table_that_is_briefly_unreadable_stays_in_the_published_catalog(
+    mysql,
+):
+    mysql.database.data = {"a": table(1), "b": table(1)}
+    connector = Mock()
+    connector.id = "1"
+    connector.catalog = None
+    connector.selected_streams = [
+        {"name": "table:a", "sync_mode": "full"},
+        {"name": "table:b", "sync_mode": "full"},
+    ]
+    connector.configuration = DataSourceConfiguration(mysql.configuration())
+    connector.index.api.connector_update_catalog = AsyncMock()
+    publisher = CatalogPublisher(interval=0)
+
+    async def publish():
+        source = MySqlDataSource(configuration=connector.configuration)
+        assert await publisher.publish(connector, source)
+        connector.catalog = connector.index.api.connector_update_catalog.await_args[0][
+            1
+        ]
+        return {stream["name"]: stream for stream in connector.catalog["streams"]}
+
+    readable = await publish()
+    seen_at = connector.catalog["discovered_at"]
+    mysql.database.hidden = {"b"}
+    hidden = await publish()
+    mysql.database.hidden = set()
+    restored = await publish()
+
+    assert list(hidden) == ["table:a", "table:b"]
+    assert hidden["table:b"] == readable["table:b"] | {
+        "unreadable": {
+            "reason": NOT_DISCOVERED,
+            "last_seen_at": seen_at,
+            "missed_discoveries": 1,
+        }
+    }
+    assert restored == readable
 
 
 def test_cursor_column_is_guessed_from_the_date_and_time_columns():

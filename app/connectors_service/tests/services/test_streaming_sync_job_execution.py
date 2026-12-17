@@ -141,3 +141,59 @@ def test_executes_a_job_that_is_wanted_and_has_something_to_read(
         assert (
             service.should_execute(connector(enabled, selected), sync_job) == executed
         )
+
+
+def polled_service(service, jobs=(), supported=("1",)):
+    service.sync_job_index.streaming_jobs = AsyncIterator(list(jobs))
+    service.sync_job_index.pending_jobs = AsyncIterator([])
+    service.connector_index = Mock()
+    service.connector_index.supported_connectors = AsyncIterator(
+        [Mock(id=connector_id) for connector_id in supported]
+    )
+    return service
+
+
+@pytest.mark.asyncio
+async def test_poll_reads_its_connectors_and_then_their_streaming_jobs_by_id(service):
+    waiting = job("pending")
+    waiting.connector_id = "1"
+    polled_service(service, [waiting], supported=("2", "1"))
+    service.sync_job_index.content_sync_waiting_or_running = AsyncMock(
+        return_value=False
+    )
+
+    with patch.object(JobExecutionService, "_sync", AsyncMock()) as start:
+        await service._poll(["mongodb"], ["1"])
+
+    assert service.connector_index.supported_connectors.call_kwargs == [
+        {"native_service_types": ["mongodb"], "connector_ids": ["1"]}
+    ]
+    assert service.sync_job_index.streaming_jobs.call_args == [(["1", "2"],)]
+    assert service.sync_job_index.pending_jobs.call_count == 0
+    start.assert_awaited_once_with(waiting)
+    assert {"1", "2"} <= service._supported_connector_ids
+
+
+@pytest.mark.asyncio
+async def test_poll_without_connectors_reads_no_job(service):
+    polled_service(service, supported=())
+
+    await service._poll([], ["1"])
+
+    assert service.sync_job_index.streaming_jobs.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_poll_does_not_start_a_job_while_a_content_sync_waits(service):
+    waiting = job("pending")
+    waiting.connector_id = "1"
+    polled_service(service, [waiting])
+    service.sync_job_index.content_sync_waiting_or_running = AsyncMock(
+        return_value=True
+    )
+
+    with patch.object(JobExecutionService, "_sync", AsyncMock()) as start:
+        await service._poll([], ["1"])
+
+    service.sync_job_index.content_sync_waiting_or_running.assert_awaited_once_with("1")
+    start.assert_not_awaited()
