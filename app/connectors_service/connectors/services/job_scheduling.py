@@ -219,7 +219,11 @@ class JobSchedulingService(BaseService):
         if getattr(source_klass, "streaming_sync_enabled", False) is not True:
             return
         try:
-            await self._manage_streaming_sync(connector, source_klass)
+            await self._manage_streaming_sync(
+                connector,
+                source_klass,
+                self._streaming_unavailable(connector, source_klass),
+            )
         except ConflictError:
             connector.log_debug(
                 "The streaming sync changed while it was looked at, the next pass looks again"
@@ -244,6 +248,14 @@ class JobSchedulingService(BaseService):
         source_klass = get_source_klass(self.source_list[connector.service_type])
         await self._look_after_streaming_sync(connector, source_klass)
 
+    def _streaming_unavailable(self, connector, source_klass):
+        """Why the source can't stream with this configuration, or `None`. It is asked of a source that is not connected."""
+        data_source = source_klass(connector.configuration)
+        data_source.set_logger(connector.logger)
+        data_source.set_connector_id(connector.id)
+        unavailable = getattr(data_source, "streaming_unavailable", None)
+        return unavailable() if callable(unavailable) else None
+
     async def _release(self, connector, source_klass, configuration=None):
         return await release_resources(
             source_klass,
@@ -257,8 +269,11 @@ class JobSchedulingService(BaseService):
             connector.id
         )
 
-    async def _manage_streaming_sync(self, connector, source_klass):
-        """Creates the streaming job of a connector that streams and moves it between the states no worker is in."""
+    async def _manage_streaming_sync(self, connector, source_klass, unavailable=None):
+        """Creates the streaming job of a connector that streams and moves it between the states no worker is in.
+
+        `unavailable` is why the source can't stream with its configuration, `None` when it can.
+        """
         try:
             await connector.reload()
         except DocumentNotFoundError:
@@ -359,8 +374,32 @@ class JobSchedulingService(BaseService):
                     f"Streaming sync is {to_status.value}: {'; '.join(reasons)}"
                 )
 
+        if wanted:
+            await self._report_unavailable(connector, job, unavailable)
+
         if not wanted and passed(job.release_at):
             await self._release_paused_sync(connector, source_klass, job)
+
+    async def _report_unavailable(self, connector, job, unavailable):
+        """A job that waits is never claimed, so no reader gets to say why the source can't stream."""
+        if job.status != JobStatus.PENDING:
+            return
+        stored = job.get("error")
+        if unavailable is not None and stored != unavailable:
+            if await job.take(
+                SCHEDULER,
+                doc={"error": unavailable},
+                event=event(
+                    job.generation, job.status.value, job.status.value, unavailable
+                ),
+            ):
+                connector.log_warning(f"Streaming sync waits: {unavailable}")
+        elif (
+            unavailable is None
+            and stored is not None
+            and stored != job.restart.get("last_error")
+        ):
+            await job.take(SCHEDULER, doc={"error": None})
 
     def _holds_position(self, job):
         return job.position is not None or any(

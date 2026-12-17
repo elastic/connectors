@@ -105,6 +105,28 @@ async def test_streaming_job_is_created_once_with_a_fixed_id(connector_index, so
     assert source.released == [("1", "one")]
 
 
+async def test_waiting_job_says_why_the_source_can_not_stream(connector_index, source):
+    service = scheduler(connector_index)
+    connector = Connector(
+        connector_index, {"_id": "1", "_source": connector_index.source}
+    )
+
+    await service._manage_streaming_sync(connector, source, "a setting is off")
+    await service._manage_streaming_sync(connector, source, "a setting is off")
+
+    job = streaming_job(connector_index)
+    assert job["status"] == JobStatus.PENDING.value
+    assert job["error"] == "a setting is off"
+    if not jobs_of(connector_index).api:
+        reasons = [reason for _, _, reason in events(connector_index)]
+        assert reasons.count("a setting is off") == 1
+
+    await service._manage_streaming_sync(connector, source, None)
+
+    bridge_only(connector_index, "that the reason is removed while the job waits")
+    assert streaming_job(connector_index)["error"] is None
+
+
 async def test_two_schedulers_create_one_streaming_job(connector_index, source):
     await asyncio.gather(*(schedule(connector_index) for _ in range(5)))
 
