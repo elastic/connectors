@@ -417,7 +417,10 @@ def main():
                     h.log(f"  could not update: {str(e)[:120]}")
             if docs:
                 coll.delete_one({"_id": docs[0]["_id"]})
-            time.sleep(1)
+        # Long enough for a position to be saved at the last change of the shape, whose resume token differs by `_id` type.
+        time.sleep(6)
+        for name in streaming:
+            coll = conns[name].coll.with_options(codec_options=RAW)
             insert_all(coll, [{"_id": "control-after", "name": "control"}])
         time.sleep(30)
         for name, job_id in streaming.items():

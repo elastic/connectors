@@ -885,6 +885,18 @@ def switch_on(name, kills):
     ).start(truncate_log=True)
     try:
         h.wait_for("the setting", lambda: typed_value(conn) is False, 120)
+        # The released service writes `suspended` over a job that completed when it is stopped at that moment, and the job runs again.
+        h.wait_for(
+            "a full sync the released service left to end",
+            lambda: (
+                not [
+                    j
+                    for j in conn.jobs("full")
+                    if j["status"] in ("pending", "suspended", "in_progress")
+                ]
+            ),
+            300,
+        )
         before = index_meta(conn.index)
         conn.set_keep_alive(True)
         set_typed(conn, True)
