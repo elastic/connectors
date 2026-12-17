@@ -22,7 +22,7 @@ cd tests/sources/fixtures/postgresql/hardening
 PY=../../../../../.venv/bin/python
 ```
 
-Environment: `PGH_SUFFIX` (appended to connector ids, so runs against several servers can share an Elasticsearch), `PGH_ES` (Elasticsearch URL), `PGH_PG_PORT` (port of the server of `s1` to `s4`, `s6`), `PGH_FAULT_PORT` and `PGH_FAULT_CONTAINER` (server of the `s5` scenarios and `s7`, which restart and pause it), `PGH_LOGS` (service logs and configuration files), `PGH_SERVICE_DIR`.
+Environment: `PGH_SUFFIX` (appended to connector ids, so runs against several servers can share an Elasticsearch), `PGH_ES` (Elasticsearch URL), `PGH_PG_PORT` (port of the server of `s1` to `s4`, `s6`), `PGH_FAULT_PORT` and `PGH_FAULT_CONTAINER` (server of the `s5` scenarios and `s7`, which restart and pause it), `PGH_LOGS` (service logs and configuration files), `PGH_SERVICE_DIR`. `PGH_DECONFLICTED=1` gives the connectors of a run deconflicted document ids, which is what `s1.py types` needs to compare every row of its tables with two text key columns. `PGH_SERVICE_EXTRA` adds lines to the `service` section of every service, separated by `;`, such as `"  long_poll: false"`. `PGH_ES_CONTAINER` names the container of the Elasticsearch for the steps that freeze, kill or restart it (`s5c.py`, `s13.py`, `scale/x5.py`).
 
 ## Scenarios
 
@@ -58,7 +58,7 @@ A scenario prints `ok` or `FAIL` per check and ends with `ALL CHECKS PASSED` or 
 
 ## Topology
 
-`topology/` has the scenarios that need more than one server: failover to a standby with and without a synchronized slot (`t1_failover.py`), logical decoding on a standby (`t2_standby.py`), pgbouncer in transaction mode (`t3_pgbouncer.py`), stock Elasticsearch (`t4_stock.py`), authentication and TLS of both connections (`t5_auth.py`) uvloop (`t6_uvloop.py`) and a slot on a standby that a recovery conflict invalidates (`t7_conflict.py`). `t1_failover.py` also takes `manual-slot`, `lagging-standby` and `write-past`: a standby that is behind the connector when it is promoted, and that writes past the stored position afterwards. `topology/README.txt` says how to start the servers and run them. `mkpair.sh` builds a primary and a standby, `PGH_T_PREFIX` prefixes their names.
+`topology/` has the scenarios that need more than one server: failover to a standby with and without a synchronized slot (`t1_failover.py`), logical decoding on a standby (`t2_standby.py`), pgbouncer in transaction mode (`t3_pgbouncer.py`), stock Elasticsearch (`t4_stock.py`), authentication and TLS of both connections (`t5_auth.py`) uvloop (`t6_uvloop.py`) and a slot on a standby that a recovery conflict invalidates (`t7_conflict.py`). `t1_failover.py` also takes `manual-slot`, `lagging-standby` and `write-past`: a standby that is behind the connector when it is promoted, and that writes past the stored position afterwards. The connector of `t1_failover.py` connects through a proxy whose address stays and leads to the new primary after the failover. With `repoint` the port in its configuration is changed, which clears the position of the streaming job. `topology/README.txt` says how to start the servers and run them. `mkpair.sh` builds a primary and a standby, `PGH_T_PREFIX` prefixes their names.
 
 ## Scale
 

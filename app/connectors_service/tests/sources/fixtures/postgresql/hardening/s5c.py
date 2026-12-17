@@ -8,7 +8,7 @@
     PGH_FAULT_PORT=19519 PGH_FAULT_CONTAINER=pgh-pgf2 python s5c.py [step ...]
 
 Steps `freeze` and `kill_es` stop the Elasticsearch of the harness (PGH_ES, its pid in PGH_ES_PID, started again
-with PGH_ES_START): run them when nothing else uses it.
+with PGH_ES_START, or the container PGH_ES_CONTAINER): run them when nothing else uses it.
 """
 
 import asyncio
@@ -39,6 +39,7 @@ PROXY_PORT = int(os.environ.get("PGH_ES_PROXY_PORT", "19502"))
 PROXY = f"http://127.0.0.1:{PROXY_PORT}"
 ES_PID = os.environ.get("PGH_ES_PID", os.path.join(HERE, "es.pid"))
 ES_START = os.environ.get("PGH_ES_START", os.path.join(HERE, "start_es.sh"))
+ES_CONTAINER = os.environ.get("PGH_ES_CONTAINER")
 rng = random.Random(31)
 
 
@@ -275,6 +276,28 @@ async def main():
     def es_pid():
         return int(open(ES_PID).read().strip())
 
+    def es_signal(sig):
+        if ES_CONTAINER:
+            command = {
+                signal.SIGSTOP: ["pause"],
+                signal.SIGCONT: ["unpause"],
+                signal.SIGKILL: ["kill"],
+            }[sig]
+            f.docker(*command, ES_CONTAINER)
+        else:
+            os.kill(es_pid(), sig)
+
+    def es_start():
+        if ES_CONTAINER:
+            f.docker("start", ES_CONTAINER)
+            return
+        subprocess.Popen(
+            [ES_START],
+            stdout=open(os.path.join(LOGS, "es-stdout.log"), "a"),
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
     @step
     async def freeze():
         section("Elasticsearch frozen (SIGSTOP) for 40s and 100s mid-stream")
@@ -282,9 +305,9 @@ async def main():
             before = len(await job_errors())
             stop = rig.writers()
             await asyncio.sleep(3)
-            os.kill(es_pid(), signal.SIGSTOP)
+            es_signal(signal.SIGSTOP)
             await asyncio.sleep(seconds)
-            os.kill(es_pid(), signal.SIGCONT)
+            es_signal(signal.SIGCONT)
             await asyncio.sleep(3)
             await stop()
             errors = (await job_errors())[: len(await job_errors()) - before]
@@ -300,21 +323,15 @@ async def main():
         section(
             "Elasticsearch killed (SIGKILL) and started again, mid-stream and during a full sync"
         )
-        start_script = ES_START
         for phase in ("stream", "full"):
             stop = rig.writers()
             if phase == "full":
                 job_id = await connector.create_job("full")
                 await connector.wait_job(job_id, ("in_progress",), 120)
             await asyncio.sleep(rng.uniform(2, 6))
-            os.kill(es_pid(), signal.SIGKILL)
+            es_signal(signal.SIGKILL)
             await asyncio.sleep(10)
-            subprocess.Popen(
-                [start_script],
-                stdout=open(os.path.join(LOGS, "es-stdout.log"), "a"),
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+            es_start()
 
             async def _up():
                 try:
@@ -353,7 +370,7 @@ async def main():
         rig.check_monitor("whole run")
     finally:
         try:
-            os.kill(es_pid(), signal.SIGCONT)
+            es_signal(signal.SIGCONT)
         except Exception:
             pass
         await rig.stop()

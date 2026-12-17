@@ -15,6 +15,7 @@ For `released` that is a checkout of the release.
 import asyncio
 import os
 import sys
+import time
 
 import asyncpg
 import h
@@ -227,17 +228,6 @@ async def default():
         await admin.close()
 
 
-async def streaming_error(connector, text, known=()):
-    async def _failed():
-        return [
-            job
-            for job in await connector.jobs("streaming", ("error",))
-            if text in str(job.get("error")) and job["id"] not in known
-        ]
-
-    return await wait_for(f"a streaming job that failed with '{text}'", _failed, 180)
-
-
 async def collide():
     section("Tables whose released ids collide")
     db = "ids_on"
@@ -386,15 +376,33 @@ async def switch_to(connector, admin, owner, created, value, incremental):
     label = f"{FIELD} {'on' if value else 'off'}"
     prefix = {True: "ids%5Fsw_public_", False: "ids_sw_public_"}
     before = await ids(connector)
-    known = [job["id"] for job in await connector.jobs("streaming", ("error",))]
 
     await shapes.mutate(owner, streamed)
+    changed_at = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
     await connector.reconfigure(**{FIELD: value})
     await shapes.mutate(owner, streamed)
-    failed = await streaming_error(connector, "Deconflicted document ids", known)
+
+    async def _waits_for_full_sync():
+        job = await connector.streaming_job() or {}
+        events = [
+            event
+            for event in job.get("events") or []
+            if event["at"] >= changed_at and f"{FIELD} changed" in event["reason"]
+        ]
+        pending = all(
+            stream.get("snapshot") == "pending"
+            for stream in (job.get("streams") or {}).values()
+        )
+        if events and job.get("position") is None and pending:
+            return job["status"], events[-1]["reason"]
+        return None
+
+    status, reason = await wait_for(
+        "the streaming job to give up its position", _waits_for_full_sync, 180
+    )
     check(
-        "Run a full sync." in failed[0]["error"],
-        f"{label}: the streaming job that follows the change fails: {failed[0]['error'][:260]}",
+        status == "suspended",
+        f"{label}: the streaming job gave up its position and waits for a full sync as {status}: {reason[:200]}",
     )
     positions = await connector.positions()
     check(

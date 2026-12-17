@@ -8,10 +8,13 @@
 In a scenario: `proxy = await Proxy(listen_port, host, port).start()`, then `proxy.stall()`, `proxy.resume()`,
 `proxy.reset()` (closes every connection). `proxy.stall(lambda c: c.replication)` stalls only some connections:
 a connection is a replication connection when its startup packet asks for one.
+
+The proxy forwards in a thread of its own, so it keeps forwarding while the scenario waits for a process or for docker.
 """
 
 import asyncio
 import contextlib
+import threading
 
 
 class Link:
@@ -48,22 +51,40 @@ class Proxy:
         self.server = None
         # Applied to every new connection: `None`, or a function that says whether to stall it.
         self.stall_new = None
+        self.loop = asyncio.new_event_loop()
+
+    def _call(self, function, *args):
+        async def _run():
+            return function(*args)
+
+        return asyncio.run_coroutine_threadsafe(_run(), self.loop).result(30)
 
     async def start(self):
-        self.server = await asyncio.start_server(
-            self._accept, "127.0.0.1", self.listen_port
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+
+        async def _listen():
+            self.server = await asyncio.start_server(
+                self._accept, "127.0.0.1", self.listen_port
+            )
+
+        await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(_listen(), self.loop)
         )
         return self
 
     async def stop(self):
         self.reset()
-        self.server.close()
+        self._call(self.server.close)
+        self.loop.call_soon_threadsafe(self.loop.stop)
 
     def open_links(self):
-        return [link for link in self.links if not link.closed]
+        return [link for link in list(self.links) if not link.closed]
 
     def stall(self, which=None, new=True):
         """Stops forwarding on the open connections `which` selects (all by default), and on new ones with `new`."""
+        self._call(self._stall, which, new)
+
+    def _stall(self, which, new):
         for link in self.open_links():
             if which is None or which(link):
                 link.stall()
@@ -71,11 +92,17 @@ class Proxy:
             self.stall_new = which or (lambda link: True)
 
     def resume(self):
+        self._call(self._resume)
+
+    def _resume(self):
         self.stall_new = None
         for link in self.open_links():
             link.resume()
 
     def reset(self):
+        self._call(self._reset)
+
+    def _reset(self):
         for link in self.open_links():
             link.close()
 

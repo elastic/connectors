@@ -93,7 +93,7 @@ async def main():
 
         section("The primary removes catalog rows the slot on the standby still needs")
         invalidated = None
-        for attempt in range(1, 6):
+        for attempt in range(1, 31):
             for n in range(150):
                 await admin.execute(
                     f"CREATE TABLE junk_{n} (x integer); DROP TABLE junk_{n}"

@@ -3,9 +3,13 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
-"""Failover: the connector streams from the primary, the primary dies, the standby is promoted and the connector is pointed at it.
+"""Failover: the connector streams from the primary, the primary dies, the standby is promoted and the connector reaches it.
 
-    python t1_failover.py <major> <primary port> <standby port> [failover-slot] [manual-slot] [lagging-standby] [write-past]
+    python t1_failover.py <major> <primary port> <standby port> [failover-slot] [manual-slot] [lagging-standby] [write-past] [repoint]
+
+The connector connects to an address that stays (a proxy on PGH_T_VIP, by default the primary port plus 200) and that
+leads to the new primary after the failover, as a virtual address or a DNS name does. With `repoint` the port in the
+configuration of the connector is changed, which clears the position of the streaming job whatever the server has.
 
 With `failover-slot` (PostgreSQL 17) the slot of the connector is altered to FAILOVER after the full sync,
 and the standby synchronizes it (sync_replication_slots), to see what a failover slot would give.
@@ -19,6 +23,8 @@ import os
 import sys
 
 import asyncpg
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from h import (
     Connector,
     Service,
@@ -31,6 +37,7 @@ from h import (
     section,
     wait_for,
 )
+from netproxy import Proxy
 from tcommon import (
     TABLES,
     churn,
@@ -47,6 +54,8 @@ FAILOVER_SLOT = "failover-slot" in sys.argv[4:]
 MANUAL_SLOT = "manual-slot" in sys.argv[4:]
 LAGGING = "lagging-standby" in sys.argv[4:]
 WRITE_PAST = "write-past" in sys.argv[4:]
+REPOINT = "repoint" in sys.argv[4:]
+VIP = int(os.environ.get("PGH_T_VIP", PPORT + 200))
 PREFIX = os.environ.get("PGH_T_PREFIX", "pgh-t-")
 A, B = f"{PREFIX}pg{VER}a", f"{PREFIX}pg{VER}b"
 DB = "t_fo"
@@ -57,7 +66,8 @@ async def main():
     owner = await owner_pool(DB, PPORT)
     await setup_tables(owner)
     cid = f"pgh-t-fo{VER}{'f' if FAILOVER_SLOT else ''}"
-    connector = Connector(cid, DB, port=PPORT)
+    proxy = None if REPOINT else await Proxy(VIP, "127.0.0.1", PPORT).start()
+    connector = Connector(cid, DB, port=PPORT if REPOINT else VIP)
     await connector.create()
     service = Service(cid.removeprefix("pgh-t-"), [cid]).start()
     standby = None
@@ -211,14 +221,69 @@ async def main():
             "the positions are kept while the primary is unreachable",
         )
 
-        section("The connector is pointed at the new primary")
+        section(
+            "The connector is pointed at the new primary"
+            if REPOINT
+            else "The address of the connector leads to the new primary"
+        )
         failed_jobs_before = len(
             [j for j in await connector.jobs("streaming") if j["status"] == "error"]
         )
-        await connector.reconfigure(port=SPORT)
+        if REPOINT:
+            await connector.reconfigure(port=SPORT)
+        else:
+            proxy.port = SPORT
+            proxy.reset()
         for _ in range(4):
             await churn_once(new_owner)
-        if (FAILOVER_SLOT or MANUAL_SLOT) and not ahead:
+        if REPOINT:
+
+            async def _cleared():
+                job = await connector.streaming_job() or {}
+                reasons = [
+                    event["reason"]
+                    for event in job.get("events") or []
+                    if "port changed" in event["reason"]
+                ]
+                pending = all(
+                    stream.get("snapshot") == "pending"
+                    for stream in (job.get("streams") or {}).values()
+                )
+                if reasons and job.get("position") is None and pending:
+                    return job["status"], reasons[-1]
+                return None
+
+            status, reason = await wait_for(
+                "the streaming job to give up its position", _cleared, 180, 2
+            )
+            check(
+                status != "in_progress",
+                f"the streaming job gave up its position and waits for a full sync as {status}: {reason[:200]}",
+            )
+            await asyncio.sleep(15)
+            check(
+                not await connector.jobs("streaming", ("in_progress",)),
+                "no streaming job runs without a position",
+            )
+            docs_now = await doc_count(connector)
+            check(
+                docs_now >= docs_before,
+                f"nothing was deleted after the configuration changed ({docs_before} documents, then {docs_now})",
+            )
+            await connector.sync("full")
+            await connector.expect_clean(
+                standby, TABLES, "full sync on the new primary"
+            )
+            await connector.wait_streaming(180)
+            stop = asyncio.Event()
+            task = asyncio.create_task(churn(new_owner, stop))
+            await asyncio.sleep(15)
+            stop.set()
+            await task
+            await connector.expect_clean(
+                standby, TABLES, "streaming from the new primary", timeout=90
+            )
+        elif (FAILOVER_SLOT or MANUAL_SLOT) and not ahead:
             await connector.wait_streaming(180)
             await asyncio.sleep(5)
             jobs = await connector.jobs("streaming")
@@ -304,6 +369,8 @@ async def main():
         await new_owner.close()
     finally:
         service.stop()
+        if proxy is not None:
+            await proxy.stop()
         for pool in (owner, admin, standby):
             if pool is not None:
                 try:

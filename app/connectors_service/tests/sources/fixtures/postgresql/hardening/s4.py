@@ -312,14 +312,14 @@ async def main():
             f"dates: rows changed after a date in the future was synced are {'hidden until the date has passed, the documented limit' if hidden else 'read'} ({len(diffs[0].stale)} stale)",
         )
         # Without a time zone only values more than 14 hours ahead of UTC are known to be in the future.
-        for table, expression in (
-            ("future", "clock_timestamp() + interval '2 hours'"),
-            ("future_local", "localtimestamp + interval '2 days'"),
+        for table, expression, label in (
+            ("future", "clock_timestamp() + interval '2 hours'", "two hours"),
+            ("future_local", "localtimestamp + interval '2 days'", "two days"),
         ):
             await owner.execute(
                 f"UPDATE {table} SET v = 'from a fast clock', u = {expression} WHERE k = 1"
             )
-            await incremental(f"{table}: one row two hours in the future", [table])
+            await incremental(f"{table}: one row {label} in the future", [table])
             await owner.execute(
                 f"UPDATE {table} SET v = 'after the future row', u = DEFAULT WHERE k BETWEEN 10 AND 20"
             )
@@ -328,26 +328,50 @@ async def main():
                 [table],
                 expect_clean=False,
             )
-            if table == "future":
-                check(
-                    clean,
-                    f"{table}: rows that change after a row with a future cursor value was synced are found"
-                    + ("" if clean else f" ({len(diffs[0].stale)} stale)"),
+            check(
+                clean,
+                f"{table}: rows that change after a row with a cursor value {label} in the future was synced are found"
+                + ("" if clean else f" ({len(diffs[0].stale)} stale)"),
+            )
+        saved = (await connector.positions())["table:public.future_local"]["state"][
+            "cursor"
+        ]["value"]
+        check(
+            saved
+            < str(
+                await admin.fetchval(
+                    "SELECT (now() AT TIME ZONE 'UTC') + interval '1 minute'"
                 )
-            else:
-                saved = (await connector.positions())[f"table:public.{table}"]["state"][
-                    "cursor"
-                ]["value"]
-                check(
-                    not clean
-                    and saved
-                    < str(
-                        await admin.fetchval(
-                            "SELECT (now() AT TIME ZONE 'UTC') + interval '14 hours 1 minute'"
-                        )
-                    ),
-                    f"documented limit: without a time zone the saved cursor ({saved}) is at most 14 hours ahead of UTC, rows that change until then are missed ({len(diffs[0].stale)} stale)",
+            ),
+            f"future_local: the saved cursor ({saved}) is not the value two days in the future",
+        )
+        await owner.execute(
+            "UPDATE future_local SET v = 'from a clock that could be right', u = localtimestamp + interval '2 hours' WHERE k = 2"
+        )
+        await incremental(
+            "future_local: one row two hours in the future", ["future_local"]
+        )
+        await owner.execute(
+            "UPDATE future_local SET v = 'after the row two hours ahead', u = DEFAULT WHERE k BETWEEN 21 AND 29"
+        )
+        clean, diffs = await incremental(
+            "future_local: rows changed after a value two hours ahead was synced",
+            ["future_local"],
+            expect_clean=False,
+        )
+        saved = (await connector.positions())["table:public.future_local"]["state"][
+            "cursor"
+        ]["value"]
+        check(
+            not clean
+            and saved
+            < str(
+                await admin.fetchval(
+                    "SELECT (now() AT TIME ZONE 'UTC') + interval '14 hours 1 minute'"
                 )
+            ),
+            f"documented limit: without a time zone the saved cursor ({saved}) is at most 14 hours ahead of UTC, rows that change until then are missed ({len(diffs[0].stale)} stale)",
+        )
         await owner.execute(
             "UPDATE future SET v = 'forever', u = 'infinity' WHERE k = 2"
         )

@@ -23,6 +23,7 @@ import os
 import signal
 import sys
 
+from connectors.protocol.connectors import StreamingJob
 from connectors.service_cli import main
 from connectors.sources.postgresql.cdc import ChangeStream, LogicalReplication
 from connectors.sources.postgresql.datasource import PostgreSQLDataSource
@@ -45,13 +46,13 @@ def reached(point, when=True):
         os.kill(os.getpid(), signal.SIGKILL)
 
 
-def patch(owner, name, before=None, after=None, when=lambda *args: True):
+def patch(owner, name, before=None, after=None, when=lambda *args, **kwargs: True):
     original = getattr(owner, name)
     if getattr(original, "__code__", None) and original.__code__.co_flags & 0x200:
 
         @functools.wraps(original)
         async def wrapper(*args, **kwargs):  # async generator
-            reached(before, when(*args))
+            reached(before, when(*args, **kwargs))
             async for item in original(*args, **kwargs):
                 yield item
 
@@ -59,36 +60,40 @@ def patch(owner, name, before=None, after=None, when=lambda *args: True):
 
         @functools.wraps(original)
         async def wrapper(*args, **kwargs):
-            reached(before, when(*args))
+            reached(before, when(*args, **kwargs))
             result = await original(*args, **kwargs)
-            reached(after, when(*args))
+            reached(after, when(*args, **kwargs))
             return result
 
     else:
 
         @functools.wraps(original)
         def wrapper(*args, **kwargs):
-            reached(before, when(*args))
+            reached(before, when(*args, **kwargs))
             result = original(*args, **kwargs)
-            reached(after, when(*args))
+            reached(after, when(*args, **kwargs))
             return result
 
     setattr(owner, name, wrapper)
 
 
-def streaming(runner, *_):
+def streaming(runner, *_, **__):
     return runner.sync_job.job_type.value == "streaming"
 
 
-def full(runner, *_):
+def full(runner, *_, **__):
     return runner.sync_job.job_type.value == "full"
+
+
+def saves_position(job, *_, **changes):
+    return "position" in (changes.get("doc") or {})
 
 
 patch(LogicalReplication, "create_slot", after="slot_created")
 patch(PostgreSQLDataSource, "_streams_not_read", before="tables_read")
 patch(SyncJobRunner, "_save_cursor", before="before_save_full", when=full)
-patch(SyncJobRunner, "_save_cursor", before="before_save_streaming", when=streaming)
-patch(SyncJobRunner, "_checkpoints_saved", before="before_confirm", when=streaming)
+patch(StreamingJob, "owner_write", before="before_save_streaming", when=saves_position)
+patch(SyncJobRunner, "_position_saved", before="before_confirm", when=streaming)
 patch(ChangeStream, "acknowledge", after="after_confirm")
 patch(SyncJobRunner, "_sync_done", before="full_done", when=full)
 

@@ -40,6 +40,8 @@ LOGS = os.environ.get(
 os.makedirs(LOGS, exist_ok=True)
 # Appended to connector ids and service names, so runs against several servers can share one Elasticsearch.
 SUFFIX = os.environ.get("PGH_SUFFIX", "")
+# The value of "Deconflicted document ids" of the connectors of a run, unless a scenario sets it.
+DECONFLICTED = os.environ.get("PGH_DECONFLICTED", "") == "1"
 
 started = time.monotonic()
 failures = []
@@ -161,6 +163,12 @@ class Service:
         self.process = None
         self.env = env
         self.args = list(args)
+        # Lines for the `service` section of every service of a run, such as "  long_poll: false".
+        service_extra += "".join(
+            f"{line}\n"
+            for line in os.environ.get("PGH_SERVICE_EXTRA", "").split(";")
+            if line
+        )
         connectors = "".join(
             f"  - connector_id: {cid}\n    service_type: postgresql\n"
             for cid in connector_ids
@@ -176,6 +184,8 @@ class Service:
     def start(self):
         self.log_file = open(self.log_path, "a")
         env = dict(os.environ)
+        # A service that does not stop is sent SIGABRT, which then writes the stack of every thread to its log.
+        env["PYTHONFAULTHANDLER"] = "1"
         env.update(self.env or {})
         command = [os.path.join(SERVICE_DIR, ".venv/bin/elastic-ingest")]
         if "PGH_KILL" in env:
@@ -217,7 +227,11 @@ class Service:
             try:
                 self.process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                self.process.kill()
+                self.process.send_signal(signal.SIGABRT)
+                try:
+                    self.process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
                 log(f"service {self.name} did not stop within {timeout}s, killed")
                 return
             log(f"service {self.name} stopped")
@@ -320,7 +334,7 @@ class Connector:
             "ssl_enabled": False,
             "ssl_ca": "",
             # The scenarios check the ids of connectors that exist, a connector created today gets the others.
-            "deconflicted_ids": False,
+            "deconflicted_ids": DECONFLICTED,
         } | config
 
     async def api(self, method, path, body=None):
@@ -679,6 +693,23 @@ class Connector:
                     # The framework hashes ids Elasticsearch would refuse.
                     doc_id = hashlib.md5(doc_id.encode("utf8")).hexdigest()
                 expected[row["rid"]] = (doc_id, row["v"])
+            shared = set()
+            if not self.values["deconflicted_ids"]:
+                # Rows whose released ids are equal share a document, and which row it holds depends on the last write.
+                by_id = {}
+                for rid, (doc_id, _) in expected.items():
+                    by_id.setdefault(doc_id, []).append(rid)
+                shared = {
+                    rid for rids in by_id.values() if len(rids) > 1 for rid in rids
+                }
+                shared_ids = {doc_id for doc_id, rids in by_id.items() if len(rids) > 1}
+                for rid in shared:
+                    del expected[rid]
+                stream_docs = [d for d in stream_docs if d[0] not in shared_ids]
+                if shared and not quiet:
+                    log(
+                        f"{t.name}: {len(shared)} rows share {len(shared_ids)} released ids and are not compared"
+                    )
             seen = {}
             for doc_id, source in stream_docs:
                 seen.setdefault(source.get(t.field(t.rid)), []).append(

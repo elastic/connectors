@@ -431,13 +431,27 @@ async def main():
             await admin.execute("ALTER SYSTEM SET max_slot_wal_keep_size = '8GB'")
             await admin.execute("SELECT pg_reload_conf()")
             section("Elasticsearch stopped (SIGSTOP) for 90s under 2000 changes/s")
-            es_pid = int(open(os.path.join(HERE, "es.pid")).read())
+            es_container = os.environ.get("PGH_ES_CONTAINER")
+            es_pid = (
+                None if es_container else int(open(os.path.join(HERE, "es.pid")).read())
+            )
+
+            def es_stop(stopped):
+                if es_container:
+                    subprocess.run(
+                        ["docker", "pause" if stopped else "unpause", es_container],
+                        check=True,
+                        capture_output=True,
+                    )
+                else:
+                    os.kill(es_pid, signal.SIGSTOP if stopped else signal.SIGCONT)
+
             proc = pgbench(
                 ["update.sql@8", "insert.sql@1", "delete.sql@1"], 2000, 150, clients=8
             )
             await asyncio.sleep(20)
             rss0 = service.rss_mb()
-            os.kill(es_pid, signal.SIGSTOP)
+            es_stop(True)
             peak = rss0
             try:
                 for _ in range(90):
@@ -445,7 +459,7 @@ async def main():
                     peak = max(peak, service.rss_mb())
                 slot = await connector.slot_row(admin)
             finally:
-                os.kill(es_pid, signal.SIGCONT)
+                es_stop(False)
             log(
                 f"service rss {rss0:.0f} MB before, peak {peak:.0f} MB while Elasticsearch was stopped; slot {slot}"
             )

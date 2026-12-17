@@ -70,6 +70,16 @@ async def collision(connector, admin, tables):
     )
     await connector.start_streaming()
     await connector.select({"user": "streaming", "user_role": "full"})
+    doc = await connector.sync("full", expect="error")
+    check(
+        "DocumentIdCollisionError" in str(doc.get("error")),
+        "the full sync of the selection whose ids can collide is refused while the first table is streamed",
+    )
+    await connector.expect_clean(
+        admin, [by_name["user"]], "nothing was lost by the refused full sync"
+    )
+    # A streaming job reads the selection when it is claimed, and a changed setting makes it be claimed again.
+    await connector.reconfigure(fetch_size=4)
 
     async def _failed():
         return [
