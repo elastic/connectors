@@ -122,20 +122,16 @@ class FakeElasticsearch:
         asked = {CONNECTORS: -1, SYNC_JOBS: -1} | body.get("checkpoints", {})
         deadline = time.monotonic() + _duration(body.get("timeout", "30s"))
 
-        missing = set()
         while True:
             current = {name: self.indices[name]["checkpoint"] for name in asked}
-            if any(value == -1 for value in asked.values()):
-                return self._response(body, asked, current, starting=True)
-
-            created = any(current[name] > -1 for name in missing)
-            missing = {name for name in asked if current[name] == -1}
-            replaced = any(-1 < current[name] < asked[name] for name in asked)
-            advanced = any(current[name] > asked[name] for name in asked)
-            if replaced or advanced or created:
+            moved = [name for name in asked if current[name] != asked[name]]
+            if moved:
                 response = self._response(body, asked, current)
+                reset = any(
+                    asked[name] == -1 or current[name] < asked[name] for name in moved
+                )
                 found = response[CONNECTORS] or response[SYNC_JOBS]
-                if replaced or found or not body.get("wait_for_match"):
+                if reset or found or not body.get("wait_for_match"):
                     return response
                 asked = current
 
@@ -148,7 +144,7 @@ class FakeElasticsearch:
             except asyncio.TimeoutError:
                 pass
 
-    def _response(self, body, asked, current, starting=False):
+    def _response(self, body, asked, current):
         size = body.get("size", 100)
         response = {"timed_out": False, "checkpoints": current, "truncated": {}}
         for name in (CONNECTORS, SYNC_JOBS):
@@ -156,8 +152,7 @@ class FakeElasticsearch:
                 (
                     doc
                     for doc in self.indices[name]["docs"].values()
-                    if not starting
-                    and asked[name] < doc["_seq_no"] <= current[name]
+                    if -1 < asked[name] < doc["_seq_no"] <= current[name]
                     and _matches(name, doc, body)
                 ),
                 key=lambda doc: doc["_seq_no"],
@@ -267,7 +262,8 @@ async def test_first_wait_takes_the_starting_point_and_returns_at_once(
 
     assert cause is WakeUp.ADVANCED
     assert waited < 0.5
-    assert es.requests == [{}]
+    assert len(es.requests) == 1
+    assert es.requests[0]["checkpoints"] == {CONNECTORS: -1, SYNC_JOBS: -1}
     assert es.capability_requests == [
         {
             "method": "POST",
@@ -644,7 +640,9 @@ async def test_failing_start_is_tried_again_in_the_next_round(es, es_client, log
     assert await watcher.wait(0.1) is WakeUp.FALLBACK
     assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
 
-    assert es.requests == [{}, {}]
+    assert [request["checkpoints"] for request in es.requests] == [
+        {CONNECTORS: -1, SYNC_JOBS: -1}
+    ] * 2
     await watcher.close()
 
 
@@ -686,8 +684,25 @@ async def test_index_created_during_the_wait_wakes_up(es, es_client, logs):
 
     assert cause is WakeUp.ADVANCED
     assert 0.1 <= waited < 1
-    assert es.requests[-1]["checkpoints"] == {CONNECTORS: 0, SYNC_JOBS: 0}
-    assert es.requests[-1]["wait_for_match"] is False
+    assert es.requests[-1]["checkpoints"] == {CONNECTORS: 0, SYNC_JOBS: -1}
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_first_wait_without_the_indices_is_held_until_one_is_created(
+    es, es_client, logs
+):
+    es.delete(CONNECTORS)
+    es.delete(SYNC_JOBS)
+    watcher = make_watcher(logs)
+
+    cause, waited = await timed(watcher.wait(IDLING))
+    assert cause is WakeUp.TIMEOUT
+    assert waited >= IDLING
+    assert len(es.requests) == 1
+
+    later(0.05, es.put_connector, "2")
+    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
     await watcher.close()
 
 
@@ -848,4 +863,30 @@ async def test_minimum_interval_has_a_lower_bound(es, es_client, logs):
         writing.cancel()
 
     assert 2 <= len(es.requests) - asked <= 0.35 / 0.1 + 1
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_failing_capability_check_is_repeated_in_the_next_round(
+    es, es_client, logs
+):
+    es.capability_errors = [api_error(503)]
+    watcher = make_watcher(logs)
+
+    assert await watcher.wait(0.1) is WakeUp.FALLBACK
+    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
+
+    assert len(es.capability_requests) == 2
+    assert unavailable(logs) == []
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_refusal_without_a_reason_is_logged_with_its_message(es, es_client, logs):
+    es.errors = [ApiError("Bad Request", meta=Mock(status=400), body="nope")]
+    watcher = make_watcher(logs)
+
+    assert await watcher.wait(0.1) is WakeUp.FALLBACK
+
+    assert "(400: Bad Request)" in unavailable(logs)[0]
     await watcher.close()
