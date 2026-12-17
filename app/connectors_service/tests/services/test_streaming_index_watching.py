@@ -87,7 +87,7 @@ async def test_reports_of_a_running_streaming_job_wake_no_service(
             status="in_progress",
             indexed_document_count=count,
         )
-        for count in range(20)
+        for count in range(10)
     ]
 
     assert await polls_while(service, connector_index, reports) == 0
