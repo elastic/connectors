@@ -6,9 +6,11 @@
 """Tests the Oracle Database source class methods"""
 
 from contextlib import contextmanager
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from asyncpg.exceptions._base import InternalClientError
+from sqlalchemy.exc import ProgrammingError
 
 from connectors.sources.oracle import OracleClient, OracleDataSource, OracleQueries
 from tests.sources.support import create_source
@@ -197,3 +199,87 @@ def test_table_primary_key_looks_up_the_dictionary_name(table, dictionary_name):
 
     assert f"cols.table_name = '{dictionary_name}'" in query
     assert "cons.owner = UPPER('admin')" in query
+
+
+PERMISSION_DENIED = ProgrammingError(
+    statement="SELECT",
+    params=None,
+    orig=Exception("ORA-01031: insufficient privileges"),
+)
+
+
+@contextmanager
+def mock_tables(source, tables):
+    """Serve `tables` ({name: rows}) from the client. An exception in place of the
+    rows fails the row count; an exception among the rows fails the read there."""
+
+    async def get_tables_to_fetch():
+        for table in tables:
+            yield table
+
+    async def get_table_row_count(table):
+        if isinstance(tables[table], Exception):
+            raise tables[table]
+        return len([row for row in tables[table] if not isinstance(row, Exception)])
+
+    async def data_streamer(table):
+        yield ["ids", "names"]
+        for row in tables[table]:
+            if isinstance(row, Exception):
+                raise row
+            yield row
+
+    client = source.oracle_client
+    with (
+        patch.object(client, "get_tables_to_fetch", get_tables_to_fetch),
+        patch.object(client, "get_table_row_count", get_table_row_count),
+        patch.object(client, "get_table_primary_key", AsyncMock(return_value=["ids"])),
+        patch.object(
+            client, "get_table_last_update_time", AsyncMock(return_value=None)
+        ),
+        patch.object(client, "data_streamer", data_streamer),
+    ):
+        yield
+
+
+@pytest.mark.parametrize(
+    "unreadable_table, expected_ids",
+    [
+        pytest.param(
+            PERMISSION_DENIED,
+            ["xe_emp_table_1_", "xe_emp_table_2_"],
+            id="row-count-fails",
+        ),
+        pytest.param(
+            [(1, "customer_1"), PERMISSION_DENIED, (2, "customer_2")],
+            ["xe_emp_table_1_", "xe_emp_table_2_", "xe_customer_1_"],
+            id="read-fails-partway",
+        ),
+        pytest.param(
+            [(1, "customer_1"), InternalClientError("connection lost")],
+            ["xe_emp_table_1_", "xe_emp_table_2_", "xe_customer_1_"],
+            id="client-error-partway",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_docs_raises_when_a_table_read_fails(unreadable_table, expected_ids):
+    tables = {"emp_table": [(1, "abcd"), (2, "xyz")], "customer": unreadable_table}
+    async with create_source(OracleDataSource, sid="xe") as source:
+        with mock_tables(source, tables):
+            ids = []
+            with pytest.raises((ProgrammingError, InternalClientError)):
+                async for doc, _ in source.get_docs():
+                    ids.append(doc["_id"])
+
+    assert ids == expected_ids
+
+
+@pytest.mark.asyncio
+async def test_get_docs_reads_an_empty_table_without_error():
+    tables = {"emp_table": [(1, "abcd"), (2, "xyz")], "customer": []}
+    async with create_source(OracleDataSource, sid="xe") as source:
+        with mock_tables(source, tables):
+            ids = [doc["_id"] async for doc, _ in source.get_docs()]
+
+    assert ids == ["xe_emp_table_1_", "xe_emp_table_2_"]
