@@ -256,6 +256,10 @@
 #service.data_source_check_interval: 30
 #
 #
+##  The time (in seconds) after which a check of a connector's data source fails.
+#service.data_source_check_timeout: 60
+#
+#
 ##  The interval (in seconds) to send a new heartbeat for a connector.
 #service.heartbeat: 300
 #

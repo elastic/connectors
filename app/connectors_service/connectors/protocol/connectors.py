@@ -648,23 +648,27 @@ class Connector(ESDocument):
             self.log_debug("Sending heartbeat")
             await self.index.heartbeat(doc_id=self.id)
 
-    def next_sync(self, job_type, now):
-        """Returns the datetime in UTC timezone when the next sync for a given job type will run, return None if it's disabled."""
-
+    def sync_scheduling(self, job_type):
         match job_type:
             case JobType.ACCESS_CONTROL:
-                scheduling_property = self.access_control_sync_scheduling
+                return self.access_control_sync_scheduling
             case JobType.INCREMENTAL:
-                scheduling_property = self.incremental_sync_scheduling
+                return self.incremental_sync_scheduling
             case JobType.FULL:
-                scheduling_property = self.full_sync_scheduling
+                return self.full_sync_scheduling
             case _:
                 msg = f"Unknown job type: {job_type}"
                 raise ValueError(msg)
 
-        if not scheduling_property.get("enabled", False):
+    def sync_scheduling_enabled(self, job_type):
+        return bool(self.sync_scheduling(job_type).get("enabled", False))
+
+    def next_sync(self, job_type, now):
+        """Returns the datetime in UTC timezone when the next sync for a given job type will run, return None if it's disabled."""
+
+        if not self.sync_scheduling_enabled(job_type):
             return None
-        return next_run(scheduling_property.get("interval"), now)
+        return next_run(self.sync_scheduling(job_type).get("interval"), now)
 
     async def _update_datetime(self, field, new_ts):
         await self.index.update(

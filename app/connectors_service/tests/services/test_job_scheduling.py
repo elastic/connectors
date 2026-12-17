@@ -940,22 +940,239 @@ async def test_schedule_is_checked_from_before_the_failure_once_scheduling_recov
     assert service._unscheduled_since == {}
 
 
+async def _hang(*_):
+    await asyncio.Event().wait()
+
+
+async def _yield(*_):
+    await asyncio.sleep(0)
+
+
+def service_with_slots(slots):
+    config = load_config(CONFIG_FILE)
+    config["service"]["max_concurrent_scheduling_tasks"] = slots
+    return create_service(JobSchedulingService, config=config)
+
+
+def mock_connectors(count):
+    connectors = [mock_connector() for _ in range(count)]
+    for number, connector in enumerate(connectors):
+        connector.id = str(number)
+    return connectors
+
+
 @pytest.mark.asyncio
-async def test_connector_skipped_for_a_full_pool_keeps_its_schedule_time(
+async def test_every_connector_is_scheduled_on_every_poll_with_fewer_slots(
     connector_index_mock, set_env
 ):
-    connector = mock_connector()
+    connectors = mock_connectors(10)
+    for connector in connectors:
+        connector.prepare.side_effect = _yield
     connector_index_mock.supported_connectors.return_value = AsyncIterator(
-        [connector], reusable=True
+        connectors, reusable=True
     )
-    service = create_service(JobSchedulingService, config_file=CONFIG_FILE)
-    before = service.last_wake_up_time
-    service.schedule_tasks_pool.try_put = Mock(return_value=None)
+    service = service_with_slots(2)
+    running = 0
+    most_running = 0
+    schedule = service._schedule
+
+    async def _schedule(connector):
+        nonlocal running, most_running
+        running += 1
+        most_running = max(most_running, running)
+        try:
+            await schedule(connector)
+        finally:
+            running -= 1
+
+    service._schedule = _schedule
     stop_after_polls(service, 3)
 
     await service.run()
 
-    assert service._unscheduled_since == {connector.id: before}
+    assert [connector.prepare.await_count for connector in connectors] == [3] * 10
+    assert most_running == 2
+
+
+@pytest.mark.asyncio
+async def test_stop_ends_a_poll_that_waits_for_a_slot(connector_index_mock, set_env):
+    hanging, waiting, last = mock_connectors(3)
+    started = asyncio.Event()
+
+    async def _start_and_hang(*_):
+        started.set()
+        await _hang()
+
+    hanging.prepare.side_effect = _start_and_hang
+    connector_index_mock.supported_connectors.return_value = AsyncIterator(
+        [hanging, waiting, last]
+    )
+    service = service_with_slots(1)
+    service._sleeps.sleep = AsyncMock()
+    run = asyncio.create_task(service.run())
+    await started.wait()
+
+    service.stop()
+    await asyncio.wait_for(run, timeout=1)
+
+    waiting.prepare.assert_not_awaited()
+    last.prepare.assert_not_awaited()
+    service._sleeps.sleep.assert_not_awaited()
+    assert len(service.schedule_tasks_pool) == 0
+
+
+@pytest.mark.asyncio
+async def test_schedule_is_checked_from_when_the_previous_poll_started(
+    connector_index_mock, set_env
+):
+    connector = mock_connector()
+    checked_at = []
+    connector.prepare.side_effect = lambda *_: checked_at.append(
+        datetime.now(timezone.utc)
+    )
+    connector_index_mock.supported_connectors.return_value = AsyncIterator(
+        [connector], reusable=True
+    )
+    service = create_service(JobSchedulingService, config_file=CONFIG_FILE)
+    stop_after_polls(service, 2)
+
+    await service.run()
+
+    assert connector.next_sync.call_args_list[-1].args[1] <= checked_at[0]
+
+
+@pytest.mark.asyncio
+@patch("connectors.services.job_scheduling.get_source_klass")
+async def test_data_source_check_that_hangs_fails_after_the_timeout(
+    get_source_klass_mock, connector_index_mock, sync_job_index_mock, set_env
+):
+    data_source = mock_data_source(get_source_klass_mock)
+    data_source.validate_config.side_effect = _hang
+    service = scheduling_service(connector_index_mock, sync_job_index_mock)
+    service.data_source_check_timeout = 0.01
+    connector = mock_connector(next_sync=datetime.now(timezone.utc))
+
+    await service._schedule(connector)
+
+    data_source.ping.assert_not_awaited()
+    data_source.close.assert_awaited_once()
+    connector.connected.assert_not_awaited()
+    connector.error.assert_awaited_once()
+    assert "timed out after 0.01 seconds" in str(connector.error.await_args.args[0])
+    assert service._data_source_checks[connector.id][1] is False
+    sync_job_index_mock.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@patch("connectors.services.job_scheduling.get_source_klass")
+async def test_timeout_of_the_data_source_itself_keeps_its_error(
+    get_source_klass_mock, connector_index_mock, sync_job_index_mock, set_env
+):
+    error = TimeoutError("no answer from the data source")
+    mock_data_source(get_source_klass_mock, ping_error=error)
+    service = scheduling_service(connector_index_mock, sync_job_index_mock)
+    connector = mock_connector()
+
+    await service._schedule(connector)
+
+    connector.error.assert_awaited_once_with(error)
+
+
+@pytest.mark.asyncio
+@patch("connectors.services.job_scheduling.get_source_klass")
+async def test_close_that_hangs_does_not_keep_the_check_running(
+    get_source_klass_mock, connector_index_mock, sync_job_index_mock, set_env
+):
+    data_source = mock_data_source(get_source_klass_mock)
+    data_source.close.side_effect = _hang
+    service = scheduling_service(connector_index_mock, sync_job_index_mock)
+    service.data_source_check_timeout = 0.01
+    connector = mock_connector()
+
+    await service._schedule(connector)
+
+    connector.connected.assert_awaited_once()
+    connector.log_warning.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_disabled_scheduling_does_not_reload_the_connector(
+    connector_index_mock, sync_job_index_mock, set_env
+):
+    service = scheduling_service(connector_index_mock, sync_job_index_mock)
+    connector = mock_connector(next_sync=datetime.now(timezone.utc))
+    connector.sync_scheduling_enabled = Mock(return_value=False)
+
+    await service._try_schedule_sync(connector, JobType.FULL)
+
+    connector.sync_scheduling_enabled.assert_called_once_with(JobType.FULL)
+    connector.reload.assert_not_awaited()
+    connector.update_last_sync_scheduled_at_by_job_type.assert_not_awaited()
+    sync_job_index_mock.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_connector_is_reloaded_once_for_job_types_that_are_not_due(
+    connector_index_mock, sync_job_index_mock, set_env
+):
+    service = scheduling_service(connector_index_mock, sync_job_index_mock)
+    connector = mock_connector(
+        service_type="fake_with_incremental", incremental_sync_enabled=True
+    )
+
+    await service._schedule(connector)
+
+    assert connector.next_sync.call_count == 3
+    assert connector.reload.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_connector_is_reloaded_after_a_sync_is_scheduled(
+    connector_index_mock, sync_job_index_mock, set_env
+):
+    service = scheduling_service(connector_index_mock, sync_job_index_mock)
+    connector = mock_connector(
+        service_type="fake_with_incremental",
+        next_sync=datetime.now(timezone.utc),
+        incremental_sync_enabled=True,
+    )
+
+    await service._schedule(connector)
+
+    assert sync_job_index_mock.create.await_count == 3
+    assert connector.reload.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_connector_is_reloaded_after_a_disabled_job_type(
+    connector_index_mock, sync_job_index_mock, set_env
+):
+    service = scheduling_service(connector_index_mock, sync_job_index_mock)
+    connector = mock_connector()
+    connector.sync_scheduling_enabled = Mock(
+        side_effect=lambda job_type: job_type == JobType.FULL
+    )
+
+    await service._schedule(connector)
+
+    assert connector.reload.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_conflicting_write_reloads_a_connector_that_was_not_reloaded(
+    connector_index_mock, sync_job_index_mock, set_env
+):
+    service = scheduling_service(connector_index_mock, sync_job_index_mock)
+    connector = mock_connector(next_sync=datetime.now(timezone.utc))
+    connector.update_last_sync_scheduled_at_by_job_type.side_effect = [
+        ConflictError(message="changed", meta=None, body={}),
+        None,
+    ]
+
+    await service._try_schedule_sync(connector, JobType.FULL, reload=False)
+
+    assert connector.reload.await_count == 1
+    sync_job_index_mock.create.assert_awaited_once()
 
 
 @pytest.mark.asyncio
