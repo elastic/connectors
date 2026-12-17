@@ -351,6 +351,36 @@ def bson_type_name(value):
     )
 
 
+BINARY_KEY = "$binary"
+
+
+def _stored_token(token):
+    """A resume token as JSON, for the position that is saved.
+
+    The token of a change to a document whose `_id` is a number has the type of that number as binary `_typeBits`.
+    """
+    if not isinstance(token, dict):
+        return token
+    return {
+        key: {BINARY_KEY: base64.b64encode(value).decode("ascii")}
+        if isinstance(value, bytes)
+        else value
+        for key, value in token.items()
+    }
+
+
+def _resume_token(stored):
+    """The token as the server gave it, from what `_stored_token` made of it."""
+    if not isinstance(stored, dict):
+        return stored
+    return {
+        key: base64.b64decode(value[BINARY_KEY])
+        if isinstance(value, dict) and set(value) == {BINARY_KEY}
+        else value
+        for key, value in stored.items()
+    }
+
+
 def _token_timestamp(token):
     """The cluster time a resume token stands for.
 

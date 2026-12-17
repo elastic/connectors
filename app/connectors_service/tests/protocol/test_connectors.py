@@ -2225,6 +2225,41 @@ async def test_pending_jobs(
 
 @pytest.mark.asyncio
 @patch("connectors.protocol.SyncJobIndex.get_all_docs")
+async def test_pending_jobs_of_any_connector(get_all_docs, set_env):
+    get_all_docs.return_value = AsyncIterator([Mock()])
+    config = load_config(CONFIG)
+    sync_job_index = SyncJobIndex(elastic_config=config["elasticsearch"])
+
+    jobs = [
+        job
+        async for job in sync_job_index.pending_jobs(
+            connector_ids=None, job_types=[JobType.FULL.value]
+        )
+    ]
+
+    assert len(jobs) == 1
+    get_all_docs.assert_called_with(
+        query={
+            "bool": {
+                "must": [
+                    {
+                        "terms": {
+                            "status": [
+                                JobStatus.PENDING.value,
+                                JobStatus.SUSPENDED.value,
+                            ]
+                        }
+                    },
+                    {"terms": {"job_type": [JobType.FULL.value]}},
+                ]
+            }
+        },
+        sort=[{"created_at": Sort.ASC.value}],
+    )
+
+
+@pytest.mark.asyncio
+@patch("connectors.protocol.SyncJobIndex.get_all_docs")
 async def test_orphaned_idle_jobs(get_all_docs, set_env):
     job = Mock()
     get_all_docs.return_value = AsyncIterator([job])

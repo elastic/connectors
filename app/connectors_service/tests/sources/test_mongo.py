@@ -55,6 +55,7 @@ from pymongo.errors import (
     OperationFailure,
 )
 
+from connectors.catalog import CatalogPublisher
 from connectors.dead_letter import framework_configuration
 from connectors.protocol import Connector
 from connectors.sources.mongo import MongoAdvancedRulesValidator, MongoDataSource
@@ -1317,6 +1318,31 @@ async def test_discover_returns_the_collection_as_one_stream(ping_response, mode
         )
     ]
     assert collection.find.call_kwargs == [{"limit": DISCOVER_SAMPLE_DOCUMENTS}]
+
+
+@pytest.mark.asyncio
+async def test_collection_that_cannot_be_read_keeps_its_published_catalog():
+    client = mongo_client({"operationTime": Timestamp(1700000000, 7)})
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.with_options.return_value = collection
+    collection.find = Mock(side_effect=OperationFailure("not authorized", code=13))
+    stream = {"name": STREAM, "primary_key": ["_id"]}
+    connector = Mock()
+    connector.id = "1"
+    connector.catalog = {"discovered_at": "earlier", "streams": [stream]}
+    connector.selected_streams = [{"name": STREAM, "sync_mode": "streaming"}]
+    connector.index.api.connector_update_catalog = AsyncMock()
+    connector.index.update = AsyncMock()
+
+    async with create_mongo_source() as source:
+        source.client = client
+        connector.configuration = source.configuration
+        assert not await CatalogPublisher(interval=0).publish(connector, source)
+
+    collection.find.assert_called_once()
+    connector.index.api.connector_update_catalog.assert_not_awaited()
+    connector.index.update.assert_not_awaited()
+    assert connector.catalog["streams"] == [stream]
 
 
 @pytest.mark.parametrize(

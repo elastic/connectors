@@ -438,6 +438,10 @@ class FakeJobsServer:
         if unknown or "worker_id" not in body or "write_epoch" not in body:
             msg = f"unknown or missing fields: {sorted(unknown)}"
             raise ApiError(msg, Mock(status=400), {})
+        for name, value in body.items():
+            if value is None and name != "position":
+                msg = f"{name} doesn't support values of type: VALUE_NULL"
+                raise ApiError(msg, Mock(status=400), {})
         doc = self.docs[job_id]
         source = doc["_source"]
         if "if_seq_no" in body and (
