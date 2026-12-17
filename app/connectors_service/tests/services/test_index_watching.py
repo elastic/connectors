@@ -10,14 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from connectors.config import load_config
-from connectors.es.index_watcher import IndexWatch, WakeUp
-from connectors.protocol import (
-    CONNECTORS_INDEX,
-    JOBS_INDEX,
-    JobType,
-    job_execution_wake_up_query,
-    scheduling_wake_up_query,
-)
+from connectors.es.index_watcher import WakeUp
 from connectors.services.access_control_sync_job_execution import (
     AccessControlSyncJobExecutionService,
 )
@@ -29,41 +22,71 @@ from tests.commons import AsyncIterator
 from tests.es.test_index_watcher import FakeElasticsearch
 from tests.services.test_base import CONFIG_FILE
 
+SCHEDULING = "connectors.services.job_scheduling"
+EXECUTION = "connectors.services.job_execution"
+
 SERVICES = [
-    pytest.param(
-        JobSchedulingService,
-        "connectors.services.job_scheduling",
-        IndexWatch(CONNECTORS_INDEX, scheduling_wake_up_query([], ["1"])),
-        id="schedule",
-    ),
+    pytest.param(JobSchedulingService, SCHEDULING, (), id="schedule"),
     pytest.param(
         ContentSyncJobExecutionService,
-        "connectors.services.job_execution",
-        IndexWatch(
-            JOBS_INDEX,
-            job_execution_wake_up_query(
-                [JobType.FULL.value, JobType.INCREMENTAL.value], [], ["1"]
-            ),
-        ),
+        EXECUTION,
+        ("full", "incremental"),
         id="sync_content",
     ),
     pytest.param(
         AccessControlSyncJobExecutionService,
-        "connectors.services.job_execution",
-        IndexWatch(
-            JOBS_INDEX,
-            job_execution_wake_up_query(JobType.ACCESS_CONTROL.value, [], ["1"]),
-        ),
+        EXECUTION,
+        ("access_control",),
         id="sync_access_control",
     ),
 ]
 
 
-def index_mock():
+def wake_up_writes(service_klass):
+    """The writes a service wakes up for, as calls on the fake Elasticsearch."""
+    if service_klass is JobSchedulingService:
+        return [
+            ("put_connector", {"status": "created"}),
+            ("put_connector", {"status": "configured"}),
+            ("put_connector", {"filtering_draft_state": "edited"}),
+        ]
+    job_type = (
+        "access_control"
+        if service_klass is AccessControlSyncJobExecutionService
+        else "full"
+    )
+    return [
+        ("put_job", {"job_type": job_type, "status": status})
+        for status in ("pending", "suspended", "completed", "canceled", "error")
+    ]
+
+
+def ignored_writes(service_klass):
+    """The writes a running sync and the services make all the time."""
+    job_type = (
+        "access_control"
+        if service_klass is AccessControlSyncJobExecutionService
+        else "full"
+    )
+    return [
+        ("put_job", {"job_type": job_type, "status": "in_progress"}),
+        ("put_job", {"job_type": job_type, "status": "canceling"}),
+        ("put_connector", {"status": "connected", "last_seen": "now"}),
+        ("put_connector", {"status": "error"}),
+        ("put_connector", {"status": "needs_configuration"}),
+        ("put_connector", {"filtering_draft_state": "valid"}),
+    ]
+
+
+def index_mock(connector_ids=()):
     index = Mock()
     index.stop_waiting = Mock()
     index.close = AsyncMock()
-    index.supported_connectors = Mock(side_effect=lambda **_: AsyncIterator([]))
+    index.supported_connectors = Mock(
+        side_effect=lambda **_: AsyncIterator(
+            [Mock(id=connector_id) for connector_id in connector_ids]
+        )
+    )
     index.pending_jobs = Mock(side_effect=lambda **_: AsyncIterator([]))
     return index
 
@@ -79,23 +102,50 @@ def indices(request):
         yield connector_index
 
 
-def make_service(service_klass, **es_config):
+@pytest.fixture
+def es():
+    fake = FakeElasticsearch()
+    client = Mock()
+    client.client = fake
+    client.close = AsyncMock()
+    fake.es_client = client
+    with (
+        patch("connectors.es.index_watcher.ESClient", return_value=client) as klass,
+        patch("connectors.es.index_watcher.SMALLEST_MIN_INTERVAL", 0.01),
+    ):
+        fake.es_client_klass = klass
+        yield fake
+
+
+def make_service(service_klass, **service_config):
     config = load_config(CONFIG_FILE)
-    config["elasticsearch"].update(es_config)
+    config["service"].update({"wait_for_changes_min_interval": 0.01, **service_config})
     service = service_klass(config)
-    service.idling = 7
+    service.idling = 30
     return service
 
 
+async def stop(service, running):
+    service.stop()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+
+async def polls_after(indices, delay=0.1):
+    await asyncio.sleep(delay)
+    return indices.supported_connectors.call_count
+
+
 @pytest.mark.parametrize(
-    "service_klass, indices, watch", SERVICES, indirect=["indices"]
+    "service_klass, indices, job_types", SERVICES, indirect=["indices"]
 )
 @pytest.mark.asyncio
-async def test_service_waits_on_its_index_between_polls(
-    service_klass, indices, watch, request, set_env
+async def test_service_waits_for_changes_between_polls(
+    service_klass, indices, job_types, request, set_env
 ):
     module = request.node.callspec.params["indices"]
     service = make_service(service_klass)
+    service.idling = 7
     waits = []
 
     async def _wait(idling):
@@ -111,99 +161,186 @@ async def test_service_waits_on_its_index_between_polls(
 
         await service.run()
 
-    watcher_klass.assert_called_once_with(
-        service.es_config, service.service_config, [watch], service.logger
-    )
+    es_config, service_config, watch, logger = watcher_klass.call_args.args
+    assert es_config is service.es_config
+    assert service_config is service.service_config
+    assert logger is service.logger
+    assert watch.connector_ids == ("1",)
+    assert watch.service_types == ()
+    assert watch.job_types == job_types
     assert waits == [7, 7]
     assert indices.supported_connectors.call_count == 2
     watcher.close.assert_awaited_once()
     watcher.cancel.assert_called()
 
 
-@pytest.mark.parametrize("use_connectors_api", [True, False])
 @pytest.mark.parametrize(
-    "service_klass, indices, watch", SERVICES, indirect=["indices"]
+    "service_klass, indices, job_types", SERVICES, indirect=["indices"]
 )
 @pytest.mark.asyncio
 async def test_stopping_a_service_ends_its_held_request(
-    service_klass, indices, watch, use_connectors_api, set_env
+    service_klass, indices, job_types, es, set_env
 ):
-    es = FakeElasticsearch()
-    es.create(watch.index)
-    client = Mock()
-    client.client = es
-    client.close = AsyncMock()
-    service = make_service(service_klass, feature_use_connectors_api=use_connectors_api)
-    service.idling = 30
+    service = make_service(service_klass)
     tasks_before = asyncio.all_tasks()
 
-    with patch("connectors.es.index_watcher.ESClient", return_value=client):
-        running = asyncio.ensure_future(service.run())
-        await asyncio.sleep(0.2)
-        assert es.held == 1
-        assert es.requests[-1]["index"] == watch.index
+    running = asyncio.ensure_future(service.run())
+    await asyncio.sleep(0.2)
+    assert es.held == 1
 
-        started = time.monotonic()
-        service.stop()
-        with pytest.raises(asyncio.CancelledError):
-            await running
+    started = time.monotonic()
+    await stop(service, running)
 
     assert time.monotonic() - started < 0.5
     assert es.held == 0
     assert es.cancelled == 1
-    client.close.assert_awaited_once()
+    es.es_client.close.assert_awaited_once()
     assert asyncio.all_tasks() - tasks_before == set()
 
 
 @pytest.mark.parametrize(
-    "service_klass, indices, watch", SERVICES, indirect=["indices"]
+    "service_klass, indices, job_types", SERVICES, indirect=["indices"]
 )
 @pytest.mark.asyncio
-async def test_service_wakes_up_when_its_index_changes(
-    service_klass, indices, watch, set_env
+async def test_service_wakes_up_for_the_writes_it_acts_on(
+    service_klass, indices, job_types, es, set_env
 ):
-    es = FakeElasticsearch()
-    es.create(watch.index)
-    client = Mock()
-    client.client = es
-    client.close = AsyncMock()
     service = make_service(service_klass)
-    service.idling = 30
+    running = asyncio.ensure_future(service.run())
+    polls = await polls_after(indices)
+    # The first wait takes the starting point and polls again.
+    assert polls == 2
 
-    with (
-        patch("connectors.es.index_watcher.ESClient", return_value=client),
-        patch("connectors.es.index_watcher.VISIBILITY_DELAYS", (0,)),
-    ):
-        running = asyncio.ensure_future(service.run())
-        await asyncio.sleep(0.1)
-        assert indices.supported_connectors.call_count == 1
+    for write, fields in wake_up_writes(service_klass):
+        getattr(es, write)(**fields)
+        polls += 1
+        assert await polls_after(indices, 0.05) == polls, (write, fields)
 
-        es.write(watch.index, relevant=True)
-        await asyncio.sleep(0.1)
-        assert indices.supported_connectors.call_count == 2
-
-        service.stop()
-        with pytest.raises(asyncio.CancelledError):
-            await running
+    await stop(service, running)
 
 
 @pytest.mark.parametrize(
-    "service_klass, indices, watch", SERVICES, indirect=["indices"]
+    "service_klass, indices, job_types", SERVICES, indirect=["indices"]
 )
 @pytest.mark.asyncio
-async def test_service_with_long_polling_off_sleeps(
-    service_klass, indices, watch, set_env
+async def test_writes_of_running_syncs_do_not_run_the_service_loop(
+    service_klass, indices, job_types, es, set_env
 ):
     service = make_service(service_klass)
-    service.service_config["long_poll"] = False
+    running = asyncio.ensure_future(service.run())
+    polls = await polls_after(indices)
+
+    for _ in range(5):
+        for write, fields in ignored_writes(service_klass):
+            getattr(es, write)(**fields)
+        await asyncio.sleep(0.02)
+
+    assert await polls_after(indices) == polls
+    assert es.held == 1
+    await stop(service, running)
+
+
+@pytest.mark.parametrize(
+    "service_klass, indices, job_types", SERVICES, indirect=["indices"]
+)
+@pytest.mark.asyncio
+async def test_service_ignores_documents_of_other_services(
+    service_klass, indices, job_types, es, set_env
+):
+    service = make_service(service_klass)
+    running = asyncio.ensure_future(service.run())
+    polls = await polls_after(indices)
+
+    es.put_connector("2", status="configured")
+    es.put_connector("1", status="configured", deleted=True)
+    es.put_job("job-2", connector_id="2", status="pending")
+    es.put_job("job-3", job_type="streaming", status="pending")
+    other = "full" if "access_control" in job_types else "access_control"
+    es.put_job("job-4", job_type=other, status="pending")
+
+    assert await polls_after(indices) == polls
+    await stop(service, running)
+
+
+@pytest.mark.parametrize(
+    "service_klass, indices, job_types", SERVICES, indirect=["indices"]
+)
+@pytest.mark.asyncio
+async def test_service_with_waiting_turned_off_sleeps(
+    service_klass, indices, job_types, es, set_env
+):
+    service = make_service(service_klass, wait_for_changes=False)
     service.idling = 0.1
 
-    with patch("connectors.es.index_watcher.ESClient") as client_klass:
-        running = asyncio.ensure_future(service.run())
-        await asyncio.sleep(0.25)
-        service.stop()
-        with pytest.raises(asyncio.CancelledError):
-            await running
+    running = asyncio.ensure_future(service.run())
+    await asyncio.sleep(0.25)
+    await stop(service, running)
 
-    client_klass.assert_not_called()
+    es.es_client_klass.assert_not_called()
     assert indices.supported_connectors.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "service_klass, indices, job_types", SERVICES, indirect=["indices"]
+)
+@pytest.mark.asyncio
+async def test_service_without_the_endpoint_polls_on_the_interval(
+    service_klass, indices, job_types, es, set_env
+):
+    es.supported = False
+    service = make_service(service_klass)
+    service.idling = 0.1
+
+    running = asyncio.ensure_future(service.run())
+    for write, fields in wake_up_writes(service_klass):
+        getattr(es, write)(**fields)
+    await asyncio.sleep(0.25)
+    await stop(service, running)
+
+    assert es.requests == []
+    assert len(es.capability_requests) == 1
+    assert indices.supported_connectors.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "service_klass",
+    [ContentSyncJobExecutionService, AccessControlSyncJobExecutionService],
+)
+@pytest.mark.asyncio
+async def test_worker_mode_wakes_up_for_jobs_of_its_service_types(
+    service_klass, es, set_env
+):
+    job_type = (
+        "access_control"
+        if service_klass is AccessControlSyncJobExecutionService
+        else "full"
+    )
+    connector_index = index_mock(connector_ids=["known"])
+    service = make_service(service_klass, service_types=["mongodb"])
+    service.connectors = {}
+
+    with (
+        patch(f"{EXECUTION}.ConnectorIndex", return_value=connector_index),
+        patch(f"{EXECUTION}.SyncJobIndex", return_value=index_mock()),
+    ):
+        running = asyncio.ensure_future(service.run())
+        polls = await polls_after(connector_index)
+        assert "connector_ids" not in es.requests[-1]
+        assert es.requests[-1]["service_types"] == ["mongodb"]
+
+        es.put_job("job-1", connector_id="known", job_type=job_type, status="pending")
+        polls += 1
+        assert await polls_after(connector_index, 0.05) == polls
+
+        es.put_connector("other", service_type="mysql")
+        es.put_job("job-2", connector_id="other", job_type=job_type, status="pending")
+        es.put_connector("native", is_native=True)
+        es.put_job("job-3", connector_id="native", job_type=job_type, status="pending")
+        assert await polls_after(connector_index, 0.05) == polls
+
+        es.put_connector("new")
+        es.put_job("job-4", connector_id="new", job_type=job_type, status="pending")
+        polls += 1
+        assert await polls_after(connector_index, 0.05) == polls
+
+        await stop(service, running)
