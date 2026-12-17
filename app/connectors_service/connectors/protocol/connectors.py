@@ -855,6 +855,17 @@ class StreamingJob(SyncJob):
         doc = (doc or {}) | {"worker_id": worker_id, "write_epoch": write_epoch}
         return write_epoch if await self.write(doc=doc, **changes) else None
 
+    async def manage(self, worker_id, doc=None, **changes):
+        """A write of the scheduler, which runs no reader. Returns whether it applied.
+
+        It ends the claim of a worker the way `take` does. A job no worker claimed yet keeps no write epoch,
+        so its first claim still looks up what a deleted job document wrote to the index.
+        """
+        doc = (doc or {}) | {"worker_id": worker_id}
+        if self.write_epoch or self.worker_id not in (None, worker_id):
+            doc["write_epoch"] = next_write_epoch(self.write_epoch)
+        return bool(await self.write(doc=doc, **changes))
+
     async def owner_write(self, owner, **changes):
         """A write of the worker that holds the lease, which is checked on the document the write applies to.
 
