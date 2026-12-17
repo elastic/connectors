@@ -23,7 +23,7 @@ from bson import (
 from bson.codec_options import CodecOptions
 from bson.decimal128 import Decimal128
 from bson.errors import InvalidBSON
-from connectors_sdk.filtering.validation import Filter
+from connectors_sdk.filtering.validation import Filter, InvalidFilteringError
 from connectors_sdk.source import ConfigurableFieldValueError
 from elastic_transport import JsonSerializer
 from pymongo.errors import OperationFailure
@@ -108,7 +108,7 @@ async def create_mongo_source(
                     "skip": 1,
                     "limit": 10,
                     "no_cursor_timeout": True,
-                    "allow_partial_results": True,
+                    "allow_partial_results": False,
                     "batch_size": 5,
                     "return_key": True,
                     "show_record_id": False,
@@ -117,6 +117,11 @@ async def create_mongo_source(
                 }
             },
             True,
+        ),
+        (
+            # partial results would leave out documents, which are then deleted
+            {"find": {"allow_partial_results": True}},
+            False,
         ),
         (
             # projection as object
@@ -153,6 +158,17 @@ async def create_mongo_source(
 async def test_advanced_rules_validator(advanced_rules, is_valid):
     validation_result = await MongoAdvancedRulesValidator().validate(advanced_rules)
     assert validation_result.is_valid == is_valid
+
+
+@pytest.mark.asyncio
+async def test_advanced_rules_validator_rejects_allow_partial_results():
+    validation_result = await MongoAdvancedRulesValidator().validate(
+        {"find": {"filter": {"key": "value"}, "allow_partial_results": True}}
+    )
+
+    assert not validation_result.is_valid
+    assert "allow_partial_results" in validation_result.validation_message
+    assert "deleted from the index" in validation_result.validation_message
 
 
 def build_resp():
@@ -233,7 +249,7 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_find_present():
                             "skip": 1,
                             "limit": 10,
                             "no_cursor_timeout": True,
-                            "allow_partial_results": True,
+                            "allow_partial_results": False,
                             "batch_size": 5,
                             "return_key": True,
                             "show_record_id": False,
@@ -259,6 +275,21 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_find_present():
 
             find_call_kwargs = collection_mock.find.call_kwargs
             assert find_call_kwargs[0] == filtering.get_advanced_rules().get("find")
+
+
+@pytest.mark.asyncio
+async def test_get_docs_rejects_saved_partial_results_rule_without_prior_validation():
+    filtering = Filter(
+        {"advanced_snippet": {"value": {"find": {"allow_partial_results": True}}}}
+    )
+    async with create_mongo_source() as source:
+        with mock.patch.object(source, "get_client") as get_client:
+            collection = get_client.return_value.__enter__.return_value[
+                DEFAULT_DATABASE
+            ][DEFAULT_COLLECTION]
+            with pytest.raises(InvalidFilteringError, match="allow_partial_results"):
+                await anext(source.get_docs(filtering))
+            collection.find.assert_not_called()
 
 
 @pytest.mark.asyncio
