@@ -867,3 +867,68 @@ async def test_close_failure_does_not_fail_a_check_that_passed(
     connector.error.assert_not_awaited()
     connector.log_warning.assert_called_once()
     assert sync_job_index_mock.create.await_count == len(JOB_TYPES)
+
+
+def stop_after_polls(service, polls):
+    def _sleep(_):
+        if service._sleeps.sleep.await_count >= polls:
+            service.stop()
+
+    service._sleeps.sleep = AsyncMock(side_effect=_sleep)
+
+
+@pytest.mark.asyncio
+async def test_failed_scheduling_waits_for_idling_after_error(
+    connector_index_mock, set_env
+):
+    failing, healthy = mock_connector(), mock_connector()
+    healthy.id = "2"
+    failing.heartbeat.side_effect = Exception("write refused")
+    connector_index_mock.supported_connectors.return_value = AsyncIterator(
+        [failing, healthy], reusable=True
+    )
+    service = create_service(JobSchedulingService, config_file=CONFIG_FILE)
+    service.idling = 3
+    service.idling_after_error = 30
+    stop_after_polls(service, 5)
+
+    await service.run()
+
+    assert failing.prepare.await_count == 1
+    assert healthy.prepare.await_count == 5
+    assert [call.args for call in service._sleeps.sleep.await_args_list] == [(3,)] * 5
+
+    stop_after_polls(service, 1)
+    with patch(
+        "connectors.services.job_scheduling.time.monotonic",
+        return_value=time.monotonic() + service.idling_after_error,
+    ):
+        await service.run()
+
+    assert failing.prepare.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_scheduling_that_recovers_is_polled_at_idling_again(
+    connector_index_mock, set_env
+):
+    connector = mock_connector()
+    connector.heartbeat.side_effect = Exception("write refused")
+    connector_index_mock.supported_connectors.return_value = AsyncIterator(
+        [connector], reusable=True
+    )
+    service = create_service(JobSchedulingService, config_file=CONFIG_FILE)
+    service.idling = 3
+    service.idling_after_error = 30
+    stop_after_polls(service, 1)
+    await service.run()
+
+    connector.heartbeat.side_effect = None
+    stop_after_polls(service, 3)
+    with patch(
+        "connectors.services.job_scheduling.time.monotonic",
+        return_value=time.monotonic() + service.idling_after_error,
+    ):
+        await service.run()
+
+    assert connector.prepare.await_count == 4

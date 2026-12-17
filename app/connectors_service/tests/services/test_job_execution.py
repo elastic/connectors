@@ -4,6 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import itertools
+import time
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -17,6 +18,7 @@ from connectors.services.access_control_sync_job_execution import (
 from connectors.services.content_sync_job_execution import (
     ContentSyncJobExecutionService,
 )
+from connectors.utils import ConcurrentTasks
 from tests.commons import AsyncIterator
 from tests.services.test_base import (
     CONFIG_FILE,
@@ -408,3 +410,45 @@ async def test_successful_poll_waits_for_idling(
     await service.run()
 
     service._sleeps.sleep.assert_awaited_once_with(3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_klass, job_type",
+    [
+        (ContentSyncJobExecutionService, JobType.FULL),
+        (AccessControlSyncJobExecutionService, JobType.ACCESS_CONTROL),
+    ],
+)
+async def test_job_that_failed_to_start_waits_for_idling_after_error(
+    service_klass, job_type, connector_index_mock, sync_job_runner_mock, set_env
+):
+    connector_index_mock.fetch_by_id = AsyncMock(return_value=mock_connector())
+    service = create_service(service_klass, config_file=CONFIG_FILE)
+    service.idling = 3
+    service.idling_after_error = 30
+    service.connector_index = connector_index_mock
+    service.sync_job_pool = ConcurrentTasks(max_concurrency=2)
+    sync_job_runner_mock.execute.side_effect = Exception("write refused")
+    failing, other = mock_sync_job(job_type=job_type), mock_sync_job(job_type=job_type)
+
+    for _ in range(3):
+        await service._sync(failing)
+        await service.sync_job_pool.join()
+
+    assert sync_job_runner_mock.execute.await_count == 1
+
+    sync_job_runner_mock.execute.side_effect = None
+    await service._sync(other)
+    await service.sync_job_pool.join()
+
+    assert sync_job_runner_mock.execute.await_count == 2
+
+    with patch(
+        "connectors.services.base.time.monotonic",
+        return_value=time.monotonic() + service.idling_after_error,
+    ):
+        await service._sync(failing)
+        await service.sync_job_pool.join()
+
+    assert sync_job_runner_mock.execute.await_count == 3

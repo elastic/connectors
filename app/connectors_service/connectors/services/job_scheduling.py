@@ -29,7 +29,7 @@ from connectors.protocol import (
     Status,
     SyncJobIndex,
 )
-from connectors.services.base import BaseService
+from connectors.services.base import BaseService, RecentFailures
 from connectors.utils import ConcurrentTasks, get_source_klass
 
 
@@ -47,6 +47,7 @@ class JobSchedulingService(BaseService):
         ]
         self._data_source_checks = {}
         self._waiting_for_setup_logged_at = {}
+        self._failed_scheduling = RecentFailures()
         self.heartbeat_interval = self.service_config["heartbeat"]
         self.source_list = config["sources"]
         self.first_run = True
@@ -239,12 +240,22 @@ class JobSchedulingService(BaseService):
                         native_service_types=native_service_types,
                         connector_ids=connector_ids,
                     ):
-                        if not self.schedule_tasks_pool.try_put(
-                            functools.partial(self._schedule, connector)
+                        if self._failed_scheduling.within(
+                            connector.id, self.idling_after_error
                         ):
+                            connector.log_debug(
+                                f"Scheduling failed less than {self.idling_after_error} seconds ago, skipping this poll"
+                            )
+                            continue
+                        task = self.schedule_tasks_pool.try_put(
+                            functools.partial(self._schedule, connector)
+                        )
+                        if task is None:
                             connector.log_debug(
                                 f"Job Scheduling service is already running {self.max_concurrency} concurrent scheduling jobs and can't run more at this point. Increase 'max_concurrent_scheduling_tasks' in config if you want the service to run more concurrent scheduling jobs."  # pyright: ignore
                             )
+                        else:
+                            self._failed_scheduling.watch(connector.id, task)
 
                 except Exception as e:
                     self.logger.error(e, exc_info=True)

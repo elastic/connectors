@@ -73,7 +73,7 @@ The service polls Elasticsearch for connectors and sync jobs every `service.idli
 | Setting | Default | Meaning |
 |---|---|---|
 | `service.idling` | `3` | Seconds between two polls of the connector and sync job indices |
-| `service.idling_after_error` | `30` | Seconds to wait after a poll that failed. `service.idling` is used when it is longer |
+| `service.idling_after_error` | `30` | Seconds to wait after a poll that failed. A connector whose scheduling failed and a sync job that failed to start are skipped for this time, while the other connectors and jobs keep being polled. `service.idling` is used when it is longer |
 | `service.data_source_check_interval` | `30` | Seconds between two checks of a connector's data source: configuration validation and ping |
 
 The data source is checked on its own interval, so a shorter `service.idling` only adds requests to Elasticsearch. An idle service process sends about 145 requests per minute to Elasticsearch with one connector and about 535 with ten, where it sent about 20 and 95 with `service.idling: 30`. Set `service.idling` to a higher value to poll less often.

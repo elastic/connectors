@@ -13,7 +13,7 @@ from connectors.protocol import (
     DataSourceError,
     SyncJobIndex,
 )
-from connectors.services.base import BaseService
+from connectors.services.base import BaseService, RecentFailures
 from connectors.sync_job_runner import SyncJobRunner
 from connectors.utils import ConcurrentTasks, get_source_klass
 
@@ -29,6 +29,7 @@ class JobExecutionService(BaseService):
         )
         self.source_list = config["sources"]
         self.sync_job_pool = ConcurrentTasks(max_concurrency=self.max_concurrency)
+        self._failed_jobs = RecentFailures()
 
     def stop(self):
         super().stop()
@@ -62,6 +63,12 @@ class JobExecutionService(BaseService):
 
         sync_job.log_debug(f"Detected pending {sync_job.job_type} sync.")
 
+        if self._failed_jobs.within(sync_job.id, self.idling_after_error):
+            sync_job.log_debug(
+                f"Starting the job failed less than {self.idling_after_error} seconds ago, skipping this poll"
+            )
+            return
+
         try:
             connector = await self.connector_index.fetch_by_id(connector_id)
         except DocumentNotFoundError:
@@ -93,10 +100,13 @@ class JobExecutionService(BaseService):
 
         sync_job.log_debug(f"Attempting to start {sync_job.job_type} sync.")
 
-        if not self.sync_job_pool.try_put(sync_job_runner.execute):
+        task = self.sync_job_pool.try_put(sync_job_runner.execute)
+        if task is None:
             sync_job.log_debug(
                 f"{self.display_name.capitalize()} service is already running {self.max_concurrency} sync jobs and can't run more at this poinit. Increase '{self.max_concurrency_config}' in config if you want the service to run more sync jobs."  # pyright: ignore
             )
+        else:
+            self._failed_jobs.watch(sync_job.id, task)
 
     async def _run(self):
         self.connector_index = ConnectorIndex(self.es_config)

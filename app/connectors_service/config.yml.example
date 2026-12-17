@@ -245,6 +245,8 @@
 #
 #
 ##  The time (in seconds) to wait before the next poll when a poll failed.
+##    A connector whose scheduling failed and a sync job that failed to start
+##    are skipped for this time while the other connectors and jobs keep being polled.
 ##    `service.idling` is used when it is longer.
 #service.idling_after_error: 30
 #
