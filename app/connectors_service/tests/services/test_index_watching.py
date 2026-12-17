@@ -95,6 +95,12 @@ def index_mock(connector_ids=()):
 def indices(request):
     module = request.param
     connector_index, sync_job_index = index_mock(), index_mock()
+    # A scheduler poll reads the connectors, an execution poll searches the pending jobs.
+    connector_index.polls = (
+        connector_index.supported_connectors
+        if module == SCHEDULING
+        else sync_job_index.pending_jobs
+    )
     with (
         patch(f"{module}.ConnectorIndex", return_value=connector_index),
         patch(f"{module}.SyncJobIndex", return_value=sync_job_index),
@@ -133,7 +139,7 @@ async def stop(service, running):
 
 async def polls_after(indices, delay=0.1):
     await asyncio.sleep(delay)
-    return indices.supported_connectors.call_count
+    return indices.polls.call_count
 
 
 @pytest.mark.parametrize(
@@ -169,7 +175,7 @@ async def test_service_waits_for_changes_between_polls(
     assert watch.service_types == ()
     assert watch.job_types == job_types
     assert waits == [7, 7]
-    assert indices.supported_connectors.call_count == 2
+    assert indices.polls.call_count == 2
     watcher.close.assert_awaited_once()
     watcher.cancel.assert_called()
 
@@ -277,7 +283,7 @@ async def test_service_with_waiting_turned_off_sleeps(
     await stop(service, running)
 
     es.es_client_klass.assert_not_called()
-    assert indices.supported_connectors.call_count == 3
+    assert indices.polls.call_count == 3
 
 
 @pytest.mark.parametrize(
@@ -299,7 +305,7 @@ async def test_service_without_the_endpoint_polls_on_the_interval(
 
     assert es.requests == []
     assert len(es.capability_requests) == 1
-    assert indices.supported_connectors.call_count == 3
+    assert indices.polls.call_count == 3
 
 
 @pytest.mark.parametrize(
@@ -316,12 +322,14 @@ async def test_worker_mode_wakes_up_for_jobs_of_its_service_types(
         else "full"
     )
     connector_index = index_mock(connector_ids=["known"])
+    sync_job_index = index_mock()
+    connector_index.polls = sync_job_index.pending_jobs
     service = make_service(service_klass, service_types=["mongodb"])
     service.connectors = {}
 
     with (
         patch(f"{EXECUTION}.ConnectorIndex", return_value=connector_index),
-        patch(f"{EXECUTION}.SyncJobIndex", return_value=index_mock()),
+        patch(f"{EXECUTION}.SyncJobIndex", return_value=sync_job_index),
     ):
         running = asyncio.ensure_future(service.run())
         polls = await polls_after(connector_index)
@@ -342,5 +350,166 @@ async def test_worker_mode_wakes_up_for_jobs_of_its_service_types(
         es.put_job("job-4", connector_id="new", job_type=job_type, status="pending")
         polls += 1
         assert await polls_after(connector_index, 0.05) == polls
+
+        await stop(service, running)
+
+
+def failing_poll(service_klass, indices):
+    poll = (
+        indices.supported_connectors
+        if service_klass is JobSchedulingService
+        else indices.polls
+    )
+    poll.side_effect = Exception("no index")
+    return poll
+
+
+@pytest.mark.parametrize(
+    "service_klass, indices, job_types", SERVICES, indirect=["indices"]
+)
+@pytest.mark.parametrize("endpoint", [True, False])
+@pytest.mark.asyncio
+async def test_failed_poll_waits_for_idling_after_error_with_and_without_the_endpoint(
+    service_klass, indices, job_types, endpoint, es, set_env
+):
+    es.supported = endpoint
+    service = make_service(service_klass)
+    service.idling = 0.05
+    service.idling_after_error = 0.4
+    poll = failing_poll(service_klass, indices)
+
+    running = asyncio.ensure_future(service.run())
+    await asyncio.sleep(0.1)
+    for write, fields in wake_up_writes(service_klass):
+        getattr(es, write)(**fields)
+    await asyncio.sleep(0.2)
+
+    # Neither the short interval nor a write it would wake up for ends the wait after an error.
+    assert poll.call_count == 1
+    assert es.requests == []
+    assert es.capability_requests == []
+
+    await asyncio.sleep(0.25)
+    assert poll.call_count == 2
+    await stop(service, running)
+
+
+@pytest.mark.parametrize(
+    "service_klass, indices, job_types", SERVICES, indirect=["indices"]
+)
+@pytest.mark.asyncio
+async def test_failed_poll_is_followed_by_a_wait_for_changes_when_it_works_again(
+    service_klass, indices, job_types, es, set_env
+):
+    service = make_service(service_klass)
+    service.idling_after_error = 0.1
+    poll = failing_poll(service_klass, indices)
+
+    running = asyncio.ensure_future(service.run())
+    await asyncio.sleep(0.05)
+    poll.side_effect = lambda **_: AsyncIterator([])
+    await asyncio.sleep(0.2)
+
+    assert es.held == 1
+    await stop(service, running)
+
+
+@pytest.mark.parametrize(
+    "service_klass, indices",
+    [
+        pytest.param(ContentSyncJobExecutionService, EXECUTION, id="sync_content"),
+        pytest.param(
+            AccessControlSyncJobExecutionService, EXECUTION, id="sync_access_control"
+        ),
+    ],
+    indirect=["indices"],
+)
+@pytest.mark.asyncio
+async def test_idle_execution_service_holds_one_request_and_searches_nothing(
+    service_klass, indices, es, set_env
+):
+    service = make_service(service_klass)
+    service.idling = 0.1
+
+    running = asyncio.ensure_future(service.run())
+    await asyncio.sleep(0.05)
+    # The first wait took the starting point and the poll after it found nothing.
+    polls, requests = indices.polls.call_count, len(es.requests)
+    assert (polls, requests) == (2, 2)
+
+    await asyncio.sleep(0.03)
+    assert es.held == 1
+    assert indices.polls.call_count == polls
+    assert len(es.requests) == requests
+    indices.supported_connectors.assert_not_called()
+
+    await asyncio.sleep(0.3)
+    # Every interval that passes without a change is one request and one search for pending jobs.
+    idle_intervals = len(es.requests) - requests
+    assert 2 <= idle_intervals <= 4
+    assert indices.polls.call_count - polls in (idle_intervals - 1, idle_intervals)
+    indices.supported_connectors.assert_not_called()
+    await stop(service, running)
+
+
+@pytest.mark.parametrize(
+    "service_klass",
+    [ContentSyncJobExecutionService, AccessControlSyncJobExecutionService],
+)
+@pytest.mark.asyncio
+async def test_woken_execution_service_searches_jobs_before_it_reads_connectors(
+    service_klass, es, set_env
+):
+    job_type = (
+        "access_control"
+        if service_klass is AccessControlSyncJobExecutionService
+        else "full"
+    )
+    calls = []
+    pending = []
+    connector_index, sync_job_index = index_mock(), index_mock()
+
+    def _pending_jobs(**kwargs):
+        calls.append(("pending_jobs", kwargs["connector_ids"]))
+        return AsyncIterator(list(pending))
+
+    def _supported_connectors(**_):
+        calls.append(("supported_connectors",))
+        return AsyncIterator([Mock(id="native")])
+
+    sync_job_index.pending_jobs = Mock(side_effect=_pending_jobs)
+    connector_index.supported_connectors = Mock(side_effect=_supported_connectors)
+    service = make_service(service_klass, service_types=["mongodb"])
+    service._sync = AsyncMock()
+
+    with (
+        patch(f"{EXECUTION}.ConnectorIndex", return_value=connector_index),
+        patch(f"{EXECUTION}.SyncJobIndex", return_value=sync_job_index),
+    ):
+        running = asyncio.ensure_future(service.run())
+        await asyncio.sleep(0.05)
+        assert set(calls) == {("pending_jobs", None)}
+        calls.clear()
+
+        # The service has not read this connector yet, a job only names it.
+        es.put_job(
+            "job-1", connector_id="native", job_type=job_type, status="completed"
+        )
+        await asyncio.sleep(0.05)
+        assert calls == [("supported_connectors",), ("pending_jobs", None)]
+        calls.clear()
+
+        mine, other = Mock(connector_id="native"), Mock(connector_id="other")
+        pending.extend([other, mine])
+        es.put_job("job-2", connector_id="native", job_type=job_type, status="pending")
+        await asyncio.sleep(0.05)
+        assert calls == [("pending_jobs", None), ("supported_connectors",)]
+        service._sync.assert_awaited_once_with(mine)
+        calls.clear()
+
+        # The other connector was found to be someone else's, its jobs are no reason to search.
+        es.put_job("job-3", connector_id="other", job_type=job_type, status="pending")
+        await asyncio.sleep(0.05)
+        assert calls == []
 
         await stop(service, running)
