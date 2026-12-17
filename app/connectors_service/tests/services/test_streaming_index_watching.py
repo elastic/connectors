@@ -86,6 +86,7 @@ async def polls_while(service, connector_index, writes, pace=0.02):
         await asyncio.sleep(pace)
     polls = await polls_after(connector_index) - before
     await stop(service, running)
+    assert service.errors[0] == 0
     return polls
 
 
