@@ -11,6 +11,7 @@ Event loop
 - mirrors an Elasticsearch index with a collection of documents
 """
 
+import asyncio
 import functools
 import time
 from datetime import datetime, timezone
@@ -44,6 +45,9 @@ class JobSchedulingService(BaseService):
         )
         self.data_source_check_interval = self.service_config[
             "data_source_check_interval"
+        ]
+        self.data_source_check_timeout = self.service_config[
+            "data_source_check_timeout"
         ]
         self._data_source_checks = {}
         self._waiting_for_setup_logged_at = {}
@@ -129,6 +133,8 @@ class JobSchedulingService(BaseService):
         if not self._data_source_checks[connector.id][1]:
             return
 
+        reloaded = False
+
         if connector.features.document_level_security_enabled() and (
             connector.access_control_sync_scheduling.get("enabled", False)
         ):
@@ -138,7 +144,9 @@ class JobSchedulingService(BaseService):
             ) = await self.connector_index.has_active_license_enabled(License.PLATINUM)  # pyright: ignore
 
             if is_platinum_license_enabled:
-                await self._try_schedule_sync(connector, JobType.ACCESS_CONTROL)
+                reloaded = await self._try_schedule_sync(
+                    connector, JobType.ACCESS_CONTROL
+                )
             else:
                 connector.log_error(
                     f"Minimum required Elasticsearch license: '{License.PLATINUM.value}'. Actual license: '{license_enabled.value}'. Skipping access control sync scheduling..."
@@ -148,9 +156,11 @@ class JobSchedulingService(BaseService):
             connector.features.incremental_sync_enabled()
             and source_klass.incremental_sync_enabled
         ):
-            await self._try_schedule_sync(connector, JobType.INCREMENTAL)
+            reloaded = await self._try_schedule_sync(
+                connector, JobType.INCREMENTAL, reload=not reloaded
+            )
 
-        await self._try_schedule_sync(connector, JobType.FULL)
+        await self._try_schedule_sync(connector, JobType.FULL, reload=not reloaded)
 
     def _log_waiting_for_setup(self, connector, message):
         now = time.monotonic()
@@ -195,29 +205,41 @@ class JobSchedulingService(BaseService):
     async def _check_data_source(self, connector, source_klass):
         data_source = source_klass(connector.configuration)
         data_source.set_logger(connector.logger)
+        # A data source that hangs would keep its scheduling slot until the service restarts.
+        check_timeout = asyncio.timeout(self.data_source_check_timeout)
 
         try:
-            connector.log_debug("Validating configuration")
-            data_source.validate_config_fields()
-            await data_source.validate_config()
+            async with check_timeout:
+                connector.log_debug("Validating configuration")
+                data_source.validate_config_fields()
+                await data_source.validate_config()
 
-            connector.log_debug("Pinging the backend")
-            await data_source.ping()
+                connector.log_debug("Pinging the backend")
+                await data_source.ping()
 
-            if connector.features.sync_rules_enabled():
-                await connector.validate_filtering(validator=data_source)
+                if connector.features.sync_rules_enabled():
+                    await connector.validate_filtering(validator=data_source)
 
             connector.log_debug(
                 "Connector is configured correctly and can reach the data source"
             )
             await connector.connected()
         except Exception as e:
-            connector.log_error(e, exc_info=True)
-            await connector.error(e)
+            error = (
+                DataSourceError(
+                    f"Data source check timed out after {self.data_source_check_timeout} seconds"
+                )
+                if check_timeout.expired()
+                else e
+            )
+            connector.log_error(error, exc_info=True)
+            await connector.error(error)
             return False
         finally:
             try:
-                await data_source.close()
+                await asyncio.wait_for(
+                    data_source.close(), self.data_source_check_timeout
+                )
             except Exception as e:
                 connector.log_warning(
                     f"Couldn't close the data source after checking it: {e}",
@@ -246,6 +268,7 @@ class JobSchedulingService(BaseService):
         try:
             while self.running:
                 idling = self.idling
+                woke_up_at = datetime.now(timezone.utc)
                 try:
                     self.logger.debug(
                         f"Polling every {self.idling} seconds for Job Scheduling"
@@ -255,6 +278,8 @@ class JobSchedulingService(BaseService):
                         native_service_types=native_service_types,
                         connector_ids=connector_ids,
                     ):
+                        if not self.running:
+                            break
                         polled.add(connector.id)
                         # A connector we skip or fail keeps this time so its schedule is still checked from there later.
                         self._unscheduled_since.setdefault(
@@ -267,19 +292,15 @@ class JobSchedulingService(BaseService):
                                 f"Scheduling failed less than {self.idling_after_error} seconds ago, skipping this poll"
                             )
                             continue
-                        task = self.schedule_tasks_pool.try_put(
+                        task = await self.schedule_tasks_pool.put(
                             functools.partial(self._schedule, connector)
                         )
-                        if task is None:
-                            connector.log_debug(
-                                f"Job Scheduling service is already running {self.max_concurrency} concurrent scheduling jobs and can't run more at this point. Increase 'max_concurrent_scheduling_tasks' in config if you want the service to run more concurrent scheduling jobs."  # pyright: ignore
-                            )
-                        else:
-                            self._failed_scheduling.watch(connector.id, task)
-                            task.add_done_callback(
-                                functools.partial(self._scheduled, connector.id)
-                            )
-                    self._forget_connectors_other_than(polled)
+                        self._failed_scheduling.watch(connector.id, task)
+                        task.add_done_callback(
+                            functools.partial(self._scheduled, connector.id)
+                        )
+                    else:
+                        self._forget_connectors_other_than(polled)
 
                 except Exception as e:
                     self.logger.error(e, exc_info=True)
@@ -290,7 +311,8 @@ class JobSchedulingService(BaseService):
                 await self.schedule_tasks_pool.join()
                 if not self.running:
                     break
-                self.last_wake_up_time = datetime.now(timezone.utc)
+                # A poll can take a while, and schedules that came up during it are checked by the next one.
+                self.last_wake_up_time = woke_up_at
                 await self._sleeps.sleep(idling)
         finally:
             if self.connector_index is not None:
@@ -301,7 +323,13 @@ class JobSchedulingService(BaseService):
                 await self.sync_job_index.close()
         return 0
 
-    async def _try_schedule_sync(self, connector, job_type):
+    async def _try_schedule_sync(self, connector, job_type, reload=True):
+        """Returns whether the connector is still as Elasticsearch has it, so the next job type doesn't need to reload it."""
+        if not connector.sync_scheduling_enabled(job_type):
+            connector.log_debug(f"'{job_type.value}' sync scheduling is disabled")
+            return not reload
+
+        up_to_date = not reload
         this_wake_up_time = datetime.now(timezone.utc)
         last_wake_up_time = self._unscheduled_since.get(
             connector.id, self.last_wake_up_time
@@ -313,11 +341,14 @@ class JobSchedulingService(BaseService):
 
         @with_concurrency_control()
         async def _should_schedule(job_type):
-            try:
-                await connector.reload()
-            except DocumentNotFoundError:
-                connector.log_error("Couldn't reload connector")
-                return False
+            nonlocal up_to_date
+            if not up_to_date:
+                try:
+                    await connector.reload()
+                except DocumentNotFoundError:
+                    connector.log_error("Couldn't reload connector")
+                    return False
+                up_to_date = True
 
             job_type_value = job_type.value
 
@@ -341,6 +372,7 @@ class JobSchedulingService(BaseService):
                 connector.log_debug(f"Next '{job_type_value}' sync is at {next_sync}")
             except Exception as e:
                 connector.log_error(e, exc_info=True)
+                up_to_date = False
                 await connector.error(str(e))
                 return False
 
@@ -355,6 +387,8 @@ class JobSchedulingService(BaseService):
                 )
                 return False
 
+            # The write changes the document, and a conflict means it had already changed.
+            up_to_date = False
             await connector.update_last_sync_scheduled_at_by_job_type(
                 job_type, next_sync
             )
@@ -368,3 +402,4 @@ class JobSchedulingService(BaseService):
                 trigger_method=JobTriggerMethod.SCHEDULED,
                 job_type=job_type,
             )
+        return up_to_date
