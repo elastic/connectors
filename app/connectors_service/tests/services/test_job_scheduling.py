@@ -928,6 +928,56 @@ async def test_failed_scheduling_waits_for_idling_after_error(
 
 
 @pytest.mark.asyncio
+async def test_schedule_is_checked_from_before_the_failure_once_scheduling_recovers(
+    connector_index_mock, set_env
+):
+    connector = mock_connector()
+    connector.heartbeat.side_effect = Exception("write refused")
+    connector_index_mock.supported_connectors.return_value = AsyncIterator(
+        [connector], reusable=True
+    )
+    service = create_service(JobSchedulingService, config_file=CONFIG_FILE)
+    service.idling = 3
+    service.idling_after_error = 30
+    before_failure = service.last_wake_up_time
+    stop_after_polls(service, 4)
+    await service.run()
+
+    assert service.last_wake_up_time > before_failure
+    assert service._unscheduled_since == {connector.id: before_failure}
+
+    connector.heartbeat.side_effect = None
+    service._try_schedule_sync = AsyncMock(wraps=service._try_schedule_sync)
+    stop_after_polls(service, 1)
+    with patch(
+        "connectors.services.job_scheduling.time.monotonic",
+        return_value=time.monotonic() + service.idling_after_error,
+    ):
+        await service.run()
+
+    assert connector.next_sync.call_args_list[0].args[1] == before_failure
+    assert service._unscheduled_since == {}
+
+
+@pytest.mark.asyncio
+async def test_connector_skipped_for_a_full_pool_keeps_its_schedule_time(
+    connector_index_mock, set_env
+):
+    connector = mock_connector()
+    connector_index_mock.supported_connectors.return_value = AsyncIterator(
+        [connector], reusable=True
+    )
+    service = create_service(JobSchedulingService, config_file=CONFIG_FILE)
+    before = service.last_wake_up_time
+    service.schedule_tasks_pool.try_put = Mock(return_value=None)
+    stop_after_polls(service, 3)
+
+    await service.run()
+
+    assert service._unscheduled_since == {connector.id: before}
+
+
+@pytest.mark.asyncio
 async def test_scheduling_that_recovers_is_polled_at_idling_again(
     connector_index_mock, set_env
 ):
