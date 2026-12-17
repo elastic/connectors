@@ -29,7 +29,7 @@ from connectors_sdk.source import (
     ConfigurableFieldValueError,
     StreamingResyncRequired,
 )
-from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import AsyncMongoClient
 from pymongo.errors import OperationFailure
 
 from connectors.sources.mongo.validator import (
@@ -102,6 +102,7 @@ class MongoDataSource(BaseDataSource):
         self.datetime_conversion = self.configuration["datetime_conversion"]
         self.tls_insecure = self.configuration["tls_insecure"]
         self.collection = None
+        self._certfile = None
 
     @classmethod
     def get_default_configuration(cls):
@@ -198,7 +199,6 @@ class MongoDataSource(BaseDataSource):
         return self.client
 
     def _create_client(self):
-        certfile = ""
         try:
             client_params = {}
 
@@ -222,22 +222,21 @@ class MongoDataSource(BaseDataSource):
                         mode="w", suffix=".pem", delete=False
                     ) as cert:
                         cert.write(pem_certificates)
-                        certfile = cert.name
-                    client_params["tlsCAFile"] = certfile
+                        self._certfile = cert.name
+                    client_params["tlsCAFile"] = self._certfile
                 client_params["tlsInsecure"] = self.tls_insecure
             else:
                 client_params["tls"] = False
 
-            return AsyncIOMotorClient(self.host, **client_params)
-        finally:
-            if os.path.exists(certfile):
-                try:
-                    os.remove(certfile)
-                except Exception as exception:
-                    self._logger.warning(
-                        f"Something went wrong while removing temporary certificate file. Exception: {exception}",
-                        exc_info=True,
-                    )
+            return AsyncMongoClient(self.host, **client_params)
+        except Exception:
+            self._remove_certfile()
+            raise
+
+    def _remove_certfile(self):
+        certfile, self._certfile = self._certfile, None
+        if certfile:
+            self.remove_temp_file(certfile)
 
     def advanced_rules_validators(self):
         return [MongoAdvancedRulesValidator()]
@@ -247,8 +246,12 @@ class MongoDataSource(BaseDataSource):
 
     async def close(self):
         if self.client is not None:
-            self.client.close()
-            self.client = None
+            client, self.client = self.client, None
+            try:
+                await client.close()
+            finally:
+                # With a `mongodb+srv` host the client reads the file again when it first connects.
+                self._remove_certfile()
 
     def remove_temp_file(self, temp_file):  # pyright: ignore[reportIncompatibleMethodOverride]
         if os.path.exists(temp_file):
@@ -327,7 +330,7 @@ class MongoDataSource(BaseDataSource):
         collection = db[self.configuration["collection"]]
 
         # In a causally consistent session a secondary that is behind waits until it has caught up with the start position.
-        session = await client.start_session(causal_consistency=True)
+        session = client.start_session(causal_consistency=True)
         try:
             change_stream_start = await self._change_stream_start(session)
 
@@ -338,20 +341,25 @@ class MongoDataSource(BaseDataSource):
                     find_kwargs = advanced_rules.get("find", {})
                     check_find_options(find_kwargs)
 
-                    async for doc in collection.find(**find_kwargs, session=session):
-                        yield self._stream_doc(doc), None
+                    async with collection.find(
+                        **find_kwargs, session=session
+                    ) as cursor:
+                        async for doc in cursor:
+                            yield self._stream_doc(doc), None  # noqa: ASYNC119
 
                 elif "aggregate" in advanced_rules:
                     aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
                     pipeline = aggregate_kwargs.pop("pipeline", [])
 
-                    async for doc in collection.aggregate(
+                    async with await collection.aggregate(
                         pipeline=pipeline, **aggregate_kwargs, session=session
-                    ):
-                        yield self._stream_doc(doc), None
+                    ) as cursor:
+                        async for doc in cursor:
+                            yield self._stream_doc(doc), None  # noqa: ASYNC119
             else:
-                async for doc in collection.find(session=session):
-                    yield self._stream_doc(doc), None
+                async with collection.find(session=session) as cursor:
+                    async for doc in cursor:
+                        yield self._stream_doc(doc), None  # noqa: ASYNC119
         finally:
             await session.end_session()
 
@@ -399,15 +407,18 @@ class MongoDataSource(BaseDataSource):
         cluster_time = state.get("cluster_time")
         db = self.get_client()[self.configuration["database"]]
         collection = db[self.configuration["collection"]]
-        changes = collection.watch(
-            full_document="updateLookup",
-            max_await_time_ms=CHANGE_STREAM_MAX_AWAIT_MS,
-            resume_after=_resume_token(state.get("resume_token")),
-            start_at_operation_time=Timestamp(*cluster_time) if cluster_time else None,
-        )
+        changes = None
         unsaved_changes = 0
         last_checkpoint = time.monotonic()
         try:
+            changes = await collection.watch(
+                full_document="updateLookup",
+                max_await_time_ms=CHANGE_STREAM_MAX_AWAIT_MS,
+                resume_after=_resume_token(state.get("resume_token")),
+                start_at_operation_time=Timestamp(*cluster_time)
+                if cluster_time
+                else None,
+            )
             while changes.alive:
                 change = await changes.try_next()
                 if change is not None:
@@ -438,7 +449,8 @@ class MongoDataSource(BaseDataSource):
                 ) from e
             raise
         finally:
-            await changes.close()
+            if changes is not None:
+                await changes.close()
 
         raise StreamingResyncRequired(stream, "the change stream was closed")
 
