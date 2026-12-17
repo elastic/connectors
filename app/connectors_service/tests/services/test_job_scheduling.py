@@ -1051,3 +1051,47 @@ async def test_state_is_kept_when_the_poll_fails(
     await service.run()
 
     assert set(service._data_source_checks) == {"1"}
+
+
+@pytest.mark.asyncio
+@patch("connectors.services.job_scheduling.get_source_klass")
+async def test_streaming_that_is_turned_off_is_acted_on_while_scheduling_waits_after_an_error(
+    get_source_klass_mock, connector_index_mock, set_env
+):
+    source_klass = Mock(streaming_sync_enabled=True)
+    source_klass.return_value.streaming_unavailable = None
+    get_source_klass_mock.return_value = source_klass
+    connector = mock_connector(service_type="fake_streaming")
+    connector.streaming_sync_scheduling = {"enabled": True}
+    connector.selected_streams = None
+    connector.heartbeat.side_effect = Exception("write refused")
+    connector_index_mock.supported_connectors.return_value = AsyncIterator(
+        [connector], reusable=True
+    )
+    service = create_service(JobSchedulingService, config_file=CONFIG_FILE)
+    service.idling = 3
+    service.idling_after_error = 30
+    service.source_list = {"fake_streaming": "tests.fake_sources:FakeSource"}
+    service._manage_streaming_sync = AsyncMock()
+    turned_off = {"id": "1", "scheduling": {"streaming": {"enabled": False}}}
+
+    stop_after_polls(service, 2)
+    await service.run()
+
+    assert connector.prepare.await_count == 1
+    service._manage_streaming_sync.assert_not_awaited()
+
+    connector.streaming_sync_scheduling = {"enabled": False}
+    assert service._streaming_settings_changed(turned_off)
+    stop_after_polls(service, 3)
+    await service.run()
+
+    # The connector is still left alone, only its streaming sync is looked after, once.
+    assert connector.prepare.await_count == 1
+    service._manage_streaming_sync.assert_awaited_once()
+    assert service._manage_streaming_sync.await_args.args == (
+        connector,
+        source_klass,
+        None,
+    )
+    assert not service._streaming_settings_changed(turned_off)
