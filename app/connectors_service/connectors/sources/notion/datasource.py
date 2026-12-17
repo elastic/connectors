@@ -277,6 +277,9 @@ class NotionDataSource(BaseDataSource):
         block_ids_store = []
         async for page_database in self.notion_client.fetch_by_query(query=query):
             block_id = page_database.get("id")
+            if page_database.get("object") == "data_source":
+                # Child blocks and comments belong to the parent database block
+                block_id = page_database.get("parent", {}).get("database_id", block_id)
             if self.index_comments is True:
                 block_ids_store.append(block_id)
 

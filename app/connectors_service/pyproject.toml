@@ -49,7 +49,7 @@ dependencies = [
     "ldap3==2.9.1",
     "lxml==6.1.0",
     "msal==1.37.0",
-    "notion-client==2.2.1",
+    "notion-client==3.1.0",
     "oauthlib==4.0.0",
     "oracledb==2.3.0",
     "pip-licenses==5.5.5",
