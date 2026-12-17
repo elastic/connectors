@@ -101,7 +101,7 @@ async def main():
         )
 
         log("--- streaming, the pipeline goes missing")
-        stream_job = await c.start_streaming()
+        await c.start_streaming()
         await pool.execute(
             "INSERT INTO items SELECT g, 'v' || g FROM generate_series(101, 110) g"
         )
@@ -111,11 +111,12 @@ async def main():
 
         await wait_for("10 streamed rows", _indexed, 60)
         positions = (await c.doc())["sync_cursor"]["checkpoint"]["streams"]
+        generation = (await c.jobs("streaming"))[0]["generation"]
         await set_pipeline(c, "dlq-missing")
 
         async def _new_job():
             jobs = await c.jobs("streaming", ("in_progress", "error"))
-            return jobs[0] if jobs and jobs[0]["id"] != stream_job["id"] else None
+            return jobs[0] if jobs and jobs[0]["generation"] > generation else None
 
         await wait_for("a streaming job with the missing pipeline", _new_job, 180)
         await pool.execute(
@@ -126,7 +127,7 @@ async def main():
             jobs = [
                 j
                 for j in await c.jobs("streaming", ("error",))
-                if j["id"] != stream_job["id"]
+                if j["generation"] > generation
             ]
             return jobs[0] if jobs else None
 

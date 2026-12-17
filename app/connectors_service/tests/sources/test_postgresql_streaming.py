@@ -2104,14 +2104,11 @@ class FakeEngine:
         self.fail_on = fail_on
         self.undecodable = undecodable
 
-    def connect(self):
+    async def connect(self):
         return self
 
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *_):
-        return False
+    async def close(self):
+        pass
 
     async def execution_options(self, **options):
         self.options.append(options)

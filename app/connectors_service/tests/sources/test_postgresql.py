@@ -5,6 +5,7 @@
 #
 """Tests the PostgreSQL database source class methods"""
 
+import asyncio
 import ssl
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -21,7 +22,14 @@ from unittest.mock import ANY, AsyncMock, Mock, patch
 from uuid import UUID
 
 import pytest
-from asyncpg.exceptions import QueryCanceledError, ReadOnlySQLTransactionError
+from asyncpg.exceptions import (
+    AdminShutdownError,
+    ConnectionDoesNotExistError,
+    QueryCanceledError,
+    ReadOnlySQLTransactionError,
+    UndefinedTableError,
+)
+from asyncpg.exceptions._base import InternalClientError
 from asyncpg.types import (
     BitString,
     Box,
@@ -42,7 +50,7 @@ from connectors_sdk.source import (
 )
 from connectors_sdk.utils import iso_utc
 from freezegun import freeze_time
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.ext.asyncio.engine import AsyncEngine
 
@@ -52,7 +60,7 @@ from connectors.sources.postgresql import (
     PostgreSQLDataSource,
     PostgreSQLQueries,
 )
-from connectors.sources.postgresql.client import Column
+from connectors.sources.postgresql.client import Column, ExportedSnapshot
 from connectors.sources.postgresql.datasource import primary_key
 from connectors.sources.postgresql.queries import OVERSIZED_COLUMN, POSITION_COLUMN
 from connectors.sources.shared.database.generic_database import QueryIdColumnsError
@@ -2042,3 +2050,291 @@ async def test_client_ends_the_table_snapshots_that_are_open_when_it_closes():
     assert [connection.close.await_count for connection in connections] == [1, 1]
     assert client._table_snapshots == []
     client.engine.dispose.assert_awaited_once()
+
+
+class FakeDriverStatement:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def get_attributes(self):
+        return [Mock(type=Mock(oid=25)) for _ in self.rows[0]]
+
+    async def fetch(self, *_parameters):
+        return list(self.rows)
+
+    def get_statusmsg(self):
+        return f"SELECT {len(self.rows)}"
+
+
+class FakeDriverConnection:
+    def __init__(self, server):
+        self.server = server
+        self.error = None
+        self.closed = False
+        self.statements = []
+
+    async def set_type_codec(self, *_args, **_kwargs):
+        if self.server.setup_errors:
+            raise self.server.setup_errors.pop()
+
+    def is_closed(self):
+        return self.closed
+
+    def transaction(self, **_kwargs):
+        return Mock(
+            start=AsyncMock(side_effect=self.error),
+            rollback=AsyncMock(),
+            commit=AsyncMock(),
+        )
+
+    async def prepare(self, query, **_kwargs):
+        # Statements that overlap get a connection each.
+        await asyncio.sleep(0)
+        if self.error is not None:
+            raise self.error
+        self.statements.append(query)
+        return FakeDriverStatement(self.server.answer(query))
+
+    async def close(self, **_kwargs):
+        self.closed = True
+
+    def terminate(self):
+        self.closed = True
+
+
+class FakeServer:
+    """Stands in for asyncpg below a real engine, so the pool decides which connection a statement gets."""
+
+    def __init__(self):
+        self.connections = []
+        self.setup_errors = []
+
+    async def connect(self, *_args, **_kwargs):
+        connection = FakeDriverConnection(self)
+        self.connections.append(connection)
+        return connection
+
+    def answer(self, query):
+        if "version()" in query:
+            return [("PostgreSQL 16.4 on x86_64-pc-linux-gnu",)]
+        if "current_schema()" in query:
+            return [("public",)]
+        if "standard_conforming_strings" in query:
+            return [("on",)]
+        if "isolation level" in query.lower():
+            return [("read committed",)]
+        return [("1",)]
+
+    @property
+    def open_connections(self):
+        return [connection for connection in self.connections if not connection.closed]
+
+
+@pytest.fixture
+def server():
+    server = FakeServer()
+    with (
+        patch("asyncpg.connect", server.connect),
+        patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0)),
+    ):
+        yield server
+
+
+def backend_gone():
+    return InternalClientError(
+        "cannot switch to state 12; another operation (2) is in progress"
+    )
+
+
+def terminated():
+    error = AdminShutdownError("terminating connection due to administrator command")
+    error.severity = "FATAL"
+    return error
+
+
+DEAD_CONNECTION_ERRORS = [
+    backend_gone,
+    lambda: InternalClientError("not connected"),
+    lambda: ConnectionDoesNotExistError(
+        "connection was closed in the middle of operation"
+    ),
+    terminated,
+]
+
+
+@pytest.mark.parametrize("error", DEAD_CONNECTION_ERRORS)
+@pytest.mark.asyncio
+async def test_page_is_retried_on_a_new_connection_when_its_connection_is_dead(
+    server, error
+):
+    client = create_client(retry_count=2)
+    await client.rows("SELECT 1")
+    [dead] = server.connections
+    dead.error = error()
+
+    assert await client.rows("SELECT 2") == [("1",)]
+
+    assert dead.closed
+    assert server.connections[1].statements[-1] == "SELECT 2"
+    await client.close()
+
+
+@pytest.mark.parametrize("error", DEAD_CONNECTION_ERRORS)
+@pytest.mark.asyncio
+async def test_dead_connection_is_not_used_again_after_the_retries_ran_out(
+    server, error
+):
+    client = create_client(retry_count=1)
+    await client.rows("SELECT 1")
+    [dead] = server.connections
+    dead.error = error()
+
+    with pytest.raises(DBAPIError) as failure:
+        await client.rows("SELECT 2")
+
+    assert failure.value.connection_invalidated
+    assert await client.rows("SELECT 3") == [("1",)]
+    assert dead.closed
+    assert len(server.connections) == 2
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_dead_connection_takes_the_idle_connections_of_the_pool_with_it(server):
+    client = create_client(retry_count=2)
+    await asyncio.gather(client.rows("SELECT 1"), client.rows("SELECT 1"))
+    assert len(server.connections) == 2
+    for connection in server.connections:
+        connection.error = backend_gone()
+
+    assert await client.rows("SELECT 2") == [("1",)]
+
+    assert len(server.connections) == 3
+    assert server.open_connections == [server.connections[2]]
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_page_is_retried_when_the_backend_ends_while_its_connection_is_set_up(
+    server,
+):
+    client = create_client(retry_count=2)
+    server.setup_errors = [backend_gone()]
+
+    assert await client.rows("SELECT 1") == [("1",)]
+
+    assert len(server.connections) == 2
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_connection_that_cannot_be_set_up_fails_as_before(server):
+    client = create_client(retry_count=2)
+    error = InternalClientError("no decoder for OID 600")
+    server.setup_errors = [error]
+
+    with pytest.raises(InternalClientError) as failure:
+        await client.rows("SELECT 1")
+
+    assert failure.value is error
+    assert len(server.connections) == 1
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_get_cursor_does_not_reuse_a_dead_connection(server):
+    client = create_client(retry_count=2)
+    await client.ping()
+    [dead] = server.connections
+    dead.error = backend_gone()
+
+    assert await client.ping() == ("1",)
+
+    assert dead.closed
+    assert len(server.connections) == 2
+    await client.close()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        InternalClientError("no decoder for OID 600"),
+        UndefinedTableError('relation "missing" does not exist'),
+        QueryCanceledError("canceling statement due to statement timeout"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_connection_is_kept_after_an_error_that_leaves_it_usable(server, error):
+    client = create_client(retry_count=1)
+    await client.rows("SELECT 1")
+    [connection] = server.connections
+    connection.error = error
+
+    with pytest.raises(Exception) as failure:
+        await client.rows("SELECT 2")
+    connection.error = None
+    await client.rows("SELECT 3")
+
+    assert getattr(failure.value, "orig", failure.value) is error or (
+        failure.value.orig.__cause__ is error
+    )
+    assert server.connections == [connection]
+    assert not connection.closed
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_table_snapshot_whose_connection_is_dead_is_given_up(server):
+    client = create_client(retry_count=2)
+    snapshot = await client.table_snapshot()
+    [dead] = server.connections
+    dead.error = backend_gone()
+
+    _, rows = await client._snapshot_page("SELECT 2", None, snapshot)
+
+    assert rows == [("1",)]
+    assert snapshot.connection is None
+    assert dead.closed
+    assert "SELECT 2" not in dead.statements
+    assert "The snapshot a table is read in is gone" in str(
+        client._logger.warning.call_args
+    )
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_table_snapshot_outlives_a_dead_connection_of_the_pool(server):
+    client = create_client(retry_count=2)
+    snapshot = await client.table_snapshot()
+    await client.rows("SELECT 1")
+    held, pooled = server.connections
+    pooled.error = backend_gone()
+
+    await client.rows("SELECT 2")
+    await client._snapshot_page("SELECT 3", None, snapshot)
+
+    assert pooled.closed
+    assert snapshot.connection is not None
+    assert held.statements[-1] == "SELECT 3"
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_exported_snapshot_is_kept_when_the_connection_that_enters_it_is_dead(
+    server,
+):
+    client = create_client(retry_count=2)
+    await client.rows("SELECT 1")
+    [dead] = server.connections
+    dead.error = backend_gone()
+    snapshot = ExportedSnapshot("00000003-1")
+
+    _, rows = await client._snapshot_page("SELECT 2", None, snapshot)
+
+    assert rows == [("1",)]
+    assert snapshot.name == "00000003-1"
+    assert server.connections[1].statements[-2:] == [
+        "SET TRANSACTION SNAPSHOT '00000003-1'",
+        "SELECT 2",
+    ]
+    await client.close()

@@ -64,9 +64,10 @@ async def main():
                     )
                     await asyncio.sleep(0.05)
 
+            entries_before, _, _ = await c.dead_letters(size=0)
             task = asyncio.create_task(writer())
 
-            async def _some(target=written + 800):
+            async def _some(target=entries_before + 800):
                 total, _, _ = await c.dead_letters(size=0)
                 return total >= target
 

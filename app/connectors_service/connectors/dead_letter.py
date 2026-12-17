@@ -25,6 +25,11 @@ DEAD_LETTER_MAX_DOCUMENT_SIZE = "dead_letter_max_document_size"
 DEAD_LETTER_DOCUMENT_COUNT = "dead_letter_document_count"
 DEAD_LETTER_FAILED_COUNT = "dead_letter_failed_count"
 DEAD_LETTER_WITHHELD_COUNT = "dead_letter_withheld_count"
+DEAD_LETTER_COUNTERS = (
+    DEAD_LETTER_DOCUMENT_COUNT,
+    DEAD_LETTER_FAILED_COUNT,
+    DEAD_LETTER_WITHHELD_COUNT,
+)
 DEAD_LETTER_ERROR = "dead_letter_error"
 
 DEFAULT_NAME_SUFFIX = "-dlq"
@@ -925,14 +930,7 @@ def dead_letter_queue(
         settings,
         sync_job.logger,
         write_epoch=write_epoch,
-        stored={
-            key: sync_job.get(key)
-            for key in (
-                DEAD_LETTER_DOCUMENT_COUNT,
-                DEAD_LETTER_FAILED_COUNT,
-                DEAD_LETTER_WITHHELD_COUNT,
-            )
-        }
+        stored={key: sync_job.get(key) for key in DEAD_LETTER_COUNTERS}
         if continues
         else None,
     )

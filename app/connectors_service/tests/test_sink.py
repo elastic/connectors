@@ -836,7 +836,7 @@ async def test_get_docs_queues_no_deletes_when_the_source_fails_mid_read(
     )
 
 
-def test_log_progress_includes_extraction_counters():
+async def test_log_progress_includes_extraction_counters():
     logger_mock = Mock()
     extractor = Extractor(None, Mock(), INDEX, logger_=logger_mock)
     extractor.counters.increment(DOCS_EXTRACTED, 500)
@@ -1656,7 +1656,7 @@ async def test_batch_bulk_does_not_fail_on_other_document_errors(error):
     assert sink.counters.get(f"{BULK_RESPONSES}.{RESULT_ERROR}") == 1
 
 
-def test_sync_orchestrator_passes_error_monitor_config_as_kwargs():
+async def test_sync_orchestrator_passes_error_monitor_config_as_kwargs():
     """The `bulk.error_monitor` config block must reach individual `ErrorMonitor`
     fields; passing it positionally used to bind the whole dict to `enabled`
     and leave every threshold at its default."""

@@ -21,6 +21,7 @@ from connectors.utils import CancellableSleeps
 
 __all__ = [
     "MultiService",
+    "RecentFailures",
     "ServiceAlreadyRunningError",
     "get_service",
     "get_services",
@@ -30,6 +31,31 @@ __all__ = [
 
 class ServiceAlreadyRunningError(Exception):
     pass
+
+
+class RecentFailures:
+    """Remembers when a task last failed so a short polling interval doesn't retry it on every poll."""
+
+    def __init__(self):
+        self._failed_at = {}
+
+    def watch(self, key, task):
+        task.add_done_callback(lambda done: self._record(key, done))
+
+    def _record(self, key, task):
+        if task.cancelled():
+            return
+        if task.exception() is None:
+            self._failed_at.pop(key, None)
+        else:
+            self._failed_at[key] = time.monotonic()
+
+    def within(self, key, seconds):
+        now = time.monotonic()
+        self._failed_at = {
+            failed: at for failed, at in self._failed_at.items() if now - at < seconds
+        }
+        return key in self._failed_at
 
 
 _SERVICES = {}
