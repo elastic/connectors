@@ -932,3 +932,58 @@ async def test_scheduling_that_recovers_is_polled_at_idling_again(
         await service.run()
 
     assert connector.prepare.await_count == 4
+
+
+@pytest.mark.asyncio
+@patch("connectors.services.job_scheduling.get_source_klass")
+async def test_state_of_a_connector_that_is_gone_is_dropped(
+    get_source_klass_mock, connector_index_mock, set_env
+):
+    data_source = mock_data_source(get_source_klass_mock)
+    staying, leaving = mock_connector(), mock_connector()
+    leaving.id = "2"
+    waiting = mock_connector(status=Status.NEEDS_CONFIGURATION)
+    waiting.id = "3"
+    service = create_service(JobSchedulingService, config_file=CONFIG_FILE)
+
+    async def poll(connectors):
+        connector_index_mock.supported_connectors.return_value = AsyncIterator(
+            connectors
+        )
+        stop_after_polls(service, 1)
+        await service.run()
+
+    await poll([staying, leaving, waiting])
+
+    assert set(service._data_source_checks) == {"1", "2"}
+    assert set(service._waiting_for_setup_logged_at) == {"3"}
+
+    await poll([staying])
+
+    assert set(service._data_source_checks) == {"1"}
+    assert service._waiting_for_setup_logged_at == {}
+    assert data_source.ping.await_count == 2
+
+    await poll([staying, leaving])
+
+    assert data_source.ping.await_count == 3
+    assert set(service._data_source_checks) == {"1", "2"}
+
+
+@pytest.mark.asyncio
+@patch("connectors.services.job_scheduling.get_source_klass")
+async def test_state_is_kept_when_the_poll_fails(
+    get_source_klass_mock, connector_index_mock, set_env
+):
+    mock_data_source(get_source_klass_mock)
+    connector = mock_connector()
+    service = create_service(JobSchedulingService, config_file=CONFIG_FILE)
+    connector_index_mock.supported_connectors.return_value = AsyncIterator([connector])
+    stop_after_polls(service, 1)
+    await service.run()
+
+    connector_index_mock.supported_connectors.side_effect = Exception("no index")
+    stop_after_polls(service, 1)
+    await service.run()
+
+    assert set(service._data_source_checks) == {"1"}

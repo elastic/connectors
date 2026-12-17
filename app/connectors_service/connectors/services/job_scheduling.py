@@ -160,6 +160,11 @@ class JobSchedulingService(BaseService):
         self._waiting_for_setup_logged_at[connector.id] = now
         connector.log_info(message)
 
+    def _forget_connectors_other_than(self, connector_ids):
+        for state in (self._data_source_checks, self._waiting_for_setup_logged_at):
+            for connector_id in state.keys() - connector_ids:
+                del state[connector_id]
+
     def _data_source_check_is_due(self, connector):
         """We reach out to the data source on its own interval so a short polling interval doesn't multiply the calls to it."""
         if connector.id not in self._data_source_checks:
@@ -236,10 +241,12 @@ class JobSchedulingService(BaseService):
                     self.logger.debug(
                         f"Polling every {self.idling} seconds for Job Scheduling"
                     )
+                    polled = set()
                     async for connector in self.connector_index.supported_connectors(
                         native_service_types=native_service_types,
                         connector_ids=connector_ids,
                     ):
+                        polled.add(connector.id)
                         if self._failed_scheduling.within(
                             connector.id, self.idling_after_error
                         ):
@@ -256,6 +263,7 @@ class JobSchedulingService(BaseService):
                             )
                         else:
                             self._failed_scheduling.watch(connector.id, task)
+                    self._forget_connectors_other_than(polled)
 
                 except Exception as e:
                     self.logger.error(e, exc_info=True)
