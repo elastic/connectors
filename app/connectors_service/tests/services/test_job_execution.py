@@ -19,8 +19,10 @@ from connectors.services.content_sync_job_execution import (
 )
 from tests.commons import AsyncIterator
 from tests.services.test_base import (
+    CONFIG_FILE,
     SERVICE_TEST_STOP_AFTER_SECONDS,
     create_and_run_service,
+    create_service,
 )
 
 
@@ -370,3 +372,39 @@ async def test_job_execution_new_sync_job_not_blocked(
 
     sync_job_pool_mock.try_put.assert_called_with(sync_job_runner_mock.execute)
     assert sync_job_pool_mock.try_put.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_klass",
+    [ContentSyncJobExecutionService, AccessControlSyncJobExecutionService],
+)
+async def test_failed_poll_waits_longer(service_klass, connector_index_mock, set_env):
+    connector_index_mock.supported_connectors.side_effect = Exception("no index")
+    service = create_service(service_klass, config_file=CONFIG_FILE)
+    service.idling = 3
+    service.idling_after_error = 30
+    service._sleeps.sleep = AsyncMock(side_effect=lambda _: service.stop())
+
+    await service.run()
+
+    service._sleeps.sleep.assert_awaited_once_with(30)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_klass",
+    [ContentSyncJobExecutionService, AccessControlSyncJobExecutionService],
+)
+async def test_successful_poll_waits_for_idling(
+    service_klass, connector_index_mock, set_env
+):
+    connector_index_mock.supported_connectors.return_value = AsyncIterator([])
+    service = create_service(service_klass, config_file=CONFIG_FILE)
+    service.idling = 3
+    service.idling_after_error = 30
+    service._sleeps.sleep = AsyncMock(side_effect=lambda _: service.stop())
+
+    await service.run()
+
+    service._sleeps.sleep.assert_awaited_once_with(3)

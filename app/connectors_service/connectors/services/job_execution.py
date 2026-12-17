@@ -24,6 +24,9 @@ class JobExecutionService(BaseService):
     def __init__(self, config, service_name):
         super().__init__(config, service_name)
         self.idling = self.service_config["idling"]
+        self.idling_after_error = max(
+            self.idling, self.service_config["idling_after_error"]
+        )
         self.source_list = config["sources"]
         self.sync_job_pool = ConcurrentTasks(max_concurrency=self.max_concurrency)
 
@@ -117,6 +120,7 @@ class JobExecutionService(BaseService):
 
         try:
             while self.running:
+                idling = self.idling
                 try:
                     self.logger.debug(
                         f"Polling every {self.idling} seconds for {self.display_name}"
@@ -142,11 +146,12 @@ class JobExecutionService(BaseService):
                 except Exception as e:
                     self.logger.error(e, exc_info=True)
                     self.raise_if_spurious(e)
+                    idling = self.idling_after_error
 
                 # Immediately break instead of sleeping
                 if not self.running:
                     break
-                await self._sleeps.sleep(self.idling)
+                await self._sleeps.sleep(idling)
         finally:
             await self.sync_job_pool.join()
             if self.connector_index is not None:
