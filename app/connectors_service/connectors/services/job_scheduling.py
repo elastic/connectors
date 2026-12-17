@@ -56,6 +56,7 @@ class JobSchedulingService(BaseService):
         self._data_source_checks = {}
         self._waiting_for_setup_logged_at = {}
         self._failed_scheduling = RecentFailures()
+        self._unscheduled_since = {}
         self.heartbeat_interval = self.service_config["heartbeat"]
         self.source_list = config["sources"]
         self.first_run = True
@@ -177,8 +178,16 @@ class JobSchedulingService(BaseService):
         self._waiting_for_setup_logged_at[connector.id] = now
         connector.log_info(message)
 
+    def _scheduled(self, connector_id, task):
+        if not task.cancelled() and task.exception() is None:
+            self._unscheduled_since.pop(connector_id, None)
+
     def _forget_connectors_other_than(self, connector_ids):
-        for state in (self._data_source_checks, self._waiting_for_setup_logged_at):
+        for state in (
+            self._data_source_checks,
+            self._waiting_for_setup_logged_at,
+            self._unscheduled_since,
+        ):
             for connector_id in state.keys() - connector_ids:
                 del state[connector_id]
 
@@ -284,6 +293,10 @@ class JobSchedulingService(BaseService):
                         connector_ids=connector_ids,
                     ):
                         polled.add(connector.id)
+                        # A connector we skip or fail keeps this time so its schedule is still checked from there later.
+                        self._unscheduled_since.setdefault(
+                            connector.id, self.last_wake_up_time
+                        )
                         if self._failed_scheduling.within(
                             connector.id, self.idling_after_error
                         ):
@@ -300,6 +313,9 @@ class JobSchedulingService(BaseService):
                             )
                         else:
                             self._failed_scheduling.watch(connector.id, task)
+                            task.add_done_callback(
+                                functools.partial(self._scheduled, connector.id)
+                            )
                     self._forget_connectors_other_than(polled)
 
                 except Exception as e:
@@ -328,7 +344,9 @@ class JobSchedulingService(BaseService):
 
     async def _try_schedule_sync(self, connector, job_type):
         this_wake_up_time = datetime.now(timezone.utc)
-        last_wake_up_time = self.last_wake_up_time
+        last_wake_up_time = self._unscheduled_since.get(
+            connector.id, self.last_wake_up_time
+        )
 
         self.logger.debug(
             f"Scheduler woke up at {this_wake_up_time}. Previously woke up at {last_wake_up_time}."
