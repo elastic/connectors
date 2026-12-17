@@ -1,6 +1,6 @@
 # Waiting for changes in the connector indices
 
-The connector service polls `.elastic-connectors` and `.elastic-connectors-sync-jobs` every `service.idling` seconds. Between two polls it asks Elasticsearch to tell it when a connector or a sync job is written, and polls right away when one of them is a document it has to act on. A requested sync then starts within a fraction of a second, where it otherwise takes up to `service.idling` seconds.
+The connector service polls `.elastic-connectors` and `.elastic-connectors-sync-jobs` every `service.idling` seconds. Between two polls it asks Elasticsearch to tell it when a connector or a sync job is written, and polls right away when one of them is a document it has to act on. A requested sync then starts within about a second, where it otherwise takes up to `service.idling` seconds.
 
 This needs the `POST _connector/_wait` endpoint in Elasticsearch. The service checks once whether Elasticsearch has it. Without the endpoint the service sleeps `service.idling` seconds between polls, as it always did.
 
@@ -21,7 +21,7 @@ POST _connector/_wait
 }
 ```
 
-Elasticsearch answers when a connector or sync job that matches the filters is written, or when the timeout passes. The answer holds the documents written since the checkpoints, with the fields the service needs to decide, and the new checkpoints. A document is in the answer as soon as it is written, without waiting for a refresh.
+Elasticsearch answers when a connector or sync job that matches the filters is written, or when the timeout passes. The answer holds the documents written since the checkpoints, with the fields the service needs to decide, and the new checkpoints. Elasticsearch answers once the index has refreshed past the write, which is up to a second later, so the answer never misses a document that was written before its checkpoints.
 
 The service applies its own rule to the returned documents. If one matches, it runs its loop right away. If none does, it sends the next request with the new checkpoints. The polling interval stays the upper bound, so without writes the service behaves as before.
 
@@ -70,7 +70,7 @@ Waiting for changes never stops the service from working. When it can't be used,
 | Elasticsearch does not have the endpoint: `GET /_capabilities?method=POST&path=/_connector/_wait&capabilities=wait_for_match` does not answer `"supported": true`, or the request is refused with 400, 404 or 405 | One info line. The check is repeated every 10 minutes, so the endpoint is picked up after an upgrade |
 | The request is refused with 403 | One info line that names the missing `monitor_connector` cluster privilege. The request is tried again every 10 minutes, so a fixed privilege is picked up |
 | Connection error, timeout, 408, 429, 5xx | Sleeps for the rest of that round, tries again in the next one |
-| An index does not exist yet | The request waits for it, and the service polls when it is created |
+| An index does not exist yet | The request is held until it is created, and the service polls then |
 
 The request needs the `monitor_connector` cluster privilege, which `manage_connector` includes. The API keys created by `connectors api_key create` have `manage_connector`.
 
@@ -91,10 +91,10 @@ A running sync writes its job document every 10 seconds. Each of these writes is
 
 The service remembers the checkpoints of the last answer and sends them with the next request.
 
-- The first request has no checkpoints. It returns the current ones at once, and the service polls once more, so nothing written before that point is missed.
+- The first request has `-1` for both indices. Elasticsearch answers it at once with the current checkpoints and no documents, and the service polls once more, so nothing written before that point is missed. The same happens for an index that is created later: the request is held while the index does not exist.
 - Writes made while the service was not waiting, for example during its loop or while Elasticsearch was unreachable, are in the next answer.
 - If more than 100 connectors or sync jobs changed, the answer says it is truncated and the service polls.
-- If a checkpoint goes backwards, the index was replaced behind its alias. The service polls and goes on from the new checkpoint.
+- If a checkpoint goes backwards, the index was replaced behind its alias. The answer has no documents for it, so the service polls and goes on from the new checkpoint.
 
 ## Limits
 
