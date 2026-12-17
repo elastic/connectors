@@ -7,6 +7,7 @@ import asyncio
 import copy
 import hashlib
 import itertools
+import json
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from decimal import Decimal
@@ -73,6 +74,7 @@ from connectors.sources.mongo.datasource import (
     MissingPrivilegeError,
     OplogGuard,
     StreamNotSelectedError,
+    _stored_token,
     _token_time,
     _token_timestamp,
     bson_type_name,
@@ -2921,6 +2923,66 @@ async def test_streaming_checkpoints_carry_the_time_of_the_resume_token():
         await docs.aclose()
 
     assert item.source_time == 0x69000000
+
+
+TYPE_BITS_TOKEN = {"_data": "8269000000000000012B", "_typeBits": b"\x82\x80\x00"}
+
+
+@pytest.mark.asyncio
+async def test_streaming_position_of_a_token_with_type_bits_is_json():
+    polls = [change("delete", 0.5), None]
+    async with streaming_source(polls, {"resume_token": {"_data": "start"}}) as (
+        source,
+        collection,
+        changes,
+    ):
+        poll = changes.try_next
+
+        async def try_next():
+            polled = await poll()
+            changes._resume_token = dict(TYPE_BITS_TOKEN)
+            return polled
+
+        changes.try_next = try_next
+        docs = source.get_docs_streaming()
+        async for item in docs:
+            if isinstance(item, StreamPosition):
+                break
+        await docs.aclose()
+
+    stored = json.loads(json.dumps(item.state))
+    assert stored["resume_token"]["_data"] == TYPE_BITS_TOKEN["_data"]
+    assert item.source_time == 0x69000000
+
+    async with streaming_source([None], stored) as (source, collection, _):
+        with pytest.raises(StreamingResyncRequired, match="was closed"):
+            [item async for item in source.get_docs_streaming()]
+
+    assert collection.watch.call_args.kwargs["resume_after"] == TYPE_BITS_TOKEN
+
+
+@pytest.mark.asyncio
+async def test_full_sync_stores_and_continues_from_a_token_with_type_bits():
+    docs = [{"_id": i} for i in range(1, 4)]
+    stored = json.loads(json.dumps(_stored_token(TYPE_BITS_TOKEN)))
+    saved = Checkpoint(
+        STREAM,
+        {
+            "cluster_time": [1600000000, 1],
+            "after": position_of(2),
+            "read": 2,
+            "resume_token": stored,
+        },
+    )
+    async with full_sync_source(docs, saved) as (source, collection):
+        changes = fake_changes([None])
+        changes._resume_token = dict(TYPE_BITS_TOKEN)
+        collection.watch = Mock(return_value=changes)
+        source.client.start_session.return_value.operation_time = None
+        items = [item async for item in source.get_docs()]
+
+    assert collection.watch.call_args.kwargs["resume_after"] == TYPE_BITS_TOKEN
+    json.dumps([item.state for item in items if isinstance(item, Checkpoint)])
 
 
 RELEASED_IDS = [

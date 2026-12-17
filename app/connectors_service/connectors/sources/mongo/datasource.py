@@ -1154,7 +1154,7 @@ class MongoDataSource(BaseDataSource):
             if isinstance(state, dict) and "after" in state:
                 # The position stays the one from before the first read, a change stream from there has what every attempt missed.
                 position = state["cluster_time"]
-                token = self._later_token(state.get("resume_token"))
+                token = _resume_token(self._later_token(state.get("resume_token")))
                 after = decode_position(state["after"], uuid_representation)
                 count = state["read"]
                 self._logger.info(
@@ -1212,7 +1212,7 @@ class MongoDataSource(BaseDataSource):
                     async for operation in tail.changes(seconds):
                         yield operation
                     self._advance_session(read.session, tail.time)
-                    state["resume_token"] = tail.token
+                    state["resume_token"] = _stored_token(tail.token)
                 yield Checkpoint(stream, state)
                 if guard is not None:
                     guard.collection = read.collection
@@ -1233,7 +1233,7 @@ class MongoDataSource(BaseDataSource):
                         "A streaming sync applies the changes that are left."
                     )
                 if tail.token is not None:
-                    final_state = {"resume_token": tail.token}
+                    final_state = {"resume_token": _stored_token(tail.token)}
             elif guard is not None:
                 guard.collection = read.collection
                 await guard.check(count, force=True)
@@ -1416,7 +1416,7 @@ class MongoDataSource(BaseDataSource):
         state = self.streaming_position() or state
         cluster_time = state.get("cluster_time")
         position = {
-            "resume_after": state.get("resume_token"),
+            "resume_after": _resume_token(state.get("resume_token")),
             "start_at_operation_time": Timestamp(*cluster_time)
             if cluster_time
             else None,
@@ -1459,7 +1459,7 @@ class MongoDataSource(BaseDataSource):
                     )
                     if idle or unsaved_changes >= CHANGE_STREAM_CHECKPOINT_CHANGES:
                         yield StreamPosition(
-                            {"resume_token": token},
+                            {"resume_token": _stored_token(token)},
                             source_time=_token_time(token),
                         )
                         unsaved_changes = 0
