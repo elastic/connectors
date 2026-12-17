@@ -135,25 +135,26 @@ class JobExecutionService(BaseService):
                     self.logger.debug(
                         f"Polling every {self.idling} seconds for {self.display_name}"
                     )
-                    if native_service_types or connector_ids:
-                        # We read the connectors once a job shows up so a poll without work is a single search.
-                        supported_connector_ids = None
-                        async for sync_job in self.sync_job_index.pending_jobs(
-                            connector_ids=None, job_types=self.job_types
-                        ):
-                            if supported_connector_ids is None:
-                                supported_connector_ids = {
-                                    connector.id
-                                    async for connector in self.connector_index.supported_connectors(
-                                        native_service_types=native_service_types,
-                                        connector_ids=connector_ids,
-                                    )
-                                }
-                                if len(supported_connector_ids) == 0:
-                                    self.logger.debug(
-                                        f"There's no supported connectors found with native service types [{', '.join(native_service_types)}] or connector ids [{', '.join(connector_ids)}]"
-                                    )
-                            if sync_job.connector_id in supported_connector_ids:
+                    # We read the connectors once a job shows up so a poll without work is a single search.
+                    if (
+                        native_service_types or connector_ids
+                    ) and await self.sync_job_index.has_pending_jobs(self.job_types):
+                        supported_connector_ids = [
+                            connector.id
+                            async for connector in self.connector_index.supported_connectors(
+                                native_service_types=native_service_types,
+                                connector_ids=connector_ids,
+                            )
+                        ]
+                        if len(supported_connector_ids) == 0:
+                            self.logger.debug(
+                                f"There's no supported connectors found with native service types [{', '.join(native_service_types)}] or connector ids [{', '.join(connector_ids)}]"
+                            )
+                        else:
+                            async for sync_job in self.sync_job_index.pending_jobs(
+                                connector_ids=supported_connector_ids,
+                                job_types=self.job_types,
+                            ):
                                 await self._sync(sync_job)
                 except Exception as e:
                     self.logger.error(e, exc_info=True)
