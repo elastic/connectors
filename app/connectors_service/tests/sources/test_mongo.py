@@ -871,17 +871,8 @@ class FakeChangeStream:
         self.polls = list(polls)
         self.error = error
         self.alive = True
+        self.resume_token = None
         self.closed = False
-        self._opened = bool(polls) or error is None
-        self._resume_token = None
-
-    @property
-    def resume_token(self):
-        # Motor only has a token once the stream was opened.
-        if not self._opened:
-            msg = "'NoneType' object has no attribute 'resume_token'"
-            raise AttributeError(msg)
-        return self._resume_token
 
     async def try_next(self):
         if not self.polls:
@@ -891,7 +882,7 @@ class FakeChangeStream:
             return None
         change = self.polls.pop(0)
         position = change["_id"] if change else f"idle-{len(self.polls)}"
-        self._resume_token = {"_data": position}
+        self.resume_token = {"_data": position}
         return change
 
 
@@ -1306,7 +1297,7 @@ async def test_streaming_position_of_a_token_with_type_bits_is_json():
 
         async def try_next():
             polled = await poll()
-            changes._resume_token = dict(TYPE_BITS_TOKEN)
+            changes.resume_token = dict(TYPE_BITS_TOKEN)
             return polled
 
         changes.try_next = try_next
