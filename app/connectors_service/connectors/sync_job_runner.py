@@ -31,7 +31,7 @@ from elasticsearch import (
 )
 
 from connectors.catalog import selection_fingerprint
-from connectors.checkpoints import SyncCheckpoints
+from connectors.checkpoints import SyncCheckpoints, unfinished_snapshot_id
 from connectors.config import (
     DEFAULT_CHECKPOINT_INTERVAL,
     DEFAULT_CHECKPOINT_MAX_DOCS,
@@ -641,14 +641,17 @@ class SyncJobRunner:
         finally:
             await client.close()
 
+        streaming = self.sync_job.job_type == JobType.STREAMING
         return SyncCheckpoints(
-            None
-            if self.sync_job.job_type == JobType.STREAMING
-            else self.connector.sync_cursor,
+            None if streaming else self.connector.sync_cursor,
             self.sync_job.job_type,
             self._job_fingerprint(),
             destination,
             resume=self.bulk_options.get("checkpoint", {}).get("resume", True),
+            # The sweep of the full sync that continues would delete what the stream wrote without it.
+            unfinished=unfinished_snapshot_id(self.connector.sync_cursor, destination)
+            if streaming
+            else None,
         )
 
     async def _destination(self, client):

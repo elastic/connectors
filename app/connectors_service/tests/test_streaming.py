@@ -20,6 +20,7 @@ from connectors_sdk.source import (
 )
 from elasticsearch import ApiError
 
+from connectors.checkpoints import SNAPSHOT_FIELD
 from connectors.es.index import DocumentNotFoundError
 from connectors.es.sink import OP_DELETE, OP_INDEX
 from connectors.protocol import JobStatus, JobType
@@ -313,6 +314,53 @@ async def test_streaming_applies_changes_without_sweeping(es, connector_index, s
         "suspended",
         "the service is shutting down",
     )
+
+
+def unfinished_full_sync(connector_index, destination=f"{INDEX}/{INDEX_UUID}"):
+    """Leaves the cursor as after a full sync that was interrupted."""
+    connector_index.source["sync_cursor"]["checkpoint"] |= {
+        "destination": destination,
+        "snapshot": {
+            "id": "unfinished",
+            "fingerprint": "f",
+            "streams": [],
+            "unwritten_ids": [],
+            "sweepable": True,
+            "written": True,
+        },
+    }
+
+
+async def test_streaming_stamps_documents_while_a_full_sync_is_unfinished(
+    es, connector_index, source
+):
+    es.seed(previously_synced(STREAM, 1, 2))
+    stored_position(connector_index, 0)
+    unfinished_full_sync(connector_index)
+    source.changes = [(1, OP_INDEX, {"title": "changed"})]
+    runner, job_index, task = start(connector_index)
+
+    await until(lambda: position(connector_index) == {"offset": 1})
+
+    # Without the stamp the full sync that continues would delete the document when it ends.
+    assert es.docs["t-1"][SNAPSHOT_FIELD] == "unfinished"
+    await stop(task)
+
+
+async def test_streaming_does_not_stamp_for_a_full_sync_of_another_index(
+    es, connector_index, source
+):
+    es.seed(previously_synced(STREAM, 1, 2))
+    stored_position(connector_index, 0)
+    unfinished_full_sync(connector_index, destination="another/index")
+    connector_index.source["sync_cursor"]["checkpoint"]["destination"] = "another/index"
+    source.changes = [(1, OP_INDEX, {"title": "changed"})]
+    runner, job_index, task = start(connector_index)
+
+    await until(lambda: es.docs["t-1"].get("title") == "changed")
+
+    assert SNAPSHOT_FIELD not in es.docs["t-1"]
+    await stop(task)
 
 
 async def test_streaming_does_not_write_the_connector_document(
