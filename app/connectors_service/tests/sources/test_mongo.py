@@ -4,6 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime
 from unittest import mock
@@ -1234,3 +1235,38 @@ async def test_views_and_time_series_collections_are_not_streamed(collection_typ
 
     assert items[-1] == Checkpoint(STREAM, None, complete=True)
     assert catalog.streams[0].supported_sync_modes == ["full"]
+
+
+TYPE_BITS_TOKEN = {"_data": "8269000000000000012B", "_typeBits": b"\x82\x80\x00"}
+
+
+@pytest.mark.asyncio
+async def test_streaming_position_of_a_token_with_type_bits_is_json():
+    polls = [change("delete", 0.5), None]
+    async with streaming_source(polls, {"resume_token": {"_data": "start"}}) as (
+        source,
+        collection,
+        changes,
+    ):
+        poll = changes.try_next
+
+        async def try_next():
+            polled = await poll()
+            changes.resume_token = dict(TYPE_BITS_TOKEN)
+            return polled
+
+        changes.try_next = try_next
+        docs = source.get_docs_streaming()
+        async for item in docs:
+            if isinstance(item, Checkpoint):
+                break
+        await docs.aclose()
+
+    stored = json.loads(json.dumps(item.state))
+    assert stored["resume_token"]["_data"] == TYPE_BITS_TOKEN["_data"]
+
+    async with streaming_source([None], stored) as (source, collection, _):
+        with pytest.raises(StreamingResyncRequired, match="was closed"):
+            [item async for item in source.get_docs_streaming()]
+
+    assert collection.watch.call_args.kwargs["resume_after"] == TYPE_BITS_TOKEN

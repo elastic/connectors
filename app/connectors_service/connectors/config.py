@@ -35,6 +35,7 @@ DEFAULT_DISPLAY_EVERY = 100
 DEFAULT_MAX_CONCURRENCY = 5
 DEFAULT_CONCURRENT_DOWNLOADS = 10
 DEFAULT_CATALOG_DISCOVERY_INTERVAL = 300
+DEFAULT_CATALOG_MISSING_STREAM_DISCOVERIES = 3
 DEFAULT_CHECKPOINT_INTERVAL = 30
 DEFAULT_CHECKPOINT_MAX_DOCS = 50000
 
@@ -109,11 +110,14 @@ def _default_config():
         "service": {
             "worker_mode": False,
             "service_types": [],
-            "idling": 30,
+            "idling": 3,
+            "idling_after_error": 30,
+            "data_source_check_interval": 30,
             "wait_for_changes": True,
             "wait_for_changes_min_interval": 1,
             "heartbeat": 300,
             "catalog_discovery_interval": DEFAULT_CATALOG_DISCOVERY_INTERVAL,
+            "catalog_missing_stream_discoveries": DEFAULT_CATALOG_MISSING_STREAM_DISCOVERIES,
             "preflight_max_attempts": 10,
             "preflight_idle": 30,
             "max_errors": 20,
