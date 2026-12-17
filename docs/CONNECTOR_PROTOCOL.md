@@ -497,7 +497,7 @@ In addition to the connector index `.elastic-connectors`, we have an additional 
 
 ### Protocol flow and responsibilities
 
-To connect a custom connector to Elasticsearch, it requires an Elasticsearch API key that grants read and write access to `.elastic-connectors` and `.elastic-connectors-sync-jobs` (and `monitor`, to be told about changes without waiting for the next poll) as well as `manage`, `read` and `write` to the index it will write documents to. In addition, the connector will need the document ID for their entry in the `.elastic-connectors` index. Users will need to manually configure that API key and the document ID in their deployment.
+To connect a custom connector to Elasticsearch, it requires an Elasticsearch API key that grants read and write access to `.elastic-connectors` and `.elastic-connectors-sync-jobs` as well as `manage`, `read` and `write` to the index it will write documents to. In addition, the connector will need the document ID for their entry in the `.elastic-connectors` index. Users will need to manually configure that API key and the document ID in their deployment.
 
 Once configured, the connector will be able to connect and read the specified configuration in the `.elastic-connectors` index, and write its own configuration schema and status to that document. The user will then be able to use Kibana to update that configuration with the appropriate values, as well as enable and change a job schedule or request an immediate job.
 
@@ -518,14 +518,14 @@ The connector should also sync data for connectors:
 
 **How the connector service learns about work**
 
-The connector service reads `.elastic-connectors` and `.elastic-connectors-sync-jobs` every `service.idling` seconds (30 by default). Between two reads it long polls the global checkpoints of these indices, and reads again as soon as a document it has to act on is written:
+The connector service reads `.elastic-connectors` and `.elastic-connectors-sync-jobs` every `service.idling` seconds (30 by default). Between two reads it holds a `POST _connector/_wait` request open, when Elasticsearch has that endpoint. The request returns the connectors and sync jobs written since the last one, and the service reads again as soon as one of them is a document it has to act on:
 
-| Service | Index | Wakes up for |
-|---|---|---|
-| Job scheduling | `.elastic-connectors` | a new connector, a changed configuration, edited sync rules |
-| Job execution (content, access control) | `.elastic-connectors-sync-jobs` | a new or suspended job, a job that ended |
+| Service | Wakes up for |
+|---|---|
+| Job scheduling | a new connector, a changed configuration, edited sync rules |
+| Job execution (content, access control) | a new or suspended job, a job that ended |
 
-Long polling needs the `monitor` index privilege on `.elastic-connectors*`. Without it, or with `service.long_poll: false`, the service only polls every `service.idling` seconds. Scheduled syncs, heartbeats and everything else that depends on time are found by the regular poll. See [Long polling the connector indices](./LONG_POLL.md).
+The request needs the `monitor_connector` cluster privilege. Without the endpoint or the privilege, or with `service.wait_for_changes: false`, the service only polls every `service.idling` seconds. Scheduled syncs, heartbeats and everything else that depends on time are found by the regular poll. See [Waiting for changes in the connector indices](./WAIT_FOR_CHANGES.md).
 
 A connector that does not use this framework can do the same, or poll on an interval.
 
