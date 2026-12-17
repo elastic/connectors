@@ -10,9 +10,10 @@ import random
 import string
 import time
 
-from flask import Flask, escape, request
-from flask_limiter import HEADERS, Limiter
+from flask import Flask, request
+from flask_limiter import HeaderNames, Limiter
 from flask_limiter.util import get_remote_address
+from markupsafe import escape
 
 from tests.commons import WeightedFakeProvider
 
@@ -40,9 +41,9 @@ if THROTTLING:
         retry_after="delta_seconds",
         headers_enabled=True,
         header_name_mapping={
-            HEADERS.LIMIT: "RateLimit-Limit",
-            HEADERS.RESET: "RateLimit-Reset",
-            HEADERS.REMAINING: "RateLimit-Remaining",
+            HeaderNames.LIMIT: "RateLimit-Limit",
+            HeaderNames.RESET: "RateLimit-Reset",
+            HeaderNames.REMAINING: "RateLimit-Remaining",
         },
     )
 
