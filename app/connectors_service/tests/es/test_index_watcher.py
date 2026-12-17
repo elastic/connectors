@@ -4,9 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import asyncio
-import re
 import time
-from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -15,14 +13,14 @@ from elastic_transport import ConnectionTimeout
 from elasticsearch import ApiError
 
 from connectors.es import index_watcher
-from connectors.es.index_watcher import IndexWatch, IndexWatcher, WakeUp, _Budget
+from connectors.es.index_watcher import IndexWatcher, WakeUp, Watch
 
-INDEX = ".elastic-connectors-sync-jobs"
-OTHER_INDEX = ".elastic-connectors"
-QUERY = {"term": {"status": "pending"}}
 MIN_INTERVAL = 0.05
 IDLING = 0.2
 LONG_IDLING = 5
+
+CONNECTORS = "connectors"
+SYNC_JOBS = "sync_jobs"
 
 
 def api_error(status, type_="status_exception", reason="nope"):
@@ -33,256 +31,145 @@ def api_error(status, type_="status_exception", reason="nope"):
     )
 
 
-def _values(source, field):
-    values = [source]
-    for part in field.split("."):
-        values = [
-            item
-            for value in values
-            if isinstance(value, dict) and part in value
-            for item in (
-                value[part] if isinstance(value[part], list) else [value[part]]
-            )
-        ]
-    return values
-
-
-def _date(value):
-    relative = re.fullmatch(r"now-(\d+)s", value)
-    if relative:
-        return datetime.now(timezone.utc) - timedelta(seconds=int(relative[1]))
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
-
-
-def matches(query, doc):
-    """Evaluates the part of the query DSL the wake-up queries use against `{"_id": ..., **source}`."""
-    ((kind, body),) = query.items()
-    if kind == "bool":
-        clauses = {
-            key: value if isinstance(value, list) else [value]
-            for key, value in body.items()
-            if key != "minimum_should_match"
-        }
-        should = [matches(clause, doc) for clause in clauses.get("should", [])]
-        required = clauses.get("filter", []) + clauses.get("must", [])
-        needed = body.get("minimum_should_match", 0 if required or not should else 1)
-        return (
-            all(matches(clause, doc) for clause in required)
-            and not any(matches(clause, doc) for clause in clauses.get("must_not", []))
-            and sum(should) >= needed
-        )
-    ((field, expected),) = body.items()
-    values = _values(doc, field)
-    if kind == "term":
-        return expected in values
-    if kind == "terms":
-        return any(value in expected for value in values)
-    if kind == "range":
-        return any(
-            all(
-                {
-                    "lte": _date(value) <= _date(bound),
-                    "gt": _date(value) > _date(bound),
-                }[operator]
-                for operator, bound in expected.items()
-            )
-            for value in values
-        )
-    raise NotImplementedError(kind)
-
-
-def _included(source, fields):
-    included = {}
-    for field in fields:
-        value, target = source, included
-        parts = field.split(".")
-        for part in parts[:-1]:
-            value = value.get(part) if isinstance(value, dict) else None
-            target = target.setdefault(part, {})
-        if isinstance(value, dict) and parts[-1] in value:
-            target[parts[-1]] = value[parts[-1]]
-    return included
+def _duration(value):
+    return int(value[:-2]) / 1000 if value.endswith("ms") else int(value[:-1])
 
 
 class FakeElasticsearch:
-    """Holds global checkpoint requests the way Elasticsearch does.
-
-    A write with `source` is a document the queries of a search are evaluated against.
-    """
+    """Answers `POST _connector/_wait` and its capability check the way Elasticsearch does."""
 
     def __init__(self):
+        self.supported = True
         self.indices = {}
         self.requests = []
-        self.searches = []
+        self.capability_requests = []
         self.errors = []
-        self.search_errors = []
+        self.capability_errors = []
         self.options_used = []
         self.cancelled = 0
         self.held = 0
-        self.fleet = self
         self._changed = asyncio.Event()
+        self.create(CONNECTORS)
+        self.create(SYNC_JOBS)
 
     def options(self, **kwargs):
         self.options_used.append(kwargs)
         return self
 
-    def create(self, index, shards=1):
-        self.indices[index] = {"checkpoints": [-1] * shards, "docs": []}
+    def create(self, index, checkpoint=0):
+        self.indices[index] = {"checkpoint": checkpoint, "docs": {}}
         self._notify()
 
     def delete(self, index):
-        del self.indices[index]
+        self.indices[index] = {"checkpoint": -1, "docs": {}}
         self._notify()
 
-    def write(self, index, relevant=False, searchable=True, shard=0, source=None):
-        if index not in self.indices:
-            self.create(index)
-        state = self.indices[index]
-        state["checkpoints"][shard] += 1
-        if source is not None:
-            # A document has one version, the one that was written last.
-            state["docs"] = [
-                doc
-                for doc in state["docs"]
-                if doc["source"] is None or doc["source"]["_id"] != source["_id"]
-            ]
-        state["docs"].append(
-            {
-                "seq_no": state["checkpoints"][shard],
-                "relevant": relevant,
-                "searchable": searchable,
-                "source": source,
-            }
+    def put_connector(self, id_="1", **fields):
+        self._put(
+            CONNECTORS,
+            {"service_type": "mongodb", "is_native": False, "status": "connected"}
+            | fields
+            | {"id": id_},
         )
-        self._notify()
 
-    def refresh(self, index):
-        for doc in self.indices[index]["docs"]:
-            doc["searchable"] = True
+    def put_job(self, id_="job-1", **fields):
+        self._put(
+            SYNC_JOBS,
+            {"connector_id": "1", "job_type": "full", "status": "in_progress"}
+            | fields
+            | {"id": id_},
+        )
+
+    def _put(self, index, doc):
+        state = self.indices[index]
+        state["checkpoint"] += 1
+        state["docs"][doc["id"]] = doc | {"_seq_no": state["checkpoint"]}
+        self._notify()
 
     def _notify(self):
         self._changed.set()
         self._changed = asyncio.Event()
 
-    async def global_checkpoints(
-        self,
-        *,
-        index,
-        wait_for_advance=None,
-        wait_for_index=None,
-        checkpoints=None,
-        timeout=None,  # noqa: ASYNC109
+    async def perform_request(
+        self, method, path, *, params=None, headers=None, body=None
     ):
-        self.requests.append(
-            {
-                "index": index,
-                "checkpoints": checkpoints,
-                "wait_for_advance": wait_for_advance,
-                "wait_for_index": wait_for_index,
-                "timeout": timeout,
-            }
-        )
+        if (method, path) == ("GET", "/_capabilities"):
+            self.capability_requests.append(params)
+            if self.capability_errors:
+                raise self.capability_errors.pop(0)
+            return {"supported": self.supported}
+
+        assert (method, path) == ("POST", "/_connector/_wait")
+        assert headers["content-type"] == "application/json"
+        self.requests.append(body)
         if self.errors:
             error = self.errors.pop(0)
             if error is not None:
                 raise error
+        if not self.supported:
+            raise api_error(400, "illegal_argument_exception", "no handler found")
 
-        hold = int(timeout[:-2]) / 1000 if timeout else 0
-        deadline = time.monotonic() + hold
-        waited_for_index = False
         self.held += 1
         try:
-            while True:
-                expired = time.monotonic() >= deadline
-                state = self.indices.get(index)
-                if state is None:
-                    if not wait_for_index or expired:
-                        raise api_error(
-                            404, "index_not_found_exception", "no such index"
-                        )
-                    waited_for_index = True
-                else:
-                    current = list(state["checkpoints"])
-                    known = checkpoints
-                    if known is None and waited_for_index:
-                        known = [-1] * len(current)
-                    if not wait_for_advance or known is None:
-                        return {"timed_out": False, "global_checkpoints": current}
-                    if len(current) > 1:
-                        raise api_error(
-                            400,
-                            reason="wait_for_advance only supports indices with one shard",
-                        )
-                    advanced = any(
-                        new > old for new, old in zip(current, known, strict=True)
-                    )
-                    if advanced or expired:
-                        return {
-                            "timed_out": not advanced,
-                            "global_checkpoints": current,
-                        }
-                try:
-                    await asyncio.wait_for(
-                        self._changed.wait(), max(deadline - time.monotonic(), 0.001)
-                    )
-                except asyncio.TimeoutError:
-                    pass
+            return await self._wait(body)
         except asyncio.CancelledError:
             self.cancelled += 1
             raise
         finally:
             self.held -= 1
 
-    async def search(self, *, index, query, aggs, **kwargs):
-        self.searches.append({"index": index, "query": query, "aggs": aggs, **kwargs})
-        if self.search_errors:
-            error = self.search_errors.pop(0)
-            if error is not None:
-                raise error
+    async def _wait(self, body):
+        asked = {CONNECTORS: -1, SYNC_JOBS: -1} | body.get("checkpoints", {})
+        deadline = time.monotonic() + _duration(body.get("timeout", "30s"))
 
-        above = query["range"]["_seq_no"]["gt"]
-        docs = [
-            doc
-            for doc in self.indices[index]["docs"]
-            if doc["searchable"] and doc["seq_no"] > above
-        ]
-        hits = [{"sort": [max(doc["seq_no"] for doc in docs)]}] if docs else []
+        while True:
+            current = {name: self.indices[name]["checkpoint"] for name in asked}
+            moved = [name for name in asked if current[name] != asked[name]]
+            if moved:
+                response = self._response(body, asked, current)
+                reset = any(
+                    asked[name] == -1 or current[name] < asked[name] for name in moved
+                )
+                found = response[CONNECTORS] or response[SYNC_JOBS]
+                if reset or found or not body.get("wait_for_match"):
+                    return response
+                asked = current
 
-        def found(doc, filter_):
-            if doc["source"] is None:
-                return doc["relevant"]
-            return matches(filter_, doc["source"])
+            if time.monotonic() >= deadline:
+                return self._response(body, current, current) | {"timed_out": True}
+            try:
+                await asyncio.wait_for(
+                    self._changed.wait(), max(deadline - time.monotonic(), 0.001)
+                )
+            except asyncio.TimeoutError:
+                pass
 
-        aggregations = {
-            "relevant": {
-                "doc_count": sum(found(doc, aggs["relevant"]["filter"]) for doc in docs)
-            }
-        }
-        if "candidates" in aggs:
-            top_hits = aggs["candidates"]["aggs"]["hits"]["top_hits"]
-            candidates = [
-                doc
-                for doc in docs
-                if doc["source"] is not None
-                and matches(aggs["candidates"]["filter"], doc["source"])
-            ]
-            aggregations["candidates"] = {
-                "doc_count": len(candidates),
-                "hits": {
-                    "hits": {
-                        "hits": [
-                            {
-                                "_id": doc["source"]["_id"],
-                                "_source": _included(
-                                    doc["source"], top_hits["_source"]
-                                ),
-                            }
-                            for doc in candidates[: top_hits["size"]]
-                        ]
-                    }
-                },
-            }
-        return {"hits": {"hits": hits}, "aggregations": aggregations}
+    def _response(self, body, asked, current):
+        size = body.get("size", 100)
+        response = {"timed_out": False, "checkpoints": current, "truncated": {}}
+        for name in (CONNECTORS, SYNC_JOBS):
+            docs = sorted(
+                (
+                    doc
+                    for doc in self.indices[name]["docs"].values()
+                    if -1 < asked[name] < doc["_seq_no"] <= current[name]
+                    and _matches(name, doc, body)
+                ),
+                key=lambda doc: doc["_seq_no"],
+            )
+            response[name] = docs[:size]
+            response["truncated"][name] = len(docs) > size
+        return response
+
+
+def _matches(index, doc, body):
+    if index == CONNECTORS:
+        return ("connector_ids" not in body or doc["id"] in body["connector_ids"]) and (
+            "service_types" not in body or doc["service_type"] in body["service_types"]
+        )
+    return (
+        "connector_ids" not in body or doc["connector_id"] in body["connector_ids"]
+    ) and ("job_types" not in body or doc["job_type"] in body["job_types"])
 
 
 class Logs:
@@ -303,10 +190,7 @@ class Logs:
 
 @pytest.fixture
 def es():
-    fake = FakeElasticsearch()
-    fake.create(INDEX)
-    fake.create(OTHER_INDEX)
-    return fake
+    return FakeElasticsearch()
 
 
 @pytest.fixture
@@ -316,7 +200,6 @@ def es_client(es):
     client.close = AsyncMock()
     with (
         patch("connectors.es.index_watcher.ESClient", return_value=client) as klass,
-        patch("connectors.es.index_watcher.VISIBILITY_DELAYS", (0, 0.02, 0.02)),
         patch("connectors.es.index_watcher.SMALLEST_MIN_INTERVAL", 0.01),
     ):
         client.klass = klass
@@ -328,15 +211,26 @@ def logs():
     return Logs()
 
 
-def make_watcher(logs, watches=None, **service_config):
-    if watches is None:
-        watches = [IndexWatch(INDEX, QUERY)]
+def pending_job(_connectors, sync_jobs):
+    return any(job["status"] == "pending" for job in sync_jobs)
+
+
+def make_watcher(logs, watch=None, **service_config):
+    if watch is None:
+        watch = Watch(relevant=pending_job, connector_ids=("1",), job_types=("full",))
     return IndexWatcher(
         {"host": "http://nowhere:9200"},
-        {"long_poll_min_interval": MIN_INTERVAL, **service_config},
-        watches,
+        {"wait_for_changes_min_interval": MIN_INTERVAL, **service_config},
+        watch,
         logs,
     )
+
+
+async def started_watcher(logs, watch=None, **service_config):
+    watcher = make_watcher(logs, watch, **service_config)
+    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
+    await asyncio.sleep(MIN_INTERVAL)
+    return watcher
 
 
 def later(delay, func, *args, **kwargs):
@@ -353,59 +247,119 @@ async def timed(awaitable):
     return result, time.monotonic() - started
 
 
-def long_polls(es, index=INDEX):
-    return [
-        request
-        for request in es.requests
-        if request["index"] == index and request["wait_for_advance"]
+def unavailable(logs):
+    return [line for line in logs.infos if "Can't wait for changes" in line]
+
+
+@pytest.mark.asyncio
+async def test_first_wait_takes_the_starting_point_and_returns_at_once(
+    es, es_client, logs
+):
+    es.put_job(status="pending")
+    watcher = make_watcher(logs)
+
+    cause, waited = await timed(watcher.wait(LONG_IDLING))
+
+    assert cause is WakeUp.ADVANCED
+    assert waited < 0.5
+    assert len(es.requests) == 1
+    assert es.requests[0]["checkpoints"] == {CONNECTORS: -1, SYNC_JOBS: -1}
+    assert es.capability_requests == [
+        {
+            "method": "POST",
+            "path": "/_connector/_wait",
+            "capabilities": "wait_for_match",
+        }
     ]
+    await watcher.close()
 
 
 @pytest.mark.asyncio
 async def test_returns_when_a_relevant_document_is_written(es, es_client, logs):
-    watcher = make_watcher(logs)
-    later(0.1, es.write, INDEX, relevant=True)
+    watcher = await started_watcher(logs)
+    later(0.1, es.put_job, status="pending")
 
     cause, waited = await timed(watcher.wait(LONG_IDLING))
 
     assert cause is WakeUp.ADVANCED
     assert 0.1 <= waited < 1
     assert es.held == 0
+    assert es.requests[-1]["checkpoints"] == {CONNECTORS: 0, SYNC_JOBS: 0}
+    assert es.requests[-1]["wait_for_match"] is True
+    assert len(es.capability_requests) == 1
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_rule_gets_the_documents_written_since_the_last_look(es, es_client, logs):
+    seen = []
+
+    def _relevant(connectors, sync_jobs):
+        seen.append((connectors, sync_jobs))
+        return True
+
+    watcher = await started_watcher(logs, Watch(relevant=_relevant))
+    es.put_connector("1", status="configured", filtering_draft_state="edited")
+    es.put_job("job-1", status="pending")
+    es.put_job("job-1", status="in_progress")
+
+    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
+
+    connectors, sync_jobs = seen[0]
+    assert [(c["id"], c["status"], c["_seq_no"]) for c in connectors] == [
+        ("1", "configured", 1)
+    ]
+    assert [(j["id"], j["status"], j["_seq_no"]) for j in sync_jobs] == [
+        ("job-1", "in_progress", 2)
+    ]
     await watcher.close()
 
 
 @pytest.mark.asyncio
 async def test_returns_after_the_idling_time_without_writes(es, es_client, logs):
-    watcher = make_watcher(logs)
+    watcher = await started_watcher(logs)
 
     cause, waited = await timed(watcher.wait(IDLING))
 
     assert cause is WakeUp.TIMEOUT
     assert IDLING <= waited < IDLING + 0.5
-    assert long_polls(es)[0]["checkpoints"] == [-1]
-    assert long_polls(es)[0]["wait_for_index"] is True
+    assert _duration(es.requests[-1]["timeout"]) <= IDLING
     await watcher.close()
 
 
 @pytest.mark.asyncio
 async def test_irrelevant_writes_do_not_wake_up(es, es_client, logs):
-    watcher = make_watcher(logs)
-    later(0.05, es.write, INDEX, relevant=False)
+    watcher = await started_watcher(logs)
+    later(0.05, es.put_job, status="in_progress")
 
     cause, waited = await timed(watcher.wait(IDLING))
 
     assert cause is WakeUp.TIMEOUT
     assert waited >= IDLING
-    assert len(es.searches) == 1
+    assert es.requests[-1]["checkpoints"] == {CONNECTORS: 0, SYNC_JOBS: 1}
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_writes_that_match_no_filter_are_not_answered(es, es_client, logs):
+    watcher = await started_watcher(logs)
+    asked = len(es.requests)
+    later(0.05, es.put_job, connector_id="2", status="pending")
+    later(0.05, es.put_job, job_type="access_control", status="pending")
+    later(0.05, es.put_connector, "2", status="configured")
+
+    assert await watcher.wait(IDLING) is WakeUp.TIMEOUT
+
+    assert len(es.requests) == asked + 1
     await watcher.close()
 
 
 @pytest.mark.asyncio
 async def test_write_between_two_waits_is_noticed_by_the_next_wait(es, es_client, logs):
-    watcher = make_watcher(logs)
+    watcher = await started_watcher(logs)
     assert await watcher.wait(0.1) is WakeUp.TIMEOUT
 
-    es.write(INDEX, relevant=True)
+    es.put_job(status="pending")
     cause, waited = await timed(watcher.wait(LONG_IDLING))
 
     assert cause is WakeUp.ADVANCED
@@ -413,465 +367,390 @@ async def test_write_between_two_waits_is_noticed_by_the_next_wait(es, es_client
     await watcher.close()
 
 
+@pytest.mark.parametrize(
+    "watch, filters",
+    [
+        (
+            Watch(relevant=pending_job, connector_ids=("1", "2")),
+            {"connector_ids": ["1", "2"]},
+        ),
+        (
+            Watch(relevant=pending_job, service_types=("mongodb",)),
+            {"service_types": ["mongodb"]},
+        ),
+        (
+            Watch(
+                relevant=pending_job, connector_ids=("1",), service_types=("mongodb",)
+            ),
+            {},
+        ),
+        (
+            Watch(
+                relevant=pending_job,
+                connector_ids=("1",),
+                job_types=("full", "incremental"),
+            ),
+            {"connector_ids": ["1"], "job_types": ["full", "incremental"]},
+        ),
+        (Watch(relevant=pending_job), {}),
+    ],
+)
 @pytest.mark.asyncio
-async def test_documents_written_before_the_first_wait_do_not_wake_up(
-    es, es_client, logs
+async def test_asks_for_the_documents_of_the_service(
+    es, es_client, logs, watch, filters
 ):
-    es.write(INDEX, relevant=True)
-    watcher = make_watcher(logs)
+    watcher = await started_watcher(logs, watch)
 
-    assert await watcher.wait(IDLING) is WakeUp.TIMEOUT
-    assert es.searches == []
+    await watcher.wait(0.1)
+
+    request = dict(es.requests[-1])
+    assert request.pop("checkpoints") == {CONNECTORS: 0, SYNC_JOBS: 0}
+    assert request.pop("wait_for_match") is True
+    assert request.pop("size") == index_watcher.SIZE
+    assert _duration(request.pop("timeout")) <= 0.1
+    assert request == filters
     await watcher.close()
 
 
+@pytest.mark.parametrize("index", [CONNECTORS, SYNC_JOBS])
 @pytest.mark.asyncio
-async def test_waits_for_a_write_to_become_searchable(es, es_client, logs):
-    watcher = make_watcher(logs)
-    later(0.05, es.write, INDEX, relevant=True, searchable=False)
-    later(0.07, es.refresh, INDEX)
+async def test_truncated_answer_wakes_up(es, es_client, logs, index):
+    with patch("connectors.es.index_watcher.SIZE", 2):
+        watcher = await started_watcher(logs, Watch(relevant=pending_job))
+        for number in range(3):
+            if index == CONNECTORS:
+                es.put_connector(str(number))
+            else:
+                es.put_job(f"job-{number}", status="in_progress")
 
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-    assert len(es.searches) == 2
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_gives_up_on_a_write_that_never_becomes_searchable(es, es_client, logs):
-    watcher = make_watcher(logs)
-    later(0.05, es.write, INDEX, relevant=True, searchable=False)
-
-    assert await watcher.wait(IDLING) is WakeUp.TIMEOUT
-    assert len(es.searches) == len(index_watcher.VISIBILITY_DELAYS)
-    assert long_polls(es)[-1]["checkpoints"] == [0]
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_relevant_document_behind_a_later_unsearchable_write_wakes_up_once(
-    es, es_client, logs
-):
-    watcher = make_watcher(logs)
-    es.write(INDEX)
-    assert await watcher.wait(0.1) is WakeUp.TIMEOUT
-
-    es.write(INDEX, relevant=True)
-    es.write(INDEX, relevant=False, searchable=False)
-
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-    assert await watcher.wait(IDLING) is WakeUp.TIMEOUT
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_search_asks_for_writes_above_the_last_seen_checkpoint(
-    es, es_client, logs
-):
-    es.write(INDEX)
-    es.write(INDEX)
-    watcher = make_watcher(logs)
-    later(0.05, es.write, INDEX, relevant=True)
-
-    await watcher.wait(LONG_IDLING)
-
-    search = es.searches[0]
-    assert search["query"] == {"range": {"_seq_no": {"gt": 1}}}
-    assert search["aggs"] == {"relevant": {"filter": QUERY}}
-    assert search["size"] == 1
+        assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
     await watcher.close()
 
 
 @pytest.mark.asyncio
 async def test_wake_ups_are_at_least_the_minimum_interval_apart(es, es_client, logs):
-    watcher = make_watcher(logs, long_poll_min_interval=0.2)
-    es.write(INDEX)
-    assert await watcher.wait(0.05) is WakeUp.TIMEOUT
-
-    es.write(INDEX, relevant=True)
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-    first = time.monotonic()
-    es.write(INDEX, relevant=True)
+    watcher = await started_watcher(logs, wait_for_changes_min_interval=0.2)
+    es.put_job(status="pending")
     assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
 
-    assert time.monotonic() - first >= 0.2
+    es.put_job(status="pending")
+    cause, waited = await timed(watcher.wait(LONG_IDLING))
+
+    assert cause is WakeUp.ADVANCED
+    assert 0.2 <= waited < 1
     await watcher.close()
 
 
 @pytest.mark.asyncio
 async def test_idling_time_wins_over_the_minimum_interval(es, es_client, logs):
-    watcher = make_watcher(logs, long_poll_min_interval=10)
-    later(0.02, es.write, INDEX, relevant=True)
+    watcher = make_watcher(logs, wait_for_changes_min_interval=10)
     assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
 
-    es.write(INDEX, relevant=True)
-    cause, waited = await timed(watcher.wait(0.1))
+    es.put_job(status="pending")
+    cause, waited = await timed(watcher.wait(IDLING))
 
     assert cause is WakeUp.TIMEOUT
-    assert waited < 0.5
+    assert IDLING <= waited < IDLING + 0.5
     await watcher.close()
 
 
 @pytest.mark.asyncio
 async def test_busy_index_is_asked_once_per_minimum_interval(es, es_client, logs):
-    watcher = make_watcher(logs)
-
-    async def _write_all_the_time():
-        while True:
-            es.write(INDEX, relevant=False)
-            await asyncio.sleep(0.005)
-
-    writer = asyncio.ensure_future(_write_all_the_time())
-    try:
-        cause, waited = await timed(watcher.wait(0.4))
-    finally:
-        writer.cancel()
-
-    assert cause is WakeUp.TIMEOUT
-    assert len(long_polls(es)) <= waited / MIN_INTERVAL + 1
-    assert len(es.searches) <= len(long_polls(es)) * len(
-        index_watcher.VISIBILITY_DELAYS
-    )
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_index_that_stays_busy_is_asked_less_often(es, es_client, logs):
-    with patch("connectors.es.index_watcher.BURST", 2):
-        watcher = make_watcher(logs)
-
-    async def _write_all_the_time():
-        while True:
-            es.write(INDEX, relevant=False)
-            await asyncio.sleep(0.005)
-
-    writer = asyncio.ensure_future(_write_all_the_time())
-    try:
-        await watcher.wait(0.5)
-    finally:
-        writer.cancel()
-
-    sustained = MIN_INTERVAL * index_watcher.BUSY_INTERVAL_FACTOR
-    assert len(long_polls(es)) <= 2 + 0.5 / sustained + 1
-    await watcher.close()
-
-
-def test_budget_allows_a_burst_then_refills():
-    with patch("connectors.es.index_watcher.time.monotonic") as monotonic:
-        monotonic.return_value = 100.0
-        budget = _Budget(capacity=2, refill=5)
-        assert budget.delay() == 0
-
-        budget.spend()
-        assert budget.delay() == 0
-        budget.spend()
-        assert budget.delay() == 5
-
-        monotonic.return_value = 103.0
-        assert budget.delay() == pytest.approx(2)
-
-        monotonic.return_value = 1000.0
-        assert budget.delay() == 0
-        budget.spend()
-        budget.spend()
-        assert budget.delay() == 5
-
-
-@pytest.mark.asyncio
-async def test_remembers_checkpoints_per_index(es, es_client, logs):
-    es.write(OTHER_INDEX)
-    es.write(OTHER_INDEX)
-    watcher = make_watcher(
-        logs, watches=[IndexWatch(INDEX, QUERY), IndexWatch(OTHER_INDEX, QUERY)]
-    )
-
-    assert await watcher.wait(0.1) is WakeUp.TIMEOUT
-    es.write(INDEX)
-    assert await watcher.wait(0.2) is WakeUp.TIMEOUT
-    assert await watcher.wait(0.1) is WakeUp.TIMEOUT
-
-    assert long_polls(es, INDEX)[0]["checkpoints"] == [-1]
-    assert long_polls(es, INDEX)[-1]["checkpoints"] == [0]
-    assert {tuple(r["checkpoints"]) for r in long_polls(es, OTHER_INDEX)} == {(1,)}
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_any_watched_index_wakes_up(es, es_client, logs):
-    watcher = make_watcher(
-        logs, watches=[IndexWatch(INDEX, QUERY), IndexWatch(OTHER_INDEX, QUERY)]
-    )
-    later(0.05, es.write, OTHER_INDEX, relevant=True)
-
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-    assert es.held == 0
-    assert f"{OTHER_INDEX} advanced" in logs.debugs[-1]
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_index_created_during_the_wait_wakes_up(es, es_client, logs):
-    es.delete(INDEX)
-    watcher = make_watcher(logs)
-    later(0.1, es.write, INDEX, relevant=True)
-
-    cause, waited = await timed(watcher.wait(LONG_IDLING))
-
-    assert cause is WakeUp.ADVANCED
-    assert waited < 1
-    assert long_polls(es)[0]["checkpoints"] is None
-    assert es.searches[0]["query"] == {"range": {"_seq_no": {"gt": -1}}}
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_missing_index_waits_the_idling_time_and_keeps_trying(
-    es, es_client, logs
-):
-    es.delete(INDEX)
-    watcher = make_watcher(logs)
-
-    cause, waited = await timed(watcher.wait(IDLING))
-    assert cause is WakeUp.TIMEOUT
-    assert IDLING <= waited < IDLING + 0.5
-
-    es.write(INDEX, relevant=True)
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-    assert logs.infos == [f"Long polling is on: waking up on changes in {INDEX}"]
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_recreated_index_resets_the_checkpoints(es, es_client, logs):
-    for _ in range(5):
-        es.write(INDEX)
-    watcher = make_watcher(logs)
-    assert await watcher.wait(0.1) is WakeUp.TIMEOUT
-    assert long_polls(es)[-1]["checkpoints"] == [4]
-
-    es.delete(INDEX)
-    es.create(INDEX)
-    es.write(INDEX, relevant=True)
-
-    assert await watcher.wait(0.2) is WakeUp.ADVANCED
-    assert es.searches[-1]["query"] == {"range": {"_seq_no": {"gt": -1}}}
-
-    assert await watcher.wait(0.1) is WakeUp.TIMEOUT
-    assert long_polls(es)[-1]["checkpoints"] == [0]
-
-    later(0.02, es.write, INDEX, relevant=True)
-    cause, waited = await timed(watcher.wait(LONG_IDLING))
-    assert cause is WakeUp.ADVANCED
-    assert waited < 0.5
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_index_deleted_during_the_wait_falls_back_for_that_round(
-    es, es_client, logs
-):
-    watcher = make_watcher(logs)
-    es.errors = [
-        None,
-        api_error(503, "no_shard_available_action_exception", "No shard available"),
-    ]
-
-    cause, waited = await timed(watcher.wait(IDLING))
-
-    assert cause is WakeUp.FALLBACK
-    assert waited >= IDLING
-    assert logs.infos == [f"Long polling is on: waking up on changes in {INDEX}"]
-
-    later(0.05, es.write, INDEX, relevant=True)
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_checkpoints_that_stay_the_same_after_a_failover_keep_waiting(
-    es, es_client, logs
-):
-    es.write(INDEX)
-    watcher = make_watcher(logs)
-    es.errors = [None, api_error(503, reason="primary shard is not active")]
-    assert await watcher.wait(0.1) is WakeUp.FALLBACK
-
-    assert await watcher.wait(IDLING) is WakeUp.TIMEOUT
-    assert long_polls(es)[-1]["checkpoints"] == [0]
-    assert es.searches == []
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_index_with_several_shards_falls_back(es, es_client, logs):
-    es.create(INDEX, shards=3)
-    watcher = make_watcher(logs)
-
-    cause, waited = await timed(watcher.wait(IDLING))
-
-    assert cause is WakeUp.FALLBACK
-    assert waited >= IDLING
-    assert long_polls(es)[0]["checkpoints"] == [-1, -1, -1]
-    assert "only supports indices with one shard" in logs.infos[-1]
-    await watcher.close()
-
-
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 405, 410])
-@pytest.mark.asyncio
-async def test_refused_request_falls_back_and_is_logged_once(
-    es, es_client, logs, status
-):
-    watcher = make_watcher(logs)
-    es.errors = [api_error(status, "security_exception", "not for you")]
-
-    cause, waited = await timed(watcher.wait(IDLING))
-    assert cause is WakeUp.FALLBACK
-    assert waited >= IDLING
-
+    watcher = await started_watcher(logs)
     asked = len(es.requests)
-    assert await watcher.wait(0.1) is WakeUp.FALLBACK
-    assert len(es.requests) == asked
 
-    refusals = [line for line in logs.infos if "Can't long poll" in line]
-    assert len(refusals) == 1
-    assert f"{INDEX} ({status}: not for you)" in refusals[0]
-    assert "fallback" in logs.debugs[-1]
-    await watcher.close()
+    async def _write():
+        while True:
+            es.put_job(status="in_progress")
+            await asyncio.sleep(0.005)
 
+    writing = asyncio.ensure_future(_write())
+    cause, waited = await timed(watcher.wait(0.5))
+    writing.cancel()
 
-@pytest.mark.asyncio
-async def test_refused_request_is_tried_again_later(es, es_client, logs):
-    with patch("connectors.es.index_watcher.REPROBE_INTERVAL", 0.15):
-        watcher = make_watcher(logs)
-        es.errors = [api_error(403), api_error(403)]
-
-        assert await watcher.wait(0.1) is WakeUp.FALLBACK
-        assert await watcher.wait(0.1) is WakeUp.FALLBACK
-        assert len(es.requests) == 1
-
-        assert await watcher.wait(0.1) is WakeUp.FALLBACK
-        assert len(es.requests) == 2
-        assert len([line for line in logs.infos if "Can't long poll" in line]) == 1
-
-        await asyncio.sleep(0.15)
-        later(0.05, es.write, INDEX, relevant=True)
-        assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-        assert logs.infos[-1] == f"Long polling {INDEX} works again"
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_one_refused_index_does_not_stop_the_other(es, es_client, logs):
-    es.create(OTHER_INDEX, shards=2)
-    watcher = make_watcher(
-        logs, watches=[IndexWatch(OTHER_INDEX, QUERY), IndexWatch(INDEX, QUERY)]
-    )
-    later(0.1, es.write, INDEX, relevant=True)
-
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-    assert len([line for line in logs.infos if "Can't long poll" in line]) == 1
-    await watcher.close()
-
-
-@pytest.mark.parametrize(
-    "error",
-    [
-        TransportConnectionError("connection refused"),
-        ConnectionTimeout("timed out"),
-        api_error(429, reason="too many requests"),
-        api_error(500, reason="boom"),
-        api_error(503, reason="unavailable"),
-        asyncio.TimeoutError(),
-    ],
-)
-@pytest.mark.asyncio
-async def test_transient_error_falls_back_for_one_round(es, es_client, logs, error):
-    watcher = make_watcher(logs)
-    es.errors = [error]
-
-    cause, waited = await timed(watcher.wait(IDLING))
-    assert cause is WakeUp.FALLBACK
-    assert waited >= IDLING
-    assert len(logs.infos) == 1
-
-    later(0.05, es.write, INDEX, relevant=True)
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_failing_search_falls_back_for_one_round(es, es_client, logs):
-    watcher = make_watcher(logs)
-    es.search_errors = [TransportConnectionError("connection reset")]
-    later(0.05, es.write, INDEX, relevant=True)
-
-    assert await watcher.wait(IDLING) is WakeUp.FALLBACK
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_requests_are_not_retried_by_the_client(es, es_client, logs):
-    watcher = make_watcher(logs)
-
-    await watcher.wait(0.2)
-
-    held = es.options_used[-1]
-    assert held["max_retries"] == 0
-    assert held["request_timeout"] >= 0.2
+    assert cause is WakeUp.TIMEOUT
+    assert 2 <= len(es.requests) - asked <= waited / MIN_INTERVAL + 1
     await watcher.close()
 
 
 @pytest.mark.asyncio
 async def test_long_idling_time_is_split_into_held_requests(es, es_client, logs):
     with patch("connectors.es.index_watcher.MAX_HOLD", 0.1):
-        watcher = make_watcher(logs, long_poll_min_interval=0.01)
+        watcher = await started_watcher(logs, wait_for_changes_min_interval=0.01)
+        asked = len(es.requests)
 
         assert await watcher.wait(0.35) is WakeUp.TIMEOUT
 
-    assert len(long_polls(es)) >= 3
-    assert all(int(r["timeout"][:-2]) <= 100 for r in long_polls(es))
+    assert len(es.requests) - asked >= 3
+    assert all(_duration(r["timeout"]) <= 0.1 for r in es.requests[asked:])
     await watcher.close()
 
 
 @pytest.mark.asyncio
-async def test_turned_off_sleeps_without_a_client(es, es_client, logs):
-    watcher = make_watcher(logs, long_poll=False)
+async def test_requests_are_not_retried_by_the_client(es, es_client, logs):
+    watcher = await started_watcher(logs)
+
+    await watcher.wait(IDLING)
+
+    assert all(options["max_retries"] == 0 for options in es.options_used)
+    held = es.options_used[-1]["request_timeout"]
+    assert IDLING < held <= IDLING + index_watcher.REQUEST_TIMEOUT_MARGIN
+    await watcher.close()
+
+
+@pytest.mark.parametrize("supported", [False, None])
+@pytest.mark.asyncio
+async def test_missing_endpoint_sleeps_and_is_logged_once(
+    es, es_client, logs, supported
+):
+    es.supported = supported
+    watcher = make_watcher(logs)
+
+    cause, waited = await timed(watcher.wait(IDLING))
+    assert cause is WakeUp.FALLBACK
+    assert waited >= IDLING
+    assert await watcher.wait(0.1) is WakeUp.FALLBACK
+
+    assert es.requests == []
+    assert len(es.capability_requests) == 1
+    assert len(unavailable(logs)) == 1
+    assert "Elasticsearch does not have the endpoint" in unavailable(logs)[0]
+    assert "fallback" in logs.debugs[-1]
+    await watcher.close()
+
+
+@pytest.mark.parametrize("status", [400, 404, 405])
+@pytest.mark.asyncio
+async def test_refused_capability_check_means_no_endpoint(es, es_client, logs, status):
+    es.capability_errors = [api_error(status)]
+    watcher = make_watcher(logs)
 
     cause, waited = await timed(watcher.wait(IDLING))
 
     assert cause is WakeUp.FALLBACK
     assert waited >= IDLING
     assert es.requests == []
-    es_client.klass.assert_not_called()
-    assert logs.infos == [
-        "Long polling is off (service.long_poll), sleeping between polls"
-    ]
-    await watcher.close()
-    es_client.close.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_nothing_to_watch_sleeps(es, es_client, logs):
-    watcher = make_watcher(logs, watches=[IndexWatch(INDEX, None)])
-
-    assert await watcher.wait(0.1) is WakeUp.FALLBACK
-    assert es.requests == []
-    assert "there is no index to watch" in logs.infos[0]
+    assert len(unavailable(logs)) == 1
     await watcher.close()
 
 
+@pytest.mark.parametrize("status", [400, 404, 405])
 @pytest.mark.asyncio
-async def test_zero_idling_returns_without_a_request(es, es_client, logs):
+async def test_refused_first_request_means_no_endpoint(es, es_client, logs, status):
+    es.errors = [api_error(status, reason="no handler found")]
     watcher = make_watcher(logs)
 
-    assert await watcher.wait(0) is WakeUp.TIMEOUT
+    cause, waited = await timed(watcher.wait(IDLING))
+    assert cause is WakeUp.FALLBACK
+    assert waited >= IDLING
+    assert await watcher.wait(0.1) is WakeUp.FALLBACK
+
+    assert len(es.requests) == 1
+    assert len(unavailable(logs)) == 1
+    assert f"({status}: no handler found)" in unavailable(logs)[0]
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_missing_endpoint_is_asked_for_again_later(es, es_client, logs):
+    es.supported = False
+    with patch("connectors.es.index_watcher.REPROBE_INTERVAL", 0.15):
+        watcher = make_watcher(logs)
+
+        assert await watcher.wait(0.1) is WakeUp.FALLBACK
+        assert await watcher.wait(0.1) is WakeUp.FALLBACK
+        assert len(es.capability_requests) == 1
+
+        assert await watcher.wait(0.1) is WakeUp.FALLBACK
+        assert len(es.capability_requests) == 2
+        assert len(unavailable(logs)) == 1
+
+        es.supported = True
+        await asyncio.sleep(0.15)
+        assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
+        assert logs.infos[-1] == "Waiting for changes works again"
+
+        later(0.05, es.put_job, status="pending")
+        assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_missing_privilege_is_named_once_and_falls_back(es, es_client, logs):
+    es.errors = [api_error(403, "security_exception", "unauthorized")]
+    watcher = make_watcher(logs)
+
+    cause, waited = await timed(watcher.wait(IDLING))
+    assert cause is WakeUp.FALLBACK
+    assert waited >= IDLING
+    assert await watcher.wait(0.1) is WakeUp.FALLBACK
+
+    assert len(es.requests) == 1
+    assert len(unavailable(logs)) == 1
+    assert "needs the `monitor_connector` cluster privilege" in unavailable(logs)[0]
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_refused_capability_check_leaves_it_to_the_request(es, es_client, logs):
+    es.capability_errors = [api_error(403, "security_exception", "unauthorized")]
+    watcher = await started_watcher(logs)
+    later(0.05, es.put_job, status="pending")
+
+    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
+    assert unavailable(logs) == []
+    await watcher.close()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        api_error(500),
+        api_error(503),
+        api_error(429),
+        api_error(408),
+        TransportConnectionError("connection refused"),
+        ConnectionTimeout("timed out"),
+        asyncio.TimeoutError(),
+    ],
+    ids=lambda error: type(error).__name__ + str(getattr(error, "status_code", "")),
+)
+@pytest.mark.asyncio
+async def test_transient_error_falls_back_for_one_round(es, es_client, logs, error):
+    watcher = await started_watcher(logs)
+    es.errors = [error]
+
+    cause, waited = await timed(watcher.wait(IDLING))
+    assert cause is WakeUp.FALLBACK
+    assert IDLING <= waited < IDLING + 0.5
+    assert "Could not wait for changes this time" in logs.debugs[-2]
+
+    es.put_job(status="pending")
+    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
+    assert unavailable(logs) == []
+    assert len(es.capability_requests) == 1
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_failing_start_is_tried_again_in_the_next_round(es, es_client, logs):
+    es.errors = [TransportConnectionError("connection refused")]
+    watcher = make_watcher(logs)
+
+    assert await watcher.wait(0.1) is WakeUp.FALLBACK
+    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
+
+    assert [request["checkpoints"] for request in es.requests] == [
+        {CONNECTORS: -1, SYNC_JOBS: -1}
+    ] * 2
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_writes_during_an_outage_are_noticed(es, es_client, logs):
+    watcher = await started_watcher(logs)
+    es.errors = [TransportConnectionError("connection refused")]
+    assert await watcher.wait(0.1) is WakeUp.FALLBACK
+
+    es.put_job(status="pending")
+    cause, waited = await timed(watcher.wait(LONG_IDLING))
+
+    assert cause is WakeUp.ADVANCED
+    assert waited < 1
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_replaced_index_wakes_up(es, es_client, logs):
+    es.create(SYNC_JOBS, checkpoint=5)
+    watcher = await started_watcher(logs)
+    later(0.05, es.create, SYNC_JOBS, 2)
+
+    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
+
+    await asyncio.sleep(MIN_INTERVAL)
+    await watcher.wait(0.1)
+    assert es.requests[-1]["checkpoints"] == {CONNECTORS: 0, SYNC_JOBS: 2}
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_index_created_during_the_wait_wakes_up(es, es_client, logs):
+    es.delete(SYNC_JOBS)
+    watcher = await started_watcher(logs)
+    later(0.1, es.put_job, status="in_progress")
+
+    cause, waited = await timed(watcher.wait(LONG_IDLING))
+
+    assert cause is WakeUp.ADVANCED
+    assert 0.1 <= waited < 1
+    assert es.requests[-1]["checkpoints"] == {CONNECTORS: 0, SYNC_JOBS: -1}
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_first_wait_without_the_indices_is_held_until_one_is_created(
+    es, es_client, logs
+):
+    es.delete(CONNECTORS)
+    es.delete(SYNC_JOBS)
+    watcher = make_watcher(logs)
+
+    cause, waited = await timed(watcher.wait(IDLING))
+    assert cause is WakeUp.TIMEOUT
+    assert waited >= IDLING
+    assert len(es.requests) == 1
+
+    later(0.05, es.put_connector, "2")
+    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_missing_index_waits_the_idling_time(es, es_client, logs):
+    es.delete(SYNC_JOBS)
+    watcher = await started_watcher(logs)
+    asked = len(es.requests)
+
+    cause, waited = await timed(watcher.wait(IDLING))
+
+    assert cause is WakeUp.TIMEOUT
+    assert waited >= IDLING
+    assert len(es.requests) == asked + 1
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_turned_off_sleeps_without_a_client(es, es_client, logs):
+    watcher = make_watcher(logs, wait_for_changes=False)
+    es.put_job(status="pending")
+
+    cause, waited = await timed(watcher.wait(IDLING))
+
+    assert cause is WakeUp.FALLBACK
+    assert waited >= IDLING
     assert es.requests == []
+    assert es.capability_requests == []
+    es_client.klass.assert_not_called()
+    assert logs.infos == [
+        "Waiting for changes is off (service.wait_for_changes), sleeping between polls"
+    ]
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_zero_idling_returns_without_holding_a_request(es, es_client, logs):
+    watcher = await started_watcher(logs)
+    asked = len(es.requests)
+
+    assert await watcher.wait(0) is WakeUp.TIMEOUT
+    assert len(es.requests) == asked
     await watcher.close()
 
 
 @pytest.mark.asyncio
 async def test_cancel_ends_a_held_request(es, es_client, logs):
-    watcher = make_watcher(logs)
+    watcher = await started_watcher(logs)
     tasks_before = asyncio.all_tasks()
     waiting = asyncio.ensure_future(watcher.wait(LONG_IDLING))
     await asyncio.sleep(0.1)
@@ -893,13 +772,11 @@ async def test_cancel_ends_a_held_request(es, es_client, logs):
 
 @pytest.mark.asyncio
 async def test_cancelling_the_waiting_task_ends_a_held_request(es, es_client, logs):
-    watcher = make_watcher(
-        logs, watches=[IndexWatch(INDEX, QUERY), IndexWatch(OTHER_INDEX, QUERY)]
-    )
+    watcher = await started_watcher(logs)
     tasks_before = asyncio.all_tasks()
     waiting = asyncio.ensure_future(watcher.wait(LONG_IDLING))
     await asyncio.sleep(0.1)
-    assert es.held == 2
+    assert es.held == 1
 
     waiting.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -910,21 +787,23 @@ async def test_cancelling_the_waiting_task_ends_a_held_request(es, es_client, lo
     await watcher.close()
 
 
+@pytest.mark.parametrize("config", [{"wait_for_changes": False}, {}])
 @pytest.mark.asyncio
-async def test_cancel_during_the_fallback_sleep(es, es_client, logs):
-    watcher = make_watcher(logs, long_poll=False)
+async def test_cancel_during_the_fallback_sleep(es, es_client, logs, config):
+    es.supported = False
+    watcher = make_watcher(logs, **config)
     waiting = asyncio.ensure_future(watcher.wait(LONG_IDLING))
     await asyncio.sleep(0.05)
 
     watcher.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiting
+    await watcher.close()
 
 
 @pytest.mark.asyncio
-async def test_close_is_safe_to_repeat_and_stops_watching(es, es_client, logs):
-    watcher = make_watcher(logs)
-    await watcher.wait(0.1)
+async def test_close_is_safe_to_repeat_and_stops_waiting(es, es_client, logs):
+    watcher = await started_watcher(logs)
 
     await watcher.close()
     await watcher.close()
@@ -937,229 +816,77 @@ async def test_close_is_safe_to_repeat_and_stops_watching(es, es_client, logs):
 
 @pytest.mark.asyncio
 async def test_logs_the_cause_of_every_wake_up(es, es_client, logs):
-    watcher = make_watcher(logs)
-    later(0.05, es.write, INDEX, relevant=True)
+    watcher = await started_watcher(logs)
+    later(0.05, es.put_job, status="pending")
 
     await watcher.wait(LONG_IDLING)
     await watcher.wait(0.1)
 
-    assert f"{INDEX} advanced" in logs.debugs[-2]
-    assert logs.debugs[-1].endswith("timeout")
-    assert logs.infos == [f"Long polling is on: waking up on changes in {INDEX}"]
+    assert "change" in logs.debugs[-2]
+    assert "timeout" in logs.debugs[-1]
+    assert logs.infos == []
     await watcher.close()
 
 
 @pytest.mark.asyncio
-async def test_wake_ups_from_different_indices_are_the_minimum_interval_apart(
-    es, es_client, logs
-):
-    watcher = make_watcher(
-        logs,
-        watches=[IndexWatch(INDEX, QUERY), IndexWatch(OTHER_INDEX, QUERY)],
-        long_poll_min_interval=0.2,
-    )
-    assert await watcher.wait(0.05) is WakeUp.TIMEOUT
+async def test_failing_rule_is_reported_and_falls_back(es, es_client, logs):
+    def _relevant(_connectors, _sync_jobs):
+        msg = "boom"
+        raise ValueError(msg)
 
-    es.write(INDEX, relevant=True)
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-    first = time.monotonic()
-    es.write(OTHER_INDEX, relevant=True)
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-
-    assert time.monotonic() - first >= 0.2
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_write_that_becomes_searchable_after_a_wake_up_wakes_up_again(
-    es, es_client, logs
-):
-    watcher = make_watcher(logs)
-    assert await watcher.wait(0.05) is WakeUp.TIMEOUT
-
-    es.write(INDEX, relevant=True)
-    es.write(INDEX, relevant=True, searchable=False)
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-
-    es.refresh(INDEX)
-    cause, waited = await timed(watcher.wait(LONG_IDLING))
-    assert cause is WakeUp.ADVANCED
-    assert waited < 0.5
-
-    assert await watcher.wait(0.1) is WakeUp.TIMEOUT
-    await watcher.close()
-
-
-@pytest.mark.parametrize(
-    "error",
-    [
-        TransportConnectionError("connection refused"),
-        api_error(503, reason="unavailable"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_index_recreated_during_an_outage_is_noticed_without_a_held_request(
-    es, es_client, logs, error
-):
-    for _ in range(5):
-        es.write(INDEX)
-    watcher = make_watcher(logs)
-    es.errors = [None, error]
-    assert await watcher.wait(0.1) is WakeUp.FALLBACK
-
-    es.delete(INDEX)
-    es.write(INDEX, relevant=True)
-    cause, waited = await timed(watcher.wait(LONG_IDLING))
-
-    assert cause is WakeUp.ADVANCED
-    assert waited < 0.5
-    assert es.searches[-1]["query"] == {"range": {"_seq_no": {"gt": -1}}}
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_index_deleted_during_an_outage_is_waited_for(es, es_client, logs):
-    es.write(INDEX)
-    watcher = make_watcher(logs)
-    es.errors = [None, TransportConnectionError("connection refused")]
-    assert await watcher.wait(0.1) is WakeUp.FALLBACK
-
-    es.delete(INDEX)
-    later(0.1, es.write, INDEX, relevant=True)
-
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-    assert long_polls(es)[-1]["checkpoints"] is None
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_writes_during_an_outage_are_noticed(es, es_client, logs):
-    es.write(INDEX)
-    watcher = make_watcher(logs)
-    es.errors = [None, api_error(503, reason="unavailable")]
-    assert await watcher.wait(0.1) is WakeUp.FALLBACK
-
-    es.write(INDEX, relevant=True)
-
-    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_unexpected_error_is_reported_and_falls_back(es, es_client, logs):
-    watcher = make_watcher(logs)
-    es.errors = [KeyError("global_checkpoints")]
+    watcher = await started_watcher(logs, Watch(relevant=_relevant))
+    es.put_job(status="pending")
 
     cause, waited = await timed(watcher.wait(IDLING))
+
     assert cause is WakeUp.FALLBACK
     assert waited >= IDLING
-    assert logs.warnings == [f"Unexpected error while watching {INDEX}"]
-    assert "Can't long poll" in logs.infos[-1]
-
-    asked = len(es.requests)
-    assert await watcher.wait(0.1) is WakeUp.FALLBACK
-    assert len(es.requests) == asked
-    assert len(logs.warnings) == 1
+    assert logs.warnings == ["Unexpected error while waiting for changes"]
+    assert "ValueError: boom" in unavailable(logs)[0]
     await watcher.close()
 
 
 @pytest.mark.asyncio
 async def test_minimum_interval_has_a_lower_bound(es, es_client, logs):
     with patch("connectors.es.index_watcher.SMALLEST_MIN_INTERVAL", 0.1):
-        watcher = make_watcher(logs, long_poll_min_interval=0)
+        watcher = make_watcher(logs, wait_for_changes_min_interval=0)
+        await watcher.wait(LONG_IDLING)
+        asked = len(es.requests)
 
-    async def _write_all_the_time():
-        while True:
-            es.write(INDEX, relevant=False)
-            await asyncio.sleep(0.005)
+        async def _write():
+            while True:
+                es.put_job(status="in_progress")
+                await asyncio.sleep(0.005)
 
-    writer = asyncio.ensure_future(_write_all_the_time())
-    try:
-        await watcher.wait(0.35)
-    finally:
-        writer.cancel()
+        writing = asyncio.ensure_future(_write())
+        assert await watcher.wait(0.35) is WakeUp.TIMEOUT
+        writing.cancel()
 
-    assert 2 <= len(long_polls(es)) <= 0.35 / index_watcher.SMALLEST_MIN_INTERVAL + 1
-    assert logs.warnings == []
-    await watcher.close()
-
-
-CANDIDATES = {"term": {"service_type": "mongodb"}}
-
-
-def watch_with_candidates(changed):
-    return IndexWatch(
-        INDEX, QUERY, candidates=CANDIDATES, source=("flag",), changed=changed
-    )
-
-
-@pytest.mark.asyncio
-async def test_candidate_that_changed_wakes_up(es, es_client, logs):
-    asked = []
-
-    def changed(hit):
-        asked.append(hit)
-        return hit["_source"]["flag"]
-
-    watcher = make_watcher(logs, [watch_with_candidates(changed)])
-    document = {"_id": "1", "service_type": "mongodb", "flag": True, "other": 1}
-    later(0.05, es.write, INDEX, source=document)
-
-    cause, waited = await timed(watcher.wait(LONG_IDLING))
-
-    assert cause is WakeUp.ADVANCED
-    assert waited < 1
-    assert asked == [{"_id": "1", "_source": {"flag": True}}]
-    assert es.searches[0]["aggs"]["candidates"] == {
-        "filter": CANDIDATES,
-        "aggs": {
-            "hits": {
-                "top_hits": {
-                    "size": index_watcher.MAX_CANDIDATES,
-                    "_source": ["flag"],
-                }
-            }
-        },
-    }
+    assert 2 <= len(es.requests) - asked <= 0.35 / 0.1 + 1
     await watcher.close()
 
 
 @pytest.mark.asyncio
-async def test_candidates_that_did_not_change_do_not_wake_up(es, es_client, logs):
-    watcher = make_watcher(logs, [watch_with_candidates(lambda hit: False)])
-    later(0.05, es.write, INDEX, source={"_id": "1", "service_type": "mongodb"})
-    later(0.06, es.write, INDEX, source={"_id": "2", "service_type": "mysql"})
-
-    cause, waited = await timed(watcher.wait(IDLING))
-
-    assert cause is WakeUp.TIMEOUT
-    assert waited >= IDLING
-    await watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_documents_that_are_no_candidates_are_not_asked_about(
+async def test_failing_capability_check_is_repeated_in_the_next_round(
     es, es_client, logs
 ):
-    changed = Mock(return_value=True)
-    watcher = make_watcher(logs, [watch_with_candidates(changed)])
-    later(0.05, es.write, INDEX, source={"_id": "2", "service_type": "mysql"})
+    es.capability_errors = [api_error(503)]
+    watcher = make_watcher(logs)
 
-    assert await watcher.wait(IDLING) is WakeUp.TIMEOUT
-    changed.assert_not_called()
+    assert await watcher.wait(0.1) is WakeUp.FALLBACK
+    assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
+
+    assert len(es.capability_requests) == 2
+    assert unavailable(logs) == []
     await watcher.close()
 
 
 @pytest.mark.asyncio
-async def test_more_candidates_than_one_look_takes_wake_up(es, es_client, logs):
-    changed = Mock(return_value=False)
-    watcher = make_watcher(logs, [watch_with_candidates(changed)])
+async def test_refusal_without_a_reason_is_logged_with_its_message(es, es_client, logs):
+    es.errors = [ApiError("Bad Request", meta=Mock(status=400), body="nope")]
+    watcher = make_watcher(logs)
 
-    def write_two():
-        es.write(INDEX, source={"_id": "1", "service_type": "mongodb"})
-        es.write(INDEX, source={"_id": "2", "service_type": "mongodb"})
+    assert await watcher.wait(0.1) is WakeUp.FALLBACK
 
-    with patch("connectors.es.index_watcher.MAX_CANDIDATES", 1):
-        later(0.05, write_two)
-        assert await watcher.wait(LONG_IDLING) is WakeUp.ADVANCED
+    assert "(400: Bad Request)" in unavailable(logs)[0]
     await watcher.close()
