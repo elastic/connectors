@@ -3,7 +3,7 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
-"""More upgrade scenarios: a kill while the old ids are deleted, and an old id that is another document's new id.
+"""More upgrade scenarios, after typed ids were turned on: a kill while the old ids are deleted, and an old id that is another document's new id.
 
 python u3.py old       # released code syncs the two collections
 python u3.py sweepkill collide
@@ -77,12 +77,16 @@ def sweepkill():
     conn = u1.conn_of("sweepkill")
     new_ids = u1.expected_new(conn.coll)
     total_old = h.es.count(index=conn.index)["count"]
-    h.IDLE_SECONDS = "20"
     service = u1.new_service(
-        "sweepkill", [conn.id], bulk=u1.SLOW, checkpoint_interval=2
+        "sweepkill",
+        [conn.id],
+        bulk=u1.SLOW,
+        checkpoint_interval=2,
+        service={"idle_job_timeout": 60},
     ).start(truncate_log=True)
     try:
         conn.wait_connected()
+        was = u1.turn_on(conn)
         job_id = conn.create_job("full")
 
         def sweeping():
@@ -117,10 +121,12 @@ def sweepkill():
         leftovers = sorted(set(sum(by_k.values(), [])) - set(new_ids.values()))
         h.record(
             "up.sweepkill",
-            at_kill["missing"] == 0
+            was is False
+            and at_kill["missing"] == 0
             and 0 < at_kill["old_left"]
             and diff.ok
             and not leftovers,
+            setting_after_upgrade=was,
             at_kill=at_kill,
             killed_job=job["status"],
             diff=diff.summary(),
@@ -131,7 +137,6 @@ def sweepkill():
             total_old=total_old,
         )
     finally:
-        h.IDLE_SECONDS = None
         service.stop()
 
 
@@ -145,6 +150,7 @@ def collide():
     )
     try:
         conn.wait_connected()
+        was = u1.turn_on(conn)
         job_id = conn.create_job("full")
         watched = ("s_int1", "s_int30000", "s_null", "s_double")
         gaps = dict.fromkeys(watched, 0)
@@ -168,7 +174,8 @@ def collide():
         diff = h.check(conn)
         h.record(
             "up.collide",
-            diff.ok,
+            was is False and diff.ok,
+            setting_after_upgrade=was,
             polls=polls,
             polls_without_the_document=gaps,
             old_ids={k: state["old_ids"].get(k) for k in watched},

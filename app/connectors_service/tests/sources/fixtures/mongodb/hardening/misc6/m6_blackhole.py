@@ -114,8 +114,8 @@ def main():
     try:
         conn.configure()
         if "stream" in steps:
-            conn.full_sync()
             conn.set_keep_alive(True)
+            conn.full_sync()
             h.wait_for(
                 "streaming",
                 lambda: [
@@ -131,27 +131,21 @@ def main():
                 writer.start()
                 time.sleep(6)
                 offset = os.path.getsize(service.log_path)
+                seen = conn.failure_times()
                 mode(HOLD_MODE)
                 c0 = now_clock()
                 h.log(f"stream: blackhole for {hold}s")
                 time.sleep(hold)
                 text = since(service, offset)
                 noticed = first_line(text, ("The change stream", "stalled", "lagging"))
-                jobs = [
-                    (j["status"], (j.get("error") or "")[:200])
-                    for j in conn.jobs("streaming")
-                ]
+                jobs = conn.streaming_statuses()
                 mode("forward")
                 time.sleep(10)
                 applied = writer.stop()
                 diff = h.wait_converged(conn, 400, label=f"stream hold {hold}")
                 text = since(service, offset)
                 reopened = text.count("opening it again")
-                errors = [
-                    (j["status"], (j.get("error") or "")[:200])
-                    for j in conn.jobs("streaming")
-                    if j["status"] == "error"
-                ]
+                errors = conn.streaming_failures(seen)
                 h.record(
                     "m6.blackhole.stream",
                     bool(diff and diff.ok),
@@ -167,10 +161,13 @@ def main():
                     oracle=diff and diff.summary(),
                     applied=applied,
                 )
+                # A failed job is started again by the scheduler, one that lost its position waits for a full sync.
+                streams = ((conn.streaming_job() or {}).get("streams") or {}).values()
+                if not [s for s in streams if s.get("snapshot") == "done"]:
+                    conn.full_sync(expect=("completed", "error"))
                 if errors or not [
                     j for j in conn.jobs("streaming") if j["status"] == "in_progress"
                 ]:
-                    conn.full_sync(expect=("completed", "error"))
                     h.wait_for(
                         "streaming",
                         lambda: [
@@ -209,6 +206,7 @@ def main():
                 writer.start()
                 time.sleep(5)
                 offset = os.path.getsize(service.log_path)
+                seen = conn.failure_times()
                 mode(variant, **kw)
                 c0 = now_clock()
                 h.log(f"variants: {variant} {kw} for {hold}s")
@@ -224,11 +222,7 @@ def main():
                 time.sleep(8)
                 applied = writer.stop()
                 diff = h.wait_converged(conn, 400, label=f"variant {variant}")
-                errors = [
-                    (j["status"], (j.get("error") or "")[:200])
-                    for j in conn.jobs("streaming")
-                    if j["status"] == "error"
-                ]
+                errors = conn.streaming_failures(seen)
                 h.record(
                     "m6.blackhole.variant",
                     bool(diff and diff.ok) and not errors,

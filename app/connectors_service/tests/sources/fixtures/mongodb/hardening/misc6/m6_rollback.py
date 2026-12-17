@@ -165,12 +165,12 @@ def main():
                     "rbm", topology.url + "&readConcernLevel=majority", [], direct=False
                 )
                 conn.topology.client = topology.client
-            conn.configure()
+            # Without a selection a stream only starts from a full sync that ran while streaming was on.
+            conn.configure(streaming=step != "tail")
             if step in ("tail", "stream"):
                 conn.select("streaming")
             if step == "stream":
                 conn.full_sync()
-                conn.set_keep_alive(True)
                 h.wait_for(
                     "streaming",
                     lambda conn=conn: [
@@ -246,11 +246,7 @@ def main():
             time.sleep(30)
             by_stream = in_index(conn, groups)
             diff1 = h.check(conn)
-            errors = [
-                (j["status"], (j.get("error") or "")[:200])
-                for j in conn.jobs("streaming")
-                if j["status"] == "error"
-            ]
+            errors = conn.streaming_failures()
             h.log(
                 f"{step}: after 30 s of streaming {by_stream}, oracle {diff1}, errors {errors}"
             )

@@ -88,9 +88,8 @@ def main():
     open(b.log_path, "w").close()
     passed = 0
     try:
-        conn.configure()
+        conn.configure(streaming=True)
         conn.full_sync()
-        conn.set_keep_alive(True)
         h.wait_for(
             "streaming",
             lambda: [j for j in conn.jobs("streaming") if j["status"] == "in_progress"],

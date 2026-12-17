@@ -8,6 +8,9 @@
     python u1.py old                      # phase 1: released code syncs every collection
     python u1.py zoo|plain|window|kill|block|mstop|foreign   # phase 2 scenarios on the new code
 
+After the upgrade a connector has `typed_document_ids` off and keeps its released ids. The scenarios about changing ids
+turn the setting on after the upgrade.
+
 Every document has a unique field `k`, so index documents are matched to MongoDB documents whatever their id.
 """
 
@@ -21,6 +24,9 @@ import uuid
 
 import harness as h
 from bson import Binary, Decimal128, Int64, ObjectId, Timestamp
+
+sys.path.insert(0, h.HERE)
+import t1_typed_ids as t1  # noqa: E402
 
 OLD_DIR = os.environ.get("MDBH_OLD_DIR")
 NEW_DIR = os.environ.get("MDBH_NEW_DIR") or h.SERVICE_DIR
@@ -288,6 +294,24 @@ def old():
 # ---------------------------------------------------------------- phase 2
 
 
+def upgraded(conn):
+    """The value of `typed_document_ids` once the service added it to the connector."""
+    h.wait_for(
+        "the setting on the connector",
+        lambda: t1.typed_value(conn) is not None,
+        120,
+        0.2,
+    )
+    return t1.typed_value(conn)
+
+
+def turn_on(conn):
+    """Turns typed ids on and returns what the upgrade had set."""
+    value = upgraded(conn)
+    t1.set_typed(conn, True)
+    return value
+
+
 def poll_presence(conn, old_ids, new_ids, until, interval=0.5):
     """Polls the index until `until()`: every MongoDB document has to be there under its old or its new id at every poll."""
     timeline = []
@@ -336,41 +360,34 @@ def changed_ks(state, new_ids):
 
 
 def zoo():
-    """State from before checkpoints, streaming before the first full sync, incremental job, first full sync, streaming after it."""
+    """State from before checkpoints, streaming and a full sync with the released ids, an incremental job, then typed ids turned on: full sync and streaming."""
     state = load_state()["zoo"]
     conn = conn_of("zoo")
-    new_ids = expected_new(conn.coll)
     before = index_meta(conn.index)
     service = new_service("zoo", [conn.id]).start(truncate_log=True)
     try:
         time.sleep(15)
         doc = raw_connector(conn)
-        h.record("up.zoo.state_accepted", doc["status"] in ("connected", "configured") and service.alive() and not service.log_count("Traceback"),
+        h.record("up.zoo.state_accepted", doc["status"] in ("connected", "configured") and service.alive() and not service.log_count("Traceback")
+                 and t1.typed_value(conn) is False,
                  status=doc["status"], sync_cursor=doc.get("sync_cursor"), error=doc.get("error"), tracebacks=service.log_count("Traceback"),
-                 streaming_feature=(doc.get("features") or {}).get("streaming_sync"))  # fmt: skip
+                 streaming_feature=(doc.get("features") or {}).get("streaming_sync"), typed_document_ids=t1.typed_value(conn))  # fmt: skip
 
-        # Streaming before any full sync of the new code, while documents with changed ids change in MongoDB.
-        on_demand = conn.create_job("streaming")
-        job = conn.wait_job(
-            on_demand, ("error", "canceled", "in_progress", "suspended"), 120
-        )
-        if job["status"] == "in_progress":
-            # The job is claimed first and fails when its source finds no position, which takes longer on a busy machine.
-            job = conn.wait_job(on_demand, ("error", "canceled", "suspended"), 60)
-        if job["status"] == "in_progress":
-            time.sleep(10)
-            job = conn.job(on_demand)
+        # Streaming on the upgraded connector, while documents change in MongoDB.
+        conn.set_keep_alive(True)
+        time.sleep(5)
         conn.coll.update_one({"k": "int"}, {"$set": {"v": 1}})
         conn.coll.update_one({"k": "date"}, {"$set": {"v": 1}})
         conn.coll.delete_one({"k": "object"})
         conn.coll.insert_one({"_id": 4242, "k": "inserted_before_full", "v": 0})
-        conn.set_keep_alive(True)
-        time.sleep(45)
-        streaming = conn.jobs("streaming")
+        statuses, written = t1.watch_streaming(conn, 45)
+        job = conn.streaming_job()
         after = index_meta(conn.index)
-        h.record("up.zoo.streaming_before_full_sync", job["status"] == "error" and "full sync" in (job.get("error") or "").lower() and after == before,
-                 on_demand=job["status"], error=(job.get("error") or "")[:200], jobs=[j["status"] for j in streaming], index_unchanged=after == before,
-                 written=sorted(set(after) - set(before))[:5], removed=sorted(set(before) - set(after))[:5], position=conn.position())  # fmt: skip
+        said = t1.names_setting(job)
+        h.record("up.zoo.streaming_refused", after == before and statuses[-1] != "in_progress" and not written and (job or {}).get("position") is None and bool(said),
+                 statuses=statuses, counted_as_written=written, names_the_setting_in=said, log=service.log_grep(t1.LABEL, 2), job=t1.job_view(job),
+                 index_unchanged=after == before, written=sorted(set(after) - set(before))[:5], removed=sorted(set(before) - set(after))[:5],
+                 position=conn.position())  # fmt: skip
         conn.set_keep_alive(False)
         time.sleep(5)
 
@@ -383,21 +400,40 @@ def zoo():
             error=(job.get("error") or "")[:200],
         )
 
+        # The first full sync of the new code keeps the released ids.
+        job = conn.full_sync()
+        after = index_meta(conn.index)
+        diff = t1.released_check(conn)
+        gone = set(before) - set(after)
+        added = set(after) - set(before)
+        h.record("up.zoo.full_sync_keeps_released_ids", diff.ok and gone == set(state["old_ids"]["object"]) and added == {"4242"} and not any(t1.stored_states(conn))
+                 and t1.typed_value(conn) is False,
+                 oracle=diff.summary(), removed=sorted(gone), added=sorted(added), never_indexed=sorted(diff.never_indexed), shared_ids=diff.shared,
+                 deleted=job.get("deleted_document_count"), stored_states=t1.stored_states(conn), typed_document_ids=t1.typed_value(conn))  # fmt: skip
+
+        # Typed ids turned on: the full sync moves the documents to their new ids, and the stream starts from it.
+        by_k_before, _ = index_by_k(conn.index)
+        t1.set_typed(conn, True)
+        conn.set_keep_alive(True)
         new_ids = expected_new(conn.coll)
         job = conn.full_sync()
         by_k, other = index_by_k(conn.index)
         diff = h.check(conn)
         wrong = {k: by_k.get(k) for k, i in new_ids.items() if by_k.get(k) != [i]}
-        kept = [k for k, i in new_ids.items() if state["old_ids"].get(k) == [i]]
-        changed = changed_ks(state, new_ids)
-        newly = [k for k in new_ids if k in state["not_indexed"]]
+        kept = [k for k, i in new_ids.items() if by_k_before.get(k) == [i]]
+        changed = [
+            k
+            for k, i in new_ids.items()
+            if by_k_before.get(k) and by_k_before[k] != [i]
+        ]
+        newly = [k for k in new_ids if k not in by_k_before]
         leftovers = sorted(set(sum(by_k.values(), [])) - set(new_ids.values()))
         h.record("up.zoo.first_full_sync", diff.ok and not wrong and not leftovers and not other, diff=diff.summary(), kept=len(kept), changed=len(changed), changed_ks=changed,
                  never_indexed_before=newly, leftovers=leftovers[:10], wrong=dict(list(wrong.items())[:5]), indexed=job.get("indexed_document_count"),
                  deleted=job.get("deleted_document_count"), position=conn.position(), sync_cursor_keys=sorted((raw_connector(conn).get("sync_cursor") or {}).keys()))  # fmt: skip
 
         # Streaming after the full sync: changes of documents whose id changed go to the new ids only.
-        job_id = conn.start_streaming()
+        streams = t1.wait_streaming(conn)
         time.sleep(3)
         conn.coll.update_one({"k": "int"}, {"$set": {"v": 2}})
         conn.coll.update_one({"k": "uuid"}, {"$set": {"v": 2}})
@@ -415,9 +451,11 @@ def zoo():
             if i in sum((v for k, v in state["old_ids"].items() if k in changed), [])
             and i not in new_ids.values()
         )
-        h.record("up.zoo.streaming_after_full_sync", diff.ok and not old_like and by_k.get("str7") == ["7"], diff=diff.summary(), job=conn.job(job_id)["status"],
+        h.record("up.zoo.streaming_after_full_sync", streams and diff.ok and not old_like and by_k.get("str7") == ["7"], diff=diff.summary(),
+                 started_by_itself=streams, job=(conn.streaming_job() or {}).get("status"),
                  old_ids_present=old_like, str7=by_k.get("str7"), int7=by_k.get("int7"), int=by_k.get("int"))  # fmt: skip
     finally:
+        conn.set_keep_alive(False)
         service.stop()
 
 
@@ -436,13 +474,20 @@ def plain():
         unchanged_map = all(state["old_ids"].get(k) == [i] for k, i in new_ids.items())
         h.record("up.plain.first_full_sync", diff.ok and same_ids and unchanged_map, diff=diff.summary(), ids_before=len(before), ids_after=len(after), same_id_set=same_ids,
                  every_document_kept_its_id=unchanged_map, deleted=job.get("deleted_document_count"), indexed=job.get("indexed_document_count"),
-                 rewritten_in_place=sum(after[i][0] > before[i][0] for i in before if i in after))  # fmt: skip
+                 rewritten_in_place=sum(after[i][0] > before[i][0] for i in before if i in after), typed_document_ids=upgraded(conn),
+                 stored_states=t1.stored_states(conn))  # fmt: skip
+        was = turn_on(conn)
+        job = conn.full_sync()
+        again = index_meta(conn.index)
+        diff = h.check(conn)
+        h.record("up.plain.setting_on", was is False and diff.ok and set(again) == set(before), setting_after_upgrade=was, diff=diff.summary(),
+                 same_id_set=set(again) == set(before), deleted=job.get("deleted_document_count"), position=conn.position())  # fmt: skip
     finally:
         service.stop()
 
 
 def window():
-    """The first full sync on the new code, polled: no document is missing under both ids at any time, old ids go at the end."""
+    """The full sync after typed ids were turned on, polled: no document is missing under both ids at any time, old ids go at the end."""
     state = load_state()["window"]
     conn = conn_of("window")
     new_ids = expected_new(conn.coll)
@@ -450,6 +495,7 @@ def window():
     service = new_service("window", [conn.id], bulk=SLOW).start(truncate_log=True)
     try:
         conn.wait_connected()
+        was = turn_on(conn)
         job_id = conn.create_job("full")
         timeline, worst = poll_presence(
             conn,
@@ -473,8 +519,8 @@ def window():
         diff = h.check(conn)
         by_k, other = index_by_k(conn.index)
         leftovers = sorted(set(sum(by_k.values(), [])) - set(new_ids.values()))
-        h.record("up.window", job["status"] == "completed" and worst == 0 and not old_shrunk_before_new_complete and diff.ok and not leftovers,
-                 job=job["status"], polls=len(timeline), most_missing_at_a_poll=worst, changed=len(changed), old_removed_before_new_complete=old_shrunk_before_new_complete[:3],
+        h.record("up.window", was is False and job["status"] == "completed" and worst == 0 and not old_shrunk_before_new_complete and diff.ok and not leftovers,
+                 setting_after_upgrade=was, job=job["status"], polls=len(timeline), most_missing_at_a_poll=worst, changed=len(changed), old_removed_before_new_complete=old_shrunk_before_new_complete[:3],
                  timeline_sample=timeline[:: max(len(timeline) // 12, 1)] + timeline[-2:], diff=diff.summary(), leftovers=leftovers[:5], deleted=job.get("deleted_document_count"))  # fmt: skip
         del early
     finally:
@@ -482,20 +528,24 @@ def window():
 
 
 def kill():
-    """SIGKILL in the middle of the first full sync: nothing is deleted, the next full sync finishes the job."""
+    """SIGKILL in the middle of the full sync after typed ids were turned on: nothing is deleted, the next full sync finishes the job."""
     state = load_state()["kill"]
     conn = conn_of("kill")
     new_ids = expected_new(conn.coll)
     changed = changed_ks(state, new_ids)
     old_all = set(sum(state["old_ids"].values(), []))
-    h.IDLE_SECONDS = "20"
-    service = new_service("kill", [conn.id], bulk=SLOW, checkpoint_interval=2).start(
-        truncate_log=True
-    )
+    # The cleanup fails the job of a killed worker after this many seconds, which the next full sync waits for.
+    service = new_service(
+        "kill",
+        [conn.id],
+        bulk=SLOW,
+        checkpoint_interval=2,
+        service={"idle_job_timeout": 60},
+    ).start(truncate_log=True)
     try:
         conn.wait_connected()
+        detail = {"setting_after_upgrade": turn_on(conn)}
         job_id = conn.create_job("full")
-        detail = {}
         for n in range(2):
             h.wait_for(
                 "new ids in the index",
@@ -540,7 +590,8 @@ def kill():
         leftovers = sorted(set(sum(by_k.values(), [])) - set(new_ids.values()))
         resumed = service.log_count("Continuing the full sync")
         ok = (
-            all(
+            detail["setting_after_upgrade"] is False
+            and all(
                 d["old_ids_missing"] == 0
                 for k, d in detail.items()
                 if k.startswith("kill")
@@ -561,12 +612,11 @@ def kill():
             deleted=job.get("deleted_document_count"),
         )
     finally:
-        h.IDLE_SECONDS = None
         service.stop()
 
 
 def block():
-    """A first full sync that fails (the index can't be written) deletes nothing."""
+    """A full sync after typed ids were turned on that fails (the index can't be written) deletes nothing."""
     state = load_state()["block"]
     conn = conn_of("block")
     new_ids = expected_new(conn.coll)
@@ -574,6 +624,7 @@ def block():
     service = new_service("block", [conn.id]).start(truncate_log=True)
     try:
         conn.wait_connected()
+        was = turn_on(conn)
         h.es.indices.put_settings(
             index=conn.index, settings={"index.blocks.write": True}
         )
@@ -591,7 +642,7 @@ def block():
         diff = h.check(conn)
         by_k, _ = index_by_k(conn.index)
         leftovers = sorted(set(sum(by_k.values(), [])) - set(new_ids.values()))
-        h.record("up.block", failed["status"] == "error" and failed["ids_unchanged"] and diff.ok and not leftovers, failed=failed, diff=diff.summary(), leftovers=leftovers[:5],
+        h.record("up.block", was is False and failed["status"] == "error" and failed["ids_unchanged"] and diff.ok and not leftovers, setting_after_upgrade=was, failed=failed, diff=diff.summary(), leftovers=leftovers[:5],
                  deleted=job.get("deleted_document_count"), changed=len(changed_ks(state, new_ids)))  # fmt: skip
     finally:
         h.es.indices.put_settings(
@@ -627,7 +678,7 @@ def old_mstop2():
 
 
 def mstop(name="mstop2"):
-    """MongoDB stops in the middle of the first full sync and stays away: the sync fails after its retries and deletes nothing."""
+    """MongoDB stops in the middle of the full sync after typed ids were turned on and stays away: the sync fails after its retries and deletes nothing."""
     state = load_state()[name]
     conn = conn_of(name)
     new_ids = expected_new(conn.coll)
@@ -637,6 +688,7 @@ def mstop(name="mstop2"):
     )
     try:
         conn.wait_connected()
+        was = turn_on(conn)
         job_id = conn.create_job("full")
         h.wait_for(
             "new ids in the index",
@@ -660,49 +712,63 @@ def mstop(name="mstop2"):
         }
         h.sh("docker", "start", MONGO)
         conn.topology.connect()
-        # Streaming after a failed first full sync: there is still no position.
-        stream_job = conn.wait_job(
-            conn.create_job("streaming"), ("error", "canceled", "in_progress"), 120
-        )
-        if stream_job["status"] == "in_progress":
-            # The job is claimed first and fails when its source finds no position.
-            stream_job = conn.wait_job(
-                stream_job["id"], ("error", "canceled", "suspended"), 90
-            )
-        time.sleep(8)
+        # Streaming after a failed full sync: no full sync completed with typed ids, so there is nothing to start from.
+        conn.set_keep_alive(True)
+        statuses, written = t1.watch_streaming(conn, 30)
+        stream_job = conn.streaming_job()
         failed["streaming_after_failed_full"] = (
-            conn.job(stream_job["id"])["status"],
-            (stream_job.get("error") or "")[:120],
+            statuses,
+            [s.get("snapshot") for s in (stream_job.get("streams") or {}).values()],
         )
         failed["ids_unchanged_by_streaming"] = set(index_meta(conn.index)) == ids_now
         job = conn.full_sync(timeout=900)
+        streams = t1.wait_streaming(conn)
         diff = h.check(conn)
         by_k, _ = index_by_k(conn.index)
         leftovers = sorted(set(sum(by_k.values(), [])) - set(new_ids.values()))
-        h.record("up.mstop", failed["status"] == "error" and failed["old_ids_missing"] == 0 and failed["streaming_after_failed_full"][0] == "error" and failed["ids_unchanged_by_streaming"] and diff.ok and not leftovers, failed=failed, diff=diff.summary(), leftovers=leftovers[:5],
+        h.record("up.mstop", was is False and failed["status"] == "error" and failed["old_ids_missing"] == 0 and "in_progress" not in statuses and not written
+                 and stream_job.get("position") is None and failed["ids_unchanged_by_streaming"] and diff.ok and not leftovers and streams,
+                 setting_after_upgrade=was, failed=failed, diff=diff.summary(), leftovers=leftovers[:5], streaming_started_after_the_full_sync=streams,
                  resumed=service.log_count("Continuing the full sync"), deleted=job.get("deleted_document_count"))  # fmt: skip
     finally:
         h.sh("docker", "start", MONGO, check=False)
+        conn.set_keep_alive(False)
         service.stop()
 
 
 def foreign():
-    """A document nobody synced: what does the sweep of the first full sync do to it?"""
+    """A document nobody synced: what does the sweep of a full sync do to it, with the released ids and after typed ids were turned on?"""
     conn = conn_of("foreign")
     service = new_service("foreign", [conn.id]).start(truncate_log=True)
     try:
         there = bool(h.es.exists(index=conn.index, id="foreign-2"))
+        was = upgraded(conn)
         job = conn.full_sync()
         h.es.indices.refresh(index=conn.index)
         gone = not h.es.exists(index=conn.index, id="foreign-2")
+        released = t1.released_check(conn)
+        h.es.index(
+            index=conn.index,
+            id="foreign-3",
+            document={"note": "not written by the connector"},
+            refresh=True,
+        )
+        t1.set_typed(conn, True)
+        job2 = conn.full_sync()
+        h.es.indices.refresh(index=conn.index)
+        gone2 = not h.es.exists(index=conn.index, id="foreign-3")
         diff = h.check(conn)
         h.record(
             "up.foreign",
-            there and diff.ok,
+            there and was is False and released.ok and diff.ok,
             there_before=there,
+            setting_after_upgrade=was,
             deleted_by_new_full_sync=gone,
-            diff=diff.summary(),
+            released_ids=released.summary(),
             deleted=job.get("deleted_document_count"),
+            deleted_by_full_sync_with_typed_ids=gone2,
+            diff=diff.summary(),
+            deleted_with_typed_ids=job2.get("deleted_document_count"),
         )
     finally:
         service.stop()

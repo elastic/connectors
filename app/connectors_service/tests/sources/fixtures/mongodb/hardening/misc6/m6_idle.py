@@ -227,10 +227,9 @@ def main():
 
         if "stream_es" in steps or "stream_kill" in steps:
             conn.reset()
-            conn.configure()
+            conn.configure(streaming=True)
             conn.select("streaming")
             conn.full_sync()
-            conn.set_keep_alive(True)
             h.wait_for(
                 "streaming",
                 lambda: [
@@ -240,6 +239,7 @@ def main():
             )
         if "stream_es" in steps:
             offset = os.path.getsize(service.log_path)
+            seen = conn.failure_times()
             writer = h.Writer(conn.coll, rate=150, seed=9)
             writer.ids = [d["_id"] for d in conn.coll.find({}, {"_id": 1}).limit(8000)]
             writer.start()
@@ -256,10 +256,8 @@ def main():
             applied = writer.stop()
             diff = h.wait_converged(conn, 600, label="stream_es")
             text = since(service, offset)
-            jobs = [
-                (j["status"], (j.get("error") or "")[:200])
-                for j in conn.jobs("streaming")
-            ]
+            jobs = conn.streaming_statuses()
+            failures = conn.streaming_failures(seen)
             notes = [
                 line[:300]
                 for line in text.splitlines()
@@ -277,8 +275,11 @@ def main():
             ][:6]
             h.record(
                 "m6.idle.stream_es",
-                bool(diff and diff.ok) and not [j for j in jobs if j[0] == "error"],
+                bool(diff and diff.ok)
+                and not failures
+                and not [j for j in jobs if j[0] == "error"],
                 pause=pause,
+                failures=failures,
                 cursors=(before[1], during[1]),
                 sessions=(before[0], during[0]),
                 jobs=jobs,
@@ -298,6 +299,7 @@ def main():
             results = []
             for kill in ("killAllSessions", "killCursors", "killAllSessions"):
                 offset = os.path.getsize(service.log_path)
+                seen = conn.failure_times()
                 writer = h.Writer(conn.coll, rate=150, seed=len(results) + 20)
                 writer.ids = [
                     d["_id"] for d in conn.coll.find({}, {"_id": 1}).limit(8000)
@@ -341,11 +343,7 @@ def main():
                         "answer": str(out)[:160],
                         "ok": bool(diff and diff.ok),
                         "reopened": text.count("opening it again"),
-                        "errors": [
-                            (j["status"], (j.get("error") or "")[:160])
-                            for j in conn.jobs("streaming")
-                            if j["status"] == "error"
-                        ],
+                        "errors": conn.streaming_failures(seen),
                     }
                 )
             h.record(

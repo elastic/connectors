@@ -421,6 +421,7 @@ def main():
         if "rotate" in steps:
             # same CA, new certificate, read by the running server; then connections are cut by a restart
             offset = os.path.getsize(service.log_path)
+            seen = conn.failure_times()
             install("server-long2.pem")
             r = mongosh("db.adminCommand({rotateCertificates: 1})")
             ok1, s1 = write_and_converge("rotate.online")
@@ -436,7 +437,9 @@ def main():
                 "m6.tls.rotate_same_ca",
                 ok1
                 and ok2
+                and not conn.streaming_failures(seen)
                 and not [j for j in conn.jobs("streaming") if j["status"] == "error"],
+                failures=conn.streaming_failures(seen),
                 rotate=(r.stdout + r.stderr).strip()[:120],
                 online=s1,
                 after_restart=s2,
@@ -473,10 +476,7 @@ def main():
             )
             if job["status"] != "completed":
                 time.sleep(1)
-            sjobs0 = [
-                (j["status"], (j.get("error") or "")[:200])
-                for j in conn.jobs("streaming")
-            ]
+            sjobs0 = conn.streaming_statuses()
             ok1, s1 = (
                 write_and_converge("expiry.established", 5)
                 if streaming(conn, ("in_progress", "suspended", "pending"))
@@ -503,10 +503,7 @@ def main():
                 fjob = conn.wait_job(job_id, ("completed", "error", "canceled"), 200)
             except TimeoutError:
                 fjob = conn.job(job_id)
-            sjobs = [
-                (j["status"], (j.get("error") or "")[:200])
-                for j in conn.jobs("streaming")
-            ]
+            sjobs = conn.streaming_statuses()
             after = index_count(conn)
             h.log(
                 f"expiry: connections cut after the expiry: full {fjob['status']} {(fjob.get('error') or '')[:300]}, streaming {sjobs}, index {before} -> {after}"
@@ -545,6 +542,7 @@ def main():
 
         if "otherca" in steps:
             offset = os.path.getsize(service.log_path)
+            seen = conn.failure_times()
             before = index_count(conn)
             c[DB][COLL].delete_many({"nested.n": {"$gte": 200, "$lt": 260}})
             time.sleep(6)
@@ -566,17 +564,12 @@ def main():
             try:
                 h.wait_for(
                     "the streaming job to fail",
-                    lambda: [
-                        j for j in conn.jobs("streaming") if j["status"] == "error"
-                    ],
+                    lambda: conn.streaming_failures(seen),
                     200,
                 )
             except TimeoutError:
                 pass
-            sjobs = [
-                (j["status"], (j.get("error") or "")[:200])
-                for j in conn.jobs("streaming")
-            ]
+            sjobs = conn.streaming_statuses()
             after = index_count(conn)
             text = log_since(service, offset)
             h.log(
