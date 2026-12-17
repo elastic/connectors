@@ -272,16 +272,16 @@
 #
 #
 ##  Whether the service wakes up as soon as a connector or sync job it has to act on is written,
-##    by long polling the connector indices. `service.idling` stays the longest time between two polls.
-##    The service sleeps `service.idling` seconds between polls when this is `false`, or when
-##    Elasticsearch refuses the request, for example because the API key has no `monitor`
-##    privilege on `.elastic-connectors*`. See docs/LONG_POLL.md.
-#service.long_poll: true
+##    by waiting for changes through `POST _connector/_wait`. `service.idling` stays the longest
+##    time between two polls. The service sleeps `service.idling` seconds between polls when this
+##    is `false`, when Elasticsearch does not have the endpoint, or when the API key has no
+##    `monitor_connector` cluster privilege. See docs/WAIT_FOR_CHANGES.md.
+#service.wait_for_changes: true
 #
 #
-##  The minimum time (in seconds) between two wake-ups caused by long polling,
-##    and between two long poll requests for the same index.
-#service.long_poll_min_interval: 1
+##  The minimum time (in seconds) between two wake-ups caused by a change,
+##    and between two requests that wait for changes.
+#service.wait_for_changes_min_interval: 1
 #
 #
 ##  The interval (in seconds) to send a new heartbeat for a connector.
