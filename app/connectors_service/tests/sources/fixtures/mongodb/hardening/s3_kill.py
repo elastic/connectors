@@ -16,10 +16,12 @@ Actions (picked at random per iteration from the ones named, default all but `sn
 Every iteration ends with writers stopped and the oracle on every connector.
 """
 
+import json
 import random
 import sys
 import time
 
+import bson
 import harness as h
 
 PORT = h.port(18)
@@ -119,6 +121,23 @@ def main():
             h.record(f"s3.kill.{action}", ok and not errors, iteration=i, converge_seconds=seconds, applied=sum(v for k, v in applied.items() if k != "errors"),
                      streaming_errors=errors, diffs=None if ok else summaries, **detail)  # fmt: skip
             if not ok:
+                for c in fleet.conns:
+                    diff = h.check(c)
+                    if diff.ok:
+                        continue
+                    job = c.streaming_job() or {}
+                    cursor = (c.doc().get("sync_cursor") or {}).get("checkpoint")
+                    h.log(f"{c.id}: streaming job {json.dumps({k: job.get(k) for k in ('status', 'generation', 'write_epoch', 'position', 'streams', 'events', 'restart')}, default=str)[:3000]}")  # fmt: skip
+                    h.log(f"{c.id}: cursor {json.dumps(cursor, default=str)[:1500]}")
+                    for kind in ("missing", "resurrected", "stale"):
+                        for doc_id in getattr(diff, kind)[:4]:
+                            hit = h.es.options(ignore_status=404).get(index=c.index, id=doc_id)  # fmt: skip
+                            source = hit.get("_source") or {}
+                            h.log(
+                                f"{c.id}: {kind} {doc_id}: index version {hit.get('_version')} epoch {(hit.get('_version') or 0) >> 40} "
+                                f"{ {k: source.get(k) for k in ('_timestamp', '_sync_snapshot', 'name', 'v')} } "
+                                f"mongo {c.coll.find_one({'_id': bson.ObjectId(doc_id)}, {'name': 1, 'v': 1})}"
+                            )
                 h.log(
                     "not converged, running a full sync to continue from a clean state"
                 )

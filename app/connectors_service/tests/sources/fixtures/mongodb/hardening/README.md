@@ -71,6 +71,7 @@ Runtimes are from the last runs on a 14 core machine with the arguments shown.
 | `$PY r6_rules.py` | Advanced rules and resuming | 9 | Resumable full sync |
 | `$PY r7_tail.py legacy tail kills lost --docs 1000000 --rate 600` | Full sync that reads the change stream while the oplog rolls | 28 | Full sync without the oplog constraint |
 | `$PY r8_secondary.py --rate 600 --docs 20000 [--broken]` | Reads from a secondary that is 4 seconds behind. `--broken` takes the fix out to show that the oracle sees it | 10 | Full sync without the oplog constraint |
+| `$PY r11_resume_twice.py 6 --docs 60000 [--select]` | A full sync next to streaming is killed, continued, killed again and continued under writes. The oracle runs while the full sync is unfinished and after it completed | 12 | |
 | `$PY r10_natural.py --docs 1500000` | Collection larger than the memory of the server: `read_order` `_id` and `natural`, natural with a kill | 20 | A collection that does not fit into the memory of the server |
 | `$PY bench_live.py <label>`, `$PY bench_backlog.py <label>` | Throughput of repeated writes to one id, plain streaming, full sync, catch-up after downtime. Needs a running server, see below | 4 each | Repeated writes to one id |
 | `$PY soak3.py --hours 3` | Three connectors on a three-member replica set, one fault per round, oracle per round | 193 | Soak |

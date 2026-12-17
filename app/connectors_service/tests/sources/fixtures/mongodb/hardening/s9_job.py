@@ -440,6 +440,11 @@ def two():
             holder.kill()
             after = claimed_after(conn, before)
             took = time.monotonic() - killed_at
+            # The job document names the new worker a moment before its log line is written.
+            try:
+                h.wait_for("the reader of the new worker", lambda counts=counts: executions(rig) != counts, 5, 0.2)  # fmt: skip
+            except TimeoutError:
+                pass
             started_by = {name: n - counts[name] for name, n in executions(rig).items()}
             detail = {
                 "round": i, "killed": holder.name, "seconds": round(took, 1), "takeover": TAKEOVER,
@@ -1137,11 +1142,13 @@ def changes():
         )
         started = None
         if not waits:
-            # The job had released everything, so it takes the cluster time the last full sync stored and repeats the changes since.
+            # The job had released everything, so it takes the position the last full sync stored and repeats the changes since.
             ok, diff = converged(conn, "streamed without a new full sync", timeout=90)
             start = job(conn)["streams"][stream].get("start_position") or {}
             started = {"converged": ok, "start_position": start, "oracle": diff}
-            waits = ok and "cluster_time" in (start.get("state") or {})
+            waits = ok and bool(
+                {"cluster_time", "resume_token"} & set(start.get("state") or {})
+            )
         h.record(
             "s9.changes.selected_for_streaming_waits_or_repeats",
             waits

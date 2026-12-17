@@ -488,6 +488,16 @@ class Conn:
                 log(f"retrying delete of {self.id}: {str(e)[:100]}")
                 time.sleep(2)
         es.options(ignore_status=404).indices.delete(index=self.index)
+        # The delete of the jobs skips one that a service writes at that moment, and a connector with the same id would take it over.
+        for _ in range(20):
+            gone = es.options(ignore_status=404).delete(
+                index=".elastic-connectors-sync-jobs",
+                id=self.streaming_job_id,
+                refresh=True,
+            )
+            if gone.get("result") == "not_found":
+                break
+            time.sleep(0.5)
         api(
             "PUT",
             f"/_connector/{self.id}",

@@ -53,8 +53,10 @@ versioned() {
   run r1_tail_$tag r1_resume.py --docs 1000000 --kills 8 --payload 100 --rate 300 --seed 6$n --action mix --checkpoint 30 --gap 40 --tail
   run r1_mongo_tail_$tag r1_resume.py --docs 400000 --kills 8 --payload 100 --rate 300 --seed 3$n --action mongo --checkpoint 10 --gap 6 --tail
   run r1_mongo_legacy_$tag r1_resume.py --docs 400000 --kills 8 --payload 100 --rate 300 --seed 4$n --action mongo --checkpoint 10 --gap 6
+  run r11_$tag r11_resume_twice.py 6 --docs 60000 --seed 5$n
+  run r11_select_$tag r11_resume_twice.py 6 --docs 60000 --seed 7$n --select
   if [ "$image" != mongo:7 ]; then
-    run r7_$tag r7_tail.py tail kills lost --docs 1000000 --rate 600 --seed 2$n
+    run r7_$tag r7_tail.py tail kills lost --docs 1500000 --rate 600 --seed 2$n
   fi
   brackets r2_$tag
   unset MDBH_MONGO_IMAGE MDBH_IDLE
@@ -78,7 +80,7 @@ for stage in $stages; do
       run r1_legacy_7 r1_resume.py --docs 1000000 --kills 8 --payload 100 --rate 300 --seed 71 --action mix --checkpoint 30 --gap 40
       run r1_zoo r1_resume.py --docs 150000 --kills 4 --zoo --seed 75
       run r1_zoo_tail r1_resume.py --docs 150000 --kills 4 --zoo --seed 76 --tail
-      run r7_7 r7_tail.py legacy tail kills lost --docs 1000000 --rate 600 --seed 31
+      run r7_7 r7_tail.py legacy tail kills lost --docs 1500000 --rate 600 --seed 31
       "$PY" -u -c "import harness as h; h.start_sharded()" > "$L/r2_sharded.out" 2>&1
       "$PY" -u r2_brackets.py "mongodb://localhost:$((base + 23))/" --sharded >> "$L/r2_sharded.out" 2>&1
       containers | xargs docker rm -f -v > /dev/null 2>&1

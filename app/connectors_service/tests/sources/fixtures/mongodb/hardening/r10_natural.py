@@ -158,8 +158,8 @@ def main():
                 by_id.wait_job(job_id, ("canceled", "error", "completed"), 300)
                 ended = None
             rate = read / seconds
-            # A job that ended within the minutes has no saved progress to measure, the collection is too small for them.
-            h.record("r10.by_id", ended is None, ended_early=ended, docs=docs, read=read, seconds=round(seconds), docs_per_s=round(rate), full_pass_hours=round(docs / max(rate, 1) / 3600, 1),
+            # A measurement. A job that completed within the minutes read the whole collection, the server was fast enough for it.
+            h.record("r10.by_id", ended in (None, "completed"), ended_early=ended, docs=docs, read=read, seconds=round(seconds), docs_per_s=round(rate), full_pass_hours=round(docs / max(rate, 1) / 3600, 1),
                      cache_read_mb_per_s=round((after["read_mb"] - before["read_mb"]) / seconds, 1), evicted_per_s=round((after["evicted"] - before["evicted"]) / seconds))  # fmt: skip
 
         if "natural" in steps:

@@ -165,6 +165,7 @@ def main():
             )
         after = index_count(conn)
         snap = snapshot(conn)
+        state_b = (conn.position() or [{}])[0].get("state") or {}
         h.log(
             f"B: full sync {job['status']} after {failed_after:.0f}s (A took {seconds:.0f}s): {(job.get('error') or '')[:700]}"
         )
@@ -193,8 +194,9 @@ def main():
         writer.stop()
         time.sleep(8)
         diff = h.check_sorted(conn)
-        h.record("r3.oplog.streaming_in_use", job["status"] == "error" and "no longer has the position" in (job.get("error") or "") and "replSetResizeOplog" in job["error"]
-                 and after >= before and not job.get("deleted_document_count") and snap is None and failed_after < seconds * 0.9
+        # A full sync that reads the change stream keeps its position moving, so an oplog shorter than the sync does not stop it.
+        h.record("r3.oplog.streaming_in_use", job["status"] == "completed" and rolled_b and "resume_token" in state_b
+                 and job.get("deleted_document_count") == 100 and after == before - 100 and snap is None
                  and job2["status"] == "completed" and streaming_started and diff["ok"],
                  failed_after=round(failed_after), full_duration=round(seconds), oplog_rolled_past_start=rolled_b, error=(job.get("error") or "")[:600], index_before=before, index_after=after,
                  snapshot_left=bool(snap), next_full=job2["status"], next_full_seconds=round(time.monotonic() - started), streaming=streaming_started, oracle=diff)  # fmt: skip
