@@ -33,6 +33,7 @@ from exchangelib.recurrence import (
     WeeklyPattern,
 )
 
+from connectors.access_control import ACCESS_CONTROL
 from connectors.config import _default_config
 from connectors.sources import outlook_cloud
 from connectors.sources.outlook_cloud import OutlookCloudDataSource
@@ -65,7 +66,12 @@ from connectors.sources.shared.microsoft.graph import (
     PermissionsMissing,
     TokenFetchFailed,
 )
-from tests.sources.outlook_contract import assert_conforms
+from tests.sources.outlook_contract import (
+    assert_conforms,
+    assert_identity_document,
+    assert_reachable_by_owner,
+    granted_identities,
+)
 from tests.sources.support import create_source
 
 TENANT_ID = "tenant-id"
@@ -123,6 +129,7 @@ def test_get_configuration():
         "sync_all_mail_folders",
         "use_text_extraction_service",
         "include_full_raw_message",
+        "use_document_level_security",
     ]
     assert config.to_dict()["client_secret"]["sensitive"] is True
 
@@ -900,6 +907,7 @@ async def test_sync_all_mail_folders_indexes_only_user_folders(graph):
         )
 
     async with create_outlook_cloud_source(sync_all_mail_folders=True) as source:
+        source._dls_enabled = MagicMock(return_value=True)
         documents = [document async for document, _ in source.get_docs()]
 
     assert {d["_id"]: d["folder_name"] for d in documents} == {
@@ -910,6 +918,7 @@ async def test_sync_all_mail_folders_indexes_only_user_folders(graph):
     assert {d["type"] for d in documents} == {"Mail"}
     for document in documents:
         assert_conforms(document)
+        assert document[ACCESS_CONTROL] == ["user_id:user-1"]
     # Excluded subtrees are never entered, and folders without children are not listed.
     for skipped in ("id-drafts", "id-searchfolders", "id-deleteditems", "sub", "deep"):
         assert not requests_to(graph, children_url(skipped))
@@ -2384,3 +2393,264 @@ async def test_attachment_content_is_skipped_when_the_download_fails(graph):
     graph.get(attachment_value_url("messages/msg-1"), status=403)
     async with first_attachment_download(graph) as download:
         assert await download(doit=True) is None
+
+
+def test_outlook_cloud_declares_dls_support():
+    assert OutlookCloudDataSource.dls_enabled is True
+
+
+@pytest.mark.parametrize(
+    "features_enabled, configured, expected",
+    [
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+        (None, True, False),
+    ],
+)
+async def test_dls_is_enabled_only_when_feature_and_toggle_are_on(
+    features_enabled, configured, expected
+):
+    async with create_outlook_cloud_source(
+        use_document_level_security=configured
+    ) as source:
+        if features_enabled is not None:
+            source.set_features(
+                MagicMock(
+                    document_level_security_enabled=MagicMock(
+                        return_value=features_enabled
+                    )
+                )
+            )
+
+        assert source._dls_enabled() is expected
+
+
+async def get_identity_documents(graph, users):
+    graph.get(USERS_URL, payload={"value": users})
+    async with create_outlook_cloud_source() as source:
+        source._dls_enabled = MagicMock(return_value=True)
+        return [document async for document in source.get_access_control()]
+
+
+@pytest.mark.asyncio
+async def test_get_access_control_skips_when_dls_is_disabled(graph):
+    async with create_outlook_cloud_source() as source:
+        assert [document async for document in source.get_access_control()] == []
+    assert not requests_to(graph, USERS_URL)
+
+
+@pytest.mark.asyncio
+async def test_get_access_control_yields_one_identity_per_user(graph):
+    documents = await get_identity_documents(
+        graph,
+        [
+            {
+                "id": "u1",
+                "displayName": "Alex Wilber",
+                "mail": "Alex.Wilber@Example.COM",
+                "jobTitle": "Engineer",
+            },
+            {"id": "u2", "displayName": "Bob", "mail": None, "jobTitle": None},
+        ],
+    )
+
+    assert [d["_id"] for d in documents] == ["u1", "u2"]
+    for document in documents:
+        assert_identity_document(document)
+    assert documents[0]["identity"] == {
+        "user_id": "user_id:u1",
+        "display_name": "name:Alex Wilber",
+        "email": "email:alex.wilber@example.com",
+        "job_title": "job_title:Engineer",
+    }
+    assert granted_identities(documents[0]) == {
+        "user_id:u1",
+        "name:Alex Wilber",
+        "email:alex.wilber@example.com",
+    }
+    # A user without a mail address still gets an identity; the null is dropped.
+    assert documents[1]["identity"]["email"] is None
+    assert granted_identities(documents[1]) == {"user_id:u2", "name:Bob"}
+
+
+@pytest.mark.asyncio
+async def test_documents_have_no_access_control_when_dls_is_disabled(graph):
+    register_accessible_user(graph)
+    for folder in ("sentitems", "junkemail", "archive"):
+        graph.get(messages_url("user-1", folder), payload={"value": []})
+    graph.get(messages_url("user-1", "inbox"), payload={"value": [graph_message()]})
+
+    documents = await get_documents()
+
+    assert documents
+    assert all(ACCESS_CONTROL not in document for document in documents)
+
+
+async def get_dls_documents(graph, mail):
+    """Every document type of one mailbox, plus the identity document of its owner."""
+    owner = user("user-1", mail=mail)
+    register_accessible_user(
+        graph,
+        mail=mail,
+        empty_calendars=False,
+        contacts={"payload": {"value": [graph_contact()]}},
+        distribution_lists={
+            "payload": {
+                "value": [
+                    {
+                        "id": "dl-1",
+                        "displayName": "Team",
+                        "lastModifiedDateTime": "2023-12-10T08:00:00Z",
+                        "members": [{"id": "a@example.com", "type": "oneOff"}],
+                    }
+                ]
+            }
+        },
+        todo_lists=TODO_LISTS,
+    )
+    for folder in ("sentitems", "junkemail", "archive"):
+        graph.get(messages_url("user-1", folder), payload={"value": []})
+    graph.get(
+        messages_url("user-1", "inbox"),
+        payload={"value": [graph_message(attachments=[graph_attachment("m-att")])]},
+    )
+    graph.get(
+        events_url("user-1"),
+        payload={"value": [graph_event(attachments=[graph_attachment("e-att")])]},
+    )
+    graph.get(calendars_url("user-1"), payload={"value": []})
+    graph.get(
+        todo_tasks_url("user-1"), payload={"value": [graph_task(hasAttachments=True)]}
+    )
+    graph.get(task_attachments_url(), payload={"value": [graph_attachment("t-att")]})
+
+    async with create_outlook_cloud_source(use_document_level_security=True) as source:
+        source._dls_enabled = MagicMock(return_value=True)
+        graph.get(USERS_URL, payload={"value": [owner]})
+        content = [document async for document, _ in source.get_docs()]
+        identities = [document async for document in source.get_access_control()]
+    return identities, content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mail", ["alex.wilber@example.com", "Alex.Wilber@EXAMPLE.com"])
+async def test_every_document_type_is_reachable_by_its_owner(graph, mail):
+    # The content ACL is the Graph user id, so the casing of `mail` cannot matter.
+    identities, content = await get_dls_documents(graph, mail)
+
+    assert {d["type"] for d in content} == {
+        "Inbox Mails",
+        "Mail Attachment",
+        "Calendar",
+        "Calendar Attachment",
+        "Contact",
+        "Distribution List",
+        "Task",
+        "Task Attachment",
+    }
+    for document in content:
+        assert_conforms(document)
+        assert document[ACCESS_CONTROL] == ["user_id:user-1"]
+    assert_identity_document(identities[0])
+    assert_reachable_by_owner(identities[0], content)
+    assert "email:alex.wilber@example.com" in granted_identities(identities[0])
+
+
+@pytest.mark.asyncio
+async def test_decorate_with_access_control_drops_unknown_identities():
+    async with create_outlook_cloud_source() as source:
+        source._dls_enabled = MagicMock(return_value=True)
+
+        document = source._decorate_with_access_control(
+            {"_id": "1"}, [None, "user_id:user-1"]
+        )
+
+    assert document[ACCESS_CONTROL] == ["user_id:user-1"]
+
+
+@pytest.mark.asyncio
+async def test_users_outside_the_mailbox_scope_still_get_an_identity_document(graph):
+    # Identity documents come from the user listing, not from the mailbox probe,
+    # so no mailbox is read here.
+    documents = await get_identity_documents(graph, [user("u1"), user("u2")])
+
+    assert [d["_id"] for d in documents] == ["u1", "u2"]
+
+
+@pytest.mark.asyncio
+async def test_a_user_without_mail_property_gets_no_email_identity(graph):
+    documents = await get_identity_documents(
+        graph, [{"id": "u1", "displayName": "Bob"}]
+    )
+
+    assert documents[0]["identity"]["email"] is None
+    assert granted_identities(documents[0]) == {"user_id:u1", "name:Bob"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page", [{}, {"value": None}, {"value": {"id": "u1"}}])
+async def test_get_access_control_fails_when_a_users_page_is_malformed(graph, page):
+    # A partial user list would make the access-control sync delete identities.
+    graph.get(USERS_URL, payload=page)
+
+    async with create_outlook_cloud_source() as source:
+        source._dls_enabled = MagicMock(return_value=True)
+        with pytest.raises(ValueError, match="unexpected users response"):
+            [document async for document in source.get_access_control()]
+
+
+@pytest.mark.asyncio
+async def test_an_empty_users_page_is_not_malformed(graph):
+    assert await get_identity_documents(graph, []) == []
+
+
+@pytest.mark.asyncio
+async def test_each_mailbox_is_reachable_only_by_its_own_identity(graph):
+    owners = [
+        user("user-1", mail="one@example.com"),
+        user("user-2", mail="two@example.com"),
+    ]
+    graph.get(USERS_URL, payload={"value": owners})
+    for owner in owners:
+        user_id = owner["id"]
+        graph.get(mailbox_url(user_id), payload={"id": "inbox-id"})
+        graph.get(contacts_url(user_id), payload={"value": []})
+        graph.get(distribution_lists_url(user_id), payload={"value": []})
+        graph.get(todo_lists_url(user_id), payload={"value": []})
+        graph.get(events_url(user_id), payload={"value": []})
+        graph.get(calendars_url(user_id), payload={"value": []})
+        for folder in ("sentitems", "junkemail", "archive"):
+            graph.get(messages_url(user_id, folder), payload={"value": []})
+        graph.get(
+            messages_url(user_id, "inbox"),
+            payload={"value": [graph_message(id=f"msg-{user_id}")]},
+        )
+
+    async with create_outlook_cloud_source() as source:
+        source._dls_enabled = MagicMock(return_value=True)
+        graph.get(USERS_URL, payload={"value": owners})
+        content = [document async for document, _ in source.get_docs()]
+        identities = {d["_id"]: d async for d in source.get_access_control()}
+
+    assert sorted(d["_id"] for d in content) == ["msg-user-1", "msg-user-2"]
+    for owner in owners:
+        own = [d for d in content if d["_id"] == f"msg-{owner['id']}"]
+        other = [d for d in content if d not in own]
+        granted = granted_identities(identities[owner["id"]])
+        assert_reachable_by_owner(identities[owner["id"]], own)
+        assert not [d for d in other if granted & set(d[ACCESS_CONTROL])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_user",
+    [{"displayName": "No id"}, {"id": ""}, {"id": "  "}, {"id": None}, {"id": 7}, None],
+)
+async def test_get_users_fails_when_a_user_has_no_valid_id(graph, bad_user):
+    # Without an id the identity document would get an empty `_id`, and the real one would be deleted.
+    graph.get(USERS_URL, payload={"value": [user("u1"), bad_user]})
+
+    async with create_outlook_cloud_source() as source:
+        with pytest.raises(ValueError, match="no id"):
+            [u async for u in source.client.get_users()]
