@@ -6,7 +6,7 @@
 """Tests the PostgreSQL database source class methods"""
 
 import ssl
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from ipaddress import (
@@ -21,6 +21,7 @@ from unittest.mock import ANY, AsyncMock, Mock, patch
 from uuid import UUID
 
 import pytest
+from asyncpg.exceptions._base import InternalClientError
 from asyncpg.types import (
     BitString,
     Box,
@@ -34,15 +35,21 @@ from asyncpg.types import (
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
 from connectors_sdk.utils import iso_utc
 from freezegun import freeze_time
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.ext.asyncio.engine import AsyncEngine
 
+from connectors.es.management_client import ESManagementClient
+from connectors.es.sink import DELETES_QUEUED, OP_DELETE, Extractor
+from connectors.protocol import JobType
 from connectors.sources.postgresql import (
     PostgreSQLAdvancedRulesValidator,
     PostgreSQLClient,
     PostgreSQLDataSource,
     PostgreSQLQueries,
 )
+from connectors.sources.shared.database.generic_database import QueryIdColumnsError
+from tests.commons import AsyncIterator
 from tests.sources.support import create_source
 
 ADVANCED_SNIPPET = "advanced_snippet"
@@ -685,6 +692,54 @@ async def test_yield_docs_custom_query_timestamp_across_tables(
     assert [doc["_timestamp"] for doc in docs] == [expected_timestamp]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "primary_key, id_columns, query_columns, message",
+    [
+        ([], None, ["ids", "names"], "have no primary key"),
+        (["public_emp_table_ids"], None, ["names"], "does not return its id columns"),
+        (
+            ["public_emp_table_ids"],
+            ["public_emp_table_names"],
+            ["ids"],
+            "does not return its id columns public_emp_table_names",
+        ),
+    ],
+)
+async def test_yield_docs_custom_query_fails_without_id_columns(
+    primary_key, id_columns, query_columns, message
+):
+    async def data_streamer(**kwargs):
+        yield query_columns
+        yield [1]
+
+    async with create_source(
+        PostgreSQLDataSource,
+        database="xe",
+        tables="*",
+        schema="public",
+        port=5432,
+    ) as source:
+        with (
+            patch.object(
+                source, "get_primary_key", AsyncMock(return_value=(primary_key, []))
+            ),
+            patch.object(
+                source.postgresql_client,
+                "get_table_last_update_time",
+                AsyncMock(return_value=None),
+            ),
+            patch.object(source.postgresql_client, "data_streamer", data_streamer),
+        ):
+            with pytest.raises(QueryIdColumnsError, match=message):
+                async for _ in source._yield_docs_custom_query(
+                    tables=[TABLE],
+                    query="select names from emp_table",
+                    id_columns=id_columns,
+                ):
+                    pass
+
+
 def test_table_primary_key_query():
     """Test that the table_primary_key method generates the correct SQL query"""
     # Setup
@@ -1195,3 +1250,190 @@ async def test_serialize_all_special_types():
         )
         assert serialized["circle_col"] == "((0, 0), 5)"
         assert serialized["bit_col"] == "1010 1010"
+
+
+PERMISSION_DENIED = ProgrammingError(
+    statement="SELECT", params=None, orig=Exception("permission denied for table")
+)
+
+
+@contextmanager
+def mock_tables(source, tables):
+    """Serve `tables` ({name: rows}) from the client. An exception in place of the
+    rows fails the row count; an exception among the rows fails the read there."""
+
+    async def get_tables_to_fetch():
+        for table in tables:
+            yield table
+
+    async def get_table_row_count(table):
+        if isinstance(tables[table], Exception):
+            raise tables[table]
+        return len([row for row in tables[table] if not isinstance(row, Exception)])
+
+    async def data_streamer(table=None, query=None, **kwargs):
+        if table is None:
+            table = next(name for name in tables if name in query)
+        yield ["ids", "names"]
+        for row in tables[table]:
+            if isinstance(row, Exception):
+                raise row
+            yield row
+
+    client = source.postgresql_client
+    with (
+        patch.object(client, "get_tables_to_fetch", get_tables_to_fetch),
+        patch.object(client, "get_table_row_count", get_table_row_count),
+        patch.object(client, "get_table_primary_key", AsyncMock(return_value=["ids"])),
+        patch.object(
+            client, "get_table_last_update_time", AsyncMock(return_value=None)
+        ),
+        patch.object(client, "data_streamer", data_streamer),
+    ):
+        yield
+
+
+@pytest.mark.parametrize(
+    "unreadable_table, expected_ids",
+    [
+        pytest.param(
+            PERMISSION_DENIED,
+            ["xe_public_emp_table_1", "xe_public_emp_table_2"],
+            id="row-count-fails",
+        ),
+        pytest.param(
+            [(1, "customer_1"), PERMISSION_DENIED, (2, "customer_2")],
+            ["xe_public_emp_table_1", "xe_public_emp_table_2", "xe_public_customer_1"],
+            id="read-fails-partway",
+        ),
+        pytest.param(
+            [(1, "customer_1"), InternalClientError("connection lost")],
+            ["xe_public_emp_table_1", "xe_public_emp_table_2", "xe_public_customer_1"],
+            id="client-error-partway",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_docs_raises_when_a_table_read_fails(unreadable_table, expected_ids):
+    tables = {TABLE: [(1, "abcd"), (2, "xyz")], CUSTOMER_TABLE: unreadable_table}
+    async with create_postgresql_source() as source:
+        with mock_tables(source, tables):
+            ids = []
+            with pytest.raises((ProgrammingError, InternalClientError)):
+                async for doc, _ in source.get_docs():
+                    ids.append(doc["_id"])
+
+    assert ids == expected_ids
+
+
+@pytest.mark.asyncio
+async def test_get_docs_reads_an_empty_table_without_error():
+    tables = {TABLE: [(1, "abcd"), (2, "xyz")], CUSTOMER_TABLE: []}
+    async with create_postgresql_source() as source:
+        with mock_tables(source, tables):
+            ids = [doc["_id"] async for doc, _ in source.get_docs()]
+
+    assert ids == ["xe_public_emp_table_1", "xe_public_emp_table_2"]
+
+
+@pytest.mark.asyncio
+async def test_get_docs_with_advanced_rules_raises_when_a_query_fails():
+    tables = {
+        TABLE: [(1, "abcd"), (2, "xyz")],
+        CUSTOMER_TABLE: [(1, "customer_1"), PERMISSION_DENIED],
+    }
+    filtering = Filter(
+        {
+            ADVANCED_SNIPPET: {
+                "value": [
+                    {"tables": [TABLE], "query": f"select * from {TABLE}"},
+                    {
+                        "tables": [CUSTOMER_TABLE],
+                        "query": f"select * from {CUSTOMER_TABLE}",
+                    },
+                ]
+            }
+        }
+    )
+    async with create_postgresql_source() as source:
+        with mock_tables(source, tables):
+            ids = []
+            with pytest.raises(ProgrammingError):
+                async for doc, _ in source.get_docs(filtering=filtering):
+                    ids.append(doc["_id"])
+
+    assert ids == [
+        "xe_public_emp_table_1",
+        "xe_public_emp_table_2",
+        "xe_public_customer_1",
+    ]
+
+
+async def run_full_sync(source, indexed_ids):
+    """Runs the source through the Extractor against an index holding `indexed_ids`
+    and returns the Extractor and the ids it queued for deletion."""
+    queue = Mock()
+    queue.put = AsyncMock()
+
+    async def docs():
+        async for doc, lazy_download in source.get_docs():
+            yield doc, lazy_download, "index"
+
+    with patch.object(
+        ESManagementClient,
+        "yield_existing_documents_metadata",
+        return_value=AsyncIterator([(doc_id, "2023-01-01") for doc_id in indexed_ids]),
+    ):
+        extractor = Extractor(
+            ESManagementClient(
+                {
+                    "username": "elastic",
+                    "password": "changeme",
+                    "host": "http://nowhere.com:9200",
+                }
+            ),
+            queue,
+            "some-index",
+        )
+        await extractor.run(docs(), JobType.FULL)
+
+    deleted_ids = [
+        operation["_id"]
+        for [operation], _ in queue.put.call_args_list
+        if isinstance(operation, dict) and operation["_op_type"] == OP_DELETE
+    ]
+    return extractor, deleted_ids
+
+
+INDEXED_IDS = [
+    "xe_public_emp_table_1",
+    "xe_public_emp_table_2",
+    "xe_public_customer_1",
+    "xe_public_customer_2",
+]
+
+
+@pytest.mark.asyncio
+async def test_full_sync_deletes_nothing_when_a_table_read_fails():
+    tables = {
+        TABLE: [(1, "abcd"), (2, "xyz")],
+        CUSTOMER_TABLE: [(1, "customer_1"), PERMISSION_DENIED],
+    }
+    async with create_postgresql_source() as source:
+        with mock_tables(source, tables):
+            extractor, deleted_ids = await run_full_sync(source, INDEXED_IDS)
+
+    assert extractor.error is PERMISSION_DENIED
+    assert deleted_ids == []
+    assert extractor.counters.get(DELETES_QUEUED) == 0
+
+
+@pytest.mark.asyncio
+async def test_full_sync_deletes_the_rows_of_a_table_that_was_emptied():
+    tables = {TABLE: [(1, "abcd"), (2, "xyz")], CUSTOMER_TABLE: []}
+    async with create_postgresql_source() as source:
+        with mock_tables(source, tables):
+            extractor, deleted_ids = await run_full_sync(source, INDEXED_IDS)
+
+    assert extractor.error is None
+    assert deleted_ids == ["xe_public_customer_1", "xe_public_customer_2"]

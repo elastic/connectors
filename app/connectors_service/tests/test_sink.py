@@ -808,7 +808,35 @@ async def test_get_docs_matches_and_deletes_existing_docs_by_es_id(
     )
 
 
-def test_log_progress_includes_extraction_counters():
+@mock.patch(
+    "connectors.es.management_client.ESManagementClient.yield_existing_documents_metadata"
+)
+@pytest.mark.asyncio
+async def test_get_docs_queues_no_deletes_when_the_source_fails_mid_read(
+    yield_existing_documents_metadata,
+):
+    yield_existing_documents_metadata.return_value = AsyncIterator(
+        [(str(doc["_id"]), doc["_timestamp"]) for doc in (DOC_ONE, DOC_TWO, DOC_THREE)]
+    )
+    read_error = Exception("permission denied for table")
+
+    async def failing_source():
+        yield deepcopy(DOC_ONE_DIFFERENT_TIMESTAMP), None, "index"
+        raise read_error
+
+    queue = await queue_mock()
+    extractor = await setup_extractor(queue)
+
+    await extractor.run(failing_source(), JobType.FULL)
+
+    assert extractor.error is read_error
+    assert extractor.counters.get(DELETES_QUEUED) == 0
+    assert queue_called_with_operations(
+        queue, [index_operation(DOC_ONE_DIFFERENT_TIMESTAMP), "EXTRACTOR_ERROR"]
+    )
+
+
+async def test_log_progress_includes_extraction_counters():
     logger_mock = Mock()
     extractor = Extractor(None, Mock(), INDEX, logger_=logger_mock)
     extractor.counters.increment(DOCS_EXTRACTED, 500)
@@ -1628,7 +1656,7 @@ async def test_batch_bulk_does_not_fail_on_other_document_errors(error):
     assert sink.counters.get(f"{BULK_RESPONSES}.{RESULT_ERROR}") == 1
 
 
-def test_sync_orchestrator_passes_error_monitor_config_as_kwargs():
+async def test_sync_orchestrator_passes_error_monitor_config_as_kwargs():
     """The `bulk.error_monitor` config block must reach individual `ErrorMonitor`
     fields; passing it positionally used to bind the whole dict to `enabled`
     and leave every threshold at its default."""

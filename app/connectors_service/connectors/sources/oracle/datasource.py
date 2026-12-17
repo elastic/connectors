@@ -240,6 +240,7 @@ class OracleDataSource(BaseDataSource):
             self._logger.warning(
                 f"Something went wrong while fetching records from table '{table}'; error: {exception}"
             )
+            raise
 
     async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch databases, tables and rows in async manner.
