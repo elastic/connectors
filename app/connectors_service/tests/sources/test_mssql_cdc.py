@@ -28,6 +28,7 @@ from connectors_sdk.catalog import (
 from connectors_sdk.source import STREAM_FIELD
 from sqlalchemy.exc import ProgrammingError
 
+from connectors.catalog import NOT_DISCOVERED, CatalogPublisher
 from connectors.protocol import JobStatus, JobType
 from connectors.sources.mssql import MSSQLClient, MSSQLDataSource, MSSQLQueries
 from connectors.sources.mssql.cdc import (
@@ -1459,6 +1460,50 @@ async def test_discover_offers_no_streaming_without_access_to_change_data_captur
     assert [stream.supported_sync_modes for stream in catalog.streams] == [
         ["full", "incremental"]
     ]
+
+
+async def test_table_that_is_briefly_unreadable_stays_in_the_published_catalog(
+    database, orders
+):
+    database.data["plain"] = table(1)
+    connector = Mock()
+    connector.id = "1"
+    connector.catalog = None
+    connector.selected_streams = [
+        {"name": "table:dbo.orders", "sync_mode": "streaming"},
+        {"name": "table:dbo.plain", "sync_mode": "full"},
+    ]
+    connector.index.api.connector_update_catalog = AsyncMock()
+    publisher = CatalogPublisher(interval=0)
+
+    async def publish():
+        with patch(MSSQL.client, database.client):
+            async with create_source(
+                MSSQLDataSource, database="xe", schema="dbo"
+            ) as source:
+                connector.configuration = source.configuration
+                assert await publisher.publish(connector, source)
+        connector.catalog = connector.index.api.connector_update_catalog.await_args[0][
+            1
+        ]
+        return {stream["name"]: stream for stream in connector.catalog["streams"]}
+
+    readable = await publish()
+    seen_at = connector.catalog["discovered_at"]
+    database.hidden = {"orders"}
+    hidden = await publish()
+    database.hidden = set()
+    restored = await publish()
+
+    assert hidden["table:dbo.orders"] == readable["table:dbo.orders"] | {
+        "unreadable": {
+            "reason": NOT_DISCOVERED,
+            "last_seen_at": seen_at,
+            "missed_discoveries": 1,
+        }
+    }
+    assert "unreadable" not in hidden["table:dbo.plain"]
+    assert restored == readable
 
 
 def test_position_is_stored_as_text():
