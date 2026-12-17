@@ -1306,7 +1306,7 @@ async def test_streaming_checkpoints_carry_the_time_of_the_resume_token():
 
         async def try_next():
             polled = await poll()
-            changes._resume_token = {"_data": "8269000000000000012B"}
+            changes.resume_token = {"_data": "8269000000000000012B"}
             return polled
 
         changes.try_next = try_next
