@@ -45,9 +45,8 @@ def oplog():
     h.seed(conn.coll, 2000)
     service = h.Service("s8", [conn.id]).start(truncate_log=True)
     try:
-        conn.configure()
+        conn.configure(streaming=True)
         conn.full_sync()
-        conn.set_keep_alive(True)
         h.wait_for(
             "streaming",
             lambda: [j for j in conn.jobs("streaming") if j["status"] == "in_progress"],
@@ -123,10 +122,14 @@ def standalone():
         conn.configure()
         full = conn.full_sync(expect=("completed", "error"))
         diff = h.check(conn)
-        conn.set_keep_alive(True)
         job_id = conn.create_job("streaming")
-        job = conn.wait_job(job_id, ("error", "canceled"), 120)
         time.sleep(30)
+        # A full sync on a standalone server stores no position, so the job has nothing to start from and waits.
+        job = conn.job(job_id)
+        waiting = job["status"] == "pending" and all(
+            s.get("snapshot") == "pending" for s in job["streams"].values()
+        )
+        ran = [e for e in job.get("events") or [] if e.get("to") == "in_progress"]
         conn.coll.delete_many({"_id": {"$lt": 50}})
         second = conn.full_sync(expect=("completed", "error"))
         after = h.check(conn)
@@ -135,8 +138,8 @@ def standalone():
         h.log(
             f"standalone: full {full['status']} {full.get('error')}, position {conn.position()}, streaming {job['status']} {job.get('error')}, jobs {streaming_jobs(conn)}, modes {modes}"
         )
-        h.record("s8.standalone", full["status"] == "completed" and diff.ok and second["status"] == "completed" and after.ok and job["status"] == "error" and len(conn.jobs("streaming")) == 1,
-                 full=full["status"], full_error=full.get("error"), streaming=job["status"], error=(job.get("error") or "")[:200], streaming_jobs=len(conn.jobs("streaming")), modes=modes, diff=after.summary())  # fmt: skip
+        h.record("s8.standalone", full["status"] == "completed" and diff.ok and second["status"] == "completed" and after.ok and waiting and not ran and modes == ["full"] and conn.job(job_id)["status"] == "pending",
+                 full=full["status"], full_error=full.get("error"), streaming=job["status"], streams=job["streams"], ran=ran, modes=modes, diff=after.summary())  # fmt: skip
     finally:
         service.stop()
         if "--keep" not in sys.argv:
@@ -169,6 +172,10 @@ def shared(steps):
             conn.configure(wait=False)
         for conn in conns.values():
             conn.wait_connected()
+        for name, conn in conns.items():
+            # The stream starts from the first full sync that completes while streaming is on.
+            if name != "advanced_rules":
+                conn.set_keep_alive(True)
 
         if "advanced_rules" in conns:
             conn = conns["advanced_rules"]
@@ -183,6 +190,9 @@ def shared(steps):
             conn.set_keep_alive(True)
             time.sleep(45)
             jobs = streaming_jobs(conn)
+            job = conn.streaming_job() or {}
+            ran = [e for e in job.get("events") or [] if e.get("to") == "in_progress"]
+            restarts = (job.get("restart") or {}).get("count") or 0
             conn.coll.insert_many(
                 [{"_id": 1000, "group": "a"}, {"_id": 1001, "group": "b"}]
             )
@@ -192,9 +202,11 @@ def shared(steps):
             h.log(f"advanced rule with the streaming flag: jobs {jobs} | {after}")
             h.record(
                 "s8.advanced_rules.no_streaming_loop",
-                full["status"] == "completed" and diff.ok and len(jobs) <= 1,
+                full["status"] == "completed" and diff.ok and not ran and restarts == 0,
                 full=full["status"],
                 jobs=jobs,
+                ran=ran,
+                restarts=restarts,
                 after_changes=after.summary(),
             )
             # Without the rule a full sync has to bring everything back and streaming has to start.
@@ -220,6 +232,7 @@ def shared(steps):
             conn = conns["incremental"]
             conn.full_sync()
             job_id = conn.start_streaming()
+            assert conn.job(job_id)["status"] == "in_progress", conn.job(job_id)
             incremental = conn.create_job("incremental")
             ended = conn.wait_job(incremental, ("completed", "error", "canceled"), 180)
             conn.coll.insert_one({"_id": 2000})

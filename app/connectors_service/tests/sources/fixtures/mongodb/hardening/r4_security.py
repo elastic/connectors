@@ -151,6 +151,9 @@ def auth():
         for user, conn in conns.items():
             conn.configure(
                 wait=False,
+                # The stream starts from the first full sync that completes while streaming is on.
+                streaming=user
+                in ("full_only", "streamer", "streamer_oplog", "builtin_read"),
                 user="streamer" if user == "wrong_password" else user,
                 password="nope" if user == "wrong_password" else "pw",
             )
@@ -369,9 +372,8 @@ def tls():
     conn = connector(topology, f"{h.PREFIX}-r4-tls", ids)
     service = h.Service("r4tls", ids, checkpoint_interval=2).start(truncate_log=True)
     try:
-        conn.configure(ssl_enabled=True, ssl_ca=ca)
+        conn.configure(streaming=True, ssl_enabled=True, ssl_ca=ca)
         job = conn.full_sync()
-        conn.set_keep_alive(True)
         h.wait_for("streaming", lambda: streaming(conn), 240)
         ok, summary = converge_under_writes(conn)
         h.record(
@@ -381,8 +383,7 @@ def tls():
             plain_client=plain,
         )
         conn.set_keep_alive(False)
-        for j in streaming(conn, ("in_progress", "pending", "suspended")):
-            conn.cancel(j["id"])
+        conn.wait_job(conn.streaming_job_id, ("canceled",), 120)
         time.sleep(8)
 
         cases = (

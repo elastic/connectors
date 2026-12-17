@@ -213,7 +213,7 @@ CASES = {
     ],
     "field_dots": lambda tag: [
         {"_id": f"{tag}-dot", "a.b": 1, "c": {"d.e": 2}},
-        {"_id": f"{tag}-dol", "$set": 1, "x$y": 2, "n": {"$gt": 1}},
+        {"_id": f"{tag}-dol", "$set": 1, "x$y": 2, "q": {"$gt": 1}},
     ],
     "field_dot_conflict": lambda tag: [
         {"_id": f"{tag}-dc1", "a.b": 1},
@@ -264,16 +264,81 @@ RAW = CodecOptions(
     uuid_representation=UuidRepresentation.UNSPECIFIED,
     unicode_decode_error_handler="replace",
 )
+
+
+def indexed_value(value, dates=h.canon):
+    """What "Values" in docs/cdc/mongodb.md says a BSON value is indexed as, written without code of the connector."""
+    import math
+
+    if isinstance(value, Regex):
+        return value.pattern
+    if isinstance(value, Code):
+        return str(value)
+    if isinstance(value, (MinKey, MaxKey)):
+        return None
+    if isinstance(value, Timestamp):
+        return value.as_datetime().isoformat()
+    if isinstance(value, DBRef):
+        return {k: indexed_value(v, dates) for k, v in value.as_doc().items()}
+    if isinstance(value, Binary) and value.subtype == 3:
+        return None
+    if isinstance(value, Binary) and value.subtype == 4:
+        return str(uuid.UUID(bytes=bytes(value)))
+    if isinstance(value, Decimal128):
+        number = float(value.to_decimal())
+        return number if math.isfinite(number) else None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: indexed_value(v, dates) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [indexed_value(v, dates) for v in value]
+    return dates(value)
+
+
 # With the default date handling a date outside the years 1 to 9999 is indexed as the nearest date.
-CANON = {"date_range": h.canon_clamped}
+CANON = {"date_range": lambda value: indexed_value(value, h.canon_clamped)}
+# Documents Elasticsearch rejects or the service drops, by the end of their `_id`, see "Limits" in docs/cdc/mongodb.md.
+MISSING = {
+    "date_range_auto": {"ok"},
+    "nested": {"arr", "objarr"},
+    "deep": {"deep"},
+    "big5mb": {"5mb"},
+    "big16mb": {"16mb"},
+    "field_dot_conflict": {"dc2"},
+    "field_empty": {"empty"},
+    "field_reserved": {"ts"},
+    "field_meta": {"meta", "routing", "index"},
+    "mapping_conflict": {"m2", "m3"},
+    "reject_storm": {f"s{i}" for i in range(1, 40)},
+    "stream_reject_storm": {f"s{i}" for i in range(1, 40)},
+}
+# Documents whose top-level fields the framework overwrites.
+STALE = {"field_reserved": {"id", "stream"}}
+
+
+def as_documented(name, diff, source):
+    """Whether the index differs from the collection in exactly the documents the limits name."""
+
+    def expected(suffixes):
+        return sorted(
+            doc_id
+            for doc_id in source
+            if isinstance(doc_id, str)
+            and doc_id.split("-", 1)[0] in ("full", "stream")
+            and doc_id.split("-", 1)[-1] in suffixes
+        )
+
+    return (
+        diff.missing == expected(MISSING.get(name, ()))
+        and diff.stale == expected(STALE.get(name, ()))
+        and not diff.resurrected
+        and not diff.duplicate
+    )
 
 
 def connector_id(value):
-    """The id the connector gives a document, hashed when it is too long."""
-    import hashlib
-
-    text = h.expected_id(value)
-    return hashlib.md5(text.encode()).hexdigest() if len(text.encode()) > 512 else text
+    return h.expected_id(value)
 
 
 def insert_all(coll, docs):
@@ -310,24 +375,24 @@ def main():
     rows = {}
     try:
         for name, conn in conns.items():
-            conn.configure(wait=False, **CONFIG.get(name, {}))
+            conn.configure(wait=False, streaming=True, **CONFIG.get(name, {}))
         for conn in conns.values():
             conn.wait_connected()
         full_jobs = {name: conn.create_job("full") for name, conn in conns.items()}
         for name, conn in conns.items():
             job = conn.wait_job(full_jobs[name], ("completed", "error"), 600)
-            diff = h.Diff(
-                h.mongo_state(
-                    conn.coll.with_options(codec_options=RAW),
-                    connector_id,
-                    canon_of=CANON.get(name),
-                ),
-                h.index_state(conn.index),
+            source = h.mongo_state(
+                conn.coll.with_options(codec_options=RAW),
+                connector_id,
+                canon_of=CANON.get(name, indexed_value),
             )
+            diff = h.Diff(source, h.index_state(conn.index))
             rows[name] = {
                 "full": job["status"],
                 "full_error": (job.get("error") or "")[:300],
                 "full_diff": diff,
+                "full_ok": as_documented(name, diff, source),
+                "full_rejected": job.get("rejected_document_count"),
             }
             h.log(f"{name}: full {job['status']} {job.get('error') or ''} | {diff}")
 
@@ -358,14 +423,12 @@ def main():
         for name, job_id in streaming.items():
             conn = conns[name]
             job = conn.job(job_id)
-            diff = h.Diff(
-                h.mongo_state(
-                    conn.coll.with_options(codec_options=RAW),
-                    connector_id,
-                    canon_of=CANON.get(name),
-                ),
-                h.index_state(conn.index),
+            source = h.mongo_state(
+                conn.coll.with_options(codec_options=RAW),
+                connector_id,
+                canon_of=CANON.get(name, indexed_value),
             )
+            diff = h.Diff(source, h.index_state(conn.index))
             control = (
                 h.es.options(ignore_status=404)
                 .exists(index=conn.index, id="control-after")
@@ -376,6 +439,8 @@ def main():
                 stream=job["status"],
                 stream_error=(job.get("error") or "")[:300],
                 stream_diff=diff,
+                stream_ok=as_documented(name, diff, source),
+                stream_rejected=job.get("rejected_document_count"),
                 control=control,
                 stream_jobs=len(jobs),
             )
@@ -393,13 +458,15 @@ def main():
         )
         passed = (
             row["full"] == "completed"
-            and fd.ok
+            and row["full_ok"]
             and row.get("stream") == "in_progress"
             and row.get("control")
-            and sd.ok
+            and row.get("stream_ok")
         )
         h.record(f"s1.{name}", passed, full=row["full"], full_error=row["full_error"], full_diff=fd.summary(), stream=row.get("stream"),
-                 stream_error=row.get("stream_error"), control=row.get("control"), stream_diff=sd.summary() if sd else None)  # fmt: skip
+                 stream_error=row.get("stream_error"), control=row.get("control"), stream_diff=sd.summary() if sd else None,
+                 full_rejected=row.get("full_rejected"), stream_rejected=row.get("stream_rejected"),
+                 differs=None if passed else str(sd or fd)[:300])  # fmt: skip
 
 
 if __name__ == "__main__":

@@ -180,7 +180,7 @@ def secondary_lag():
     h.seed(MongoClient(topology.write_url)["s4"]["lag"], 1000)
     service = h.Service("s4lag", [conn.id]).start(truncate_log=True)
     try:
-        conn.configure()
+        conn.configure(streaming=True)
         primary = h.primary_of(topology)
         set_apply(topology, primary, stop=True)
         ids = [d["_id"] for d in writer.find({}, {"_id": 1})]

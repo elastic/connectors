@@ -124,6 +124,9 @@ def near_limit_doc(conn):
     coll.insert_one({"_id": "after-near-16mb", "ok": True})
 
 
+# Documents over `elasticsearch.bulk.max_text_document_size`, which the service drops and records. They stay in the collection for the later steps.
+TOO_LARGE = {"near_limit_doc": ["near-16mb"], "big_event": ["big-event", "near-16mb"]}
+
 MAIN_STEPS = {
     "storm": storm, "insert_delete": insert_delete, "flap": flap, "replace": replace,
     "transactions": transactions, "near_limit_doc": near_limit_doc, "big_event": big_event,
@@ -137,14 +140,32 @@ def run_main(topology, service_factory, steps):
     h.seed(conn.coll, 5000)
     service = service_factory([conn.id])
     try:
-        conn.configure()
+        conn.configure(streaming=True)
         conn.full_sync()
         job_id = conn.start_streaming()
         for name in steps:
             started = time.monotonic()
             MAIN_STEPS[name](conn)
             h.log(f"{name}: writes done after {time.monotonic() - started:.1f}s")
-            diff = h.wait_converged(conn, 180, label=name)
+            dropped = [
+                i
+                for i in TOO_LARGE.get(name, [])
+                if conn.coll.count_documents({"_id": i})
+            ]
+            if dropped:
+                # The oracle never converges on a document that is dropped, so this waits until only those differ.
+                deadline = time.monotonic() + 180
+                while True:
+                    diff = h.check(conn)
+                    if diff.missing == sorted(dropped) or time.monotonic() > deadline:
+                        break
+                    time.sleep(1)
+                h.log(f"{conn.id} {name}: {diff}")
+            else:
+                diff = h.wait_converged(conn, 180, label=name)
+            as_documented = diff.missing == sorted(dropped) and not (
+                diff.resurrected or diff.stale or diff.duplicate
+            )
             job = conn.job(job_id)
             if job["status"] != "in_progress":
                 active = [
@@ -155,8 +176,8 @@ def run_main(topology, service_factory, steps):
                 h.log(
                     f"streaming job is {job['status']}: {job.get('error')}; active jobs now: {len(active)}"
                 )
-            h.record(f"s2.{name}", diff.ok and job["status"] == "in_progress", diff=diff.summary(), job=job["status"], error=(job.get("error") or "")[:300],
-                     seconds=round(time.monotonic() - started, 1), streaming_jobs=len(conn.jobs("streaming")))  # fmt: skip
+            h.record(f"s2.{name}", as_documented and job["status"] == "in_progress", diff=diff.summary(), dropped=dropped, job=job["status"], error=(job.get("error") or "")[:300],
+                     seconds=round(time.monotonic() - started, 1), rejected=job.get("rejected_document_count"))  # fmt: skip
             if job["status"] != "in_progress":
                 # get back to a clean state for the next step
                 conn.full_sync()
@@ -197,7 +218,7 @@ def special_collections(topology, service_factory):
     try:
         for name, conn in conns.items():
             try:
-                conn.configure()
+                conn.configure(streaming=True)
                 job = conn.full_sync(expect=("completed", "error"))
             except (TimeoutError, AssertionError) as e:
                 h.record(f"s2.{name}.full", False, error=str(e)[:300])
@@ -215,7 +236,13 @@ def special_collections(topology, service_factory):
             )
             if job["status"] != "completed":
                 continue
-            job_id = conn.start_streaming()
+            job_id = conn.create_job("streaming")
+            try:
+                conn.wait_job(job_id, ("in_progress", "error"), 60)
+            except TimeoutError:
+                h.log(
+                    f"{name}: the streaming job did not start: {conn.job(job_id)['streams']}"
+                )
             time.sleep(4)
             if name == "capped":
                 # the cap removes the oldest documents without delete events
@@ -242,9 +269,27 @@ def special_collections(topology, service_factory):
             h.log(
                 f"{name}: streaming {job['status']} {job.get('error')} position {conn.position()}"
             )
+            if name == "capped":
+                passed = job["status"] == "in_progress" and diff.ok
+            else:
+                # MongoDB opens no change stream on a view or a time series collection: the catalog offers a full sync only and the job waits.
+                catalog = (conn.doc().get("catalog") or {}).get("streams") or []
+                passed = (
+                    job["status"] == "pending"
+                    and all(
+                        s.get("snapshot") == "pending" for s in job["streams"].values()
+                    )
+                    and not [
+                        e
+                        for e in job.get("events") or []
+                        if e.get("to") == "in_progress"
+                    ]
+                    and [c.get("supported_sync_modes") for c in catalog] == [["full"]]
+                    and conn.position()[0]["state"] is None
+                )
             h.record(
                 f"s2.{name}.streaming",
-                job["status"] == "in_progress" and diff.ok,
+                passed,
                 job=job["status"],
                 error=(job.get("error") or "")[:300],
                 diff=diff.summary(),
@@ -273,9 +318,8 @@ def invalidations(topology, service_factory):
     try:
         jobs = {}
         for conn in conns.values():
-            conn.configure()
+            conn.configure(streaming=True)
             conn.full_sync()
-            conn.set_keep_alive(True)
         for k, conn in conns.items():
             jobs[k] = h.wait_for(
                 f"{k} streaming job",
@@ -298,11 +342,18 @@ def invalidations(topology, service_factory):
             job = conn.wait_job(jobs[k], ("error", "canceled", "suspended"), 120)
             time.sleep(25)  # several scheduler passes
             streaming = conn.jobs("streaming")
+            # The one job has to stay failed until a full sync, a job that is started again and again counts its restarts.
+            waits = (
+                len(streaming) == 1
+                and streaming[0]["status"] == "error"
+                and (streaming[0].get("restart") or {}).get("count")
+                == (job.get("restart") or {}).get("count")
+            )
             diff = h.check(conn)
             h.log(
                 f"{k}: job {job['status']} {job.get('error')} | streaming jobs {[(j['status']) for j in streaming]} | position {conn.position()} | {diff}"
             )
-            no_loop = len(streaming) == 1
+            no_loop = waits
             # A full sync has to bring the index back in line and streaming has to start again by itself.
             if k in ("rename", "drop", "dropdb"):
                 conn.coll.insert_many([{"_id": f"recreated-{i}"} for i in range(20)])
@@ -367,7 +418,7 @@ def ttl(topology, service_factory):
     conn.coll.insert_many([{"_id": f"keep-{i}"} for i in range(50)])
     service = service_factory([conn.id])
     try:
-        conn.configure()
+        conn.configure(streaming=True)
         conn.full_sync()
         conn.start_streaming()
         h.wait_for("ttl deletes", lambda: conn.coll.count_documents({}) == 50, 120)

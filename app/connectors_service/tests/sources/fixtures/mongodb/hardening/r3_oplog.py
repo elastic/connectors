@@ -110,23 +110,41 @@ def main():
         filler = Filler(client, 60)
         filler.start()
         started = time.monotonic()
+        began = time.time()
         job = conn.full_sync(timeout=1800)
         seconds = time.monotonic() - started
         filler.stop()
+        # On a slow disk the filler may not roll the oplog within the sync, then the step tests nothing.
+        rolled_a = window(client)[0].time > began
+        if not rolled_a:
+            h.log(
+                "A: PRECONDITION NOT MET, the oplog still covers the start of the full sync. Use more --docs"
+            )
         warned = service.log_grep("likely to leave the oplog", 2)
         lost = service.log_grep("no longer has the position", 2)
         diff = h.check_sorted(conn)
         streaming = conn.create_job("streaming")
-        failed = conn.wait_job(streaming, ("error", "canceled"), 120)
+        time.sleep(30)
+        # The full sync stored no position, so the job has nothing to start from and waits for the next one.
+        failed = conn.job(streaming)
+        waits = (
+            failed["status"] == "pending"
+            and all(s.get("snapshot") == "pending" for s in failed["streams"].values())
+            and not [
+                e for e in failed.get("events") or [] if e.get("to") == "in_progress"
+            ]
+        )
+        conn.set_keep_alive(False)
+        conn.wait_job(streaming, ("canceled",), 120)
         h.log(
             f"A: full sync {job['status']} in {seconds:.0f}s, oplog covers {window(client)[2]} s, position {conn.position()}"
         )
         h.log(f"A: warning: {warned[:1]}")
         h.log(f"A: lost: {lost[:1]}")
         h.record("r3.oplog.not_streaming", job["status"] == "completed" and bool(warned) and bool(lost) and diff["ok"] and conn.position()[0]["state"] is None
-                 and failed["status"] == "error" and "Run a full sync" in (failed.get("error") or ""),
-                 seconds=round(seconds), warned=len(service.log_grep("likely to leave the oplog", 99)), lost=bool(lost), oracle=diff, position=conn.position(),
-                 streaming_job=(failed["status"], (failed.get("error") or "")[:200]), warning=(warned or [""])[0][-420:], lost_message=(lost or [""])[0][-520:])  # fmt: skip
+                 and waits,
+                 seconds=round(seconds), oplog_rolled_past_start=rolled_a, warned=len(service.log_grep("likely to leave the oplog", 99)), lost=bool(lost), oracle=diff, position=conn.position(),
+                 streaming_job=(failed["status"], failed["streams"]), warning=(warned or [""])[0][-420:], lost_message=(lost or [""])[0][-520:])  # fmt: skip
 
         # B: the stream is selected for streaming
         conn.select("streaming")
@@ -135,10 +153,16 @@ def main():
         filler = Filler(client, 60)
         filler.start()
         started = time.monotonic()
+        began = time.time()
         job_id = conn.create_job("full")
         job = conn.wait_job(job_id, ("completed", "error", "canceled"), 1800)
         failed_after = time.monotonic() - started
         filler.stop()
+        rolled_b = job["status"] == "error" or window(client)[0].time > began
+        if not rolled_b:
+            h.log(
+                "B: PRECONDITION NOT MET, the oplog still covers the start of the full sync. Use more --docs"
+            )
         after = index_count(conn)
         snap = snapshot(conn)
         h.log(
@@ -172,14 +196,12 @@ def main():
         h.record("r3.oplog.streaming_in_use", job["status"] == "error" and "no longer has the position" in (job.get("error") or "") and "replSetResizeOplog" in job["error"]
                  and after >= before and not job.get("deleted_document_count") and snap is None and failed_after < seconds * 0.9
                  and job2["status"] == "completed" and streaming_started and diff["ok"],
-                 failed_after=round(failed_after), full_duration=round(seconds), error=(job.get("error") or "")[:600], index_before=before, index_after=after,
+                 failed_after=round(failed_after), full_duration=round(seconds), oplog_rolled_past_start=rolled_b, error=(job.get("error") or "")[:600], index_before=before, index_after=after,
                  snapshot_left=bool(snap), next_full=job2["status"], next_full_seconds=round(time.monotonic() - started), streaming=streaming_started, oracle=diff)  # fmt: skip
 
         # C: the position is lost while the worker is down
         conn.set_keep_alive(False)
-        for j in conn.jobs("streaming"):
-            if j["status"] in ("in_progress", "pending", "suspended"):
-                conn.cancel(j["id"])
+        conn.wait_job(conn.streaming_job_id, ("canceled",), 120)
         time.sleep(8)
         job_id = conn.create_job("full")
         conn.wait_job(job_id, ("in_progress",), 300)

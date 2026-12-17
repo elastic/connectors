@@ -333,6 +333,8 @@ class Service:
             "log_level": log_level,
             **(service or {}),
         }
+        if os.environ.get("MDBH_LONG_POLL") == "0":
+            service_options["long_poll"] = False
         if IDLE_SECONDS:
             # The idle job cleanup fails the job of a killed worker after 5 minutes, a ladder of kills can't wait that long.
             service_options["idle_job_timeout"] = int(IDLE_SECONDS)
@@ -492,7 +494,10 @@ class Conn:
             {"index_name": self.index, "name": self.id, "service_type": "mongodb"},
         )
 
-    def configure(self, wait=True, **values):
+    def configure(self, wait=True, streaming=False, **values):
+        """`streaming` turns streaming on before the first full sync, which is the one the stream starts from."""
+        if streaming:
+            self.set_keep_alive(True)
         wait_for(
             f"{self.id} configuration schema",
             lambda: self.doc()["status"] == "needs_configuration",
@@ -513,8 +518,23 @@ class Conn:
     def doc(self):
         return api("GET", f"/_connector/{self.id}")
 
+    @property
+    def streaming_job_id(self):
+        return f"{self.id}-streaming"
+
     def job(self, job_id):
+        if STOCK and job_id == self.streaming_job_id:
+            # A stock Elasticsearch does not know the streaming job type in its sync job API.
+            hit = es.get(index=".elastic-connectors-sync-jobs", id=job_id)
+            return {"id": hit["_id"], **hit["_source"]}
         return api("GET", f"/_connector/_sync_job/{job_id}")
+
+    def streaming_job(self):
+        """The streaming job document, `None` while the scheduler has not created it."""
+        hit = es.options(ignore_status=404).get(
+            index=".elastic-connectors-sync-jobs", id=self.streaming_job_id
+        )
+        return {"id": hit["_id"], **hit["_source"]} if hit.get("found") else None
 
     def jobs(self, job_type=None, size=100):
         if STOCK:
@@ -538,6 +558,11 @@ class Conn:
         return api("GET", path)["results"]
 
     def create_job(self, job_type):
+        if job_type == "streaming":
+            # A connector has one streaming job, which the scheduler creates when streaming is on.
+            self.set_keep_alive(True)
+            wait_for(f"the streaming job of {self.id}", self.streaming_job, 120)
+            return self.streaming_job_id
         return api(
             "POST",
             "/_connector/_sync_job",
@@ -562,8 +587,24 @@ class Conn:
         return job
 
     def start_streaming(self, timeout=180):
+        """Turns streaming on and waits until the job runs or failed again."""
+        before = self.streaming_job() or {}
+        failures = (before.get("restart") or {}).get("count") or 0
+        was_failed = before.get("status") == "error"
         job_id = self.create_job("streaming")
-        self.wait_job(job_id, ("in_progress", "error"), timeout)
+
+        def started():
+            job = self.streaming_job()
+            if job["status"] == "in_progress":
+                return job
+            if job["status"] == "error" and (
+                not was_failed
+                or ((job.get("restart") or {}).get("count") or 0) > failures
+            ):
+                return job
+            return None
+
+        wait_for(f"the streaming job of {self.id} to run or fail", started, timeout)
         return job_id
 
     def cancel(self, job_id):
@@ -615,6 +656,16 @@ class Conn:
 
 def expected_id(value):
     """The Elasticsearch `_id` the connector gives a document, written independently of the connector."""
+    import hashlib
+
+    text = _expected_typed_id(value)
+    encoded = text.encode()
+    if len(encoded) > 512:
+        return "hash:" + hashlib.sha256(encoded).hexdigest()
+    return text
+
+
+def _expected_typed_id(value):
     import re
 
     if isinstance(value, ObjectId):
@@ -622,7 +673,7 @@ def expected_id(value):
     if isinstance(value, bson.code.Code):
         return "javascript:" + _extjson(value)
     if isinstance(value, str):
-        tags = "string int long double decimal bool null date uuid objectId symbol undefined bson object array binData timestamp regex javascript minKey maxKey dbPointer".split()
+        tags = "string int long double decimal bool null date uuid objectId symbol undefined bson object array binData timestamp regex javascript minKey maxKey dbPointer hash".split()
         if (
             value == ""
             or re.fullmatch(r"[0-9a-f]{24}", value)
@@ -921,7 +972,9 @@ def cleanup_es(prefix=PREFIX):
     for c in api("GET", "/_connector?size=1000", ignore=(404,)).get("results", []):
         if c["id"].startswith(prefix):
             api("DELETE", f"/_connector/{c['id']}?delete_sync_jobs=true", ignore=(404,))
-    es.options(ignore_status=404).indices.delete(index=f"search-{prefix}*")
+    # Elasticsearch refuses a wildcard in a delete by default.
+    for index in es.indices.get(index=f"search-{prefix}*", expand_wildcards="all"):
+        es.options(ignore_status=404).indices.delete(index=index)
 
 
 # ---------------------------------------------------------------- fleet of connectors under load
@@ -969,6 +1022,10 @@ class Fleet:
             conn.configure(wait=False, **config)
         for conn in self.conns:
             conn.wait_connected()
+        if keep_alive:
+            # A stream starts from the first full sync that completes while streaming is on.
+            for conn in self.conns:
+                conn.set_keep_alive(True)
         jobs = {conn.id: conn.create_job("full") for conn in self.conns}
         for conn in self.conns:
             job = conn.wait_job(jobs[conn.id], ("completed", "error"), full_timeout)
@@ -976,8 +1033,6 @@ class Fleet:
                 f"{conn.id}: initial full sync {job['status']} {job.get('error')}"
             )
         if keep_alive:
-            for conn in self.conns:
-                conn.set_keep_alive(True)
             self.wait_streaming()
 
     def wait_streaming(self, timeout=240):
