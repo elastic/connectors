@@ -17,7 +17,11 @@ from datetime import datetime, timezone
 
 from connectors_sdk.filtering.validation import FilteringValidationState
 
-from connectors.catalog import DEFAULT_DISCOVERY_INTERVAL, CatalogPublisher
+from connectors.catalog import (
+    DEFAULT_DISCOVERY_INTERVAL,
+    DEFAULT_MISSING_STREAM_DISCOVERIES,
+    CatalogPublisher,
+)
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
 from connectors.es.index_watcher import IndexWatcher, Watch
@@ -63,7 +67,11 @@ class JobSchedulingService(BaseService):
         self.catalog_publisher = CatalogPublisher(
             self.service_config.get(
                 "catalog_discovery_interval", DEFAULT_DISCOVERY_INTERVAL
-            )
+            ),
+            self.service_config.get(
+                "catalog_missing_stream_discoveries",
+                DEFAULT_MISSING_STREAM_DISCOVERIES,
+            ),
         )
 
     def stop(self):

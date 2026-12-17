@@ -185,6 +185,18 @@ async def test_catalog_is_published_once_the_connector_is_connected(
     assert publish.await_args[0][0] is connector
 
 
+def test_discoveries_a_missing_stream_is_kept_for_come_from_the_service_config(set_env):
+    config = load_config(CONFIG_FILE)
+    assert (
+        JobSchedulingService(config).catalog_publisher.missing_stream_discoveries == 3
+    )
+
+    config["service"]["catalog_missing_stream_discoveries"] = 5
+    assert (
+        JobSchedulingService(config).catalog_publisher.missing_stream_discoveries == 5
+    )
+
+
 @pytest.mark.asyncio
 async def test_catalog_is_not_published_when_the_source_cannot_be_reached(
     connector_index_mock, set_env

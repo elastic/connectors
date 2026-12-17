@@ -39,6 +39,20 @@ class MyDataSource(BaseDataSource):
 
 The scheduler discovers after it validated the configuration and pinged the source: when the connector has no catalog, when its configuration changed, and otherwise every `service.catalog_discovery_interval` seconds (300). A failed discovery is logged and tried again after the interval.
 
+A stream that was in the catalog and that a discovery does not return, for example a table the user briefly may not read, is not removed at once. Its entry stays as it was last discovered, with
+
+```json
+"unreadable": {
+  "reason": "The data source did not report the stream, it was removed or cannot be read",
+  "last_seen_at": "2026-12-15T19:15:03.290006+00:00",
+  "missed_discoveries": 1
+}
+```
+
+- The entry is removed when the stream is missing from `service.catalog_missing_stream_discoveries` discoveries in a row (3), or at the next discovery after the user deselected it.
+- A discovery that returns the stream again publishes it without `unreadable`.
+- `selected_streams` is never changed by a discovery, and a failed discovery leaves the catalog as it is.
+
 ```json
 {
   "catalog": {
