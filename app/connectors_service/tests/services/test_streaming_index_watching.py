@@ -18,6 +18,7 @@ from connectors.services.job_scheduling import JobSchedulingService
 from connectors.services.streaming_sync_job_execution import (
     StreamingSyncJobExecutionService,
 )
+from tests.commons import AsyncIterator
 from tests.es.test_index_watcher import FakeElasticsearch
 from tests.services.test_index_watching import (
     EXECUTION,
@@ -45,9 +46,11 @@ def es():
 @pytest.fixture
 def connector_index(request):
     index = index_mock()
+    sync_job_index = index_mock()
+    sync_job_index.stale_streaming_jobs = Mock(side_effect=lambda *_: AsyncIterator([]))
     with (
         patch(f"{request.param}.ConnectorIndex", return_value=index),
-        patch(f"{request.param}.SyncJobIndex", return_value=index_mock()),
+        patch(f"{request.param}.SyncJobIndex", return_value=sync_job_index),
     ):
         yield index
 
@@ -61,6 +64,7 @@ async def polls_while(service, connector_index, writes, pace=0.02):
         await asyncio.sleep(pace)
     polls = await polls_after(connector_index) - before
     await stop(service, running)
+    assert service.errors[0] == 0
     return polls
 
 
