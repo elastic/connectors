@@ -930,6 +930,24 @@ class MongoDataSource(BaseDataSource):
             return None
         return {"cluster_time": operation_time}
 
+    def _later_token(self, token):
+        """The token a full sync that continues reads its change stream from.
+
+        A streaming sync that ran since the full sync was interrupted applied the changes up to its position.
+        Changes from before it would be written over newer documents, with the higher write epoch of this sync.
+        """
+        streamed = (self.streaming_position() or {}).get("resume_token")
+        if token is None or streamed is None:
+            return token
+        ours, theirs = token.get("_data"), streamed.get("_data")
+        if (
+            _token_timestamp(token) is not None
+            and _token_timestamp(streamed) is not None
+            and theirs > ours
+        ):
+            return streamed
+        return token
+
     def _streaming_in_use(self):
         """Whether the stream is selected for streaming or a streaming sync stored the last position."""
         stream = self._stream_name()
@@ -1136,7 +1154,7 @@ class MongoDataSource(BaseDataSource):
             if isinstance(state, dict) and "after" in state:
                 # The position stays the one from before the first read, a change stream from there has what every attempt missed.
                 position = state["cluster_time"]
-                token = state.get("resume_token")
+                token = self._later_token(state.get("resume_token"))
                 after = decode_position(state["after"], uuid_representation)
                 count = state["read"]
                 self._logger.info(

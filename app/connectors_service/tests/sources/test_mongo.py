@@ -2650,6 +2650,40 @@ async def test_interrupted_full_sync_continues_its_change_stream_after_the_saved
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "streamed, continues_after",
+    [
+        ("826900000000000009AA", "826900000000000009AA"),
+        ("826900000000000003AA", "826900000000000005AA"),
+        (None, "826900000000000005AA"),
+    ],
+)
+async def test_interrupted_full_sync_does_not_repeat_changes_a_streaming_sync_applied(
+    streamed, continues_after
+):
+    docs = [{"_id": i} for i in range(1, 4)]
+    saved = Checkpoint(
+        STREAM,
+        {
+            "cluster_time": [1600000000, 1],
+            "after": position_of(2),
+            "read": 2,
+            "resume_token": {"_data": "826900000000000005AA"},
+        },
+    )
+    async with full_sync_source(docs, saved) as (source, collection):
+        collection.watch = Mock(return_value=fake_changes([None]))
+        source.client.start_session.return_value.operation_time = None
+        if streamed is not None:
+            source.set_streaming_position({"resume_token": {"_data": streamed}})
+        [item async for item in source.get_docs()]
+
+    assert collection.watch.call_args.kwargs["resume_after"] == {
+        "_data": continues_after
+    }
+
+
+@pytest.mark.asyncio
 async def test_full_sync_reads_its_change_stream_up_to_the_time_its_read_ended():
     read_until = Timestamp(0x69000000, 5)
     behind = change("update", 1, {"n": 1}, position="826900000000000004AA")
