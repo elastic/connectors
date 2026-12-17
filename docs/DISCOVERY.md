@@ -49,7 +49,7 @@ A stream that was in the catalog and that a discovery does not return, for examp
 }
 ```
 
-- The entry is removed when the stream is missing from `service.catalog_missing_stream_discoveries` discoveries in a row (3), or at the next discovery after the user deselected it.
+- The entry is removed when the stream is missing from `service.catalog_missing_stream_discoveries` discoveries in a row (3), or at the next discovery after the user deselected it or the configuration changed.
 - A discovery that returns the stream again publishes it without `unreadable`.
 - `selected_streams` is never changed by a discovery, and a failed discovery leaves the catalog as it is.
 

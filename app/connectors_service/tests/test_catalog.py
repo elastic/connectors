@@ -270,6 +270,19 @@ async def test_missing_stream_the_user_deselected_is_dropped_at_once(data_source
     assert published(connector_)["streams"] == STREAMS
 
 
+async def test_stream_missing_after_the_configuration_changed_is_dropped_at_once(
+    data_source,
+):
+    publisher = CatalogPublisher(interval=0)
+    catalog = {"discovered_at": SEEN_AT, "streams": [*STREAMS, ITEMS]}
+    assert await publisher.publish(connector(catalog=catalog), data_source)
+    reconfigured = connector(catalog=catalog, host="other")
+
+    assert await publisher.publish(reconfigured, data_source)
+
+    assert published(reconfigured)["streams"] == STREAMS
+
+
 async def test_discovery_of_fewer_streams_than_selected_keeps_them_and_the_selection(
     data_source,
 ):

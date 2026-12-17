@@ -135,13 +135,16 @@ class CatalogPublisher:
             if not self._due(connector, fingerprint):
                 return False
 
+            # The streams of another configuration are gone for a reason.
+            last = self._discovered.get(connector.id)
+            reconfigured = last is not None and last[0] != fingerprint
             # A failed discovery waits for the next interval too.
             self._discovered[connector.id] = (fingerprint, time.monotonic())
             discovered = await data_source.discover()
             catalog = discovered.to_dict(discovered_at=iso_utc())
             missing = keep_missing_streams(
                 catalog,
-                connector.catalog,
+                None if reconfigured else connector.catalog,
                 connector.selected_streams,
                 self.missing_stream_discoveries,
             )
