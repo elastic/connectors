@@ -127,6 +127,36 @@ async def test_waiting_job_says_why_the_source_can_not_stream(connector_index, s
     assert streaming_job(connector_index)["error"] is None
 
 
+async def test_scheduler_gives_a_job_no_worker_claimed_no_write_epoch(
+    connector_index, source
+):
+    """The first claim looks up what a deleted job wrote to the index only for a job without an epoch."""
+    service = await schedule(connector_index)
+    turn_off(connector_index)
+    await schedule(connector_index, service)
+    turn_on(connector_index)
+    await schedule(connector_index, service)
+
+    job = streaming_job(connector_index)
+    assert job["worker_id"] == "scheduler"
+    assert not job.get("write_epoch")
+
+
+async def test_scheduler_ends_the_claim_of_a_worker_with_a_higher_write_epoch(
+    connector_index, source
+):
+    job = stored_position(connector_index, 0, position={"offset": 7})
+    job.update(
+        status="in_progress", worker_id="w", write_epoch=5, lease_expires_at=ago(5)
+    )
+    turn_off(connector_index)
+
+    await schedule(connector_index)
+
+    assert job["status"] == JobStatus.CANCELED.value
+    assert (job["worker_id"], job["write_epoch"]) == ("scheduler", 7)
+
+
 async def test_two_schedulers_create_one_streaming_job(connector_index, source):
     await asyncio.gather(*(schedule(connector_index) for _ in range(5)))
 

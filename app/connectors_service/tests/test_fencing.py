@@ -32,6 +32,11 @@ from connectors.fencing import (
     report_interval_for,
 )
 from connectors.protocol import JobStatus, JobType
+from tests.services.test_streaming_job_scheduling import (
+    schedule,
+    turn_off,
+    turn_on,
+)
 from tests.test_checkpointing import (
     BULK_OPTIONS,
     INDEX,
@@ -483,6 +488,30 @@ async def test_full_sync_after_a_deleted_streaming_job_writes_above_its_versions
 
     assert job_index.source["status"] == JobStatus.COMPLETED.value
     assert es.versions["t-1"] >> ELAPSED_BITS == 42
+
+
+async def test_full_sync_writes_above_a_deleted_streaming_job_the_scheduler_created_again(
+    es, connector_index, source
+):
+    """The job stood two claims above the epoch counter of the connector when its document was deleted."""
+    es.seed(previously_synced(STREAM, 1))
+    es.versions["t-1"] = 5 << ELAPSED_BITS
+    connector_index.source["write_epoch_counter"] = 2
+    connector_index.source["scheduling"] = {"streaming": {"enabled": True}}
+    source.tables = {STREAM: rows(1)}
+    runner, job_index = create_job(connector_index, source_klass=FakeStreamingSource)
+    connector_index.jobs.highest_version = es.versions["t-1"]
+    service = await schedule(connector_index)
+    turn_off(connector_index)
+    await schedule(connector_index, service)
+    turn_on(connector_index)
+    await schedule(connector_index, service)
+    assert streaming_job(connector_index)["worker_id"] == "scheduler"
+
+    await runner.execute()
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert es.versions["t-1"] >> ELAPSED_BITS == 6
 
 
 async def test_full_sync_outruns_the_versions_of_a_streaming_job_that_was_deleted(
