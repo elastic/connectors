@@ -1546,6 +1546,7 @@ class SyncJobIndex(ESIndex):
             return api_response["_id"]
 
     async def pending_jobs(self, connector_ids, job_types):
+        """Yields the pending and suspended jobs of `connector_ids`, of every connector when it is None."""
         if not job_types:
             return
         if not isinstance(job_types, list):
@@ -1561,11 +1562,12 @@ class SyncJobIndex(ESIndex):
                             ]
                         }
                     },
-                    {"terms": {"connector.id": connector_ids}},
                     {"terms": {"job_type": job_types}},
                 ]
             }
         }
+        if connector_ids is not None:
+            query["bool"]["must"].insert(1, {"terms": {"connector.id": connector_ids}})
         sort = [{"created_at": Sort.ASC.value}]
         async for job in self.get_all_docs(query=query, sort=sort):
             yield job

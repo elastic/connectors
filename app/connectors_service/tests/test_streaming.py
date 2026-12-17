@@ -9,7 +9,7 @@ extractor and sink against an in-memory Elasticsearch, with both ways of storing
 import asyncio
 import copy
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from connectors_sdk.source import (
@@ -18,7 +18,9 @@ from connectors_sdk.source import (
     StreamPosition,
     StreamTruncated,
 )
+from elasticsearch import ApiError
 
+from connectors.checkpoints import SNAPSHOT_FIELD
 from connectors.es.index import DocumentNotFoundError
 from connectors.es.sink import OP_DELETE, OP_INDEX
 from connectors.protocol import JobStatus, JobType
@@ -313,6 +315,53 @@ async def test_streaming_applies_changes_without_sweeping(es, connector_index, s
         "suspended",
         "the service is shutting down",
     )
+
+
+def unfinished_full_sync(connector_index, destination=f"{INDEX}/{INDEX_UUID}"):
+    """Leaves the cursor as after a full sync that was interrupted."""
+    connector_index.source["sync_cursor"]["checkpoint"] |= {
+        "destination": destination,
+        "snapshot": {
+            "id": "unfinished",
+            "fingerprint": "f",
+            "streams": [],
+            "unwritten_ids": [],
+            "sweepable": True,
+            "written": True,
+        },
+    }
+
+
+async def test_streaming_stamps_documents_while_a_full_sync_is_unfinished(
+    es, connector_index, source
+):
+    es.seed(previously_synced(STREAM, 1, 2))
+    stored_position(connector_index, 0)
+    unfinished_full_sync(connector_index)
+    source.changes = [(1, OP_INDEX, {"title": "changed"})]
+    runner, job_index, task = start(connector_index)
+
+    await until(lambda: position(connector_index) == {"offset": 1})
+
+    # Without the stamp the full sync that continues would delete the document when it ends.
+    assert es.docs["t-1"][SNAPSHOT_FIELD] == "unfinished"
+    await stop(task)
+
+
+async def test_streaming_does_not_stamp_for_a_full_sync_of_another_index(
+    es, connector_index, source
+):
+    es.seed(previously_synced(STREAM, 1, 2))
+    stored_position(connector_index, 0)
+    unfinished_full_sync(connector_index, destination="another/index")
+    connector_index.source["sync_cursor"]["checkpoint"]["destination"] = "another/index"
+    source.changes = [(1, OP_INDEX, {"title": "changed"})]
+    runner, job_index, task = start(connector_index)
+
+    await until(lambda: es.docs["t-1"].get("title") == "changed")
+
+    assert SNAPSHOT_FIELD not in es.docs["t-1"]
+    await stop(task)
 
 
 async def test_streaming_does_not_write_the_connector_document(
@@ -865,6 +914,38 @@ async def test_streaming_job_that_changed_since_it_was_read_is_not_claimed(
 
     assert job_index.source["status"] == JobStatus.PENDING.value
     assert source.started_from == []
+
+
+async def test_runner_tells_a_claim_that_failed_from_one_that_another_worker_won(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    jobs = jobs_of(connector_index)
+
+    async def _refuse(*_):
+        msg = "bad request"
+        raise ApiError(msg, Mock(status=400), {})
+
+    jobs.before_write = _refuse
+    failed, job_index = create_job(
+        connector_index, job_type=JobType.STREAMING, source_klass=FakeStreamingSource
+    )
+    await failed.execute()
+    assert failed.streaming_claim is False
+    assert job_index.source["status"] == JobStatus.PENDING.value
+
+    jobs.before_write = None
+    lost, _ = create_job(
+        connector_index, job_type=JobType.STREAMING, source_klass=FakeStreamingSource
+    )
+    changed_by_another_process(connector_index, worker_hostname="another")
+    await lost.execute()
+    assert lost.streaming_claim is None
+
+    claimed, _, task = start(connector_index)
+    await until(lambda: source.started_from == [0])
+    assert claimed.streaming_claim is True
+    await stop(task)
 
 
 async def test_streaming_stops_without_touching_a_job_that_was_taken_over(
