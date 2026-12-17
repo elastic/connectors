@@ -6,9 +6,19 @@
 import fastjsonschema
 from connectors_sdk.filtering.validation import (
     AdvancedRulesValidator,
+    InvalidFilteringError,
     SyncRuleValidationResult,
 )
 from fastjsonschema import JsonSchemaValueException
+
+
+def check_find_options(find_options):
+    if find_options.get("allow_partial_results"):
+        msg = (
+            "Omit 'allow_partial_results' or set it to false in 'find'. "
+            "Documents on an unavailable shard could otherwise be deleted from the index."
+        )
+        raise InvalidFilteringError(msg)
 
 
 class MongoAdvancedRulesValidator(AdvancedRulesValidator):
@@ -64,13 +74,13 @@ class MongoAdvancedRulesValidator(AdvancedRulesValidator):
     async def validate(self, advanced_rules):
         try:
             MongoAdvancedRulesValidator.SCHEMA(advanced_rules)  # pyright: ignore[reportCallIssue]
-
-            return SyncRuleValidationResult.valid_result(
-                rule_id=SyncRuleValidationResult.ADVANCED_RULES
-            )
-        except JsonSchemaValueException as e:
+            check_find_options(advanced_rules.get("find", {}))
+        except (JsonSchemaValueException, InvalidFilteringError) as e:
             return SyncRuleValidationResult(
                 rule_id=SyncRuleValidationResult.ADVANCED_RULES,
                 is_valid=False,
-                validation_message=e.message,
+                validation_message=str(e),
             )
+        return SyncRuleValidationResult.valid_result(
+            rule_id=SyncRuleValidationResult.ADVANCED_RULES
+        )
