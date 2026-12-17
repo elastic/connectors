@@ -14,6 +14,7 @@ from connectors.sources.mssql.validator import MSSQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    QueryIdColumnsError,
     hash_id,
     map_column_names,
 )
@@ -190,14 +191,13 @@ class MSSQLDataSource(BaseDataSource):
             column_names=column_names, schema=self.schema, tables=tables
         )
 
-        if not set(primary_key_columns) - set(column_names):
-            async for row in streamer:
-                row = dict(zip(column_names, row, strict=True))
-                yield row
-        else:
-            self._logger.warning(
-                f"Skipping query {query} for tables {', '.join(tables)} as primary key column name is not present in query."
-            )
+        missing = set(primary_key_columns) - set(column_names)
+        if missing:
+            raise QueryIdColumnsError.not_returned(tables, query, missing)
+
+        async for row in streamer:
+            row = dict(zip(column_names, row, strict=True))
+            yield row
 
     async def fetch_documents_from_table(self, table):
         """Fetches all the table entries and format them in Elasticsearch documents
@@ -217,6 +217,7 @@ class MSSQLDataSource(BaseDataSource):
             self._logger.warning(
                 f'Something went wrong while fetching document for table "{table}". Error: {exception}'
             )
+            raise
 
     async def fetch_documents_from_query(self, tables, query, id_columns):
         """Fetches all the data from the given query and format them in Elasticsearch documents
@@ -241,6 +242,7 @@ class MSSQLDataSource(BaseDataSource):
             self._logger.warning(
                 f"Something went wrong while fetching document for query {query} and tables {', '.join(tables)}. Error: {exception}"
             )
+            raise
 
     async def _yield_docs_custom_query(self, tables, query, id_columns=None):
         primary_key_columns = await self.get_primary_key(tables=tables)
@@ -249,10 +251,7 @@ class MSSQLDataSource(BaseDataSource):
             primary_key_columns = id_columns
 
         if not primary_key_columns:
-            self._logger.warning(
-                f"Skipping tables {', '.join(tables)} from database {self.database} since no primary key is associated with them. Assign primary key to the tables to index it in the next sync interval."
-            )
-            return
+            raise QueryIdColumnsError.no_key(tables, query)
 
         last_update_times = list(
             filter(

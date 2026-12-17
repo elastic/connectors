@@ -47,6 +47,24 @@ def is_wildcard(tables):
     return tables in (WILDCARD, [WILDCARD])
 
 
+class QueryIdColumnsError(Exception):
+    """The rows of an advanced sync rule query cannot get a document id."""
+
+    @classmethod
+    def no_key(cls, tables, query):
+        return cls(
+            f"The advanced sync rule with the query '{query}' has no id columns: the tables {', '.join(tables)} have no primary key and the rule has no 'id_columns'. "
+            "Add 'id_columns' to the rule or a primary key to the tables. No documents were deleted."
+        )
+
+    @classmethod
+    def not_returned(cls, tables, query, missing):
+        return cls(
+            f"The advanced sync rule with the query '{query}' on the tables {', '.join(tables)} does not return its id columns {', '.join(sorted(missing))}. "
+            "Select them in the query or name the columns it returns in 'id_columns'. No documents were deleted."
+        )
+
+
 def map_column_names(column_names, schema=None, tables=None):
     prefix = ""
     if schema and len(schema.strip()) > 0:
