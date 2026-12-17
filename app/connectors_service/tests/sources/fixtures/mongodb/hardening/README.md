@@ -14,7 +14,7 @@ Docker, the images `mongo:6.0`, `mongo:7` and `mongo:8.0`, Python 3.11 and `open
 cd app/connectors_service
 make .venv/bin/elastic-ingest .venv/bin/pytest
 
-# A stock Elasticsearch. The report used a prototype build with the streaming job type on the same port.
+# A stock Elasticsearch. The first three rounds of the report used a prototype build with the streaming job type on the same port.
 docker run -d --name mdbh-es -p 127.0.0.1:19750:9200 -e discovery.type=single-node -e xpack.security.enabled=false \
   -e xpack.license.self_generated.type=trial -e ES_JAVA_OPTS="-Xms2g -Xmx2g" docker.elastic.co/elasticsearch/elasticsearch:8.19.14
 export MDBH_STOCK=1 ALLOW_ES_VERSION_MISMATCH=true
@@ -25,7 +25,9 @@ PY=../../../../../.venv/bin/python
 
 The scenarios start and remove their MongoDB containers themselves: single-member and three-member replica sets, sharded clusters, servers with `--auth` and with TLS.
 
-On a stock Elasticsearch a streaming job can't be created through the sync job API. Scenarios that do so need the prototype: `s1_shapes.py`, `s2_semantics.py`, `s4_rs3.py secondary_lag`, `s8_misc.py`, `r3_oplog.py`, `r4_security.py`, `bench_live.py`, `upgrade/u1.py`. The others let the scheduler create the job (`scheduling.streaming.enabled`) and run on both.
+Every scenario runs on a stock Elasticsearch. A connector has one streaming job, the document `<connector id>-streaming`, which the scheduler creates when `scheduling.streaming.enabled` is set. `Conn.create_job("streaming")` and `Conn.start_streaming()` set the flag and wait for that document. `bench_live.py` and `bench_backlog.py` were not run on this design.
+
+A stream starts from a full sync that completes while streaming is on, or that ran with the stream selected with the sync mode `streaming`. A full sync that ran before the flag was set starts nothing: the job waits as `pending` with `snapshot: pending` until the next full sync. So the scenarios turn streaming on first (`Conn.configure(streaming=True)`, `Fleet.setup()`), or select the stream, and then run the full sync. A failed job is started again by the scheduler, so the status `error` only shows during the delay: `streamjob.py` reads failures from the events of the job.
 
 Environment:
 
@@ -37,6 +39,7 @@ Environment:
 | `MDBH_MONGO_IMAGE` | `mongo:7` | MongoDB image |
 | `MDBH_STOCK` | unset | Set for an Elasticsearch without the streaming job type: jobs are listed from the index |
 | `MDBH_IDLE` | unset | `service.idle_job_timeout` in seconds. The kill scenarios use 60, the default of the service is 300 |
+| `MDBH_LONG_POLL` | unset | `0` sets `service.long_poll: false`, so the services poll every `idling` seconds |
 | `MDBH_SERVICE_DIR` | this checkout | `app/connectors_service` with the `.venv` that runs the service |
 | `MDBH_BASE`, `MDBH_BASE_DIR` | unset | Run the service code of another checkout (its `app/connectors_service`) with the same `.venv` |
 | `MDBH_PATCH` | unset | Python statements run in the service process before it starts |
@@ -74,7 +77,9 @@ Runtimes are from the last runs on a 14 core machine with the arguments shown.
 | `./versions.sh 12` | `s4_rs3.py` on 6.0, 8.0 and 7.0, output in `logs/` | 40 | Failure injection on 6.0, 7.0 and 8.0 |
 | `./kills.sh 10` | `s3_kill.py` on 6.0, 8.0 and 7.0 | 55 | Failure injection on 6.0, 7.0 and 8.0 |
 | `./sharded_all.sh` | `r2_brackets.py` through `mongos`, then `s5_sharded.py` | 20 | Resumable full sync, 4. Topology |
-| `./final_pass.sh` | Every scenario above and of `misc6/` and `upgrade/` once, on 6.0, 7.0 and 8.0 where the report says so. Ends with `final_table.py` | about 12 hours | Final pass |
+| `$PY s9_job.py ladder 12`, `two 6`, `pause`, `pause_lost`, `cancel`, `dead 4`, `deleted`, `changes`, `destination` | The streaming job: claims after stops and kills, two services, pause before and after the deadline and with a lost position, cancel with a live and a dead worker, deleted job document, changed settings and selection, changed destination index. `--select` selects the stream first | 1 to 7 each | |
+| `$PY t1_typed_ids.py` | The setting `typed_document_ids`: a connector of the released code keeps its ids and does not stream, a new connector streams ids of every type and over 512 bytes, the setting turned on, off and on again, with kills. Needs `MDBH_OLD_DIR`, see `upgrade/`. `released_ids.py` is its oracle for released ids | 15 | Fourth round |
+| `./final_pass.sh [stage ...]` | Every scenario above and of `misc6/`, `upgrade/`, `../../streaming/hardening` and `../../dead_letter/hardening` once, on 6.0, 7.0 and 8.0 where the report says so, and one kill ladder without long polling. Output in `$MDBH_FINAL`. Ends with `final_table.py` | about 15 hours | Final pass |
 
 `./run.sh <label> <script> [args]` runs one scenario with output in `logs/<label>.out`.
 

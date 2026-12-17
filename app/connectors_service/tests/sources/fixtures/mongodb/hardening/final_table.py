@@ -5,7 +5,7 @@
 #
 """Counts RESULT lines per scenario in the outputs of a pass, one line per output file.
 
-python final_table.py [cut "YYYY-mm-dd HH:MM:SS" UTC]: leaves out files created before the cut.
+python final_table.py [cut "YYYY-mm-dd HH:MM:SS" UTC]: leaves out files created before the cut. With MDBH_FINAL it reads the outputs of that directory.
 """
 
 import calendar
@@ -22,9 +22,13 @@ cut = (
     else 0
 )
 here = os.path.dirname(os.path.abspath(__file__))
-files = glob.glob(
-    os.path.join(here, "logs", "**", "*.out"), recursive=True
-) + glob.glob(os.path.join(here, "*", "logs", "**", "*.out"), recursive=True)
+final = os.environ.get("MDBH_FINAL")
+files = (
+    glob.glob(os.path.join(final, "*.out"))
+    if final
+    else glob.glob(os.path.join(here, "logs", "**", "*.out"), recursive=True)
+    + glob.glob(os.path.join(here, "*", "logs", "**", "*.out"), recursive=True)
+)
 old = []
 for f in sorted(files, key=lambda f: os.stat(f).st_birthtime):
     if os.stat(f).st_birthtime < cut:
