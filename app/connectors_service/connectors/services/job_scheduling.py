@@ -12,7 +12,10 @@ Event loop
 """
 
 import functools
+import time
 from datetime import datetime, timezone
+
+from connectors_sdk.filtering.validation import FilteringValidationState
 
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
@@ -29,7 +32,7 @@ from connectors.protocol import (
     is_supported_connector,
     scheduling_wake_up,
 )
-from connectors.services.base import BaseService
+from connectors.services.base import BaseService, RecentFailures
 from connectors.utils import ConcurrentTasks, get_source_klass
 
 
@@ -39,6 +42,15 @@ class JobSchedulingService(BaseService):
     def __init__(self, config):
         super().__init__(config, "job_scheduling_service")
         self.idling = self.service_config["idling"]
+        self.idling_after_error = max(
+            self.idling, self.service_config["idling_after_error"]
+        )
+        self.data_source_check_interval = self.service_config[
+            "data_source_check_interval"
+        ]
+        self._data_source_checks = {}
+        self._waiting_for_setup_logged_at = {}
+        self._failed_scheduling = RecentFailures()
         self.heartbeat_interval = self.service_config["heartbeat"]
         self.source_list = config["sources"]
         self.first_run = True
@@ -89,46 +101,35 @@ class JobSchedulingService(BaseService):
 
         # we trigger a sync
         if connector.status == Status.CREATED:
-            connector.log_info(
-                "Connector has just been created and cannot sync. Wait for Kibana to initialise connector correctly before proceeding."
+            self._log_waiting_for_setup(
+                connector,
+                "Connector has just been created and cannot sync. Wait for Kibana to initialise connector correctly before proceeding.",
             )
             return
 
         if connector.status == Status.NEEDS_CONFIGURATION:
-            connector.log_info(
-                "Connector is not configured yet. Finish connector configuration in Kibana to make it possible to run a sync."
+            self._log_waiting_for_setup(
+                connector,
+                "Connector is not configured yet. Finish connector configuration in Kibana to make it possible to run a sync.",
             )
             return
+        self._waiting_for_setup_logged_at.pop(connector.id, None)
 
         if connector.service_type not in self.source_list:
             msg = f"Couldn't find data source class for {connector.service_type}"
             raise DataSourceError(msg)
 
         source_klass = get_source_klass(self.source_list[connector.service_type])
-        data_source = source_klass(connector.configuration)
-        data_source.set_logger(connector.logger)
 
-        try:
-            connector.log_debug("Validating configuration")
-            data_source.validate_config_fields()
-            await data_source.validate_config()
+        if self._data_source_check_is_due(connector):
+            checked_at = time.monotonic()
+            # A check that raises or gets cancelled must not leave an earlier pass in place.
+            self._data_source_checks[connector.id] = (checked_at, False)
+            passed = await self._check_data_source(connector, source_klass)
+            self._data_source_checks[connector.id] = (checked_at, passed)
 
-            connector.log_debug("Pinging the backend")
-            await data_source.ping()
-
-            if connector.features.sync_rules_enabled():
-                await connector.validate_filtering(validator=data_source)
-
-            connector.log_debug(
-                "Connector is configured correctly and can reach the data source"
-            )
-            await connector.connected()
-        except Exception as e:
-            connector.log_error(e, exc_info=True)
-            await connector.error(e)
+        if not self._data_source_checks[connector.id][1]:
             return
-        finally:
-            await data_source.close()
 
         if connector.features.document_level_security_enabled() and (
             connector.access_control_sync_scheduling.get("enabled", False)
@@ -152,6 +153,71 @@ class JobSchedulingService(BaseService):
             await self._try_schedule_sync(connector, JobType.INCREMENTAL)
 
         await self._try_schedule_sync(connector, JobType.FULL)
+
+    def _log_waiting_for_setup(self, connector, message):
+        now = time.monotonic()
+        logged_at = self._waiting_for_setup_logged_at.get(connector.id)
+        if logged_at is not None and now - logged_at < self.data_source_check_interval:
+            connector.log_debug(message)
+            return
+        self._waiting_for_setup_logged_at[connector.id] = now
+        connector.log_info(message)
+
+    def _forget_connectors_other_than(self, connector_ids):
+        for state in (self._data_source_checks, self._waiting_for_setup_logged_at):
+            for connector_id in state.keys() - connector_ids:
+                del state[connector_id]
+
+    def _data_source_check_is_due(self, connector):
+        """We reach out to the data source on its own interval so a short polling interval doesn't multiply the calls to it."""
+        if connector.id not in self._data_source_checks:
+            return True
+        checked_at, passed = self._data_source_checks[connector.id]
+        if time.monotonic() - checked_at >= self.data_source_check_interval:
+            return True
+        if connector.status == Status.CONFIGURED:
+            return True
+        # A failed check leaves the draft edited, so we only validate it early after a check that passed.
+        return (
+            passed
+            and connector.features.sync_rules_enabled()
+            and connector.filtering.get_draft_filter().has_validation_state(
+                FilteringValidationState.EDITED
+            )
+        )
+
+    async def _check_data_source(self, connector, source_klass):
+        data_source = source_klass(connector.configuration)
+        data_source.set_logger(connector.logger)
+
+        try:
+            connector.log_debug("Validating configuration")
+            data_source.validate_config_fields()
+            await data_source.validate_config()
+
+            connector.log_debug("Pinging the backend")
+            await data_source.ping()
+
+            if connector.features.sync_rules_enabled():
+                await connector.validate_filtering(validator=data_source)
+
+            connector.log_debug(
+                "Connector is configured correctly and can reach the data source"
+            )
+            await connector.connected()
+        except Exception as e:
+            connector.log_error(e, exc_info=True)
+            await connector.error(e)
+            return False
+        finally:
+            try:
+                await data_source.close()
+            except Exception as e:
+                connector.log_warning(
+                    f"Couldn't close the data source after checking it: {e}",
+                    exc_info=True,
+                )
+        return True
 
     async def _run(self):
         """Main event loop."""
@@ -183,6 +249,7 @@ class JobSchedulingService(BaseService):
                 service_types=tuple(native_service_types),
             ),
             self.logger,
+            sleep=lambda seconds: self._sleeps.sleep(seconds),
         )
 
         self.logger.info(
@@ -191,31 +258,49 @@ class JobSchedulingService(BaseService):
 
         try:
             while self.running:
+                failed = False
                 try:
                     self.logger.debug(
                         f"Polling every {self.idling} seconds for Job Scheduling"
                     )
+                    polled = set()
                     async for connector in self.connector_index.supported_connectors(
                         native_service_types=native_service_types,
                         connector_ids=connector_ids,
                     ):
-                        if not self.schedule_tasks_pool.try_put(
-                            functools.partial(self._schedule, connector)
+                        polled.add(connector.id)
+                        if self._failed_scheduling.within(
+                            connector.id, self.idling_after_error
                         ):
+                            connector.log_debug(
+                                f"Scheduling failed less than {self.idling_after_error} seconds ago, skipping this poll"
+                            )
+                            continue
+                        task = self.schedule_tasks_pool.try_put(
+                            functools.partial(self._schedule, connector)
+                        )
+                        if task is None:
                             connector.log_debug(
                                 f"Job Scheduling service is already running {self.max_concurrency} concurrent scheduling jobs and can't run more at this point. Increase 'max_concurrent_scheduling_tasks' in config if you want the service to run more concurrent scheduling jobs."  # pyright: ignore
                             )
+                        else:
+                            self._failed_scheduling.watch(connector.id, task)
+                    self._forget_connectors_other_than(polled)
 
                 except Exception as e:
                     self.logger.error(e, exc_info=True)
                     self.raise_if_spurious(e)
+                    failed = True
 
                 # Immediately break instead of sleeping
                 await self.schedule_tasks_pool.join()
                 if not self.running:
                     break
                 self.last_wake_up_time = datetime.now(timezone.utc)
-                await self.index_watcher.wait(self.idling)
+                if failed:
+                    await self._sleeps.sleep(self.idling_after_error)
+                else:
+                    await self.index_watcher.wait(self.idling)
         finally:
             await self.index_watcher.close()
             if self.connector_index is not None:

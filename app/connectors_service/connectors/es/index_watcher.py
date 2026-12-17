@@ -71,8 +71,9 @@ class Watch:
 class IndexWatcher:
     """Waits for a relevant change in the connector indices, for at most the polling interval."""
 
-    def __init__(self, es_config, service_config, watch, logger_):
+    def __init__(self, es_config, service_config, watch, logger_, sleep=None):
         self._logger = logger_
+        self._sleep = sleep
         self._watch = watch
         self._min_interval = max(
             float(
@@ -119,13 +120,15 @@ class IndexWatcher:
         deadline = started + idling
 
         cause = WakeUp.FALLBACK
+        left = idling
         if self._enabled and not self._closed and self._is_available():
             cause = await self._guarded(started, deadline)
+            left = max(deadline - time.monotonic(), 0)
 
         if cause is WakeUp.ADVANCED:
             self._last_wake_up = time.monotonic()
         else:
-            await asyncio.sleep(max(deadline - time.monotonic(), 0))
+            await (self._sleep or asyncio.sleep)(left)
 
         waited = time.monotonic() - started
         self._logger.debug(f"Woke up after {waited:.1f} seconds: {cause.value}")
