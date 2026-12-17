@@ -733,6 +733,76 @@ async def test_refresh_resets_only_the_streams_whose_definition_changed(jobs):
     )
 
 
+@pytest.mark.parametrize(
+    "catalog",
+    [
+        None,
+        {"streams": []},
+        {"streams": [{"name": "other", "primary_key": ["id"]}]},
+        {
+            "streams": [
+                {
+                    "name": "t",
+                    "primary_key": ["id"],
+                    "unreadable": {"missed_discoveries": 1},
+                }
+            ]
+        },
+    ],
+)
+async def test_stream_that_is_missing_from_the_catalog_keeps_its_position(
+    jobs, catalog
+):
+    await create(jobs)
+    select(jobs, "t")
+    jobs.connectors["1"]["catalog"] = {
+        "streams": [{"name": "t", "primary_key": ["id"]}]
+    }
+    full_sync(jobs, "s1", t={"lsn": 5})
+    await refreshed(jobs)
+    job = await read(jobs)
+    await job.take("A", doc={"position": {"lsn": 9}})
+    before = stored(jobs)["streams"]["t"]
+
+    jobs.connectors["1"]["catalog"] = catalog
+    missing = await refreshed(jobs)
+    # A full sync that runs meanwhile does not change what the stream is either.
+    full_sync(jobs, "s2", t={"lsn": 20})
+    await refreshed(jobs)
+    jobs.connectors["1"]["catalog"] = {
+        "streams": [{"name": "t", "primary_key": ["id"]}]
+    }
+    job = await read(jobs)
+    back = plan_refresh(job, connector(jobs), FakeStreamingSource)
+
+    assert not missing.changed
+    assert (missing.doc, missing.streams) == ({}, {})
+    assert stored(jobs)["streams"]["t"]["definition"] == before["definition"]
+    assert stored(jobs)["streams"]["t"]["snapshot"] == SNAPSHOT_DONE
+    assert not back.changed
+
+
+async def test_stream_that_returns_to_the_catalog_with_another_key_is_reset(jobs):
+    await create(jobs)
+    select(jobs, "t")
+    jobs.connectors["1"]["catalog"] = {
+        "streams": [{"name": "t", "primary_key": ["id"]}]
+    }
+    full_sync(jobs, "s1", t={"lsn": 5})
+    await refreshed(jobs)
+    jobs.connectors["1"]["catalog"] = {"streams": []}
+    await refreshed(jobs)
+
+    jobs.connectors["1"]["catalog"] = {
+        "streams": [{"name": "t", "primary_key": ["id", "tenant"]}]
+    }
+    job = await read(jobs)
+    refresh = plan_refresh(job, connector(jobs), FakeStreamingSource)
+
+    assert refresh.reasons == ["t changed"]
+    assert refresh.streams["t"]["snapshot"] == SNAPSHOT_PENDING
+
+
 async def test_job_that_lost_what_it_had_waits_for_the_next_full_sync(jobs):
     await create(jobs)
     select(jobs, "t")

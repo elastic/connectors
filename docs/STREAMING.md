@@ -121,6 +121,7 @@ A running job checks the connector every 5 seconds.
 | Any other configuration field (such as host, database, schema or tables) | The same, and the position is no longer valid: `position` is cleared, every stream is `snapshot: pending`, and the source releases what it held with the configuration the position was read with. The next full sync takes new snapshots |
 | A stream is selected for streaming | It gets an entry with `snapshot: pending` and is streamed after the next full sync. The other streams continue, `position` does not move |
 | The definition of a stream changed (primary key, cursor field) | Its entry goes back to `snapshot: pending` and it is not streamed until the next full sync. The other streams continue |
+| A selected stream is missing from the catalog, or the connector has no catalog | Its entry and its position stay as they are. A discovery that does not return a stream does not say that its primary key changed |
 | A stream is no longer selected for streaming | Its entry is removed |
 | The index name of the connector | The reader is suspended, the next claim copies the name to the job and fails as described under [Another index](#another-index) |
 | Connector deleted | The job ends as `error` and releases what streaming left on the backend |
