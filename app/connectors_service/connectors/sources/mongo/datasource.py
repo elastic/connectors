@@ -365,14 +365,17 @@ class MongoDataSource(BaseDataSource):
             return False
         db = self.get_client()[database]
         try:
-            found = await db.list_collections(
+            async with await db.list_collections(
                 filter={"name": collection},
                 authorizedCollections=True,
                 nameOnly=True,
-            )
-            return all(
-                [info.get("type", "collection") == "collection" async for info in found]
-            )
+            ) as found:
+                return all(
+                    [
+                        info.get("type", "collection") == "collection"
+                        async for info in found
+                    ]
+                )
         except OperationFailure:
             return True
 
@@ -433,9 +436,10 @@ class MongoDataSource(BaseDataSource):
             self.configuration["collection"]
         ]
         types = {}
-        async for doc in collection.find(limit=DISCOVER_SAMPLE_DOCUMENTS):
-            for name, value in doc.items():
-                types.setdefault(name, set()).add(bson_type_name(value))
+        async with collection.find(limit=DISCOVER_SAMPLE_DOCUMENTS) as cursor:
+            async for doc in cursor:
+                for name, value in doc.items():
+                    types.setdefault(name, set()).add(bson_type_name(value))
 
         modes = [SYNC_MODE_FULL]
         # Change streams need a replica set.

@@ -50,6 +50,13 @@ def cursor_reply(batch, cursor_id=CURSOR_ID, first=False, token=None):
     return {"cursor": cursor, "ok": 1}
 
 
+DEFAULT_ANSWERS = {
+    "listCollections": cursor_reply(
+        [{"name": "col", "type": "collection"}], cursor_id=0, first=True
+    ),
+}
+
+
 class Connection:
     def __init__(self, number):
         self.number = number
@@ -65,7 +72,7 @@ class WireServer:
 
     def __init__(self, hello=None, **answers):
         self.hello = HELLO | (hello or {})
-        self.answers = answers
+        self.answers = DEFAULT_ANSWERS | answers
         self.connections = []
         self._server = None
         self._handlers = set()
