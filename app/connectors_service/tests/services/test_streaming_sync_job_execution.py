@@ -60,35 +60,34 @@ def polled_service(service, pending=(), stale=(), supported=("1",)):
 
 
 @pytest.mark.asyncio
-async def test_poll_without_a_job_searches_the_jobs_of_every_connector_and_reads_none(
-    service,
-):
-    polled_service(service)
-
-    await service._poll([], ["1"])
-
-    assert service.sync_job_index.pending_jobs.call_kwargs == [
-        {"connector_ids": None, "job_types": ["streaming"]}
-    ]
-    assert service.sync_job_index.stale_streaming_jobs.call_args == [(None,)]
-    assert service.connector_index.supported_connectors.call_count == 0
-
-
-@pytest.mark.asyncio
-async def test_poll_starts_the_waiting_and_the_stale_jobs_of_its_connectors(service):
-    waiting, stale = Mock(connector_id="1"), Mock(connector_id="1")
-    others = [Mock(connector_id="2"), Mock(connector_id="2")]
-    polled_service(service, [others[0], waiting], [others[1], stale])
+async def test_poll_reads_its_connectors_and_then_their_waiting_and_stale_jobs(service):
+    waiting, stale = Mock(connector_id="1"), Mock(connector_id="2")
+    polled_service(service, [waiting], [stale], supported=("2", "1"))
     service.sync_job_index.content_sync_waiting_or_running = AsyncMock(
         return_value=False
     )
 
     with patch.object(JobExecutionService, "_sync", AsyncMock()) as start:
-        await service._poll([], ["1"])
+        await service._poll(["mongodb"], ["1"])
 
+    assert service.connector_index.supported_connectors.call_kwargs == [
+        {"native_service_types": ["mongodb"], "connector_ids": ["1"]}
+    ]
+    assert service.sync_job_index.pending_jobs.call_kwargs == [
+        {"connector_ids": ["1", "2"], "job_types": ["streaming"]}
+    ]
+    assert service.sync_job_index.stale_streaming_jobs.call_args == [(["1", "2"],)]
     assert [call.args for call in start.await_args_list] == [(waiting,), (stale,)]
-    assert service.connector_index.supported_connectors.call_count == 1
-    assert service._other_connector_ids == {"2"}
+
+
+@pytest.mark.asyncio
+async def test_poll_without_connectors_searches_no_job(service):
+    polled_service(service, supported=())
+
+    await service._poll([], ["1"])
+
+    assert service.sync_job_index.pending_jobs.call_count == 0
+    assert service.sync_job_index.stale_streaming_jobs.call_count == 0
 
 
 @pytest.mark.asyncio
