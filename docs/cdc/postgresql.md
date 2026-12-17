@@ -146,6 +146,8 @@ A full sync therefore stores what `IDENTIFY_SYSTEM` reports with the start posit
 
 Before that, the checks of the slot apply: a slot that does not exist, which is what a failover leaves unless something copied the slot, and a stored position after the end of the log of the server both ask for a full sync.
 
+All of this is about a connector that reaches the new primary under the host and port it is configured with, through a virtual address or a DNS name. A host or port that is changed in the configuration clears the position, as every changed setting the position depends on does (see [STREAMING.md](../STREAMING.md#changed-settings)), and the stream waits for a full sync whatever the new server has.
+
 This matters where slots survive a failover: PostgreSQL 17 failover slots (`sync_replication_slots`), `pg_failover_slots`, and managed services that copy slots to their standbys. The connector does not create failover slots itself.
 
 Not detected: a server that was set back in time on the same timeline, such as a file system snapshot that is started without recovery. It has the stored system identifier and timeline, and after it wrote past the stored position it is indistinguishable from the original. Run a full sync after such a restore.

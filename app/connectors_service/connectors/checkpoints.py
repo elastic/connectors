@@ -57,6 +57,20 @@ class Snapshot:
     written: bool = False
 
 
+def unfinished_snapshot_id(cursor, destination):
+    """The id of the full sync that was interrupted while it wrote to `destination`, `None` if there is none.
+
+    A streaming sync that runs before that full sync continues stamps its documents with it, as the full sync does.
+    """
+    stored = (cursor or {}).get(CHECKPOINT_KEY) or {}
+    snapshot = stored.get("snapshot")
+    if not snapshot or destination is None:
+        return None
+    if stored.get("destination") != destination:
+        return None
+    return snapshot.get("id")
+
+
 def _load_streams(raw):
     return {
         stream["stream"]: Checkpoint(
@@ -95,7 +109,9 @@ class SyncCheckpoints:
     - `resume` -- when `False` a full sync always starts a new snapshot
     """
 
-    def __init__(self, cursor, job_type, fingerprint, destination, resume=True):
+    def __init__(
+        self, cursor, job_type, fingerprint, destination, resume=True, unfinished=None
+    ):
         cursor = dict(cursor or {})
         stored = cursor.pop(CHECKPOINT_KEY, None) or {}
         self.destination = destination
@@ -109,6 +125,8 @@ class SyncCheckpoints:
         self._committed = _load_streams(stored.get("streams"))
         self._completed_snapshot = stored.get("completed_snapshot")
         self._snapshot = None
+        # The id of the full sync a job without a cursor runs next to, see `unfinished_snapshot_id`.
+        self._unfinished = unfinished
         self.resumed = False
         self._discarded = False
         self.acknowledged_operations = 0
@@ -160,7 +178,7 @@ class SyncCheckpoints:
     @property
     def snapshot_id(self):
         """Stamped on every document written while a snapshot is unfinished."""
-        return None if self._snapshot is None else self._snapshot.id
+        return self._unfinished if self._snapshot is None else self._snapshot.id
 
     @property
     def unwritten_ids(self):
