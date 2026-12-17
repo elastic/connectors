@@ -351,6 +351,36 @@ def bson_type_name(value):
     )
 
 
+BINARY_KEY = "$binary"
+
+
+def _stored_token(token):
+    """A resume token as JSON, for the position that is saved.
+
+    The token of a change to a document whose `_id` is a number has the type of that number as binary `_typeBits`.
+    """
+    if not isinstance(token, dict):
+        return token
+    return {
+        key: {BINARY_KEY: base64.b64encode(value).decode("ascii")}
+        if isinstance(value, bytes)
+        else value
+        for key, value in token.items()
+    }
+
+
+def _resume_token(stored):
+    """The token as the server gave it, from what `_stored_token` made of it."""
+    if not isinstance(stored, dict):
+        return stored
+    return {
+        key: base64.b64decode(value[BINARY_KEY])
+        if isinstance(value, dict) and set(value) == {BINARY_KEY}
+        else value
+        for key, value in stored.items()
+    }
+
+
 def _token_timestamp(token):
     """The cluster time a resume token stands for.
 
@@ -900,6 +930,24 @@ class MongoDataSource(BaseDataSource):
             return None
         return {"cluster_time": operation_time}
 
+    def _later_token(self, token):
+        """The token a full sync that continues reads its change stream from.
+
+        A streaming sync that ran since the full sync was interrupted applied the changes up to its position.
+        Changes from before it would be written over newer documents, with the higher write epoch of this sync.
+        """
+        streamed = (self.streaming_position() or {}).get("resume_token")
+        if token is None or streamed is None:
+            return token
+        ours, theirs = token.get("_data"), streamed.get("_data")
+        if (
+            _token_timestamp(token) is not None
+            and _token_timestamp(streamed) is not None
+            and theirs > ours
+        ):
+            return streamed
+        return token
+
     def _streaming_in_use(self):
         """Whether the stream is selected for streaming or a streaming sync stored the last position."""
         stream = self._stream_name()
@@ -1106,7 +1154,7 @@ class MongoDataSource(BaseDataSource):
             if isinstance(state, dict) and "after" in state:
                 # The position stays the one from before the first read, a change stream from there has what every attempt missed.
                 position = state["cluster_time"]
-                token = state.get("resume_token")
+                token = _resume_token(self._later_token(state.get("resume_token")))
                 after = decode_position(state["after"], uuid_representation)
                 count = state["read"]
                 self._logger.info(
@@ -1164,7 +1212,7 @@ class MongoDataSource(BaseDataSource):
                     async for operation in tail.changes(seconds):
                         yield operation
                     self._advance_session(read.session, tail.time)
-                    state["resume_token"] = tail.token
+                    state["resume_token"] = _stored_token(tail.token)
                 yield Checkpoint(stream, state)
                 if guard is not None:
                     guard.collection = read.collection
@@ -1185,7 +1233,7 @@ class MongoDataSource(BaseDataSource):
                         "A streaming sync applies the changes that are left."
                     )
                 if tail.token is not None:
-                    final_state = {"resume_token": tail.token}
+                    final_state = {"resume_token": _stored_token(tail.token)}
             elif guard is not None:
                 guard.collection = read.collection
                 await guard.check(count, force=True)
@@ -1328,15 +1376,21 @@ class MongoDataSource(BaseDataSource):
 
         return None
 
+    def streaming_unavailable(self):
+        """Why no stream of this configuration starts, which the scheduler puts on a streaming job that waits."""
+        if self.typed_ids:
+            return None
+        return (
+            f"streaming needs the setting '{TYPED_IDS_LABEL}', which is off. "
+            "With the ids of earlier versions two documents can share one Elasticsearch document, and deleting one would remove the other. "
+            "Turn the setting on"
+        )
+
     async def get_docs_streaming(self, filtering=None):
         stream = self._stream_name()
-        if not self.typed_ids:
-            raise StreamingResyncRequired(
-                stream,
-                f"streaming needs the setting '{TYPED_IDS_LABEL}', which is off. "
-                "With the ids of earlier versions two documents can share one Elasticsearch document, and deleting one would remove the other. "
-                "Turn the setting on",
-            )
+        unavailable = self.streaming_unavailable()
+        if unavailable is not None:
+            raise StreamingResyncRequired(stream, unavailable)
         if filtering is not None and filtering.has_advanced_rules():
             raise StreamingResyncRequired(
                 stream,
@@ -1362,7 +1416,7 @@ class MongoDataSource(BaseDataSource):
         state = self.streaming_position() or state
         cluster_time = state.get("cluster_time")
         position = {
-            "resume_after": state.get("resume_token"),
+            "resume_after": _resume_token(state.get("resume_token")),
             "start_at_operation_time": Timestamp(*cluster_time)
             if cluster_time
             else None,
@@ -1405,7 +1459,7 @@ class MongoDataSource(BaseDataSource):
                     )
                     if idle or unsaved_changes >= CHANGE_STREAM_CHECKPOINT_CHANGES:
                         yield StreamPosition(
-                            {"resume_token": token},
+                            {"resume_token": _stored_token(token)},
                             source_time=_token_time(token),
                         )
                         unsaved_changes = 0

@@ -379,18 +379,15 @@ class Connector:
             size=size,
             track_total_hits=True,
             sort=[{"@timestamp": "asc"}],
-            aggs={
-                "keys": {
-                    "cardinality": {"field": "dedupe_key", "precision_threshold": 40000}
-                }
-            },
+            # Counted exactly: a cardinality aggregation is an estimate above a few thousand values.
+            aggs={"keys": {"terms": {"field": "dedupe_key", "size": 65000}}},
         )
         if "hits" not in response:
             return 0, [], 0
         return (
             response["hits"]["total"]["value"],
             [h["_source"] for h in response["hits"]["hits"]],
-            response["aggregations"]["keys"]["value"],
+            len(response["aggregations"]["keys"]["buckets"]),
         )
 
     async def lifecycle(self):
@@ -445,3 +442,5 @@ async def run(main):
         if not failures
         else f"FAILED: {json.dumps(failures, indent=1)}"
     )
+    if failures:
+        sys.exit(1)

@@ -7,6 +7,7 @@ import asyncio
 import copy
 import hashlib
 import itertools
+import json
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from decimal import Decimal
@@ -55,6 +56,7 @@ from pymongo.errors import (
     OperationFailure,
 )
 
+from connectors.catalog import CatalogPublisher
 from connectors.dead_letter import framework_configuration
 from connectors.protocol import Connector
 from connectors.sources.mongo import MongoAdvancedRulesValidator, MongoDataSource
@@ -72,6 +74,7 @@ from connectors.sources.mongo.datasource import (
     MissingPrivilegeError,
     OplogGuard,
     StreamNotSelectedError,
+    _stored_token,
     _token_time,
     _token_timestamp,
     bson_type_name,
@@ -1317,6 +1320,31 @@ async def test_discover_returns_the_collection_as_one_stream(ping_response, mode
         )
     ]
     assert collection.find.call_kwargs == [{"limit": DISCOVER_SAMPLE_DOCUMENTS}]
+
+
+@pytest.mark.asyncio
+async def test_collection_that_cannot_be_read_keeps_its_published_catalog():
+    client = mongo_client({"operationTime": Timestamp(1700000000, 7)})
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.with_options.return_value = collection
+    collection.find = Mock(side_effect=OperationFailure("not authorized", code=13))
+    stream = {"name": STREAM, "primary_key": ["_id"]}
+    connector = Mock()
+    connector.id = "1"
+    connector.catalog = {"discovered_at": "earlier", "streams": [stream]}
+    connector.selected_streams = [{"name": STREAM, "sync_mode": "streaming"}]
+    connector.index.api.connector_update_catalog = AsyncMock()
+    connector.index.update = AsyncMock()
+
+    async with create_mongo_source() as source:
+        source.client = client
+        connector.configuration = source.configuration
+        assert not await CatalogPublisher(interval=0).publish(connector, source)
+
+    collection.find.assert_called_once()
+    connector.index.api.connector_update_catalog.assert_not_awaited()
+    connector.index.update.assert_not_awaited()
+    assert connector.catalog["streams"] == [stream]
 
 
 @pytest.mark.parametrize(
@@ -2624,6 +2652,40 @@ async def test_interrupted_full_sync_continues_its_change_stream_after_the_saved
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "streamed, continues_after",
+    [
+        ("826900000000000009AA", "826900000000000009AA"),
+        ("826900000000000003AA", "826900000000000005AA"),
+        (None, "826900000000000005AA"),
+    ],
+)
+async def test_interrupted_full_sync_does_not_repeat_changes_a_streaming_sync_applied(
+    streamed, continues_after
+):
+    docs = [{"_id": i} for i in range(1, 4)]
+    saved = Checkpoint(
+        STREAM,
+        {
+            "cluster_time": [1600000000, 1],
+            "after": position_of(2),
+            "read": 2,
+            "resume_token": {"_data": "826900000000000005AA"},
+        },
+    )
+    async with full_sync_source(docs, saved) as (source, collection):
+        collection.watch = Mock(return_value=fake_changes([None]))
+        source.client.start_session.return_value.operation_time = None
+        if streamed is not None:
+            source.set_streaming_position({"resume_token": {"_data": streamed}})
+        [item async for item in source.get_docs()]
+
+    assert collection.watch.call_args.kwargs["resume_after"] == {
+        "_data": continues_after
+    }
+
+
+@pytest.mark.asyncio
 async def test_full_sync_reads_its_change_stream_up_to_the_time_its_read_ended():
     read_until = Timestamp(0x69000000, 5)
     behind = change("update", 1, {"n": 1}, position="826900000000000004AA")
@@ -2863,6 +2925,66 @@ async def test_streaming_checkpoints_carry_the_time_of_the_resume_token():
     assert item.source_time == 0x69000000
 
 
+TYPE_BITS_TOKEN = {"_data": "8269000000000000012B", "_typeBits": b"\x82\x80\x00"}
+
+
+@pytest.mark.asyncio
+async def test_streaming_position_of_a_token_with_type_bits_is_json():
+    polls = [change("delete", 0.5), None]
+    async with streaming_source(polls, {"resume_token": {"_data": "start"}}) as (
+        source,
+        collection,
+        changes,
+    ):
+        poll = changes.try_next
+
+        async def try_next():
+            polled = await poll()
+            changes._resume_token = dict(TYPE_BITS_TOKEN)
+            return polled
+
+        changes.try_next = try_next
+        docs = source.get_docs_streaming()
+        async for item in docs:
+            if isinstance(item, StreamPosition):
+                break
+        await docs.aclose()
+
+    stored = json.loads(json.dumps(item.state))
+    assert stored["resume_token"]["_data"] == TYPE_BITS_TOKEN["_data"]
+    assert item.source_time == 0x69000000
+
+    async with streaming_source([None], stored) as (source, collection, _):
+        with pytest.raises(StreamingResyncRequired, match="was closed"):
+            [item async for item in source.get_docs_streaming()]
+
+    assert collection.watch.call_args.kwargs["resume_after"] == TYPE_BITS_TOKEN
+
+
+@pytest.mark.asyncio
+async def test_full_sync_stores_and_continues_from_a_token_with_type_bits():
+    docs = [{"_id": i} for i in range(1, 4)]
+    stored = json.loads(json.dumps(_stored_token(TYPE_BITS_TOKEN)))
+    saved = Checkpoint(
+        STREAM,
+        {
+            "cluster_time": [1600000000, 1],
+            "after": position_of(2),
+            "read": 2,
+            "resume_token": stored,
+        },
+    )
+    async with full_sync_source(docs, saved) as (source, collection):
+        changes = fake_changes([None])
+        changes._resume_token = dict(TYPE_BITS_TOKEN)
+        collection.watch = Mock(return_value=changes)
+        source.client.start_session.return_value.operation_time = None
+        items = [item async for item in source.get_docs()]
+
+    assert collection.watch.call_args.kwargs["resume_after"] == TYPE_BITS_TOKEN
+    json.dumps([item.state for item in items if isinstance(item, Checkpoint)])
+
+
 RELEASED_IDS = [
     (ObjectId("65f0c0ffee0000000000abcd"), "65f0c0ffee0000000000abcd"),
     ("order-17", "order-17"),
@@ -3012,6 +3134,17 @@ def test_connector_with_a_partial_configuration_keeps_the_released_ids():
 async def test_typed_ids_setting_that_is_stored_decides(stored):
     async with create_mongo_source(typed_document_ids=stored) as source:
         assert source.typed_ids is stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [True, False])
+async def test_source_without_typed_ids_says_why_it_can_not_stream(stored):
+    async with create_mongo_source(typed_document_ids=stored) as source:
+        reason = source.streaming_unavailable()
+
+    assert (reason is None) is stored
+    if not stored:
+        assert "'Document ids with the BSON type', which is off" in reason
 
 
 @pytest.mark.asyncio

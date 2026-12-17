@@ -123,6 +123,7 @@ A running job checks the connector every 5 seconds.
 | Any other configuration field (such as host, database, schema or tables) | The same, and the position is no longer valid: `position` is cleared, every stream is `snapshot: pending`, and the source releases what it held with the configuration the position was read with. The next full sync takes new snapshots |
 | A stream is selected for streaming | It gets an entry with `snapshot: pending` and is streamed after the next full sync. The other streams continue, `position` does not move |
 | The definition of a stream changed (primary key, cursor field) | Its entry goes back to `snapshot: pending` and it is not streamed until the next full sync. The other streams continue |
+| A selected stream is missing from the catalog, or the connector has no catalog | Its entry and its position stay as they are. A discovery that does not return a stream does not say that its primary key changed |
 | A stream is no longer selected for streaming | Its entry is removed |
 | The index name of the connector | The reader is suspended, the next claim copies the name to the job and fails as described under [Another index](#another-index) |
 | Connector deleted | The job ends as `error` and releases what streaming left on the backend |
@@ -131,7 +132,7 @@ Sync rules and pipelines are applied to documents as they are written. Documents
 
 Every source takes the snapshot of a stream in a full sync, which reads all selected streams. So a full sync is what brings a pending stream in, and it resets the start positions of all streams and clears `position`.
 
-A changed setting that changes document ids needs a full sync before the stream can continue. The SQL sources then fail the new job with `StreamingResyncRequired`, see [cdc/document-ids.md](cdc/document-ids.md#changing-it).
+A changed setting that changes document ids is such a configuration field: the job is suspended, its position is cleared, and it streams again after the next full sync, see [cdc/document-ids.md](cdc/document-ids.md#changing-it).
 
 ## Positions
 
@@ -139,7 +140,7 @@ The reader has one position, because one reader follows one change log. It is sa
 
 Every write of the job, a save of the position included, is sent with the sequence number the document was read with, and with the id of the worker and the write epoch of its claim. Elasticsearch only applies it to a document that still has all three. A worker that gets a conflict reads the document again. If it no longer names the claim of the worker, or the job is no longer running, the worker stops and saves nothing.
 
-The counters of the job and of its streams count the operations the source emitted, including repeated ones, since the start of the current generation. They stop at 2,147,483,647, which is what their fields hold, and a warning is logged once.
+The counters of the streams (`streams.<name>.indexed_document_count` and the others) count the operations the source emitted, including repeated ones, since the start of the current generation. `indexed_document_count` and `deleted_document_count` of the job count what Elasticsearch applied, as for every sync: an id that is written several times in one bulk request counts once, and a delete of a document that is not in the index does not count. The job can therefore show fewer deletes than its streams. They stop at 2,147,483,647, which is what their fields hold, and a warning is logged once.
 
 ### Lost position
 
