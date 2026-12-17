@@ -797,3 +797,73 @@ def test_explicit_long_idling_also_applies_after_an_error(set_env):
     service = JobSchedulingService(config)
 
     assert service.idling_after_error == 120
+
+
+async def _fail_recheck_by_ping_then_close(data_source, connector):
+    data_source.ping.side_effect = Exception("down")
+    data_source.close.side_effect = Exception("can't close")
+
+
+async def _fail_recheck_by_status_write(data_source, connector):
+    data_source.ping.side_effect = Exception("down")
+    connector.error.side_effect = Exception("write refused")
+
+
+async def _fail_recheck_by_cancellation(data_source, connector):
+    data_source.ping.side_effect = asyncio.CancelledError()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fail_recheck",
+    [
+        _fail_recheck_by_ping_then_close,
+        _fail_recheck_by_status_write,
+        _fail_recheck_by_cancellation,
+    ],
+)
+@patch("connectors.services.job_scheduling.get_source_klass")
+async def test_passed_check_does_not_outlive_a_recheck_that_did_not_pass(
+    get_source_klass_mock,
+    fail_recheck,
+    connector_index_mock,
+    sync_job_index_mock,
+    set_env,
+):
+    data_source = mock_data_source(get_source_klass_mock)
+    service = scheduling_service(connector_index_mock, sync_job_index_mock)
+    connector = mock_connector()
+
+    await service._schedule(connector)
+
+    connector.status = Status.CONFIGURED
+    await fail_recheck(data_source, connector)
+    try:
+        await service._schedule(connector)
+    except (Exception, asyncio.CancelledError):
+        pass
+
+    connector.status = Status.ERROR
+    connector.next_sync.return_value = datetime.now(timezone.utc)
+    await service._schedule(connector)
+
+    assert data_source.ping.await_count == 2
+    sync_job_index_mock.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@patch("connectors.services.job_scheduling.get_source_klass")
+async def test_close_failure_does_not_fail_a_check_that_passed(
+    get_source_klass_mock, connector_index_mock, sync_job_index_mock, set_env
+):
+    data_source = mock_data_source(get_source_klass_mock)
+    data_source.close.side_effect = Exception("can't close")
+    service = scheduling_service(connector_index_mock, sync_job_index_mock)
+    connector = mock_connector(next_sync=datetime.now(timezone.utc))
+
+    await service._schedule(connector)
+
+    connector.connected.assert_awaited_once()
+    connector.error.assert_not_awaited()
+    connector.log_warning.assert_called_once()
+    assert sync_job_index_mock.create.await_count == len(JOB_TYPES)

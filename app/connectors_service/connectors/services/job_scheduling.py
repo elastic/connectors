@@ -119,6 +119,8 @@ class JobSchedulingService(BaseService):
 
         if self._data_source_check_is_due(connector):
             checked_at = time.monotonic()
+            # A check that raises or gets cancelled must not leave an earlier pass in place.
+            self._data_source_checks[connector.id] = (checked_at, False)
             passed = await self._check_data_source(connector, source_klass)
             self._data_source_checks[connector.id] = (checked_at, passed)
 
@@ -199,7 +201,13 @@ class JobSchedulingService(BaseService):
             await connector.error(e)
             return False
         finally:
-            await data_source.close()
+            try:
+                await data_source.close()
+            except Exception as e:
+                connector.log_warning(
+                    f"Couldn't close the data source after checking it: {e}",
+                    exc_info=True,
+                )
         return True
 
     async def _run(self):
