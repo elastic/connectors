@@ -88,6 +88,7 @@ def index_mock(connector_ids=()):
         )
     )
     index.pending_jobs = Mock(side_effect=lambda **_: AsyncIterator([]))
+    index.has_pending_jobs = AsyncMock(return_value=False)
     return index
 
 
@@ -95,11 +96,11 @@ def index_mock(connector_ids=()):
 def indices(request):
     module = request.param
     connector_index, sync_job_index = index_mock(), index_mock()
-    # A scheduler poll reads the connectors, an execution poll searches the pending jobs.
+    # A scheduler poll reads the connectors, an execution poll asks whether a job is pending.
     connector_index.polls = (
         connector_index.supported_connectors
         if module == SCHEDULING
-        else sync_job_index.pending_jobs
+        else sync_job_index.has_pending_jobs
     )
     with (
         patch(f"{module}.ConnectorIndex", return_value=connector_index),
@@ -323,7 +324,7 @@ async def test_worker_mode_wakes_up_for_jobs_of_its_service_types(
     )
     connector_index = index_mock(connector_ids=["known"])
     sync_job_index = index_mock()
-    connector_index.polls = sync_job_index.pending_jobs
+    connector_index.polls = sync_job_index.has_pending_jobs
     service = make_service(service_klass, service_types=["mongodb"])
     service.connectors = {}
 
@@ -360,6 +361,7 @@ def failing_poll(service_klass, indices):
         if service_klass is JobSchedulingService
         else indices.polls
     )
+    poll.works = poll.side_effect
     poll.side_effect = Exception("no index")
     return poll
 
@@ -407,7 +409,7 @@ async def test_failed_poll_is_followed_by_a_wait_for_changes_when_it_works_again
 
     running = asyncio.ensure_future(service.run())
     await asyncio.sleep(0.05)
-    poll.side_effect = lambda **_: AsyncIterator([])
+    poll.side_effect = poll.works
     await asyncio.sleep(0.2)
 
     assert es.held == 1
@@ -444,7 +446,7 @@ async def test_idle_execution_service_holds_one_request_and_searches_nothing(
     indices.supported_connectors.assert_not_called()
 
     await asyncio.sleep(0.3)
-    # Every interval that passes without a change is one request and one search for pending jobs.
+    # Every interval that passes without a change is one request and one search that returns no document.
     idle_intervals = len(es.requests) - requests
     assert 2 <= idle_intervals <= 4
     assert indices.polls.call_count - polls in (idle_intervals - 1, idle_intervals)
@@ -469,14 +471,19 @@ async def test_woken_execution_service_searches_jobs_before_it_reads_connectors(
     pending = []
     connector_index, sync_job_index = index_mock(), index_mock()
 
+    async def _has_pending_jobs(_job_types):
+        calls.append("has_pending_jobs")
+        return bool(pending)
+
     def _pending_jobs(**kwargs):
         calls.append(("pending_jobs", kwargs["connector_ids"]))
         return AsyncIterator(list(pending))
 
     def _supported_connectors(**_):
-        calls.append(("supported_connectors",))
+        calls.append("supported_connectors")
         return AsyncIterator([Mock(id="native")])
 
+    sync_job_index.has_pending_jobs = AsyncMock(side_effect=_has_pending_jobs)
     sync_job_index.pending_jobs = Mock(side_effect=_pending_jobs)
     connector_index.supported_connectors = Mock(side_effect=_supported_connectors)
     service = make_service(service_klass, service_types=["mongodb"])
@@ -488,7 +495,7 @@ async def test_woken_execution_service_searches_jobs_before_it_reads_connectors(
     ):
         running = asyncio.ensure_future(service.run())
         await asyncio.sleep(0.05)
-        assert set(calls) == {("pending_jobs", None)}
+        assert set(calls) == {"has_pending_jobs"}
         calls.clear()
 
         # The service has not read this connector yet, a job only names it.
@@ -496,19 +503,29 @@ async def test_woken_execution_service_searches_jobs_before_it_reads_connectors(
             "job-1", connector_id="native", job_type=job_type, status="completed"
         )
         await asyncio.sleep(0.05)
-        assert calls == [("supported_connectors",), ("pending_jobs", None)]
+        assert calls == ["supported_connectors", "has_pending_jobs"]
         calls.clear()
 
-        mine, other = Mock(connector_id="native"), Mock(connector_id="other")
-        pending.extend([other, mine])
+        mine = Mock(connector_id="native")
+        pending.append(mine)
         es.put_job("job-2", connector_id="native", job_type=job_type, status="pending")
         await asyncio.sleep(0.05)
-        assert calls == [("pending_jobs", None), ("supported_connectors",)]
+        assert calls == [
+            "has_pending_jobs",
+            "supported_connectors",
+            ("pending_jobs", ["native"]),
+        ]
         service._sync.assert_awaited_once_with(mine)
         calls.clear()
+        pending.clear()
 
-        # The other connector was found to be someone else's, its jobs are no reason to search.
+        # A job of a connector we have not seen makes us read the connectors once, and it is someone else's.
         es.put_job("job-3", connector_id="other", job_type=job_type, status="pending")
+        await asyncio.sleep(0.05)
+        assert calls == ["supported_connectors"]
+        calls.clear()
+
+        es.put_job("job-4", connector_id="other", job_type=job_type, status="pending")
         await asyncio.sleep(0.05)
         assert calls == []
 
