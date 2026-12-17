@@ -3,18 +3,19 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+import functools
 from functools import cached_property
 
 from connectors.es.client import License
 from connectors.es.index import DocumentNotFoundError
-from connectors.es.index_watcher import IndexWatch, IndexWatcher
+from connectors.es.index_watcher import IndexWatcher, Watch
 from connectors.es.license import requires_platinum_license
 from connectors.protocol import (
-    JOBS_INDEX,
     ConnectorIndex,
     DataSourceError,
     SyncJobIndex,
-    job_execution_wake_up_query,
+    is_supported_connector,
+    job_execution_wake_up,
 )
 from connectors.services.base import BaseService
 from connectors.sync_job_runner import SyncJobRunner
@@ -29,6 +30,7 @@ class JobExecutionService(BaseService):
         self.idling = self.service_config["idling"]
         self.source_list = config["sources"]
         self.sync_job_pool = ConcurrentTasks(max_concurrency=self.max_concurrency)
+        self._supported_connector_ids = set(self.connectors.keys())
 
     def stop(self):
         super().stop()
@@ -53,9 +55,25 @@ class JobExecutionService(BaseService):
     def should_execute(self, connector, sync_job):
         raise NotImplementedError()
 
-    def _wake_up_query(self, native_service_types, connector_ids):
-        return job_execution_wake_up_query(
-            self.job_types, native_service_types, connector_ids
+    @property
+    def _watched_job_types(self):
+        job_types = self.job_types
+        return job_types if isinstance(job_types, list) else [str(job_types)]
+
+    def _job_wakes_up(self, job):
+        return job_execution_wake_up(job, self._watched_job_types)
+
+    def _wake_up(self, native_service_types, connector_ids, connectors, sync_jobs):
+        # A job only names its connector, so we keep the ids of the connectors we handle.
+        self._supported_connector_ids.update(
+            connector["id"]
+            for connector in connectors
+            if is_supported_connector(connector, native_service_types, connector_ids)
+        )
+        return any(
+            job.get("connector_id") in self._supported_connector_ids
+            and self._job_wakes_up(job)
+            for job in sync_jobs
         )
 
     async def _jobs_to_run(self, connector_ids):
@@ -129,12 +147,14 @@ class JobExecutionService(BaseService):
         self.index_watcher = IndexWatcher(
             self.es_config,
             self.service_config,
-            [
-                IndexWatch(
-                    JOBS_INDEX,
-                    self._wake_up_query(native_service_types, connector_ids),
-                )
-            ],
+            Watch(
+                relevant=functools.partial(
+                    self._wake_up, native_service_types, connector_ids
+                ),
+                connector_ids=tuple(connector_ids),
+                service_types=tuple(native_service_types),
+                job_types=tuple(self._watched_job_types),
+            ),
             self.logger,
         )
 
@@ -155,6 +175,7 @@ class JobExecutionService(BaseService):
                             connector_ids=connector_ids,
                         )
                     ]
+                    self._supported_connector_ids.update(supported_connector_ids)
 
                     if len(supported_connector_ids) == 0:
                         self.logger.debug(
