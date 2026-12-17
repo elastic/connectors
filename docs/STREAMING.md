@@ -130,7 +130,7 @@ Sync rules and pipelines are applied to documents as they are written. Documents
 
 Every source takes the snapshot of a stream in a full sync, which reads all selected streams. So a full sync is what brings a pending stream in, and it resets the start positions of all streams and clears `position`.
 
-A changed setting that changes document ids needs a full sync before the stream can continue. The SQL sources then fail the new job with `StreamingResyncRequired`, see [cdc/document-ids.md](cdc/document-ids.md#changing-it).
+A changed setting that changes document ids is such a configuration field: the job is suspended, its position is cleared, and it streams again after the next full sync, see [cdc/document-ids.md](cdc/document-ids.md#changing-it).
 
 ## Positions
 
