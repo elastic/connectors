@@ -177,8 +177,11 @@ class MSSQLDataSource(BaseDataSource):
                 await self.mssql_client.get_table_primary_key(table)
             )
         primary_key_columns = sorted(primary_key_columns)
-        return map_column_names(
-            column_names=primary_key_columns, schema=self.schema, tables=tables
+        return (
+            map_column_names(
+                column_names=primary_key_columns, schema=self.schema, tables=tables
+            ),
+            primary_key_columns,
         )
 
     async def yield_rows_for_query(self, primary_key_columns, tables, query=None):
@@ -186,14 +189,17 @@ class MSSQLDataSource(BaseDataSource):
             streamer = self.mssql_client.data_streamer(table=tables[0])
         else:
             streamer = self.mssql_client.data_streamer(query=query)
-        column_names = await anext(streamer)
-        column_names = map_column_names(
-            column_names=column_names, schema=self.schema, tables=tables
-        )
-
-        missing = set(primary_key_columns) - set(column_names)
+        raw_column_names = await anext(streamer)
+        returned = {column.lower() for column in raw_column_names}
+        missing = {
+            column for column in primary_key_columns if column.lower() not in returned
+        }
         if missing:
             raise QueryIdColumnsError.not_returned(tables, query, missing)
+
+        column_names = map_column_names(
+            column_names=raw_column_names, schema=self.schema, tables=tables
+        )
 
         async for row in streamer:
             row = dict(zip(column_names, row, strict=True))
@@ -245,10 +251,15 @@ class MSSQLDataSource(BaseDataSource):
             raise
 
     async def _yield_docs_custom_query(self, tables, query, id_columns=None):
-        primary_key_columns = await self.get_primary_key(tables=tables)
+        mapped_primary_key_columns, primary_key_columns = await self.get_primary_key(
+            tables=tables
+        )
 
         if id_columns:
             primary_key_columns = id_columns
+            mapped_primary_key_columns = map_column_names(
+                column_names=id_columns, schema=self.schema, tables=tables
+            )
 
         if not primary_key_columns:
             raise QueryIdColumnsError.no_key(tables, query)
@@ -276,7 +287,7 @@ class MSSQLDataSource(BaseDataSource):
             tables=tables,
             query=query,
         ):
-            doc_id = f"{self.database}_{self.schema}_{hash_id(list(tables), row, primary_key_columns)}"
+            doc_id = f"{self.database}_{self.schema}_{hash_id(list(tables), row, mapped_primary_key_columns)}"
 
             yield self.serialize(
                 doc=self.row2doc(
@@ -288,7 +299,7 @@ class MSSQLDataSource(BaseDataSource):
         row_count = await self.mssql_client.get_table_row_count(table=table)
         if row_count > 0:
             # Query to get the table's primary key
-            keys = await self.get_primary_key(tables=[table])
+            keys, raw_keys = await self.get_primary_key(tables=[table])
             if keys:
                 try:
                     last_update_time = (
@@ -300,7 +311,7 @@ class MSSQLDataSource(BaseDataSource):
                     )
                     last_update_time = None
                 async for row in self.yield_rows_for_query(
-                    primary_key_columns=keys, tables=[table]
+                    primary_key_columns=raw_keys, tables=[table]
                 ):
                     doc_id = (
                         f"{self.database}_{self.schema}_{hash_id([table], row, keys)}"
@@ -339,11 +350,6 @@ class MSSQLDataSource(BaseDataSource):
                 query = rule.get("query")
                 tables = rule.get("tables")
                 id_columns = rule.get("id_columns", [])
-
-                if id_columns:
-                    id_columns = map_column_names(
-                        column_names=id_columns, schema=self.schema, tables=tables
-                    )
 
                 async for row in self.fetch_documents_from_query(
                     tables=tables, query=query, id_columns=id_columns

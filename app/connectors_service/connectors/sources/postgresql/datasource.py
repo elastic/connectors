@@ -306,10 +306,15 @@ class PostgreSQLDataSource(BaseDataSource):
             raise
 
     async def _yield_docs_custom_query(self, tables, query, id_columns):
-        primary_key_columns, _ = await self.get_primary_key(tables=tables)
+        mapped_primary_key_columns, primary_key_columns = await self.get_primary_key(
+            tables=tables
+        )
 
         if id_columns:
             primary_key_columns = id_columns
+            mapped_primary_key_columns = map_column_names(
+                column_names=id_columns, schema=self.schema, tables=tables
+            )
 
         if not primary_key_columns:
             raise QueryIdColumnsError.no_key(tables, query)
@@ -335,7 +340,7 @@ class PostgreSQLDataSource(BaseDataSource):
         async for row in self.yield_rows_for_query(
             primary_key_columns=primary_key_columns, tables=tables, query=query
         ):
-            doc_id = f"{self.database}_{self.schema}_{hash_id(list(tables), row, primary_key_columns)}"
+            doc_id = f"{self.database}_{self.schema}_{hash_id(list(tables), row, mapped_primary_key_columns)}"
 
             yield self.serialize(
                 doc=self.row2doc(
@@ -365,7 +370,7 @@ class PostgreSQLDataSource(BaseDataSource):
                     )
                     last_update_time = None
                 async for row in self.yield_rows_for_query(
-                    primary_key_columns=keys,
+                    primary_key_columns=order_by_columns,
                     tables=[table],
                     row_count=row_count,
                     order_by_columns=order_by_columns,
@@ -402,14 +407,17 @@ class PostgreSQLDataSource(BaseDataSource):
             )
         else:
             streamer = self.postgresql_client.data_streamer(query=query)
-        column_names = await anext(streamer)
-        column_names = map_column_names(
-            column_names=column_names, schema=self.schema, tables=tables
-        )
-
-        missing = set(primary_key_columns) - set(column_names)
+        raw_column_names = await anext(streamer)
+        returned = {column.lower() for column in raw_column_names}
+        missing = {
+            column for column in primary_key_columns if column.lower() not in returned
+        }
         if missing:
             raise QueryIdColumnsError.not_returned(tables, query, missing)
+
+        column_names = map_column_names(
+            column_names=raw_column_names, schema=self.schema, tables=tables
+        )
 
         async for row in streamer:
             row = dict(zip(column_names, row, strict=True))
@@ -431,10 +439,6 @@ class PostgreSQLDataSource(BaseDataSource):
                 query = rule.get("query")
                 tables = rule.get("tables")
                 id_columns = rule.get("id_columns")
-                if id_columns:
-                    id_columns = map_column_names(
-                        column_names=id_columns, schema=self.schema, tables=tables
-                    )
                 async for row in self.fetch_documents_from_query(
                     tables=tables, query=query, id_columns=id_columns
                 ):
