@@ -43,6 +43,22 @@ class StreamingSyncJobExecutionService(JobExecutionService):
     def _job_wakes_up(self, job):
         return streaming_execution_wake_up(job)
 
+    async def _poll(self, native_service_types, connector_ids):
+        self.logger.debug(
+            f"Polling every {self.idling} seconds for {self.display_name}"
+        )
+        # The streaming job of a connector is read by an id that comes from the connector, so the connectors are read first.
+        supported_connector_ids = await self._read_supported_connector_ids(
+            native_service_types, connector_ids
+        )
+        if len(supported_connector_ids) == 0:
+            self.logger.debug(
+                f"There's no supported connectors found with native service types [{', '.join(native_service_types)}] or connector ids [{', '.join(connector_ids)}]"
+            )
+            return
+        async for sync_job in self._jobs_to_run(sorted(supported_connector_ids)):
+            await self._sync(sync_job)
+
     async def _jobs_to_run(self, connector_ids):
         async for sync_job in super()._jobs_to_run(connector_ids):
             yield sync_job
