@@ -84,7 +84,7 @@ class IndexWatcher:
         )
         self._enabled = bool(service_config.get("wait_for_changes", True))
         self._client = ESClient(es_config) if self._enabled else None
-        self._checkpoints = None
+        self._checkpoints = dict.fromkeys(INDICES, NO_CHECKPOINT)
         self._supported = False
         self._unavailable_until = None
         self._last_wake_up = None
@@ -176,14 +176,6 @@ class IndexWatcher:
             next_request_at = max(started, self._last_wake_up + self._min_interval)
 
         while True:
-            if self._checkpoints is None:
-                await self._start()
-                await asyncio.sleep(
-                    max(min(next_request_at, deadline) - time.monotonic(), 0)
-                )
-                # The poll before this wait may have missed what was written before the starting point.
-                return WakeUp.ADVANCED
-
             hold = min(deadline - max(time.monotonic(), next_request_at), MAX_HOLD)
             if hold <= 0:
                 return WakeUp.TIMEOUT
@@ -214,44 +206,39 @@ class IndexWatcher:
             raise
         return response["supported"] is True
 
-    async def _start(self):
-        response = await self._post({})
-        self._mark_available()
-        self._checkpoints = dict(response["checkpoints"])
-
     async def _changed(self, hold):
-        checkpoints = self._checkpoints or {}
-        missing = [index for index in INDICES if checkpoints[index] == NO_CHECKPOINT]
+        asked = self._checkpoints
         response = await self._post(
             {
-                # 0 for an index that does not exist makes the request wait for it.
-                "checkpoints": {index: max(checkpoints[index], 0) for index in INDICES},
+                "checkpoints": asked,
                 **self._watch.filters(),
                 "timeout": f"{max(int(hold * 1000), 1)}ms",
                 "size": SIZE,
-                # The first write to a new index is left out of the answer, so we have to see every answer.
-                "wait_for_match": not missing,
+                "wait_for_match": True,
             },
             hold,
         )
         self._mark_available()
 
         found = dict(response["checkpoints"])
-        replaced = any(found[index] < checkpoints[index] for index in INDICES)
-        created = any(found[index] > NO_CHECKPOINT for index in missing)
         self._checkpoints = found
         if response["timed_out"]:
             return False
 
+        # The answer has no documents for an index we had no checkpoint for, or whose checkpoint went backwards.
+        unknown = any(
+            asked[index] == NO_CHECKPOINT or found[index] < asked[index]
+            for index in INDICES
+            if found[index] != asked[index]
+        )
         truncated = response.get("truncated") or {}
         return (
-            replaced
-            or created
+            unknown
             or any(truncated.get(index) for index in INDICES)
             or self._watch.relevant(response["connectors"], response["sync_jobs"])
         )
 
-    async def _post(self, body, hold=0):
+    async def _post(self, body, hold):
         return await self._request(hold).perform_request(
             "POST",
             WAIT_PATH,
