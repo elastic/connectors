@@ -195,6 +195,8 @@ class SyncJobRunner:
         self._job_streams = JobStreamReporter(sync_job)
         self._start_time = None
         self._saved_position = None
+        # `True` once the streaming job is claimed, `False` when the claim raised.
+        self.streaming_claim = None
         # The generation of the streaming job its reader was started with.
         self._generation = None
         self._counter_base = {}
@@ -455,7 +457,12 @@ class SyncJobRunner:
 
     async def _claim(self, job_type, sync_cursor):
         if job_type == JobType.STREAMING:
-            return await self._claim_streaming_sync()
+            try:
+                return await self._claim_streaming_sync()
+            except Exception:
+                if self._fence is None:
+                    self.streaming_claim = False
+                raise
         await self.sync_job.claim(sync_cursor=sync_cursor)
         self.sync_job.log_debug("Successfully claimed the sync job.")
         if self._checkpointing_source():
@@ -835,6 +842,7 @@ class SyncJobRunner:
             for name, stream in job.streams.items()
         }
         await self._start_fence(write_epoch, mark)
+        self.streaming_claim = True
 
         # The job is in progress by now, so a content sync that starts later waits for it.
         if await self._content_sync_waiting_or_running():

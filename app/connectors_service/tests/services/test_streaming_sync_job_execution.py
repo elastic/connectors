@@ -3,6 +3,7 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+import asyncio
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -197,3 +198,80 @@ async def test_poll_does_not_start_a_job_while_a_content_sync_waits(service):
 
     service.sync_job_index.content_sync_waiting_or_running.assert_awaited_once_with("1")
     start.assert_not_awaited()
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+
+async def poll_every_second(service, clock, seconds, claims):
+    """Offers the job to the service once a second. Returns the seconds at which it tried to claim it."""
+    sync_job = job("pending")
+    sync_job.service_type = "fake"
+    attempts = []
+
+    class Runner:
+        def __init__(self, **_):
+            self.streaming_claim = None
+
+        async def execute(self):
+            attempts.append(int(clock.now - start))
+            self.streaming_claim = claims.pop(0)
+
+    start = clock.now
+    with (
+        patch("connectors.services.job_execution.SyncJobRunner", Runner),
+        patch(
+            "connectors.services.job_execution.requires_platinum_license",
+            return_value=False,
+        ),
+        patch.object(service, "should_execute", return_value=True),
+    ):
+        for _ in range(seconds):
+            await service._sync(sync_job)
+            await asyncio.gather(*service.sync_job_pool.tasks)
+            await asyncio.sleep(0)
+            clock.now += 1
+    return attempts
+
+
+@pytest.fixture
+def clock(service):
+    service.source_list = {"fake": "tests.fake_sources:FakeSource"}
+    service.connector_index = Mock(fetch_by_id=AsyncMock())
+    service.sync_job_index.content_sync_waiting_or_running = AsyncMock(
+        return_value=False
+    )
+    clock = Clock()
+    with patch("connectors.services.streaming_sync_job_execution.time", clock):
+        yield clock
+
+
+@pytest.mark.asyncio
+async def test_claim_that_keeps_failing_is_retried_with_the_restart_delays(
+    service, clock
+):
+    attempts = await poll_every_second(service, clock, 2000, [False] * 2000)
+
+    assert attempts == [0, 15, 45, 105, 225, 465, 945, 1845]
+
+
+@pytest.mark.asyncio
+async def test_claim_that_succeeds_ends_the_delay(service, clock):
+    claims = [False, False, True, False, False]
+
+    attempts = await poll_every_second(service, clock, 100, claims + [None] * 100)
+
+    # The third claim holds the job, and the failure after it waits as a first one does.
+    assert attempts[:6] == [0, 15, 45, 46, 61, 91]
+
+
+@pytest.mark.asyncio
+async def test_claim_that_another_worker_won_is_not_delayed(service, clock):
+    attempts = await poll_every_second(service, clock, 5, [None] * 5)
+
+    assert attempts == [0, 1, 2, 3, 4]

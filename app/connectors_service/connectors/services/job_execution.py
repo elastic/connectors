@@ -181,6 +181,7 @@ class JobExecutionService(BaseService):
             )
         else:
             self._failed_jobs.watch(sync_job.id, task)
+            self._job_started(sync_job, sync_job_runner, task)
 
     async def _poll(self, native_service_types, connector_ids):
         self.logger.debug(
@@ -203,6 +204,9 @@ class JobExecutionService(BaseService):
             self._remember(sync_job.connector_id, supported)
             if supported:
                 await self._sync(sync_job)
+
+    def _job_started(self, sync_job, sync_job_runner, task):
+        pass
 
     async def _run(self):
         self.connector_index = ConnectorIndex(self.es_config)
