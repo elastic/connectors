@@ -6,7 +6,7 @@
 # Stages, all of them without arguments: single v6.0 v8.0 v7 misc6 upgrade typed job fence nolongpoll deadletter
 # Output: $MDBH_FINAL (default logs/final next to this script), one .out per scenario. Service logs go to $MDBH_FINAL/work.
 # upgrade and typed need MDBH_OLD_DIR, deadletter needs DLQ_ES_URL (an Elasticsearch with security, see ../../dead_letter/hardening).
-# The soak is not part of it: soak3.py --hours 4.
+# The soak is not part of it: soak3.py --hours 4. MDBH_RESUME=1 skips the scenarios whose output is already in $MDBH_FINAL.
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
 PY=${PY:-$(cd ../../../../.. && pwd)/.venv/bin/python}
@@ -24,6 +24,9 @@ containers() {
 run() {
   label=$1
   shift
+  if [ -n "$MDBH_RESUME" ] && [ -f "$L/$label.out" ]; then
+    return
+  fi
   echo "$(date +%H:%M:%S) $label"
   "$PY" -u "$@" > "$L/$label.out" 2>&1
   containers | xargs docker rm -f -v > /dev/null 2>&1
@@ -32,6 +35,9 @@ run() {
 
 brackets() {
   label=$1
+  if [ -n "$MDBH_RESUME" ] && [ -f "$L/$label.out" ]; then
+    return
+  fi
   "$PY" -u -c "import harness as h; h.start_single(f'{h.PREFIX}-r2-mongo', h.port(16))" > "$L/$label.out" 2>&1
   for flags in "" "--collation" "--clustered" "--big --chunk 4" "--big --chunk 1000"; do
     "$PY" -u r2_brackets.py "mongodb://localhost:$((base + 16))/?directConnection=true" --direct $flags >> "$L/$label.out" 2>&1
