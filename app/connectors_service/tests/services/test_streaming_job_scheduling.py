@@ -318,7 +318,7 @@ async def test_turning_streaming_on_again_resumes_from_the_position(
 
     assert job["status"] == JobStatus.PENDING.value
     assert job["generation"] == 2
-    assert job["release_at"] is None
+    assert job.get("release_at") is None
     assert job["position"] == {"offset": 7}
     assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
     assert events(connector_index)[-1] == (
@@ -343,6 +343,7 @@ async def test_paused_job_is_released_when_its_deadline_has_passed(
     assert job["position"] is None
     assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_PENDING
     assert job["streams"][STREAM]["start_position"] == start_position(SNAPSHOT)
+    bridge_only(connector_index, "that a job which stays off was released")
     assert job["release_at"] is None
     assert source.released == [("1", "one")]
     assert "not turned on again in time" in events(connector_index)[-1][2]
@@ -386,6 +387,7 @@ async def test_failed_release_of_a_paused_job_is_tried_again(
     monkeypatch.undo()
     monkeypatch.setattr(FakeStreamingSource, "released", [])
     await schedule(connector_index)
+    bridge_only(connector_index, "that a job which stays off was released")
     assert job["release_at"] is None
     assert FakeStreamingSource.released == [("1", "one")]
 
@@ -402,6 +404,7 @@ async def test_job_without_a_stream_to_resume_is_released_at_once(
     assert job["status"] == JobStatus.CANCELED.value
     assert job["streams"] == {}
     assert job["position"] is None
+    bridge_only(connector_index, "that a job which stays off was released")
     assert job["release_at"] is None
     assert source.released == [("1", "one")]
 

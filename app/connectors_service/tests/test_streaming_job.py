@@ -435,7 +435,6 @@ async def test_api_store_uses_the_endpoints_of_the_streaming_job():
             {
                 "worker_id": "scheduler",
                 "write_epoch": 3,
-                "release_at": None,
                 "if_seq_no": 4,
                 "if_primary_term": 1,
             },
@@ -444,6 +443,46 @@ async def test_api_store_uses_the_endpoints_of_the_streaming_job():
     assert stored(jobs)["status"] == "pending"
     assert stored(jobs)["generation"] == 2
     assert "error" not in stored(jobs)
+
+
+async def test_api_store_leaves_out_what_the_checkpoint_endpoint_refuses_as_null():
+    jobs = FakeJobsServer(api=True)
+    jobs.connectors["1"] = {
+        "index_name": INDEX,
+        "service_type": "fake_streaming",
+        "configuration": {},
+        "scheduling": {"streaming": {"enabled": True}},
+    }
+    job = await create(jobs)
+    epoch = await job.take("A", doc={"status": "in_progress", "position": {"lsn": 1}})
+
+    await job.owner_write(
+        ("A", epoch),
+        doc={
+            "position": None,
+            "checkpointed_at": None,
+            "status": "in_progress",
+            "error": None,
+            "release_at": None,
+            "restart": None,
+        },
+        streams={"t": {"status": "in_progress", "error": None}, "gone": None},
+    )
+
+    assert jobs.requests[-1] == (
+        "PUT",
+        "/_connector/_sync_job/1-streaming/_checkpoint",
+        {
+            "worker_id": "A",
+            "write_epoch": 1,
+            "position": None,
+            "status": "in_progress",
+            "streams": {"t": {"status": "in_progress", "error": None}, "gone": None},
+            "if_seq_no": 1,
+            "if_primary_term": 1,
+        },
+    )
+    assert stored(jobs)["position"] is None
 
 
 async def test_api_store_keeps_the_copy_of_the_connector_while_streaming_is_off():

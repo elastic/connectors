@@ -61,6 +61,7 @@ CAPABILITIES = (
     ),
 )
 # The fields the job level checkpoint of the connector API takes, the others are only stored by the bridge.
+# The endpoint answers 400 to a null in any of them except `position`.
 CHECKPOINT_FIELDS = (
     "worker_id",
     "write_epoch",
@@ -209,7 +210,9 @@ class ApiStreamingJobStore:
       starts a new generation and moves a job that ended back to `pending`
 
     What the endpoints do not take is left out: `events`, the counters and the rejected
-    documents of the job, and the copy of the connector at a claim. Elasticsearch does not
+    documents of the job, the copy of the connector at a claim, and a field that is set to
+    `None` other than `position`. Elasticsearch removes `error` when the status changes and
+    `release_at` when a job leaves `error` or `canceled`. Elasticsearch does not
     look at `lease_expires_at`, so a claim is refused here, by the clock of this host.
     """
 
@@ -291,7 +294,11 @@ class ApiStreamingJobStore:
                     job_id, doc, seq_no, primary_term
                 )
 
-            body = {key: doc[key] for key in CHECKPOINT_FIELDS if key in doc}
+            body = {
+                key: doc[key]
+                for key in CHECKPOINT_FIELDS
+                if key in doc and (doc[key] is not None or key == "position")
+            }
             body |= params.get("owner") or {}
             if "write_epoch" in doc:
                 # A worker that raises the epoch for the next claim stays the owner with it.
