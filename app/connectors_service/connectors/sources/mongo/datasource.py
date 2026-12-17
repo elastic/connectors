@@ -1358,15 +1358,21 @@ class MongoDataSource(BaseDataSource):
 
         return None
 
+    def streaming_unavailable(self):
+        """Why no stream of this configuration starts, which the scheduler puts on a streaming job that waits."""
+        if self.typed_ids:
+            return None
+        return (
+            f"streaming needs the setting '{TYPED_IDS_LABEL}', which is off. "
+            "With the ids of earlier versions two documents can share one Elasticsearch document, and deleting one would remove the other. "
+            "Turn the setting on"
+        )
+
     async def get_docs_streaming(self, filtering=None):
         stream = self._stream_name()
-        if not self.typed_ids:
-            raise StreamingResyncRequired(
-                stream,
-                f"streaming needs the setting '{TYPED_IDS_LABEL}', which is off. "
-                "With the ids of earlier versions two documents can share one Elasticsearch document, and deleting one would remove the other. "
-                "Turn the setting on",
-            )
+        unavailable = self.streaming_unavailable()
+        if unavailable is not None:
+            raise StreamingResyncRequired(stream, unavailable)
         if filtering is not None and filtering.has_advanced_rules():
             raise StreamingResyncRequired(
                 stream,

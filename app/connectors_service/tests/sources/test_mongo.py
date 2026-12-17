@@ -3041,6 +3041,17 @@ async def test_typed_ids_setting_that_is_stored_decides(stored):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [True, False])
+async def test_source_without_typed_ids_says_why_it_can_not_stream(stored):
+    async with create_mongo_source(typed_document_ids=stored) as source:
+        reason = source.streaming_unavailable()
+
+    assert (reason is None) is stored
+    if not stored:
+        assert "'Document ids with the BSON type', which is off" in reason
+
+
+@pytest.mark.asyncio
 async def test_full_sync_without_typed_ids_stores_no_position():
     docs = [{"_id": i} for i in range(1, 4)]
     async with full_sync_source(docs, typed_document_ids=False) as (source, collection):
