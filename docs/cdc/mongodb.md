@@ -8,6 +8,8 @@ Streaming is a proof of concept. Read [Limits](#limits) before relying on it.
 
 One connector syncs one collection. The stream is named `<database>.<collection>`.
 
+The connector talks to MongoDB with the asynchronous client of PyMongo (`pymongo.AsyncMongoClient`), called the driver on this page. One client serves a job and is closed when the job ends. Every read of a full sync and of a change stream, including the command that opens the stream, has a time limit of 2 minutes.
+
 ### Full sync
 
 1. The connector opens a causally consistent session and sends `ping`. The `operationTime` of the answer is the start position.
@@ -145,7 +147,7 @@ Schedule full syncs next to streaming. A full sync repairs what the stream can't
 - A replica set or a sharded cluster. Tested with MongoDB 6.0, 7.0 and 8.0, each as replica set and as sharded cluster.
 - An oplog that covers the longest time the stream can be away: a service outage, the time between two attempts of an interrupted full sync, and the 5 minutes a failing change stream is retried. See [Oplog window](#oplog-window).
 - For sharded clusters connect to `mongos`. Every shard has to be reachable for full and streaming syncs.
-- TLS: `ssl_enabled` with the certificate authority in `ssl_ca` for a private CA. A `mongodb+srv://` host works, `ssl_enabled` decides about TLS for it too.
+- TLS: `ssl_enabled` with the certificate authority in `ssl_ca` for a private CA. A `mongodb+srv://` host works, `ssl_enabled` decides about TLS for it too. The certificate authority is kept in a temporary file while the client is open, because the driver reads it again when it resolves a `mongodb+srv://` host, and is removed when the client is closed.
 - Client certificates (x.509) have no configuration field. They work through the options of the host, with the key file on the machine of the connector service and user and password left empty: `mongodb://host/?authMechanism=MONGODB-X509&authSource=%24external&tlsCertificateKeyFile=/path/client.pem`.
 
 ### Privileges
