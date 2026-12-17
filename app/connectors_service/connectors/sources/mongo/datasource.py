@@ -14,6 +14,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal
 from tempfile import NamedTemporaryFile
+from typing import Any
 from uuid import UUID
 
 import bson
@@ -51,7 +52,7 @@ from connectors_sdk.source import (
     StreamingResyncRequired,
     StreamPosition,
 )
-from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import AsyncMongoClient
 from pymongo.errors import (
     ConfigurationError,
     ConnectionFailure,
@@ -414,7 +415,7 @@ class SessionRead:
         client = self._source.get_client()
         configuration = self._source.configuration
         self.collection = client[configuration["database"]][configuration["collection"]]
-        self.session = await client.start_session(causal_consistency=True)
+        self.session = client.start_session(causal_consistency=True)
 
     async def reopen(self):
         """Replaces the client and its connections, and continues the session at the time the old one had reached.
@@ -473,13 +474,14 @@ class ChangeTail:
                     if self.token is not None
                     else self._start
                 )
-                self._changes = self._read.collection.watch(
-                    CHANGE_STREAM_PIPELINE,
-                    full_document="updateLookup",
-                    max_await_time_ms=TAIL_MAX_AWAIT_MS,
-                    session=self._read.session,
-                    **start,
-                )
+                with pymongo.timeout(READ_TIMEOUT_SECONDS):
+                    self._changes = await self._read.collection.watch(
+                        CHANGE_STREAM_PIPELINE,
+                        full_document="updateLookup",
+                        max_await_time_ms=TAIL_MAX_AWAIT_MS,
+                        session=self._read.session,
+                        **start,
+                    )
             while True:
                 with pymongo.timeout(READ_TIMEOUT_SECONDS):
                     change = await self._changes.try_next()
@@ -564,6 +566,7 @@ class MongoDataSource(BaseDataSource):
         self._out_of_range_dates = 0
         self._out_of_range_documents = 0
         self._ambiguous_ids = 0
+        self._certfile = None
 
     @classmethod
     def get_default_configuration(cls):
@@ -714,7 +717,6 @@ class MongoDataSource(BaseDataSource):
         return self.client
 
     def _create_client(self):
-        certfile = ""
         try:
             client_params = {}
 
@@ -742,22 +744,21 @@ class MongoDataSource(BaseDataSource):
                         mode="w", suffix=".pem", delete=False
                     ) as cert:
                         cert.write(pem_certificates)
-                        certfile = cert.name
-                    client_params["tlsCAFile"] = certfile
+                        self._certfile = cert.name
+                    client_params["tlsCAFile"] = self._certfile
                 client_params["tlsInsecure"] = self.tls_insecure
             else:
                 client_params["tls"] = False
 
-            return AsyncIOMotorClient(self.host, **client_params)
-        finally:
-            if os.path.exists(certfile):
-                try:
-                    os.remove(certfile)
-                except Exception as exception:
-                    self._logger.warning(
-                        f"Something went wrong while removing temporary certificate file. Exception: {exception}",
-                        exc_info=True,
-                    )
+            return AsyncMongoClient(self.host, **client_params)
+        except Exception:
+            self._remove_certfile()
+            raise
+
+    def _remove_certfile(self):
+        certfile, self._certfile = self._certfile, None
+        if certfile:
+            self.remove_temp_file(certfile)
 
     def advanced_rules_validators(self):
         return [MongoAdvancedRulesValidator()]
@@ -767,8 +768,12 @@ class MongoDataSource(BaseDataSource):
 
     async def close(self):
         if self.client is not None:
-            self.client.close()
-            self.client = None
+            client, self.client = self.client, None
+            try:
+                await client.close()
+            finally:
+                # With a `mongodb+srv` host the client reads the file again when it first connects.
+                self._remove_certfile()
 
     def remove_temp_file(self, temp_file):  # pyright: ignore[reportIncompatibleMethodOverride]
         if os.path.exists(temp_file):
@@ -904,14 +909,17 @@ class MongoDataSource(BaseDataSource):
             return False
         db = self.get_client()[database]
         try:
-            found = await db.list_collections(
+            async with await db.list_collections(
                 filter={"name": collection},
                 authorizedCollections=True,
                 nameOnly=True,
-            )
-            return all(
-                [info.get("type", "collection") == "collection" async for info in found]
-            )
+            ) as found:
+                return all(
+                    [
+                        info.get("type", "collection") == "collection"
+                        async for info in found
+                    ]
+                )
         except OperationFailure:
             return True
 
@@ -984,18 +992,21 @@ class MongoDataSource(BaseDataSource):
             advanced_rules = filtering.get_advanced_rules()
             if "find" in advanced_rules:
                 find_kwargs = advanced_rules.get("find", {})
-                async for doc in collection.find(**find_kwargs, session=session):
-                    yield doc
+                async with collection.find(**find_kwargs, session=session) as cursor:
+                    async for doc in cursor:
+                        yield doc  # noqa: ASYNC119
             elif "aggregate" in advanced_rules:
                 aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
                 pipeline = aggregate_kwargs.pop("pipeline", [])
-                async for doc in collection.aggregate(
+                async with await collection.aggregate(
                     pipeline=pipeline, **aggregate_kwargs, session=session
-                ):
-                    yield doc
+                ) as cursor:
+                    async for doc in cursor:
+                        yield doc  # noqa: ASYNC119
         else:
-            async for doc in collection.find(session=session):
-                yield doc
+            async with collection.find(session=session) as cursor:
+                async for doc in cursor:
+                    yield doc  # noqa: ASYNC119
 
     async def _chunk_after(self, collection, session, find_options, after, size):
         """Reads up to `size` documents in `_id` order, the ones after the `_id` `after` if it is not `NO_ID`.
@@ -1041,10 +1052,11 @@ class MongoDataSource(BaseDataSource):
         if more or not bounded or (docs and isinstance(docs[-1]["_id"], MaxKey)):
             return docs, more
         # A scan of the `_id` index from a lower bound ends before MaxKey, one of a clustered collection includes it.
-        async for doc in collection.find(
+        async with collection.find(
             {"_id": MaxKey()}, **find_options, session=session
-        ):
-            docs.append(doc)
+        ) as last:
+            async for doc in last:
+                docs.append(doc)
         return docs, False
 
     async def _chunks(self, read, find_options, after):
@@ -1320,9 +1332,10 @@ class MongoDataSource(BaseDataSource):
             )
         )
         types = {}
-        async for doc in collection.find(limit=DISCOVER_SAMPLE_DOCUMENTS):
-            for name, value in doc.items():
-                types.setdefault(name, set()).add(bson_type_name(value))
+        async with collection.find(limit=DISCOVER_SAMPLE_DOCUMENTS) as cursor:
+            async for doc in cursor:
+                for name, value in doc.items():
+                    types.setdefault(name, set()).add(bson_type_name(value))
 
         modes = [SYNC_MODE_FULL]
         # Change streams need a replica set.
@@ -1415,7 +1428,7 @@ class MongoDataSource(BaseDataSource):
         # Without a saved position the stream starts where the full sync read the collection.
         state = self.streaming_position() or state
         cluster_time = state.get("cluster_time")
-        position = {
+        position: dict[str, Any] = {
             "resume_after": _resume_token(state.get("resume_token")),
             "start_at_operation_time": Timestamp(*cluster_time)
             if cluster_time
@@ -1428,13 +1441,15 @@ class MongoDataSource(BaseDataSource):
         failing_since = None
         attempt = 0
         while True:
-            changes = collection.watch(
-                CHANGE_STREAM_PIPELINE,
-                full_document="updateLookup",
-                max_await_time_ms=CHANGE_STREAM_MAX_AWAIT_MS,
-                **position,
-            )
+            changes = None
             try:
+                with pymongo.timeout(READ_TIMEOUT_SECONDS):
+                    changes = await collection.watch(
+                        CHANGE_STREAM_PIPELINE,
+                        full_document="updateLookup",
+                        max_await_time_ms=CHANGE_STREAM_MAX_AWAIT_MS,
+                        **position,
+                    )
                 while changes.alive:
                     with pymongo.timeout(READ_TIMEOUT_SECONDS):
                         change = await changes.try_next()
@@ -1495,7 +1510,8 @@ class MongoDataSource(BaseDataSource):
                 )
                 attempt += 1
             finally:
-                await changes.close()
+                if changes is not None:
+                    await changes.close()
 
         raise StreamingResyncRequired(stream, "the change stream was closed")
 
