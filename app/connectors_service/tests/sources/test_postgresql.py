@@ -697,12 +697,24 @@ async def test_yield_docs_custom_query_timestamp_across_tables(
     "primary_key, id_columns, query_columns, message",
     [
         ([], None, ["ids", "names"], "have no primary key"),
-        (["public_emp_table_ids"], None, ["names"], "does not return its id columns"),
+        (["ids"], None, ["names"], r"does not return its id columns ids\."),
         (
-            ["public_emp_table_ids"],
-            ["public_emp_table_names"],
             ["ids"],
-            "does not return its id columns public_emp_table_names",
+            ["names"],
+            ["ids"],
+            r"does not return its id columns names\.",
+        ),
+        (
+            ["OrderID"],
+            None,
+            ["names"],
+            r"does not return its id columns OrderID\.",
+        ),
+        (
+            ["ids"],
+            ["OrderID"],
+            ["ids"],
+            r"does not return its id columns OrderID\.",
         ),
     ],
 )
@@ -722,7 +734,9 @@ async def test_yield_docs_custom_query_fails_without_id_columns(
     ) as source:
         with (
             patch.object(
-                source, "get_primary_key", AsyncMock(return_value=(primary_key, []))
+                source.postgresql_client,
+                "get_table_primary_key",
+                AsyncMock(return_value=primary_key),
             ),
             patch.object(
                 source.postgresql_client,
@@ -737,6 +751,53 @@ async def test_yield_docs_custom_query_fails_without_id_columns(
                     query="select names from emp_table",
                     id_columns=id_columns,
                 ):
+                    pass
+
+
+@pytest.mark.asyncio
+async def test_get_docs_with_advanced_rules_reports_unprefixed_missing_id_columns():
+    async def data_streamer(**kwargs):
+        yield ["names"]
+        yield ["abcd"]
+
+    filtering = Filter(
+        {
+            ADVANCED_SNIPPET: {
+                "value": [
+                    {
+                        "tables": [TABLE],
+                        "query": "select names from emp_table",
+                        "id_columns": ["ids"],
+                    }
+                ]
+            }
+        }
+    )
+
+    async with create_source(
+        PostgreSQLDataSource,
+        database="xe",
+        tables="*",
+        schema="public",
+        port=5432,
+    ) as source:
+        with (
+            patch.object(
+                source.postgresql_client,
+                "get_table_primary_key",
+                AsyncMock(return_value=["ids"]),
+            ),
+            patch.object(
+                source.postgresql_client,
+                "get_table_last_update_time",
+                AsyncMock(return_value=None),
+            ),
+            patch.object(source.postgresql_client, "data_streamer", data_streamer),
+        ):
+            with pytest.raises(
+                QueryIdColumnsError, match=r"does not return its id columns ids\."
+            ):
+                async for _ in source.get_docs(filtering=filtering):
                     pass
 
 
