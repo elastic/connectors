@@ -20,6 +20,7 @@ import sys
 import time
 
 import harness as h
+import streamjob
 from pymongo import MongoClient
 
 
@@ -104,8 +105,9 @@ def main():
         es_url=f"http://localhost:{proxy_port}",
     ).start(truncate_log=True)
     try:
-        conn.configure()
+        conn.configure(streaming=True)
         conn.select("streaming")
+        watch = streamjob.Watch([conn])
         from pymongo import WriteConcern
 
         # With the default write concern the journal of the test machine limits the writer to tens of writes per second.
@@ -144,18 +146,13 @@ def main():
             json.dump({}, f)
         position = (conn.position() or [{}])[0].get("state")
         h.log(f"full sync {job['status']} in {seconds:.0f}s, {job.get('error') or ''}")
-        conn.set_keep_alive(True)
-        h.wait_for(
-            "streaming",
-            lambda: [j for j in conn.jobs("streaming") if j["status"] == "in_progress"],
-            300,
-        )
+        streamjob.running(conn, 300)
         coll.insert_one({"_id": "after"})
         conn_primary = h.Conn(f"{h.PREFIX}-r8", topology, "r8", "c0")
         topology.client = client
         diff = h.wait_converged(conn_primary, 90, label="after streaming caught up")
         h.record(f"r8.secondary{'.broken' if broken else ''}", (not diff.ok) if broken else (diff.ok and job["status"] == "completed" and bool(position and position.get("resume_token"))),
-                 full=job["status"], seconds=round(seconds), applied=applied, finds=served, oracle=diff.summary(), samples={k: getattr(diff, k)[:3] for k in ("missing", "resurrected", "stale") if getattr(diff, k)})  # fmt: skip
+                 full=job["status"], seconds=round(seconds), applied=applied, finds=served, oracle=diff.summary(), streaming_errors=watch.since().get(conn.id, []), samples={k: getattr(diff, k)[:3] for k in ("missing", "resurrected", "stale") if getattr(diff, k)})  # fmt: skip
     finally:
         stop_lag.set()
         service.stop()

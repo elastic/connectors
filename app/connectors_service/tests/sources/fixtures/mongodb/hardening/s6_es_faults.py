@@ -20,6 +20,7 @@ import sys
 import time
 
 import harness as h
+import streamjob
 
 PORT = h.port(19)
 PROXY_PORT = h.port(2)
@@ -56,15 +57,6 @@ def main():
     names = positional[1:] or list(FAULTS)
     rng = random.Random(arg("--seed", 3))
     set_faults({})
-    proxy = subprocess.Popen(
-        [
-            sys.executable,
-            os.path.join(h.HERE, "esproxy.py"),
-            str(PROXY_PORT),
-            h.ES_URL.split("//")[1],
-            CONTROL,
-        ]
-    )
     topology = h.start_single(f"{h.PREFIX}-mongo-s6", PORT)
     fleet = h.Fleet(
         f"{h.PREFIX}-s6",
@@ -76,6 +68,15 @@ def main():
         payload=arg("--payload", 0),
     )
     fleet.reset()
+    proxy = subprocess.Popen(
+        [
+            sys.executable,
+            os.path.join(h.HERE, "esproxy.py"),
+            str(PROXY_PORT),
+            h.ES_URL.split("//")[1],
+            CONTROL,
+        ]
+    )
     service = h.Service(
         "s6",
         fleet.ids,
@@ -85,7 +86,9 @@ def main():
     ).start(truncate_log=True)
     try:
         fleet.setup()
+        watch = streamjob.Watch(fleet.conns)
         for i in range(iterations):
+            watch.mark()
             name = rng.choice(names)
             faults, (low, high) = FAULTS[name]
             with_full = rng.random() < 0.4
@@ -111,7 +114,7 @@ def main():
             ok, summaries, converge_seconds = fleet.converge(
                 timeout=420, label=f"#{i} {name}{' +full' if with_full else ''}"
             )
-            errors = {k: v for k, v in fleet.streaming_errors().items() if v}
+            errors = watch.since()
             # A job fails when Elasticsearch still answers 5xx after the retries, and the scheduler starts it again.
             injected = (
                 {
@@ -124,15 +127,7 @@ def main():
             )
             failed_on_outage = sum(len(v) for v in injected.values())
             errors = {k: v for k, v in errors.items() if k not in injected}
-            active = {
-                c.id: [
-                    j["status"]
-                    for j in c.jobs("streaming")
-                    if j["status"]
-                    in ("pending", "in_progress", "suspended", "canceling")
-                ]
-                for c in fleet.conns
-            }
+            unsettled = streamjob.unsettled(fleet.conns)
             stats = json.loads(
                 subprocess.run(
                     ["curl", "-s", f"localhost:{PROXY_PORT}/_proxy_stats"],
@@ -141,17 +136,9 @@ def main():
                 ).stdout
                 or "{}"
             )
-            h.record(f"s6.es.{name}{'.full' if with_full else ''}", ok and not errors and all(len(v) == 1 for v in active.values()), iteration=i, fault_seconds=seconds,
+            h.record(f"s6.es.{name}{'.full' if with_full else ''}", ok and not errors and not unsettled, iteration=i, fault_seconds=seconds,
                      converge_seconds=converge_seconds, failed_on_outage=failed_on_outage, applied=sum(v for k, v in applied.items() if k != "errors"), full=full, streaming_errors=errors,
-                     active=None if all(len(v) == 1 for v in active.values()) else active, diffs=None if ok else summaries, proxy=stats, takeovers=service.log_count("Taking over a streaming sync"))  # fmt: skip
-            for c in fleet.conns:
-                for job in c.jobs("streaming"):
-                    if job["status"] == "error":
-                        h.api(
-                            "DELETE",
-                            f"/_connector/_sync_job/{job['id']}",
-                            ignore=(404, 409),
-                        )
+                     unsettled=unsettled or None, restarts=[streamjob.claim(c)["restarts"] for c in fleet.conns], diffs=None if ok else summaries, proxy=stats, takeovers=service.log_count("Taking over a streaming sync"))  # fmt: skip
             if not ok:
                 for c in fleet.conns:
                     c.full_sync(expect=("completed", "error"))

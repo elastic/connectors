@@ -19,6 +19,7 @@ import time
 import uuid
 
 import harness as h
+import streamjob
 from bson import Binary, Decimal128, Int64, MaxKey, MinKey, ObjectId, Timestamp
 from bson.datetime_ms import DatetimeMS
 
@@ -102,6 +103,10 @@ def main():
         if tail:
             # The full sync reads the change stream itself when the stream is selected for streaming.
             conn.select("streaming")
+        if stream:
+            # The stream starts from the full sync that completes while streaming is on.
+            conn.set_keep_alive(True)
+        watch = streamjob.Watch([conn])
         tokens = states = 0
         start_failures = 0
         snaps = set()
@@ -204,14 +209,7 @@ def main():
                 if p
             )
         if stream:
-            conn.set_keep_alive(True)
-            h.wait_for(
-                "streaming",
-                lambda: [
-                    j for j in conn.jobs("streaming") if j["status"] == "in_progress"
-                ],
-                300,
-            )
+            streamjob.running(conn, 300)
         time.sleep(5)
         applied = writer.stop() if rate else {}
         if docs <= 400_000:
@@ -225,11 +223,7 @@ def main():
                 if ok or time.monotonic() > deadline or not stream:
                     break
                 time.sleep(20)
-        errors = [
-            (j["status"], (j.get("error") or "")[:160])
-            for j in conn.jobs("streaming")
-            if j["status"] == "error"
-        ]
+        errors = watch.since().get(conn.id, [])
         h.record(
             f"r1.resume.{action}{'.zoo' if '--zoo' in sys.argv else ''}{'.tail' if tail else ''}", ok and kept and not errors and len(snaps) <= 1, docs=docs, kills=len(reread), reread=reread, reread_total=sum(reread),
             position_kept=kept, seconds=round(seconds), oracle=summary, applied=applied, streaming_errors=errors, image=h.IMAGE,

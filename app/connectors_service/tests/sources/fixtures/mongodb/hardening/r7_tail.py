@@ -21,6 +21,7 @@ import sys
 import time
 
 import harness as h
+import streamjob
 from pymongo import WriteConcern
 from r3_oplog import Filler, index_count, snapshot, window
 
@@ -34,13 +35,14 @@ def token_time(state):
     return int(token["_data"][2:10], 16) if token else None
 
 
-def streaming_converges(conn, writer, seconds=20):
+def streaming_converges(conn, writer, seconds=20, watch=None):
+    """Streaming is turned on after the full sync: the stream is selected, so the full sync prepared it."""
+    watch = watch or streamjob.Watch([conn])
     conn.set_keep_alive(True)
-    h.wait_for(
-        "streaming",
-        lambda: [j for j in conn.jobs("streaming") if j["status"] == "in_progress"],
-        300,
-    )
+    try:
+        streamjob.running(conn, 300)
+    except TimeoutError:
+        h.log(f"the streaming job does not run: {streamjob.claim(conn)}")
     time.sleep(seconds)
     applied = writer.stop() if writer else {}
     deadline = time.monotonic() + 600
@@ -49,16 +51,15 @@ def streaming_converges(conn, writer, seconds=20):
         if diff["ok"] or time.monotonic() > deadline:
             break
         time.sleep(10)
-    errors = [
-        (j["status"], (j.get("error") or "")[:200])
-        for j in conn.jobs("streaming")
-        if j["status"] == "error"
-    ]
-    conn.set_keep_alive(False)
-    for j in conn.jobs("streaming"):
-        if j["status"] in ("in_progress", "pending", "suspended"):
-            conn.cancel(j["id"])
-    time.sleep(8)
+    errors = watch.since().get(conn.id, [])
+    job = conn.streaming_job() or {}
+    if job.get("status") != "in_progress":
+        errors.append(
+            ("not running", job.get("status"), (job.get("error") or "")[:200])
+        )
+    ended = streamjob.turn_off(conn)
+    if ended != "canceled":
+        errors.append(("not canceled", ended))
     return diff, applied, errors
 
 
@@ -166,13 +167,16 @@ def main():
                 service.start()
             job = conn.wait_job(job_id, ("completed", "error", "canceled"), 3600)
             seconds = time.monotonic() - started
+            # Turned on at once: the token the full sync ended with leaves this oplog within seconds.
+            watch = streamjob.Watch([conn])
+            conn.set_keep_alive(True)
             covers.append(window(client)[2])
             filler.stop()
             position = (conn.position() or [{}])[0].get("state")
             h.log(
                 f"tail: full sync {job['status']} in {seconds:.0f}s, oplog covered {covers} s, error {(job.get('error') or '')[:300]}"
             )
-            diff, applied, errors = streaming_converges(conn, writer)
+            diff, applied, errors = streaming_converges(conn, writer, watch=watch)
             h.record("r7.tail", job["status"] == "completed" and bool(position and position.get("resume_token")) and diff["ok"] and not errors and seconds > 3 * max(covers),
                      seconds=round(seconds), oplog_seconds=covers, stops=stops, resumes=service.log_count("Continuing the full sync"), oracle=diff, applied=applied,
                      streaming_errors=errors, deleted=job.get("deleted_document_count"), indexed=job.get("indexed_document_count"), error=(job.get("error") or "")[:300],
@@ -219,12 +223,14 @@ def main():
                     job_id = conn.create_job("full")
             job = conn.wait_job(job_id, ("completed", "error", "canceled"), 3600)
             seconds = time.monotonic() - started
+            watch = streamjob.Watch([conn])
+            conn.set_keep_alive(True)
             filler.stop()
             position = (conn.position() or [{}])[0].get("state")
             h.log(
                 f"kills: full sync {job['status']} in {seconds:.0f}s after {kills} kills, error {(job.get('error') or '')[:300]}"
             )
-            diff, applied, errors = streaming_converges(conn, writer)
+            diff, applied, errors = streaming_converges(conn, writer, watch=watch)
             h.record("r7.kills", job["status"] == "completed" and bool(position and position.get("resume_token")) and diff["ok"] and not errors and len(snaps) <= 1 and kills > 0,
                      seconds=round(seconds), oplog_seconds=covers, kills=kills, snapshots=len(snaps), resumes=service.log_count("Continuing the full sync"), oracle=diff,
                      applied=applied, streaming_errors=errors, error=(job.get("error") or "")[:300])  # fmt: skip

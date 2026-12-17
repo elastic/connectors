@@ -11,15 +11,19 @@ Actions:
   both_start  both instances stopped cleanly, started at the same moment
   zombie      instance A frozen (SIGSTOP) for longer than the takeover threshold, then continued
   kill_one    one instance killed while both run
-  cancel      streaming jobs canceled through the API while both run (the keep-alive flag starts new ones)
-Every iteration ends with writers stopped, the oracle, and a count of the runners each instance started.
+  cancel      streaming jobs canceled through the API while both run: the jobs end as canceled, streaming is off on
+              the connectors and no instance starts them. Turned on again they continue from their position
+Every iteration ends with writers stopped, the oracle, the failures of the streaming jobs since its start, a check
+that every job runs under one claim, and a count of the runners each instance started.
 """
 
+import os
 import random
 import sys
 import time
 
 import harness as h
+import streamjob
 
 PORT = h.port(17)
 
@@ -60,10 +64,10 @@ def main():
     try:
         fleet.setup()
         b.start()
+        watch = streamjob.Watch(fleet.conns)
         for i in range(iterations):
             action = rng.choice(actions)
-            import os
-
+            watch.mark()
             offsets = (os.path.getsize(a.log_path), os.path.getsize(b.log_path))
             fleet.start_writers()
             time.sleep(rng.uniform(1, 5))
@@ -84,38 +88,64 @@ def main():
                 time.sleep(rng.uniform(0, 70))
                 victim.start()
             elif action == "cancel":
+                before = {c.id: c.streaming_job() for c in fleet.conns}
                 for conn in fleet.conns:
-                    for job in conn.jobs("streaming"):
-                        if job["status"] == "in_progress":
-                            conn.cancel(job["id"])
+                    conn.cancel(conn.streaming_job_id)
+                canceled = {}
+                for conn in fleet.conns:
+                    try:
+                        conn.wait_job(conn.streaming_job_id, ("canceled",), 90)
+                    except TimeoutError:
+                        pass
+                time.sleep(rng.uniform(10, 20))
+                for conn in fleet.conns:
+                    job = conn.streaming_job()
+                    flag = conn.doc()["scheduling"].get("streaming") or {}
+                    canceled[conn.id] = (
+                        job["status"] == "canceled"
+                        and flag.get("enabled") is False
+                        and job.get("release_at") is not None
+                        and job.get("position") is not None
+                    )
+                    if not canceled[conn.id]:
+                        h.log(
+                            f"{conn.id} after the cancel: status {job['status']}, flag {flag}, release_at {job.get('release_at')}, position {job.get('position')}"
+                        )
+                for conn in fleet.conns:
+                    conn.set_keep_alive(True)
+                fleet.wait_streaming()
+                # A job that is turned on again starts a new generation and keeps its snapshots.
+                continued = {
+                    c.id: (
+                        lambda j, old: (
+                            j["generation"] > old["generation"]
+                            and all(
+                                s.get("snapshot") == "done"
+                                and s.get("start_position")
+                                == old["streams"][name].get("start_position")
+                                for name, s in j["streams"].items()
+                            )
+                        )
+                    )(c.streaming_job(), before[c.id])
+                    for c in fleet.conns
+                }
+                detail["canceled"] = all(canceled.values())
+                detail["continued"] = all(continued.values())
             time.sleep(rng.uniform(5, 20))
             applied = fleet.stop_writers()
             ok, summaries, seconds = fleet.converge(timeout=240, label=f"#{i} {action}")
-            errors = {k: v for k, v in fleet.streaming_errors().items() if v}
-            active = {
-                c.id: [
-                    j["status"]
-                    for j in c.jobs("streaming")
-                    if j["status"]
-                    in ("pending", "in_progress", "suspended", "canceling")
-                ]
-                for c in fleet.conns
-            }
+            errors = watch.since()
+            # Two instances that both think they run a job take it from each other, which shows as claims that keep changing.
+            unsettled = streamjob.unsettled(fleet.conns)
             started = (runners(a, offsets[0]), runners(b, offsets[1]))
-            h.record(f"s3.compete.{action}", ok and not errors and all(len(v) == 1 for v in active.values()), iteration=i, converge_seconds=seconds,
-                     applied=sum(v for k, v in applied.items() if k != "errors"), runners_started=started, active=active,
+            h.record(f"s3.compete.{action}", ok and not errors and not unsettled and all(v is not False for v in detail.values()), iteration=i, converge_seconds=seconds,
+                     applied=sum(v for k, v in applied.items() if k != "errors"), runners_started=started, unsettled=unsettled,
                      streaming_errors=errors, diffs=None if ok else summaries, **detail)  # fmt: skip
             if errors or not ok:
-                h.log("recovering with a full sync and fresh job history")
+                h.log("recovering with a full sync")
                 for c in fleet.conns:
+                    c.set_keep_alive(True)
                     c.full_sync(expect=("completed", "error"))
-                    for job in c.jobs("streaming"):
-                        if job["status"] == "error":
-                            h.api(
-                                "DELETE",
-                                f"/_connector/_sync_job/{job['id']}",
-                                ignore=(404, 409),
-                            )
                 fleet.wait_streaming()
     finally:
         a.stop()

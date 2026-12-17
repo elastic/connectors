@@ -21,6 +21,7 @@ import dns.message
 import dns.rdatatype
 import dns.rrset
 import harness as h
+import streamjob
 
 DNS_PORT = h.port(3)
 PORTS = (h.port(4), h.port(38), h.port(39))
@@ -76,14 +77,10 @@ def main():
         truncate_log=True
     )
     try:
-        conn.configure(ssl_enabled=False)
+        conn.configure(ssl_enabled=False, streaming=True)
+        watch = streamjob.Watch([conn])
         job = conn.full_sync()
-        conn.set_keep_alive(True)
-        h.wait_for(
-            "streaming",
-            lambda: [j for j in conn.jobs("streaming") if j["status"] == "in_progress"],
-            240,
-        )
+        streamjob.running(conn, 240)
         writer = h.Writer(conn.coll, rate=150, seed=9, payload=200)
         writer.ids = [d["_id"] for d in conn.coll.find({}, {"_id": 1}).limit(5000)]
         writer.start()
@@ -98,11 +95,7 @@ def main():
         time.sleep(15)
         applied = writer.stop()
         diff = h.wait_converged(conn, 180, label="after the step-down")
-        errors = [
-            (j["status"], (j.get("error") or "")[:160])
-            for j in conn.jobs("streaming")
-            if j["status"] == "error"
-        ]
+        errors = watch.since().get(conn.id, [])
         h.record("r5.srv", job["status"] == "completed" and diff is not None and diff.ok and not errors and len(QUERIES) >= 2, dns_queries=sorted(set(QUERIES)),
                  oracle=diff and diff.summary(), applied=applied, streaming_errors=errors, new_primary=h.primary_of(topology), old_primary=primary)  # fmt: skip
     finally:

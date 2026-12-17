@@ -16,6 +16,7 @@ import threading
 import time
 
 import harness as h
+import streamjob
 from pymongo.errors import PyMongoError
 
 
@@ -78,16 +79,14 @@ class Migrator(threading.Thread):
         return {"moves": self.moves, "errors": self.errors}
 
 
-def result(name, fleet, timeout=300, **detail):
+def result(name, fleet, watch, timeout=300, **detail):
+    """`watch` holds the failures of the streaming jobs since the last result."""
     applied = fleet.stop_writers()
     ok, summaries, seconds = fleet.converge(timeout=timeout, label=name)
-    errors = {k: v for k, v in fleet.streaming_errors().items() if v}
+    errors = watch.since()
     h.record(f"s5.{name}", ok and not errors, image=h.IMAGE, converge_seconds=seconds, applied=sum(v for k, v in applied.items() if k != "errors"), writer_errors=applied.get("errors"),
              streaming_errors=errors, diffs=None if ok else summaries, **detail)  # fmt: skip
-    for c in fleet.conns:
-        for job in c.jobs("streaming"):
-            if job["status"] == "error":
-                h.api("DELETE", f"/_connector/_sync_job/{job['id']}", ignore=(404, 409))
+    watch.mark()
     return ok
 
 
@@ -137,8 +136,9 @@ def main():
     try:
         if "migrate_full_legacy" in steps:
             # A full sync that does not read the change stream, with chunks moving and writes: the stream from its start position repairs it.
-            legacy.configure()
+            legacy.configure(streaming=True)
             for round_ in range(2):
+                legacy_watch = streamjob.Watch([legacy])
                 writer = h.Writer(legacy.coll, rate=150, seed=70 + round_, payload=1500)
                 writer.ids = [d["_id"] for d in legacy.coll.find({}, {"_id": 1})]
                 writer.start()
@@ -148,28 +148,16 @@ def main():
                 job = legacy.full_sync(expect=("completed", "error"))
                 moves = migrator.stop()
                 position = legacy.position()
-                legacy.set_keep_alive(True)
-                h.wait_for(
-                    "streaming",
-                    lambda: [
-                        j
-                        for j in legacy.jobs("streaming")
-                        if j["status"] == "in_progress"
-                    ],
-                    240,
-                )
+                streamjob.running(legacy, 240)
                 time.sleep(5)
                 writer.stop()
                 diff = h.wait_converged(legacy, 300, label="migrate_full_legacy")
-                errors = [
-                    (j["status"], (j.get("error") or "")[:160])
-                    for j in legacy.jobs("streaming")
-                    if j["status"] == "error"
-                ]
+                errors = legacy_watch.since()
                 h.record(
                     "s5.migrate_full_legacy",
                     bool(diff and diff.ok)
                     and job["status"] == "completed"
+                    and "cluster_time" in str(position)
                     and not errors,
                     round=round_,
                     full=job["status"],
@@ -179,26 +167,23 @@ def main():
                     image=h.IMAGE,
                     **moves,
                 )
-                legacy.set_keep_alive(False)
-                for j in legacy.jobs("streaming"):
-                    if j["status"] in ("in_progress", "pending", "suspended"):
-                        legacy.cancel(j["id"])
-                time.sleep(8)
-                # back to a connector that is not known to stream
+                streamjob.turn_off(legacy)
+                # A new connector, so that the next full sync does not read the change stream.
                 legacy.reset()
-                legacy.configure()
+                legacy.configure(streaming=round_ == 0)
         fleet.setup()
+        watch = streamjob.Watch(fleet.conns)
         if "baseline" in steps:
             fleet.start_writers()
             time.sleep(20)
-            result("baseline", fleet)
+            result("baseline", fleet, watch)
         if "migrate" in steps:
             fleet.start_writers()
             migrator = Migrator(client)
             migrator.start()
             time.sleep(60)
             moves = migrator.stop()
-            result("migrate", fleet, **moves)
+            result("migrate", fleet, watch, **moves)
         if "migrate_full" in steps:
             for round_ in range(3):
                 fleet.start_writers()
@@ -215,6 +200,7 @@ def main():
                 result(
                     "migrate_full",
                     fleet,
+                    watch,
                     round=round_,
                     positions=[str(c.position())[:60] for c in fleet.conns],
                     tail_resumes=service.log_count("opening it again"),
@@ -254,6 +240,7 @@ def main():
                 result(
                     "shard_down_stream",
                     fleet,
+                    watch,
                     round=round_,
                     how=how,
                     seconds=seconds,
@@ -295,13 +282,13 @@ def main():
             time.sleep(30)
             fleet.start_writers()
             time.sleep(10)
-            result("shard_down_full.recovery", fleet, timeout=420)
+            result("shard_down_full.recovery", fleet, watch, timeout=420)
         if "mongos_restart" in steps:
             fleet.start_writers()
             time.sleep(5)
             docker("restart", f"{topology.name}-mongos")
             time.sleep(25)
-            result("mongos_restart", fleet)
+            result("mongos_restart", fleet, watch)
     finally:
         service.stop()
         if "--keep" not in sys.argv:

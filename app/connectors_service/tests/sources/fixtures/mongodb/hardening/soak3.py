@@ -5,11 +5,14 @@
 #
 """Soak: mixed workload for hours on a three-member replica set, with periodic faults and oracle checks.
 
-    python soak3.py --hours 4 [--rate 150] [--docs 30000] [--seed 1]
+    python soak3.py --hours 4 [--rate 150] [--docs 30000] [--seed 1] [--faults a,b,...] [--cycle] [--rounds N]
 
 Three connectors on one service that reaches Elasticsearch through a proxy. One of them has its stream selected for
 streaming, so its full syncs read the change stream. Every round: writers run, one fault is injected, the writers
-stop and the oracle compares every index with its collection.
+stop and the oracle compares every index with its collection. A round records its fault, the writes, the oracle,
+the seconds to converge, the failures of the streaming jobs and the memory of the service.
+
+--faults limits the faults, --cycle takes them in order, --rounds ends after N rounds if the hours are not over.
 """
 
 import json
@@ -20,6 +23,7 @@ import sys
 import time
 
 import harness as h
+import streamjob
 
 PROXY_PORT = h.port(39)
 CONTROL = os.path.join(h.WORK, "run", f"esproxy-{PROXY_PORT}.json")
@@ -92,17 +96,30 @@ def main():
         "full_es_hang",
         "none",
     ]
+    chosen = arg("--faults", "", str)
+    if chosen:
+        unknown = [a for a in chosen.split(",") if a not in actions]
+        if unknown:
+            raise SystemExit(f"unknown faults {unknown}, known: {actions}")
+        actions = chosen.split(",")
+    cycle = "--cycle" in sys.argv
+    max_rounds = arg("--rounds", 0)
     started = time.monotonic()
     rounds = passed = 0
     counts = {}
     rss = []
+    stops = []
     try:
         fleet.conns[0].select("streaming")
         fleet.setup()
-        while time.monotonic() - started < hours * 3600:
-            action = rng.choice(actions)
+        watch = streamjob.Watch(fleet.conns)
+        while time.monotonic() - started < hours * 3600 and not (
+            max_rounds and rounds >= max_rounds
+        ):
+            action = actions[rounds % len(actions)] if cycle else rng.choice(actions)
             counts[action] = counts.get(action, 0) + 1
             rounds += 1
+            watch.mark()
             fleet.start_writers()
             time.sleep(rng.uniform(20, 60))
             detail = {}
@@ -129,7 +146,10 @@ def main():
                 time.sleep(rng.uniform(0, 8))
                 service.start()
             elif action == "sigint":
-                service.stop()
+                stop_started = time.monotonic()
+                detail["clean_stop"] = service.stop()
+                detail["stop_seconds"] = round(time.monotonic() - stop_started, 1)
+                stops.append(detail["stop_seconds"])
                 time.sleep(rng.uniform(0, 8))
                 service.start()
             elif action in ("stepdown", "full_stepdown"):
@@ -196,29 +216,28 @@ def main():
             ok, summaries, seconds = fleet.converge(
                 timeout=600, label=f"#{rounds} {action}"
             )
-            errors = {k: v for k, v in fleet.streaming_errors().items() if v}
+            errors = watch.since()
             rss.append(round(service.rss_mb()))
             good = ok and not errors and "not_streaming" not in detail
             passed += good
-            h.record(f"soak.{action}", good, round=rounds, minutes=round((time.monotonic() - started) / 60), converge_seconds=seconds,
+            h.record(f"soak.{action}", good, round=rounds, fault=action, minutes=round((time.monotonic() - started) / 60), converge_seconds=seconds,
                      applied=sum(v for k, v in applied.items() if k != "errors"), writer_errors=applied.get("errors"), streaming_errors=errors,
-                     diffs=None if ok else summaries, rss_mb=rss[-1], positions=[bool((c.position() or [{}])[0].get("state", {}).get("resume_token")) for c in fleet.conns], **detail)  # fmt: skip
-            for c in fleet.conns:
-                for job in c.jobs("streaming"):
-                    if job["status"] == "error":
-                        h.api(
-                            "DELETE",
-                            f"/_connector/_sync_job/{job['id']}",
-                            ignore=(404, 409),
-                        )
+                     oracle="equal" if ok else "different", diffs=None if ok else summaries, rss_mb=rss[-1],
+                     positions=[bool(((c.position() or [{}])[0].get("state") or {}).get("resume_token")) for c in fleet.conns],
+                     restarts=[streamjob.claim(c)["restarts"] for c in fleet.conns], **detail)  # fmt: skip
             if not ok:
                 for c in fleet.conns:
                     c.full_sync(expect=("completed", "error"))
-        h.record("soak.summary", passed == rounds, rounds=rounds, passed=passed, hours=round((time.monotonic() - started) / 3600, 2), faults=counts,
-                 rss_first=rss[:5], rss_last=rss[-5:], rss_max=max(rss or [0]), documents=[c.coll.estimated_document_count() for c in fleet.conns])  # fmt: skip
+        h.record("soak.summary", rounds > 0 and passed == rounds, rounds=rounds, rounds_passed=passed, hours=round((time.monotonic() - started) / 3600, 2), faults=counts,
+                 rss_first=rss[:5], rss_last=rss[-5:], rss_max=max(rss or [0]), sigint_stop_seconds=stops,
+                 documents=[c.coll.estimated_document_count() for c in fleet.conns])  # fmt: skip
     finally:
         faults()
-        service.stop()
+        stop_started = time.monotonic()
+        clean = service.stop()
+        h.log(
+            f"service stopped {'cleanly' if clean else 'by SIGKILL after the timeout'} in {time.monotonic() - stop_started:.1f}s"
+        )
         proxy.terminate()
         if "--keep" not in sys.argv:
             topology.remove()

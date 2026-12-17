@@ -18,6 +18,7 @@ import sys
 import time
 
 import harness as h
+import streamjob
 from pymongo import WriteConcern
 
 PORT = h.port(37)
@@ -151,10 +152,14 @@ def main():
             read = snapshot_read(by_id)
             seconds = time.monotonic() - started
             after = cache(client)
-            by_id.cancel(job_id)
-            by_id.wait_job(job_id, ("canceled", "error", "completed"), 300)
+            ended = by_id.job(job_id)["status"]
+            if ended in ("pending", "in_progress", "suspended"):
+                by_id.cancel(job_id)
+                by_id.wait_job(job_id, ("canceled", "error", "completed"), 300)
+                ended = None
             rate = read / seconds
-            h.record("r10.by_id", True, docs=docs, read=read, seconds=round(seconds), docs_per_s=round(rate), full_pass_hours=round(docs / max(rate, 1) / 3600, 1),
+            # A job that ended within the minutes has no saved progress to measure, the collection is too small for them.
+            h.record("r10.by_id", ended is None, ended_early=ended, docs=docs, read=read, seconds=round(seconds), docs_per_s=round(rate), full_pass_hours=round(docs / max(rate, 1) / 3600, 1),
                      cache_read_mb_per_s=round((after["read_mb"] - before["read_mb"]) / seconds, 1), evicted_per_s=round((after["evicted"] - before["evicted"]) / seconds))  # fmt: skip
 
         if "natural" in steps:
@@ -172,26 +177,20 @@ def main():
             writer.start()
             before = cache(client)
             started = time.monotonic()
+            # The stream starts from the full sync that completes while streaming is on.
+            natural.set_keep_alive(True)
+            watch = streamjob.Watch([natural])
             job = natural.full_sync(timeout=7200, expect=("completed", "error"))
             seconds = time.monotonic() - started
             after = cache(client)
-            natural.set_keep_alive(True)
-            h.wait_for(
-                "streaming",
-                lambda: [
-                    j for j in natural.jobs("streaming") if j["status"] == "in_progress"
-                ],
-                300,
-            )
+            streamjob.running(natural, 300)
             time.sleep(10)
             applied = writer.stop()
             time.sleep(15)
             diff = oracle(natural)
-            natural.set_keep_alive(False)
-            for j in natural.jobs("streaming"):
-                if j["status"] in ("in_progress", "pending", "suspended"):
-                    natural.cancel(j["id"])
-            h.record("r10.natural", job["status"] == "completed" and diff["ok"], docs=docs, seconds=round(seconds), docs_per_s=round(docs / seconds), error=(job.get("error") or "")[:200],
+            errors = watch.since().get(natural.id, [])
+            streamjob.turn_off(natural)
+            h.record("r10.natural", job["status"] == "completed" and diff["ok"], docs=docs, streaming_errors=errors, seconds=round(seconds), docs_per_s=round(docs / seconds), error=(job.get("error") or "")[:200],
                      position=natural.position(), oracle=diff, applied=applied, cache_read_mb_per_s=round((after["read_mb"] - before["read_mb"]) / seconds, 1),
                      evicted_per_s=round((after["evicted"] - before["evicted"]) / seconds))  # fmt: skip
 

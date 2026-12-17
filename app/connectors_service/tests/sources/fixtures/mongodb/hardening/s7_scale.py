@@ -6,17 +6,19 @@
 """Ladder step 5: scale, backpressure and soak with default bulk and checkpoint settings.
 
     python s7_scale.py load [--docs 2000000] [--rates 500,2000,5000,10000] [--seconds 60]
-    python s7_scale.py soak [--minutes 60] [--rate 300] [--docs 200000]
+    python s7_scale.py soak [--minutes 60] [--rate 300] [--docs 200000] [--interval 10]
 
 load: full sync of a large collection, then streaming at increasing write rates. Reports throughput, lag,
 the memory of the service and the time to catch up, and ends with the oracle.
-soak: streaming under a steady rate with the oracle every 10 minutes and the memory of the service every minute.
+soak: streaming under a steady rate with the oracle every --interval minutes and the memory of the service every
+minute. The streaming job has to stay the claim of one worker for the whole run.
 """
 
 import sys
 import time
 
 import harness as h
+import streamjob
 from bson import ObjectId
 
 PORT = h.port(30)
@@ -56,7 +58,7 @@ def setup(docs, name):
     service = h.Service(name, [conn.id], idling=5, checkpoint_interval=30).start(
         truncate_log=True
     )
-    conn.configure()
+    conn.configure(streaming=True)
     started = time.monotonic()
     job = conn.full_sync(timeout=7200)
     seconds = time.monotonic() - started
@@ -73,12 +75,7 @@ def setup(docs, name):
         rss_mb=round(service.rss_mb()),
         oracle=diff,
     )
-    conn.set_keep_alive(True)
-    h.wait_for(
-        "streaming",
-        lambda: [j for j in conn.jobs("streaming") if j["status"] == "in_progress"],
-        300,
-    )
+    streamjob.running(conn, 300)
     return topology, conn, service
 
 
@@ -87,6 +84,7 @@ def load():
     rates = [int(r) for r in arg("--rates", "500,2000,5000,10000", str).split(",")]
     seconds = arg("--seconds", 60)
     topology, conn, service = setup(docs, f"{h.PREFIX}-s7-load")
+    watch = streamjob.Watch([conn])
     try:
         for rate in rates:
             # One thread applies about 1000 operations a second, more threads reach the higher rates.
@@ -108,9 +106,7 @@ def load():
             catch_up_started = time.monotonic()
             lag_after = lag_probe(conn, 3600)
             catch_up = time.monotonic() - catch_up_started
-            errors = [
-                j.get("error") for j in conn.jobs("streaming") if j["status"] == "error"
-            ]
+            errors = watch.since().get(conn.id, [])
             h.record(f"{h.PREFIX}-s7-load.rate", lag_after is not None and not errors, target_rate=rate, achieved_rate=round(applied / elapsed), applied=applied,
                      lag_under_load=lag_under_load, catch_up_seconds=round(catch_up, 1), rss_mb=samples, rss_after=round(service.rss_mb()), streaming_errors=errors[:2])  # fmt: skip
         diff = h.check_sorted(conn)
@@ -124,7 +120,10 @@ def load():
 def soak():
     minutes = arg("--minutes", 60)
     rate = arg("--rate", 300)
+    interval = arg("--interval", 10)
     topology, conn, service = setup(arg("--docs", 200_000), f"{h.PREFIX}-s7-soak")
+    watch = streamjob.Watch([conn])
+    first = streamjob.claim(conn)
     try:
         started = time.monotonic()
         rss = []
@@ -135,18 +134,22 @@ def soak():
                 d["_id"] for d in conn.coll.find({}, {"_id": 1}).limit(200_000)
             ]
             writer.start()
-            for _ in range(10):
+            for _ in range(interval):
                 time.sleep(60)
                 rss.append(round(service.rss_mb()))
             applied = writer.stop()
             lag = lag_probe(conn, 600)
             diff = h.check_sorted(conn)
             check += 1
-            errors = [
-                j.get("error") for j in conn.jobs("streaming") if j["status"] == "error"
-            ]
-            h.record(f"{h.PREFIX}-s7-soak.check", diff["ok"] and not errors, check=check, minutes=round((time.monotonic() - started) / 60), applied=applied, lag_after_stop=lag,
-                     rss_mb=rss[-10:], oracle=diff, streaming_errors=errors[:2], streaming_jobs=len(conn.jobs("streaming")))  # fmt: skip
+            errors = watch.since().get(conn.id, [])
+            now = streamjob.claim(conn)
+            # Nothing stops the job in this scenario, so it is still the claim it started with.
+            same_claim = all(
+                now[k] == first[k]
+                for k in ("status", "worker_id", "write_epoch", "generation")
+            )
+            h.record(f"{h.PREFIX}-s7-soak.check", diff["ok"] and not errors and same_claim, check=check, minutes=round((time.monotonic() - started) / 60), applied=applied, lag_after_stop=lag,
+                     rss_mb=rss[-interval:], oracle=diff, streaming_errors=errors[:2], claim=now)  # fmt: skip
         h.record(
             f"{h.PREFIX}-s7-soak.memory",
             True,
@@ -166,6 +169,7 @@ def burst():
 
     docs = arg("--burst", 1_000_000)
     topology, conn, service = setup(arg("--docs", 100_000), f"{h.PREFIX}-s7-burst")
+    watch = streamjob.Watch([conn])
     try:
         started = time.monotonic()
         before = h.es.count(index=conn.index)["count"]
@@ -191,9 +195,7 @@ def burst():
             if time.monotonic() - started > 3600:
                 break
         caught_up = time.monotonic() - started
-        errors = [
-            j.get("error") for j in conn.jobs("streaming") if j["status"] == "error"
-        ]
+        errors = watch.since().get(conn.id, [])
         diff = h.check_sorted(conn)
         h.record(f"{h.PREFIX}-s7-burst", diff["ok"] and not errors, burst=docs, write_seconds=round(written_at or 0), write_rate=round(docs / (written_at or 1)), caught_up_seconds=round(caught_up),
                  apply_rate=round(docs / caught_up), rss_max=max(s[2] for s in samples), rss_last=samples[-1][2], samples=samples[:: max(len(samples) // 12, 1)], oracle=diff, streaming_errors=errors[:2])  # fmt: skip
