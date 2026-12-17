@@ -138,7 +138,7 @@ The reader has one position, because one reader follows one change log. It is sa
 
 Every write of the job, a save of the position included, is sent with the sequence number the document was read with, and with the id of the worker and the write epoch of its claim. Elasticsearch only applies it to a document that still has all three. A worker that gets a conflict reads the document again. If it no longer names the claim of the worker, or the job is no longer running, the worker stops and saves nothing.
 
-The counters of the job and of its streams count the operations the source emitted, including repeated ones, since the start of the current generation. They stop at 2,147,483,647, which is what their fields hold, and a warning is logged once.
+The counters of the streams (`streams.<name>.indexed_document_count` and the others) count the operations the source emitted, including repeated ones, since the start of the current generation. `indexed_document_count` and `deleted_document_count` of the job count what Elasticsearch applied, as for every sync: an id that is written several times in one bulk request counts once, and a delete of a document that is not in the index does not count. The job can therefore show fewer deletes than its streams. They stop at 2,147,483,647, which is what their fields hold, and a warning is logged once.
 
 ### Lost position
 
