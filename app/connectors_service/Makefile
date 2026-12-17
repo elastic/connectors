@@ -1,16 +1,14 @@
 .PHONY: install clean typecheck lint autoformat test ftest ftrace install run default-config docker-build docker-run docker-push fips-ftest
 
-# Default to python3, but if its version is >3.11, try using python3.11 or python3.10.
+# Use python3 if it is Python 3.11, otherwise try python3.11 (the only supported version for now).
 PYTHON ?= python3
 PYTHON_VERSION := $(shell $(PYTHON) -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>/dev/null)
-CHECK_UNSUPPORTED_PYTHON_VERSION := $(shell $(PYTHON) -c "import sys; print(1 if sys.version_info[:2] > (3,11) else 0)" 2>/dev/null)
+CHECK_UNSUPPORTED_PYTHON_VERSION := $(shell $(PYTHON) -c "import sys; print(0 if sys.version_info[:2] == (3,11) else 1)" 2>/dev/null)
 ifeq ($(CHECK_UNSUPPORTED_PYTHON_VERSION),1)
   ifneq ($(shell command -v python3.11 2>/dev/null),)
     PYTHON = python3.11
-  else ifneq ($(shell command -v python3.10 2>/dev/null),)
-    PYTHON = python3.10
   else
-    $(error "Unsupported python version: $(PYTHON) (version $(PYTHON_VERSION)) is greater than 3.11 and neither python3.11 nor python3.10 are available.")
+    $(error "Unsupported python version: $(PYTHON) (version $(PYTHON_VERSION)) is not 3.11 and python3.11 is not available.")
   endif
 endif
 
