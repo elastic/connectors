@@ -20,6 +20,10 @@ The connector document gets
         ]
     }
 
+A stream the last discovery did not return keeps its entry for a while, with
+
+    "unreadable": {"reason": "...", "last_seen_at": "...", "missed_discoveries": 1}
+
 and the user's choice is read from `selected_streams` next to it:
 
     [{"name": "...", "sync_mode": "incremental", "cursor_field": "..."}]
@@ -34,6 +38,11 @@ from connectors_sdk.utils import iso_utc
 from elasticsearch import ApiError
 
 DEFAULT_DISCOVERY_INTERVAL = 300
+DEFAULT_MISSING_STREAM_DISCOVERIES = 3
+UNREADABLE = "unreadable"
+NOT_DISCOVERED = (
+    "The data source did not report the stream, it was removed or cannot be read"
+)
 
 
 def supports_discovery(source_klass):
@@ -55,11 +64,48 @@ def selection_fingerprint(selected_streams):
     )
 
 
+def keep_missing_streams(catalog, previous, selected_streams, limit):
+    """Adds the streams of the previous catalog that the discovery did not return, until they were missing `limit` times in a row or the user deselected them."""
+    found = {stream["name"] for stream in catalog["streams"]}
+    selected = (
+        None
+        if selected_streams is None
+        else {stream.get("name") for stream in selected_streams}
+    )
+    kept = []
+    for stream in (previous or {}).get("streams") or []:
+        name = stream.get("name")
+        if name in found or (selected is not None and name not in selected):
+            continue
+        unreadable = stream.get(UNREADABLE) or {}
+        missed = int(unreadable.get("missed_discoveries") or 0) + 1
+        if missed >= limit:
+            continue
+        kept.append(
+            stream
+            | {
+                UNREADABLE: {
+                    "reason": NOT_DISCOVERED,
+                    "last_seen_at": unreadable.get("last_seen_at")
+                    or previous.get("discovered_at"),
+                    "missed_discoveries": missed,
+                }
+            }
+        )
+    catalog["streams"].extend(kept)
+    return [stream["name"] for stream in kept]
+
+
 class CatalogPublisher:
     """Discovers the streams of a connector when its configuration changed or `interval` seconds passed."""
 
-    def __init__(self, interval=DEFAULT_DISCOVERY_INTERVAL):
+    def __init__(
+        self,
+        interval=DEFAULT_DISCOVERY_INTERVAL,
+        missing_stream_discoveries=DEFAULT_MISSING_STREAM_DISCOVERIES,
+    ):
         self.interval = interval
+        self.missing_stream_discoveries = missing_stream_discoveries
         self._discovered = {}
         self._endpoint_available = None
 
@@ -89,11 +135,27 @@ class CatalogPublisher:
             if not self._due(connector, fingerprint):
                 return False
 
+            # The streams of another configuration are gone for a reason.
+            last = self._discovered.get(connector.id)
+            reconfigured = last is not None and last[0] != fingerprint
             # A failed discovery waits for the next interval too.
             self._discovered[connector.id] = (fingerprint, time.monotonic())
-            catalog = await data_source.discover()
-            await self._write(connector, catalog.to_dict(discovered_at=iso_utc()))
-            connector.log_info(f"Published a catalog of {len(catalog.streams)} streams")
+            discovered = await data_source.discover()
+            catalog = discovered.to_dict(discovered_at=iso_utc())
+            missing = keep_missing_streams(
+                catalog,
+                None if reconfigured else connector.catalog,
+                connector.selected_streams,
+                self.missing_stream_discoveries,
+            )
+            await self._write(connector, catalog)
+            connector.log_info(
+                f"Published a catalog of {len(discovered.streams)} streams"
+            )
+            if missing:
+                connector.log_warning(
+                    f"The data source did not report {', '.join(missing)}, the catalog keeps them as unreadable"
+                )
             return True
         except Exception as e:
             connector.log_warning(

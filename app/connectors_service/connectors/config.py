@@ -108,7 +108,9 @@ def _default_config():
         "service": {
             "worker_mode": False,
             "service_types": [],
-            "idling": 30,
+            "idling": 3,
+            "idling_after_error": 30,
+            "data_source_check_interval": 30,
             "wait_for_changes": True,
             "wait_for_changes_min_interval": 1,
             "heartbeat": 300,

@@ -48,6 +48,12 @@ def connector_index(request):
     index = index_mock()
     sync_job_index = index_mock()
     sync_job_index.stale_streaming_jobs = Mock(side_effect=lambda *_: AsyncIterator([]))
+    # A scheduler poll reads the connectors, an execution poll searches the pending jobs.
+    index.polls = (
+        index.supported_connectors
+        if request.param == SCHEDULING
+        else sync_job_index.pending_jobs
+    )
     with (
         patch(f"{request.param}.ConnectorIndex", return_value=index),
         patch(f"{request.param}.SyncJobIndex", return_value=sync_job_index),
