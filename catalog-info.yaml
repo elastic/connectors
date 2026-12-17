@@ -46,7 +46,8 @@ spec:
       name: "connectors"
       description: "Your Connector Service to ingest data into Elasticsearch"
     spec:
-      branch_configuration: "main"
+      # gh-readonly-queue/<base>/* are the temporary branches GitHub merge queue builds for PRs targeting <base>
+      branch_configuration: "main gh-readonly-queue/main/* gh-readonly-queue/mq-sandbox/*"
       pipeline_file: ".buildkite/pipeline.yml"
       repository: "elastic/connectors"
       schedules:
@@ -69,6 +70,8 @@ spec:
       provider_settings:
         skip_pull_request_builds_for_existing_commits: false
         build_pull_request_labels_changed: true
+        build_merge_group_checks_requested: true
+        cancel_when_merge_group_destroyed: true
       teams:
         everyone:
           access_level: "READ_ONLY"
