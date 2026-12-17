@@ -1,9 +1,13 @@
 definitions:
-  # Release-branch PRs (base N.N) skip the PR-time build: the GitHub merge queue builds the exact
-  # merged result on gh-readonly-queue/* branches (no pull request, so the full CI runs there).
-  # The ci:packaging label opts a release-branch PR back into the full CI.
+  # Release-branch PRs (base N.N) skip the PR-time build ONLY on branches whose merge queue is enabled:
+  # the queue builds the exact merged result on gh-readonly-queue/* branches (no pull request there,
+  # so the full CI runs). Everywhere else (main, branches without a queue) the full CI runs on the PR.
+  # To opt a branch in: enable its queue ruleset first, then list the branch in the regex below, in BOTH
+  # lines (`full_ci_if` and `release_pr_gate_if`), e.g. /^(9\.5)\$/. To opt out: revert that edit first,
+  # then disable the ruleset. The ci:packaging label always runs the full CI on the PR.
   # `\$` is needed so the pipeline upload does not interpolate the regex anchor.
-  full_ci_if: &full_ci_if 'build.pull_request.base_branch !~ /^[0-9]+\.[0-9]+\$/ || build.pull_request.labels includes "ci:packaging"'
+  full_ci_if: &full_ci_if 'build.pull_request.base_branch !~ /^(no-queue-branches)\$/ || build.pull_request.labels includes "ci:packaging"'
+  release_pr_gate_if: &release_pr_gate_if 'build.pull_request.base_branch =~ /^(no-queue-branches)\$/ && !(build.pull_request.labels includes "ci:packaging")'
   steps:
     - step: &test-agents
         agents:
@@ -50,9 +54,9 @@ env:
   DRA_PYTHON_VERSION: "3.11"
 
 steps:
-  - label: ":vertical_traffic_light: Release branch PR: the merge queue build is the CI gate"
+  - label: ":vertical_traffic_light: Queue-enabled release branch: the merge queue build is the CI gate"
     key: "release_pr_gate"
-    if: 'build.pull_request.base_branch =~ /^[0-9]+\.[0-9]+\$/ && !(build.pull_request.labels includes "ci:packaging")'
+    if: *release_pr_gate_if
     command: "echo 'Full CI runs on the merge queue branch (gh-readonly-queue/*), not on this PR. Add the ci:packaging label to run it here.'"
     agents:
       provider: "gcp"

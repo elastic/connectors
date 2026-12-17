@@ -154,10 +154,10 @@ Not covered on purpose: post-feature-freeze config and the DRA branch list (abou
 `main` and the maintenance branches (`9.6`, `9.5`, `8.19`) merge through a GitHub merge queue. Click "Merge when ready" (or enable auto-merge) instead of "Merge". GitHub builds a temporary `gh-readonly-queue/<base>/pr-<n>-<sha>` branch with the current tip of `<base>` plus the PRs ahead of yours, and fast-forwards `<base>` to it only if `buildkite/connectors` and `CLA` pass on that exact commit. A failing entry is ejected and the entries behind it are rebuilt.
 
 - Rulesets: `Merge Queue` (`main`) and `Merge Queue (release)` (maintenance branches). Squash only, no bypass actors, merge group size 1. Build concurrency is 15 on `main` and 5 on the maintenance branches.
-- On a PR to a maintenance branch the PR build is an instant pass (`release_pr_gate` in `.buildkite/pipeline.yml`); the full CI runs once, on the queue branch. Add the `ci:packaging` label to a PR to run the full CI at PR time as well.
+- On a branch whose name is listed in the `(no-queue-branches)` regex of `.buildkite/pipeline.yml` (the placeholder matches nothing, so by default no branch), the PR build is an instant pass (`release_pr_gate`) and the full CI runs once, on the queue branch. Everywhere else the full CI runs on the PR. The `ci:packaging` label always runs it on the PR.
 - Buildkite builds queue branches because `catalog-info.yaml` allows `gh-readonly-queue/*` and the repository webhook for the pipeline lists `merge_group` (`webhook_events` in `catalog-info.yaml`). If an entry sits in "awaiting checks" with no Buildkite build, check that webhook first.
-- New release branch: add its ref to `Merge Queue (release)`, together with `maintenanceBranches` in `.backportrc.json` and the `# Add new maintenance branches here` anchor in `.buildkite/pipeline.yml`.
-- Break-glass: a repository admin disables the `Merge Queue (release)` ruleset temporarily. Release-branch PRs have no full CI at PR time, so re-enable it right after.
+- New release branch: add its ref to `Merge Queue (release)`, together with `maintenanceBranches` in `.backportrc.json` and the `# Add new maintenance branches here` anchor in `.buildkite/pipeline.yml`. Enable the queue ruleset first, then list the branch in both regexes (`full_ci_if`, `release_pr_gate_if`) on that branch.
+- Break-glass: first revert the branch's regex edit (restores full PR CI), then an admin disables the ruleset. Disabling the ruleset alone leaves queue-enabled branches without any CI.
 
 ## Pull Request Etiquette
 
