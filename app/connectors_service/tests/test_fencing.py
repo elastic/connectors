@@ -364,9 +364,7 @@ async def test_rejected_version_of_an_id_that_repeats_in_a_request_is_the_record
         ]
     }
 
-    await sink._process_bulk_response(
-        response, {"a": OP_INDEX}, operations=operations
-    )
+    await sink._process_bulk_response(response, {"a": OP_INDEX}, operations=operations)
 
     rejected.add.assert_called_once()
     assert rejected.add.call_args.kwargs["document"] == refused
