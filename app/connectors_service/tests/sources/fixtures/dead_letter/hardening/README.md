@@ -32,5 +32,11 @@ Environment: `DLQ_ES_URL`, `DLQ_ES_USER`, `DLQ_ES_PASSWORD`, `DLQ_PG_HOST`, `DLQ
 | `$PY s7_hold.py hang` | In process, against a server of its own on port 19905: how long a position waits for a data stream that does not answer. Also `503` and `refuse` |
 | `$PY s8_access_control.py` | In process, with real API keys: which restricted identity sees which entry, identities that can't be stored whole, an entry without a document |
 | `$PY s9_generation.py` | A setting changes while a streaming job writes entries: the counters of the next generation of the job |
+| `$PY m1_full.py 20000 2000` | MongoDB as the source: full syncs of 20,000 documents with 2,000 rejected, feature off, on, on again and off: counters, one entry per rejected document, the content of the entries, the index |
+| `$PY m2_stream_kill.py 2 legacy` | MongoDB: the service is killed while a streaming job writes entries, twice: every rejected change has an entry, one `dedupe_key` per change, the index against the collection, the counters of the streaming job. `tail` selects the stream with sync mode `streaming` |
+| `$PY m3_block.py 4` | MongoDB: a write block on the data stream while streaming: counted as failed on the job, the stream continues |
+| `$PY m4_same_batch.py 50` | MongoDB: several changes of one document in one bulk request, which document the entry holds |
+
+The MongoDB scenarios start `mongo:7` as a single-member replica set through the MongoDB harness (`MDBH_PREFIX`, `MDBH_PORT_BASE`, port offset 10) and append their results to `results.jsonl` in `DLQ_LOGS`.
 
 A scenario prints `ok` or `FAIL` per check and ends with `ALL CHECKS PASSED` or the list of failed checks. `harness.py` has the role descriptors (`connector_role`) and what an administrator installs (`install_template`).
