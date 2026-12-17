@@ -10,9 +10,10 @@ from dataclasses import dataclass
 from functools import cached_property, partial
 from urllib.parse import quote
 
+from asyncpg.exceptions import PostgresConnectionError, PostgresError
 from asyncpg.exceptions._base import InternalClientError
-from sqlalchemy import text
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy import event, text
+from sqlalchemy.exc import InterfaceError, ProgrammingError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from connectors.sources.postgresql.queries import PostgreSQLQueries
@@ -39,6 +40,29 @@ class TableSnapshot:
             # It is closed because it is no longer needed or already broken.
             with contextlib.suppress(Exception):
                 await connection.close()  # pyright: ignore
+
+
+# What the driver says when a statement is sent on a connection whose backend is gone before it noticed the closed socket.
+BROKEN_PROTOCOL_MESSAGES = (
+    "cannot switch to",
+    "cannot process message",
+    "not connected",
+)
+SESSION_ENDING_SEVERITIES = ("FATAL", "PANIC")
+
+
+def connection_is_dead(error):
+    """Whether a driver error means that its connection can't run another statement."""
+    if isinstance(error, InternalClientError):
+        return str(error).startswith(BROKEN_PROTOCOL_MESSAGES)
+    if isinstance(error, PostgresConnectionError):
+        return True
+    if isinstance(error, PostgresError):
+        severity = getattr(error, "severity_en", None) or getattr(
+            error, "severity", None
+        )
+        return severity in SESSION_ENDING_SEVERITIES
+    return False
 
 
 class PostgreSQLClient:
@@ -80,10 +104,49 @@ class PostgreSQLClient:
     @cached_property
     def engine(self):
         connection_string = f"postgresql+asyncpg://{self.user}:{quote(self.password)}@{self.host}:{self.port}/{self.database}"
-        return create_async_engine(
+        engine = create_async_engine(
             connection_string,
             connect_args=self._get_connect_args(),
         )
+
+        @event.listens_for(engine.sync_engine, "handle_error")
+        def _replace_dead_connection(context):
+            error = context.original_exception
+            if (
+                context.connection is None
+                or context.is_disconnect
+                or not connection_is_dead(error.__cause__ or error)
+            ):
+                return None
+            # The pool would hand the connection out again. What ended it usually ended the idle ones too, so they are replaced with it.
+            context.is_disconnect = True
+            if context.sqlalchemy_exception is not None:
+                return None
+            return InterfaceError(
+                context.statement,
+                context.parameters,
+                error,
+                connection_invalidated=True,
+            )
+
+        return engine
+
+    async def _connect(self):
+        try:
+            return await self.engine.connect()  # pyright: ignore
+        except InternalClientError as e:
+            if not connection_is_dead(e):
+                raise
+            # A backend that ends while its connection is set up fails outside of the statements the engine watches.
+            raise InterfaceError(None, None, e, connection_invalidated=True) from e
+
+    @contextlib.asynccontextmanager
+    async def _connection(self):
+        connection = await self._connect()
+        try:
+            yield connection
+        finally:
+            await asyncio.shield(connection.close())
 
     async def close(self):
         # A sync that is stopped does not get to end the snapshot of the table it reads, and disposing the engine leaves its connection open.
@@ -104,7 +167,7 @@ class PostgreSQLClient:
         """
         self._logger.debug(f"Retrieving the cursor for query '{query}'")
         try:
-            async with self.engine.connect() as connection:  # pyright: ignore
+            async with self._connection() as connection:
                 cursor = await connection.execute(text(query))
                 return cursor
         except Exception as exception:
@@ -236,7 +299,7 @@ class PostgreSQLClient:
         """Opens a snapshot of the database in which a table is read, `None` if it can't be opened."""
         connection = None
         try:
-            connection = await self.engine.connect()  # pyright: ignore
+            connection = await self._connect()
             await connection.execution_options(
                 isolation_level="REPEATABLE READ", postgresql_readonly=True
             )
@@ -283,7 +346,7 @@ class PostgreSQLClient:
 
     async def _page(self, query, parameters=None):
         async def _execute():
-            async with self.engine.connect() as connection:  # pyright: ignore
+            async with self._connection() as connection:
                 # A single statement needs no transaction, and skipping it saves two round trips per page.
                 await connection.execution_options(isolation_level="AUTOCOMMIT")
                 result = await connection.execute(text(query), parameters or {})
@@ -293,7 +356,7 @@ class PostgreSQLClient:
 
     async def _query_rows(self, query):
         async def _open():
-            connection = await self.engine.connect()
+            connection = await self._connect()
             try:
                 result = await connection.stream(text(query))
             except BaseException:
