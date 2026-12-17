@@ -5,6 +5,7 @@
 #
 """Tests the Github source class methods"""
 
+import json
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from http import HTTPStatus
@@ -2556,6 +2557,87 @@ async def test_github_app_paginated_get():
             assert source.github_client._get_client._make_request.await_count == 2
             assert len(expected_results) == 3
             assert expected_results == [item_1, item_2, item_3]
+
+
+def raw_github_response(status, body, **headers):
+    # Shape returned by gidgethub's low-level GitHubAPI._request: (status, headers, body)
+    return (
+        status,
+        {"content-type": "application/json; charset=utf-8", **headers},
+        json.dumps(body).encode("utf-8"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_github_app_get_installations_through_gidgethub_make_request():
+    # Only the lowest gidgethub layer (_request) is faked, so the real _make_request
+    # (which returns (data, more, status_code) since gidgethub 6.0) feeds the connector.
+    async with create_github_source(auth_method=GITHUB_APP) as source:
+        source.github_client._get_client._request = AsyncMock(
+            side_effect=[
+                raw_github_response(
+                    200,
+                    [{"id": 1, "suspended_at": None}, {"id": 2, "suspended_at": "x"}],
+                    link='<https://api.github.com/app/installations?page=2>; rel="next"',
+                ),
+                raw_github_response(200, [{"id": 3, "suspended_at": None}]),
+            ]
+        )
+        with patch("connectors.sources.github.client.get_jwt", return_value="changeme"):
+            installations = [
+                installation
+                async for installation in source.github_client.get_installations()
+            ]
+
+        assert [installation["id"] for installation in installations] == [1, 3]
+        requested_urls = [
+            call.args[1]
+            for call in source.github_client._get_client._request.await_args_list
+        ]
+        assert len(requested_urls) == 2
+        assert requested_urls[1] == "https://api.github.com/app/installations?page=2"
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_github_item_rest_403_with_exhausted_rate_limit():
+    async with create_github_source() as source:
+        source.github_client._get_retry_after = AsyncMock(return_value=0)
+        source.github_client._get_client._request = AsyncMock(
+            return_value=raw_github_response(
+                403,
+                {"message": "API rate limit exceeded"},
+                **{
+                    "x-ratelimit-limit": "5000",
+                    "x-ratelimit-remaining": "0",
+                    "x-ratelimit-reset": "4102444800",
+                },
+            )
+        )
+        with pytest.raises(RateLimitingError):
+            await source.github_client.get_github_item("/repos/demo_user/demo_repo")
+        source.github_client._get_retry_after.assert_awaited_with(resource_type="core")
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_github_item_rest_403_without_exhausted_rate_limit():
+    async with create_github_source() as source:
+        source.github_client._get_retry_after = AsyncMock(return_value=0)
+        source.github_client._get_client._request = AsyncMock(
+            return_value=raw_github_response(
+                403,
+                {"message": "Resource not accessible by integration"},
+                **{
+                    "x-ratelimit-limit": "5000",
+                    "x-ratelimit-remaining": "4999",
+                    "x-ratelimit-reset": "4102444800",
+                },
+            )
+        )
+        with pytest.raises(ForbiddenException):
+            await source.github_client.get_github_item("/repos/demo_user/demo_repo")
+        source.github_client._get_retry_after.assert_not_awaited()
 
 
 @pytest.mark.asyncio
