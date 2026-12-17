@@ -304,6 +304,9 @@ class ApiStreamingJobStore:
             if "write_epoch" in doc:
                 # A worker that raises the epoch for the next claim stays the owner with it.
                 body["write_epoch"] = doc["write_epoch"]
+            elif "worker_id" in body and "write_epoch" not in body:
+                # The endpoint wants an epoch with every write. Zero is the one of a job no worker claimed.
+                body["write_epoch"] = 0
             if params.get("streams") is not None:
                 body["streams"] = {
                     name: stream
