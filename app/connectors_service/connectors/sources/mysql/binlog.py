@@ -26,7 +26,7 @@ import threading
 import time
 from bisect import bisect_right
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import partial
@@ -68,6 +68,9 @@ DELETE = "delete"
 
 MAX_BUFFERED_ROWS = 10_000
 MAX_BUFFERED_BYTES = 32 * 1024 * 1024
+# What the reader holds of transactions that did not commit yet, in changed rows and in bytes of their binlog events.
+MAX_TRANSACTION_ROWS = 100_000
+MAX_TRANSACTION_BYTES = 256 * 1024 * 1024
 HEARTBEAT_SECONDS = 2
 READ_TIMEOUT_SECONDS = 60
 CONNECT_TIMEOUT_SECONDS = 30
@@ -189,6 +192,13 @@ TRANSACTION_CONTROL = re.compile(
     r"(?:BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE\s+SAVEPOINT|XA\s+\w+)\b",
     re.IGNORECASE,
 )
+XA_STATEMENT = re.compile(
+    r"XA\s+(START|BEGIN|END|PREPARE|COMMIT|ROLLBACK)\s+(.*)", re.IGNORECASE | re.DOTALL
+)
+SAVEPOINT_STATEMENT = re.compile(r"SAVEPOINT\s+(.+)", re.IGNORECASE | re.DOTALL)
+ROLLBACK_TO_SAVEPOINT = re.compile(
+    r"ROLLBACK\s+(?:WORK\s+)?TO\s+(?:SAVEPOINT\s+)?(.+)", re.IGNORECASE | re.DOTALL
+)
 LEADING_COMMENTS = re.compile(r"\s*(?:/\*.*?\*/\s*)*", re.DOTALL)
 STRING_LITERALS = re.compile(r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"")
 IDENTIFIERS = re.compile(
@@ -196,6 +206,11 @@ IDENTIFIERS = re.compile(
 )
 QUOTED_VALUES = re.compile(r"'((?:[^']|'')*)'")
 TAGGED_GTID = re.compile(r":[A-Za-z_]")
+
+
+def _savepoint_name(statement):
+    # Names of savepoints do not depend on case.
+    return statement.group(1).strip().strip("`;").strip().lower()
 
 
 class BinlogError(Exception):
@@ -224,6 +239,8 @@ class RowChanges:
     primary_key: list
     rows: list
     timestamp: int
+    # The size of the binlog event the rows came in.
+    size: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True)
@@ -231,6 +248,31 @@ class Commit:
     """Everything before it belongs to transactions that ended at or before `position`."""
 
     position: dict
+
+
+@dataclass
+class Transaction:
+    """The changes of a transaction that has not committed, in the order they were read."""
+
+    xid: str | None = None
+    # The file position a restart reads the transaction again from.
+    start: dict | None = None
+    gtid: str | None = None
+    changes: list = field(default_factory=list)
+    # The number of changes that were read before each savepoint, in the order they were set.
+    savepoints: dict = field(default_factory=dict)
+    rows: int = 0
+    size: int = 0
+
+    def add(self, changes):
+        self.changes.append(changes)
+        self.rows += len(changes.rows)
+        self.size += changes.size
+
+    def keep(self, changes):
+        self.changes = changes
+        self.rows = sum(len(change.rows) for change in changes)
+        self.size = sum(change.size for change in changes)
 
 
 @dataclass(frozen=True)
@@ -698,6 +740,16 @@ class ServerSchema:
         )
         return {row[0] for row in rows}
 
+    def transactional_tables(self):
+        """The tables whose changes a rollback undoes."""
+        rows = self._query(
+            "SELECT t.TABLE_NAME FROM INFORMATION_SCHEMA.TABLES t "
+            "JOIN INFORMATION_SCHEMA.ENGINES e ON e.ENGINE = t.ENGINE "
+            "WHERE t.TABLE_SCHEMA = %s AND e.TRANSACTIONS = 'YES'",
+            (self._database,),
+        )
+        return {row[0] for row in rows}
+
     def sees_every_table(self):
         """Whether a table that INFORMATION_SCHEMA does not list is certain to be gone."""
         return bool(
@@ -718,9 +770,23 @@ class ServerSchema:
 
 
 class BinlogTranslator:
-    """Turns the events of the binary log into the changes of the streamed tables and the positions between transactions."""
+    """Turns the events of the binary log into the changes of the streamed tables and the positions between transactions.
 
-    def __init__(self, database, tables, position, schema, logger_):
+    The changes of a transaction are held until it commits and dropped when it is rolled back.
+    A prepared XA transaction is held until its `XA COMMIT` or `XA ROLLBACK`, and the position
+    stays before it so that a restart reads it again.
+    """
+
+    def __init__(
+        self,
+        database,
+        tables,
+        position,
+        schema,
+        logger_,
+        max_rows=MAX_TRANSACTION_ROWS,
+        max_bytes=MAX_TRANSACTION_BYTES,
+    ):
         self._database = database
         self._tables = set(tables)
         self._schema = schema
@@ -731,7 +797,12 @@ class BinlogTranslator:
         self.position = position
         self._pending_gtid = None
         self._in_transaction = False
-        self._changed_tables = set()
+        self._transaction = Transaction()
+        self._prepared = {}
+        self._max_rows = max_rows
+        self._max_bytes = max_bytes
+        # The file position the events were read to, which the position is behind while an XA transaction is prepared.
+        self._read_to = position
         self._schemas = {}
         self._primary_keys = {}
         # Whether the next connection is one the reader makes, the client also connects again by itself.
@@ -744,7 +815,9 @@ class BinlogTranslator:
         """Forgets the transaction that was being read, the next connection sends it again."""
         self._pending_gtid = None
         self._in_transaction = False
-        self._changed_tables = set()
+        self._transaction = Transaction()
+        # The next connection reads from the position.
+        self._read_to = self.position
         self._schemas = {}
         self._connecting = True
 
@@ -802,9 +875,9 @@ class BinlogTranslator:
         if isinstance(event, WriteRowsEvent | UpdateRowsEvent | DeleteRowsEvent):
             return self._rows(event)
         if isinstance(event, XAPrepareEvent) and not event.one_phase:
-            self._prepared()
+            return [self._prepare(log_file, log_pos)]
         if isinstance(event, XidEvent | XAPrepareEvent):
-            return [self._commit(log_file, log_pos)]
+            return [*self._transaction.changes, self._commit(log_file, log_pos)]
         if isinstance(event, QueryEvent):
             return self._query(event, log_file, log_pos)
         if isinstance(event, NotImplementedEvent):
@@ -813,37 +886,90 @@ class BinlogTranslator:
 
     def _moved(self, log_file, log_pos):
         window = self._window
-        if window is not None and log_file == window.file and log_pos < window.end:
-            # The stored position stays that of the full sync until it is passed, so a restart reads these transactions again.
-            return Commit(self.position)
-        self._window = None
-        self.position = file_position(self._server_uuid, log_file, log_pos)
+        # The stored position stays that of the full sync until it is passed, so a restart reads these transactions again.
+        if window is None or log_file != window.file or log_pos >= window.end:
+            self._window = None
+            self._read_to = file_position(self._server_uuid, log_file, log_pos)
+        self.position = earliest_file_position(
+            [self._read_to]
+            + [transaction.start for transaction in self._prepared.values()]
+        )
         return Commit(self.position)
 
-    def _prepared(self):
-        """The rows of a transaction are handed over while it is read, so those of a prepared one can't wait for its XA COMMIT or XA ROLLBACK."""
-        if not self._changed_tables:
-            return
-        table = min(self._changed_tables)
-        msg = (
-            f"table '{table}' was changed by an XA transaction, which streaming syncs do not support. "
-            "Its changes were applied when it was prepared, whether it is committed or rolled back later. "
-            "Write to the table without XA PREPARE, or select it with another sync mode than 'streaming'"
-        )
-        raise BinlogResyncRequired(msg, table)
+    def _begin(self, xid=None):
+        self._in_transaction = True
+        self._transaction = Transaction(xid=xid, start=self._read_to)
 
-    def _commit(self, log_file, log_pos):
+    def _prepare(self, log_file, log_pos):
+        """Keeps a prepared XA transaction that changed a streamed table until it is committed or rolled back."""
+        transaction = self._transaction
+        if transaction.changes:
+            # A GTID that is not in the position is sent again after a restart.
+            transaction.gtid, self._pending_gtid = self._pending_gtid, None
+            self._prepared[transaction.xid] = transaction
+        return self._commit(log_file, log_pos)
+
+    def _resolve(self, xid, committed, log_file, log_pos):
+        """The changes of a prepared XA transaction that is committed or rolled back, and the position after it."""
+        transaction = self._prepared.pop(xid, None)
+        if transaction is None:
+            # It changed no streamed table, or it was prepared before the stream started.
+            return [self._commit(log_file, log_pos)]
+        changes = (
+            transaction.changes if committed else self._not_undone(transaction.changes)
+        )
+        return [*changes, self._commit(log_file, log_pos, transaction.gtid)]
+
+    def _not_undone(self, changes):
+        """The changes a rollback leaves in place, which are those of tables without transactions."""
+        if not changes:
+            return []
+        transactional = self._schema.transactional_tables()
+        return [change for change in changes if change.table not in transactional]
+
+    def _roll_back_to(self, savepoint):
+        transaction = self._transaction
+        kept = transaction.savepoints.get(savepoint)
+        if kept is None:
+            msg = f"a transaction was rolled back to the savepoint {savepoint}, which was set before the stream read it"
+            raise BinlogResyncRequired(msg)
+        transaction.keep(
+            transaction.changes[:kept] + self._not_undone(transaction.changes[kept:])
+        )
+        # The savepoints that were set after it are gone.
+        names = list(transaction.savepoints)
+        for name in names[names.index(savepoint) + 1 :]:
+            del transaction.savepoints[name]
+
+    def _hold(self, changes):
+        self._transaction.add(changes)
+        held = [self._transaction, *self._prepared.values()]
+        if (
+            sum(transaction.rows for transaction in held) > self._max_rows
+            or sum(transaction.size for transaction in held) > self._max_bytes
+        ):
+            msg = (
+                f"a transaction changed more rows of the streamed tables than the stream holds in memory until it commits "
+                f"({self._max_rows} rows or {self._max_bytes // (1024 * 1024)} MB of binlog events, prepared XA transactions included). "
+                "Change fewer rows per transaction or raise 'Rows of a transaction held by streaming syncs'"
+            )
+            raise BinlogResyncRequired(msg)
+
+    def _commit(self, log_file, log_pos, *gtids):
+        """Ends the transaction that was read. `gtids` are those of a prepared transaction that ended with it."""
         self._in_transaction = False
-        self._changed_tables = set()
+        self._transaction = Transaction()
         if self._gtids is None:
             return self._moved(log_file, log_pos)
 
-        if self._pending_gtid is not None:
-            gtid = Gtid(self._pending_gtid)
+        for text in (self._pending_gtid, *gtids):
+            if text is None:
+                continue
+            gtid = Gtid(text)
             if gtid not in self._gtids:
                 self._gtids.merge_gtid(gtid)
                 self.position = {GTID: str(self._gtids)}
-            self._pending_gtid = None
+        self._pending_gtid = None
         return Commit(self.position)
 
     def _not_implemented(self, event):
@@ -861,15 +987,7 @@ class BinlogTranslator:
     def _query(self, event, log_file, log_pos):
         query = event.query.strip()
         if TRANSACTION_CONTROL.match(query):
-            keyword = query.split(None, 1)[0].upper()
-            if keyword == "BEGIN" or query.upper().startswith("XA START"):
-                self._in_transaction = True
-                return []
-            if keyword in ("COMMIT", "ROLLBACK") or query.upper().startswith(
-                ("XA COMMIT", "XA ROLLBACK")
-            ):
-                return [self._commit(log_file, log_pos)]
-            return []
+            return self._transaction_control(query, log_file, log_pos)
 
         schema = event.schema
         if isinstance(schema, bytes):
@@ -914,6 +1032,34 @@ class BinlogTranslator:
         if self._in_transaction:
             return []
         return [self._commit(log_file, log_pos)]
+
+    def _transaction_control(self, query, log_file, log_pos):
+        xa = XA_STATEMENT.match(query)
+        if xa is not None:
+            verb, xid = xa.group(1).upper(), "".join(xa.group(2).split())
+            if verb in ("START", "BEGIN"):
+                self._begin(xid)
+            elif verb in ("COMMIT", "ROLLBACK"):
+                return self._resolve(xid, verb == "COMMIT", log_file, log_pos)
+            return []
+
+        keyword = query.split(None, 1)[0].upper()
+        if keyword == "BEGIN":
+            self._begin()
+        elif keyword == "COMMIT":
+            return [*self._transaction.changes, self._commit(log_file, log_pos)]
+        elif keyword == "SAVEPOINT":
+            name = _savepoint_name(SAVEPOINT_STATEMENT.match(query))
+            # A name that is set again is the newest savepoint.
+            self._transaction.savepoints.pop(name, None)
+            self._transaction.savepoints[name] = len(self._transaction.changes)
+        elif keyword == "ROLLBACK":
+            savepoint = ROLLBACK_TO_SAVEPOINT.match(query)
+            if savepoint is None:
+                kept = self._not_undone(self._transaction.changes)
+                return [*kept, self._commit(log_file, log_pos)]
+            self._roll_back_to(_savepoint_name(savepoint))
+        return []
 
     def _table_gone(self, table):
         if self._schema.sees_every_table():
@@ -1029,10 +1175,13 @@ class BinlogTranslator:
                     values(row["after_values"], row["after_none_sources"]),
                 )
             rows.append(change)
-        if not rows:
-            return []
-        self._changed_tables.add(table)
-        return [RowChanges(table, schema.primary_key, rows, event.timestamp)]
+        if rows:
+            self._hold(
+                RowChanges(
+                    table, schema.primary_key, rows, event.timestamp, event.event_size
+                )
+            )
+        return []
 
 
 class ChangeBuffer:
@@ -1116,8 +1265,12 @@ class BinlogReader:
         uncommitted_transactions=None,
         max_rows=MAX_BUFFERED_ROWS,
         max_bytes=MAX_BUFFERED_BYTES,
+        max_transaction_rows=None,
     ):
-        """`uncommitted_transactions` is how many transactions can be in the binary log without being visible to other connections, `None` if that is unknown."""
+        """`uncommitted_transactions` is how many transactions can be in the binary log without being visible to other connections, `None` if that is unknown.
+
+        `max_transaction_rows` is how many changed rows of transactions that did not commit yet are held.
+        """
         self._settings = dict(connection_settings)
         self._uncommitted_transactions = uncommitted_transactions
         self._database = database
@@ -1127,9 +1280,11 @@ class BinlogReader:
         self._configured_server_id = server_id
         self._max_rows = max_rows
         self._max_bytes = max_bytes
+        self._max_transaction_rows = max_transaction_rows or MAX_TRANSACTION_ROWS
         self._stopped = threading.Event()
         # When the server last said it has nothing to send.
         self.idle_at = None
+        self._idle = False
         self._stream = None
         self._thread = None
         self._buffer = None
@@ -1178,6 +1333,11 @@ class BinlogReader:
 
     def pending(self):
         return self._buffer is not None and len(self._buffer) > 0
+
+    @property
+    def caught_up(self):
+        """Whether a heartbeat is the last thing the server sent and everything before it was handed over."""
+        return self._idle and not self.pending()
 
     async def get(self, seconds):
         """Returns the next `RowChanges` or `Commit`, or `None` when nothing arrived in `seconds`."""
@@ -1339,7 +1499,12 @@ class BinlogReader:
     def _run(self):
         schema = ServerSchema(self._settings, self._database)
         translator = BinlogTranslator(
-            self._database, self._tables, self._position, schema, self._logger
+            self._database,
+            self._tables,
+            self._position,
+            schema,
+            self._logger,
+            max_rows=self._max_transaction_rows,
         )
         failures = 0
         window = None
@@ -1358,14 +1523,16 @@ class BinlogReader:
                     for event in self._stream:
                         if self._stopped.is_set():
                             return
-                        if isinstance(event, HeartbeatLogEvent):
+                        self._idle = isinstance(event, HeartbeatLogEvent)
+                        if self._idle:
                             failures = 0
                             self.idle_at = time.time()
                         for item in translator.handle(
                             event, self._stream.log_file, self._stream.log_pos
                         ):
-                            rows = len(item.rows) if isinstance(item, RowChanges) else 0
-                            size = event.event_size if rows else 0
+                            rows = size = 0
+                            if isinstance(item, RowChanges):
+                                rows, size = len(item.rows), item.size
                             if not self._buffer.put(item, rows, size, self._stopped):
                                 return
                             if isinstance(item, Commit):
@@ -1374,6 +1541,7 @@ class BinlogReader:
                                 if is_gtid_position(item.position):
                                     self._stream.auto_position = item.position[GTID]
                 except (pymysql.MySQLError, OSError, EOFError) as error:
+                    self._idle = False
                     if self._stopped.is_set():
                         return
                     code = error.args[0] if error.args else None

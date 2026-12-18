@@ -20,6 +20,7 @@ from connectors_sdk.utils import iso_utc
 
 from connectors.es.sink import OP_DELETE, OP_INDEX
 from connectors.sources.mysql.binlog import (
+    MAX_TRANSACTION_ROWS,
     BinlogReader,
     BinlogResyncRequired,
     Commit,
@@ -93,7 +94,13 @@ class MySqlDataSource(CheckpointedSqlSource):
     incremental_sync_enabled = True
     checkpointing_enabled = True
     streaming_sync_enabled = True
-    position_safe_fields = ("password", "fetch_size", "retry_count", "binlog_server_id")
+    position_safe_fields = (
+        "password",
+        "fetch_size",
+        "retry_count",
+        "binlog_server_id",
+        "binlog_max_transaction_rows",
+    )
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
@@ -183,7 +190,18 @@ class MySqlDataSource(CheckpointedSqlSource):
                 "type": "int",
                 "ui_restrictions": ["advanced"],
             },
-            **document_id_configuration(order=15),
+            "binlog_max_transaction_rows": {
+                "default_value": MAX_TRANSACTION_ROWS,
+                "display": "numeric",
+                "label": "Rows of a transaction held by streaming syncs",
+                "order": 15,
+                "required": False,
+                "tooltip": "A streaming sync holds the changed rows of a transaction in memory until the transaction commits. A transaction that changes more rows of the streamed tables fails the streaming sync, which then needs a full sync.",
+                "type": "int",
+                "ui_restrictions": ["advanced"],
+                "validations": [{"type": "greater_than", "constraint": 0}],
+            },
+            **document_id_configuration(order=16),
         }
 
     def serialize(self, doc):
@@ -582,6 +600,7 @@ class MySqlDataSource(CheckpointedSqlSource):
             position=position,
             logger_=self._logger,
             server_id=self.configuration["binlog_server_id"],
+            max_transaction_rows=self.configuration["binlog_max_transaction_rows"],
             uncommitted_transactions=uncommitted_transactions(variables),
         )
         unsaved = 0
@@ -614,7 +633,12 @@ class MySqlDataSource(CheckpointedSqlSource):
                             or waited >= BINLOG_CHECKPOINT_SECONDS
                         )
                     if due:
-                        yield StreamPosition(position, source_time=source_time)  # noqa: ASYNC119
+                        yield StreamPosition(  # noqa: ASYNC119
+                            position,
+                            source_time=source_time,
+                            # A heartbeat is the server saying that its binary log has nothing more.
+                            caught_up=item is None and reader.caught_up,
+                        )
                         unsaved = 0
                         moved = False
                         last_checkpoint = time.monotonic()

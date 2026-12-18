@@ -1476,6 +1476,8 @@ class MongoDataSource(BaseDataSource):
                         yield StreamPosition(
                             {"resume_token": _stored_token(token)},
                             source_time=_token_time(token),
+                            # An empty batch is the server saying that it scanned the oplog to this token.
+                            caught_up=change is None,
                         )
                         unsaved_changes = 0
                         last_checkpoint = time.monotonic()
