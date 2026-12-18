@@ -861,7 +861,11 @@ class PostgreSQLDataSource(SqlDocumentIds):
             raise
 
     async def _snapshot_table(self, table, streaming=None):
-        """Reads a table in primary key order, from the position an interrupted full sync saved."""
+        """Reads a table in primary key order, unless an interrupted full sync read all of it.
+
+        A table the interrupted sync did not finish is read from its start, or after the saved key
+        when the replication slot of that sync repeats every change made since.
+        """
         stream = self._table_stream(table)
         checkpoint = self.checkpoint(stream)
         if checkpoint is not None and checkpoint.complete:
@@ -883,14 +887,24 @@ class PostgreSQLDataSource(SqlDocumentIds):
             return
 
         state = (checkpoint.state if checkpoint is not None else None) or {}
-        position = state.get("pk")
-        where, parameters = None, None
-        if position is not None:
+        streaming_state = streaming.state(table) if streaming is not None else {}
+        position, where, parameters = None, None, None
+        continued = (
+            state.get("pk") is not None
+            and state.get("slot") is not None
+            and state.get("slot") == streaming_state.get("slot")
+        )
+        if continued:
+            position = state["pk"]
             queries = self.postgresql_client.queries
             where = queries.after(key)
             parameters = queries.position_parameters(position)
+        elif state:
+            # A row whose key moved in front of the saved key since then is in neither part of the table.
+            self._logger.info(
+                f"Reading table '{table}' from its start, the interrupted sync did not finish it"
+            )
 
-        streaming_state = streaming.state(table) if streaming is not None else {}
         snapshot = streaming.exported if streaming is not None else None
         own_snapshot = None
         if snapshot is None:
@@ -898,7 +912,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
             snapshot = own_snapshot = await self.postgresql_client.table_snapshot()
         unsaved = 0
         try:
-            if "cursor" in state:
+            if continued and "cursor" in state:
                 cursor_state = state["cursor"]
             else:
                 # Read in the snapshot of the rows, the first incremental sync starts at the changes they don't have.

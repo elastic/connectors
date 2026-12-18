@@ -13,6 +13,8 @@ from unittest import mock
 import pymongo
 import pytest
 from bson import Timestamp
+from bson.binary import UuidRepresentation
+from connectors_sdk.filtering.validation import Filter
 from connectors_sdk.source import Checkpoint, StreamingResyncRequired
 from pymongo.errors import ConfigurationError, NetworkTimeout, OperationFailure
 
@@ -20,8 +22,10 @@ from connectors.sources.mongo import MongoDataSource
 from connectors.sources.mongo.datasource import (
     CHANGE_STREAM_PIPELINE,
     READ_TIMEOUT_SECONDS,
+    MajorityReadConcernUnavailable,
     SessionRead,
 )
+from connectors.sources.mongo.ids import encode_position
 from tests.sources.mongo_wire import (
     CURSOR_ID,
     NO_ANSWER,
@@ -246,8 +250,12 @@ async def test_full_sync_reads_a_secondary_in_the_session_of_its_position():
             (find,) = collection_finds(secondary)
             assert collection_finds(primary) == []
             assert find["lsid"] == ping["lsid"]
-            # The secondary waits until it has the writes up to the position before it answers.
-            assert find["readConcern"] == {"afterClusterTime": OPERATION_TIME}
+            # The secondary waits until it has the writes up to the position before it answers,
+            # and leaves out writes that a failover can still roll back.
+            assert find["readConcern"] == {
+                "level": "majority",
+                "afterClusterTime": OPERATION_TIME,
+            }
             assert find["$readPreference"] == {"mode": "secondary"}
             assert find["hint"] == {"_id": 1}
             assert 0 < find["maxTimeMS"] <= READ_TIMEOUT_SECONDS * 1000
@@ -255,6 +263,80 @@ async def test_full_sync_reads_a_secondary_in_the_session_of_its_position():
             await source.close()
             (end,) = primary.sent("endSessions") + secondary.sent("endSessions")
             assert ping["lsid"] in end["endSessions"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options", ["", "readConcernLevel=local"], ids=["default", "local in the host"]
+)
+async def test_full_sync_reads_with_majority_read_concern(options):
+    async with (
+        WireServer(find=cursor_reply([{"_id": 1}], cursor_id=0, first=True)) as server,
+        wire_source(server, options) as source,
+    ):
+        [item async for item in source.get_docs()]
+
+        (find,) = server.sent("find")
+        assert find["find"] == COLLECTION
+        assert find["readConcern"] == {"level": "majority"}
+
+
+@pytest.mark.asyncio
+async def test_continued_full_sync_reads_every_chunk_with_majority_read_concern():
+    async with (
+        WireServer(
+            ping={"ok": 1, "operationTime": OPERATION_TIME},
+            count={"n": 4, "ok": 1},
+            find=finds([{"_id": 3}, {"_id": 4}]),
+        ) as server,
+        wire_source(server) as source,
+    ):
+        after = encode_position(2, UuidRepresentation.UNSPECIFIED)
+        position = [OPERATION_TIME.time, OPERATION_TIME.inc]
+        source.set_checkpoints(
+            {
+                STREAM: Checkpoint(
+                    STREAM, {"cluster_time": position, "after": after, "read": 2}
+                )
+            }
+        )
+        [item async for item in source.get_docs()]
+
+        chunks = collection_finds(server)
+        assert chunks[0]["min"] == {"_id": 2}
+        assert all(find["readConcern"]["level"] == "majority" for find in chunks)
+
+
+@pytest.mark.asyncio
+async def test_advanced_rule_reads_use_majority_read_concern():
+    reply = cursor_reply([{"_id": 1}], cursor_id=0, first=True)
+    async with (
+        WireServer(find=reply, aggregate=reply) as server,
+        wire_source(server) as source,
+    ):
+        for rule in ({"find": {"filter": {}}}, {"aggregate": {"pipeline": []}}):
+            filtering = Filter({"advanced_snippet": {"value": rule}})
+            [item async for item in source.get_docs(filtering)]
+
+        (find,) = server.sent("find")
+        (aggregate,) = server.sent("aggregate")
+        assert find["readConcern"] == {"level": "majority"}
+        assert aggregate["readConcern"] == {"level": "majority"}
+
+
+@pytest.mark.asyncio
+async def test_full_sync_fails_when_the_server_has_no_majority_read_concern():
+    refused = {
+        "ok": 0,
+        "code": 148,
+        "codeName": "ReadConcernMajorityNotEnabled",
+        "errmsg": "Majority read concern requested, but it is not supported by the storage engine.",
+    }
+    async with WireServer(find=refused) as server, wire_source(server) as source:
+        with pytest.raises(
+            MajorityReadConcernUnavailable, match="majority read concern"
+        ):
+            [item async for item in source.get_docs()]
 
 
 @pytest.mark.asyncio
@@ -421,5 +503,8 @@ async def test_session_continues_on_a_new_client_after_a_connection_without_sess
         (find,) = server.sent("find")
         assert "lsid" in find
         # The new session waits for what the old one had read.
-        assert find["readConcern"] == {"afterClusterTime": OPERATION_TIME}
+        assert find["readConcern"] == {
+            "level": "majority",
+            "afterClusterTime": OPERATION_TIME,
+        }
         await read.session.end_session()

@@ -31,7 +31,7 @@ class MyDataSource(BaseDataSource):
 
 - `Checkpoint(stream, state, complete=False)`: `stream` names an independent part of the source, such as a table. `state` is any JSON value from which the source can continue that stream. `complete=True` says the stream was enumerated to its end.
 - `self.checkpoint(stream)` returns the last acknowledged checkpoint of a stream or `None`. A full sync gets the checkpoints of the interrupted full sync it resumes, so it gets none when it starts from scratch. An incremental sync gets the checkpoints of the last sync, full or incremental.
-- Set `STREAM_FIELD` on every document to the stream it belongs to, in full and incremental syncs. Documents without it are only deleted when every stream is complete.
+- Set `STREAM_FIELD` (`_sync_stream`) on every document to the stream it belongs to, in full and incremental syncs. Documents without it are only deleted when every stream is complete.
 - An incremental sync must implement `get_docs_incrementally` and yields checkpoints the same way.
 - `self.synced_streams()` returns the checkpoints of the last sync by stream. A full sync uses it to decide about a stream it no longer reads: a complete checkpoint has its documents deleted, an incomplete one keeps them. This also holds when the sync reads no stream at all, for example with an [empty stream selection](DISCOVERY.md#connector-document): the SQL sources then delete the documents of every stream.
 - `self._sync_cursor` still works and is written when a sync completes.
@@ -55,7 +55,7 @@ A full sync of a checkpointing source is a snapshot. It writes every document it
 
 The next full sync resumes an unfinished snapshot when the job has the same configuration, sync rules and pipeline settings, and writes to the same [destination index](#destination-index). Otherwise it starts a new snapshot and rewrites everything. Set `elasticsearch.bulk.checkpoint.resume: false` to always start a new one, for example after changing the ingest pipeline itself.
 
-Documents written by an incremental sync while a snapshot is unfinished get its snapshot id too.
+Documents written by an incremental sync while a snapshot is unfinished get its snapshot id too. Without an unfinished snapshot an incremental or streaming sync sets `_sync_snapshot` to `none`, so every document a checkpointing source writes has the field.
 
 ## Destination index
 
@@ -80,10 +80,16 @@ Only checkpoints and the streaming position are bound to the index. What a sourc
 
 ## Deleting documents
 
-When `get_docs` returns, the sync deletes the documents that do not have the snapshot id:
+When `get_docs` returns, the sync deletes the documents whose `_sync_snapshot` holds another value than the snapshot id:
 
 - in the whole index if every checkpointed stream is complete,
 - otherwise only in the complete streams.
+
+A sync that completed no stream deletes nothing and logs that, for example a first sync that selects no table.
+
+Documents without `_sync_snapshot` are never deleted. These are documents written before the field existed and documents an ingest pipeline removed it from. The sync logs how many there are once, as a warning, before it deletes. Delete them by hand with a query on `must_not: exists: _sync_snapshot` once the pipeline keeps the field and a full sync has rewritten the current documents.
+
+The marker fields are `_sync_snapshot` and `_sync_stream`. An ingest pipeline has to keep both: a document without `_sync_snapshot` is never deleted by a full sync, and one without `_sync_stream` is only deleted by a full sync that completed every stream.
 
 Returning from `get_docs` therefore means that everything was enumerated, except for the streams whose last checkpoint is not complete. Raise if the source could not be read.
 
@@ -97,7 +103,7 @@ An incremental sync deletes one kind of document: when the source yields a docum
 
 ## Rejected writes
 
-If Elasticsearch rejects a document, the sync skips it and the checkpoint moves past it. Bad documents can't block a sync forever, but an incremental sync does not try one again until it changes or a full sync runs. The rejection is logged, counted in `bulk_item_responses.result_errors` and recorded on the sync job in `rejected_documents`, and the checkpoint is saved after that record. The sync fails when more than `error_monitor.max_total_errors` operations were rejected within `error_monitor.error_window_seconds` and they are more than `error_monitor.max_error_rate` of its operations, when the index can't be written, and when operations still fail with 429 or a 5xx status after the retries. [cdc/operations.md](cdc/operations.md#rejected-documents) has the policy in full.
+If Elasticsearch rejects a document, the sync skips it and the checkpoint moves past it. Bad documents can't block a sync forever, but an incremental sync does not try one again until it changes or a full sync runs. The rejection is logged, counted in `bulk_item_responses.result_errors` and recorded on the sync job in `rejected_documents`, and the checkpoint is saved after that record. The sync fails when more than `error_monitor.max_total_errors` operations were rejected within `error_monitor.error_window_seconds` and they are more than `error_monitor.max_error_rate` of its operations, when the index can't be written, and when operations still fail with a status other than 400 after the retries. Only a 400 counts as a rejected document. [cdc/operations.md](cdc/operations.md#rejected-documents) has the policy in full.
 
 The previous copy of that document is never deleted by the snapshot. The same goes for documents that were dropped for their size, dropped by the ingest pipeline or whose download failed. Their ids are stored with the snapshot. Above 10000 ids, or when no document in the index has the snapshot id although documents were written, the snapshot deletes nothing.
 
@@ -115,7 +121,7 @@ Every table is a stream named `table:<schema>.<table>`. With advanced sync rules
 
 ### Full sync
 
-A table is read in primary key order, `fetch_size` rows per statement, all statements of a table in one `REPEATABLE READ` transaction, so the table is read as it was at one moment ([cdc/postgresql.md](cdc/postgresql.md#tables-that-are-not-streamed)). Every 1000 rows a checkpoint saves the primary key of the last row as text, which the next statement casts back to the column types. An interrupted full sync continues after the saved row and does not read complete tables again. A query of an advanced sync rule cannot be continued: it is complete or it is run again.
+A table is read in primary key order, `fetch_size` rows per statement, all statements of a table in one `REPEATABLE READ` transaction, so the table is read as it was at one moment ([cdc/postgresql.md](cdc/postgresql.md#tables-that-are-not-streamed)). Every 1000 rows a checkpoint saves the primary key of the last row as text. An interrupted full sync does not read complete tables again. A table it did not finish is read again from its start, in a new transaction: continued after the saved key, a row whose key moved from behind that key to in front of it while no sync ran would be in neither part, and its document would be deleted. A query of an advanced sync rule cannot be continued: it is complete or it is run again.
 
 What a full sync does with the documents of a table:
 
@@ -146,7 +152,7 @@ Values the documents can't hold as they are:
 
 Sessions of the connector use `DateStyle` ISO, also for the queries of advanced sync rules. Positions are stored as text and have to read the same whatever the role is set to.
 
-While the documents of a table are kept, a full sync only deletes in the streams it read completely. Documents from before PostgreSQL saved checkpoints have no `_sync_stream` and are deleted by the first full sync that keeps no table. To delete kept documents, drop the table or list the tables to sync in `tables`.
+While the documents of a table are kept, a full sync only deletes in the streams it read completely. Documents from before PostgreSQL saved checkpoints have no `_sync_snapshot` and are [never deleted by a full sync](#deleting-documents). To delete kept documents, drop the table or list the tables to sync in `tables`.
 
 ### Incremental sync
 
@@ -204,6 +210,8 @@ A row comparison `(cursor, key) > (last cursor, last key)` is written out with `
 MySQL runs the query of an advanced sync rule once, as it is written, and reads its result from an unbuffered cursor, `fetch_size` rows at a time. `LIMIT`/`OFFSET` pages are separate statements, between which MySQL can change the order of rows that tie in an `ORDER BY`, so a row would be read twice and another never. See [cdc/mysql.md](cdc/mysql.md#advanced-sync-rule-queries).
 
 A `fetch_size` of 0 or less fails the validation of the configuration of PostgreSQL, MySQL, Microsoft SQL Server and Oracle, also for a connector that was saved before the field had a validation. With 0 a read returns no rows without an error, and the full sync would delete every document. An empty `fetch_size` uses the default, 5000 for MySQL and 50 for the others.
+
+These sources read every page in its own statement, and an interrupted full sync continues an unfinished table after the saved key, where PostgreSQL reads it again from its start. A row whose key moves across the reader or the saved key is missed and its document deleted, or it is indexed under both keys, until the next full sync.
 
 When a synced table is no longer listed and the user cannot see tables it has no privilege on, the connector cannot tell a dropped table from a hidden one. The sync fails and deletes nothing. Grant the privilege from the table above, or list the tables to sync in `tables`: a table that is listed and cannot be read fails the sync, and one that is no longer listed has its documents deleted.
 
