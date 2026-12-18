@@ -47,6 +47,8 @@ STATUS_INTERVAL = 10
 RETRY_INTERVAL = 2
 MAX_RETRY_INTERVAL = 30
 
+# What a publication has to publish, in the order of the columns of `pg_publication`.
+PUBLISHED_OPERATIONS = ("insert", "update", "delete", "truncate")
 # pg_class.relpersistence of a table that is neither unlogged nor temporary.
 PERMANENT = "p"
 
@@ -66,15 +68,25 @@ class StreamingSetupError(Exception):
     """The server, the user or a table is not set up for streaming. The message says what to change."""
 
 
+class SlotInUseError(StreamingSetupError):
+    """A backend reads the replication slot, so it is not dropped."""
+
+
 class StreamNotSelectedError(Exception):
     pass
 
 
-def object_name(connector_id):
-    """The name of the replication slot and of the publication of a connector."""
+def _digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()[:8]
+
+
+def object_name(connector_id, cluster_uuid):
+    """The name of the replication slot and of the publication of a connector of one Elasticsearch cluster.
+
+    At most 61 bytes, so the name of the second slot fits in the 63 bytes of a PostgreSQL identifier.
+    """
     readable = re.sub(r"[^a-z0-9_]", "_", connector_id.lower())[:32]
-    digest = hashlib.sha256(connector_id.encode()).hexdigest()[:8]
-    return f"elastic_{readable}_{digest}"
+    return f"elastic_{readable}_{_digest(cluster_uuid)}_{_digest(connector_id)}"
 
 
 def sqlstate(error):
@@ -214,6 +226,7 @@ class LogicalReplication:
         self,
         client,
         connector_id,
+        cluster_uuid,
         logger_,
         slot_creation_timeout=DEFAULT_SLOT_CREATION_TIMEOUT,
     ):
@@ -222,7 +235,16 @@ class LogicalReplication:
         self._slot_creation_timeout = (
             slot_creation_timeout or DEFAULT_SLOT_CREATION_TIMEOUT
         )
-        self.name = object_name(connector_id) if connector_id else None
+        self.unnamed = None
+        if not connector_id:
+            self.unnamed = "Streaming needs the id of the connector to name its replication slot and publication."
+        elif not cluster_uuid:
+            self.unnamed = (
+                "Streaming needs the UUID of the Elasticsearch cluster to name its replication slot and publication, "
+                "so that two deployments with the same connector id do not share them. Elasticsearch reported none: "
+                "check that `GET /` returns `cluster_uuid` for the API key of the connector, which needs the `monitor` cluster privilege."
+            )
+        self.name = None if self.unnamed else object_name(connector_id, cluster_uuid)
         # A full sync creates the slot that is not in use, so the other one serves the stream until that sync completed.
         self.slots = (self.name, f"{self.name}_b") if self.name else ()
 
@@ -333,6 +355,23 @@ class LogicalReplication:
             if schema == self._client.schema
         }
 
+    def publish_everything(self):
+        """The statement that makes the publication publish every kind of change."""
+        return f"ALTER PUBLICATION {quote_identifier(self.name)} SET (publish = '{', '.join(PUBLISHED_OPERATIONS)}')"
+
+    async def unpublished_operations(self):
+        """The kinds of change the publication does not publish, which streaming would never see."""
+        rows = await self._rows(
+            self._client.queries.publication_operations(name=self.name)
+        )
+        if not rows:
+            return []
+        return [
+            operation
+            for operation, published in zip(PUBLISHED_OPERATIONS, rows[0], strict=True)
+            if not published
+        ]
+
     async def check_row_filters(self, tables):
         """Raises if the publication leaves out rows of `tables`, whose changes streaming would never see."""
         filtered = sorted(
@@ -375,9 +414,7 @@ class LogicalReplication:
 
         ((all_tables, publishes_everything),) = rows
         if not publishes_everything:
-            await self._change_publication(
-                f"ALTER PUBLICATION {name} SET (publish = 'insert, update, delete, truncate')"
-            )
+            await self._change_publication(self.publish_everything())
         if all_tables:
             return
 
@@ -448,15 +485,13 @@ class LogicalReplication:
         if problem is not None:
             raise StreamingResyncRequired(streams, problem)
 
-    async def timeline_problem(self, connection, system, timeline, lsn):
-        """Why the server does not have the history the position `lsn` was read from, `None` if it has.
+    async def timeline_problem(self, connection, name, system, timeline, lsn):
+        """Why the server does not have the history the position `lsn` of slot `name` was read from, `None` if it has.
 
         `system` and `timeline` are what the server reported when the position was stored. Returns the problem
         and the timeline the server is on now.
         """
         current_system, current = await self._identify(connection)
-        if current_system is None:
-            return None, timeline
         if current_system != system:
             return (
                 f"the server is database cluster {current_system}, the stored position {format_lsn(lsn)} "
@@ -475,20 +510,54 @@ class LogicalReplication:
                 f"the server left timeline {timeline} at {format_lsn(left_at)}, before the stored position {format_lsn(lsn)}: "
                 "it was promoted without changes the connector already read, for example by a failover to a standby that lagged"
             ), current
+        unprotected = await self._promotion_gap(name)
+        if unprotected is not None:
+            return (
+                f"the server left timeline {timeline} at {format_lsn(left_at)} and is on timeline {current}: it was promoted, "
+                f"and the index can hold changes the connector read after the stored position {format_lsn(lsn)} that this server never had. {unprotected}"
+            ), current
         self._logger.info(
             f"The server moved from timeline {timeline} to timeline {current} at {format_lsn(left_at)}, "
-            f"after the stored position {format_lsn(lsn)}: the position is still valid"
+            f"after the stored position {format_lsn(lsn)}. Replication slot '{name}' was synchronized from the old primary, "
+            "which did not send changes before its standby had them: the position is still valid"
         )
         return None, current
+
+    async def _promotion_gap(self, name):
+        """Why a promoted server can lack changes the connector already read from the old primary, `None` if it can't.
+
+        A stored position only covers what was saved. Only a failover slot on a primary that waits for
+        its standby keeps the connector from reading a change before the standby has it.
+        """
+        slot = await self.slot(name) or {}
+        if not slot.get("failover"):
+            return (
+                f"Replication slot '{name}' is no failover slot, which PostgreSQL has from version 17, "
+                "so nothing kept the old primary from sending changes its standby did not have yet"
+            )
+        if not slot.get("synced"):
+            return f"Replication slot '{name}' was not synchronized from the old primary to this server"
+        ((standby_slots,),) = await self._rows(
+            self._client.queries.synchronized_standby_slots()
+        )
+        if not standby_slots:
+            return (
+                "synchronized_standby_slots is empty on this server, so a primary configured like it "
+                "sends changes to the connector before its standby has them"
+            )
+        return None
 
     async def _identify(self, connection):
         try:
             return await connection.identify_system()
         except ReplicationServerError as e:
-            self._logger.warning(
-                f"The server does not tell which cluster and timeline it is ({e}), so a failover to a server that lacks changes can't be detected"
+            if (e.sqlstate or "").startswith(RETRYABLE_SQLSTATE_CLASSES):
+                raise
+            msg = (
+                f"The server does not tell which cluster and timeline it is ({e}), so a failover to a server that lacks changes "
+                "the connector already read could not be detected. Streaming needs IDENTIFY_SYSTEM on a replication connection."
             )
-            return None, None
+            raise StreamingSetupError(msg) from e
 
     async def slot_serves(self, name, lsn, system, timeline):
         """Whether an interrupted full sync can continue with the slot it created."""
@@ -496,7 +565,9 @@ class LogicalReplication:
             return False
         connection = await self._client.replication_connection()
         try:
-            problem, _ = await self.timeline_problem(connection, system, timeline, lsn)
+            problem, _ = await self.timeline_problem(
+                connection, name, system, timeline, lsn
+            )
         finally:
             connection.close()
         return problem is None
@@ -642,25 +713,43 @@ class LogicalReplication:
             raise StreamingSetupError(msg) from e
 
     async def drop_slot(self, name):
-        if await self.slot(name) is None:
+        """Drops the slot if it exists. Raises `SlotInUseError` while a backend reads it."""
+        slot = await self.slot(name)
+        if slot is None:
             return False
-        await self.end_reader(name)
+        # Whoever reads the slot may be a job that still streams from it, so its backend is not ended here.
+        if slot.get("active_pid"):
+            raise SlotInUseError(self._in_use(name, slot["active_pid"]))
 
         try:
             await self._rows(self._client.queries.drop_replication_slot(name=name))
         except ProgrammingError as e:
+            if sqlstate(e) == OBJECT_IN_USE:
+                raise SlotInUseError(self._in_use(name, "that connected since")) from e
             if sqlstate(e) != UNDEFINED_OBJECT:
                 raise
             return False
         self._logger.info(f"Dropped replication slot '{name}'")
         return True
 
+    def _in_use(self, name, pid):
+        return (
+            f"Replication slot '{name}' is read by backend {pid} and is not dropped while it is: a job of the connector may still stream from it. "
+            "It is dropped once nothing reads it. If the backend is a leftover, end it as an administrator with pg_terminate_backend."
+        )
+
     async def release(self):
-        """Drops the slots and the publication, if they exist."""
+        """Drops the slots and the publication, if they exist. Raises `SlotInUseError` and keeps the publication while a slot is read."""
         if self.name is None:
             return
+        in_use = None
         for name in self.slots:
-            await self.drop_slot(name)
+            try:
+                await self.drop_slot(name)
+            except SlotInUseError as e:
+                in_use = e
+        if in_use is not None:
+            raise in_use
         if await self._rows(self._client.queries.publication(name=self.name)):
             try:
                 await self._client.execute(
@@ -760,7 +849,7 @@ class ChangeStream:
         connection = await self._client.replication_connection()
         try:
             problem, self.timeline = await self._replication.timeline_problem(
-                connection, self._system, self.timeline, self._position
+                connection, self._slot, self._system, self.timeline, self._position
             )
             if problem is not None:
                 raise StreamingResyncRequired(self.streams, problem)

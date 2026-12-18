@@ -178,10 +178,11 @@ The policy for streaming syncs and for full and incremental syncs of sources tha
 
 | Elasticsearch answers | Meaning | The sync |
 | --- | --- | --- |
-| 400 or another status that is not listed below (mapping conflict, value out of range, malformed, immense term) | This document can't be indexed | Skips it, records it, counts it, moves on |
+| 400 that is not listed below (mapping conflict, value out of range, malformed, immense term) | This document can't be indexed | Skips it, records it, counts it, moves on |
 | Dropped before sending: over `elasticsearch.bulk.max_text_document_size` | Too large | The same, with the type `document_too_large` |
 | 429, 500, 502, 503 or 504 that is still the answer after `elasticsearch.bulk.max_retries` retries | Elasticsearch is overloaded | Fails. The position stays before the operation. These operations were dropped before |
-| 401, 403, 404, or the error types `index_closed_exception`, `index_not_found_exception`, `security_exception`, `cluster_block_exception`, or "pipeline with id [...] does not exist" (write block, missing privilege, index gone or closed, missing ingest pipeline) | The destination can't be written, whatever the document | Fails. The position stays before the operation |
+| Any other status with an error, such as a 409 that is no version conflict of the fence, 413 or another 5xx, that is still the answer after the retries | Not known to be the document's fault | Fails with the status and the last error. The position stays before the operation. It is never recorded as a rejected document |
+| 401, 403, 404 without a retry, or the error types `index_closed_exception`, `index_not_found_exception`, `security_exception`, `cluster_block_exception`, or "pipeline with id [...] does not exist" (write block, missing privilege, index gone or closed, missing ingest pipeline) | The destination can't be written, whatever the document | Fails. The position stays before the operation |
 | "Limit of total fields" | Every document with a new field is rejected | Fails, as before |
 | 409 for the version | A later claim wrote the document | Ends, see fencing |
 

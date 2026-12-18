@@ -348,6 +348,13 @@ class PostgreSQLQueries(Queries):
             f"FROM pg_publication WHERE pubname = {literal(kwargs['name'])}"
         )
 
+    def publication_operations(self, **kwargs):
+        """Query to get whether a publication publishes inserts, updates, deletes and truncates"""
+        return (
+            f"SELECT pubinsert, pubupdate, pubdelete, pubtruncate "
+            f"FROM pg_publication WHERE pubname = {literal(kwargs['name'])}"
+        )
+
     def publication_tables(self, **kwargs):
         return (
             f"SELECT CAST(schemaname AS text), CAST(tablename AS text) "
@@ -375,6 +382,10 @@ class PostgreSQLQueries(Queries):
     def wal_end(self):
         """Query to get how far the log of the server reaches, which on a standby is how far it was replayed"""
         return "SELECT CAST(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END AS text)"
+
+    def synchronized_standby_slots(self):
+        """Query to get the physical slots a primary waits for before it sends changes to failover slots, null before PostgreSQL 17"""
+        return "SELECT current_setting('synchronized_standby_slots', true)"
 
     def wal_sender_timeout(self):
         """Query to get wal_sender_timeout in milliseconds"""
