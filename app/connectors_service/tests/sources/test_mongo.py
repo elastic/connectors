@@ -431,6 +431,7 @@ def mongo_client(ping_response=None):
     client.admin.command.return_value = ping_response or {}
     database = client.__getitem__.return_value = MagicMock(spec=AsyncDatabase)
     database.__getitem__.return_value = MagicMock(spec=AsyncCollection)
+    database.get_collection.return_value = database.__getitem__.return_value
     client.start_session.return_value = MagicMock(spec=AsyncClientSession)
     return client
 
