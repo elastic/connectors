@@ -28,6 +28,7 @@ steps:
         matrix:
           setup:
             python_version:
+              - "3.10"
               - "3.11"
             package_path:
               - "${SERVICE_PACKAGE_PATH}"
