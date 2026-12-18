@@ -670,6 +670,24 @@ async def test_streaming_skips_and_records_rejected_documents(
     assert job_index.source[SYNC_HEALTH]["status"] == "stopped"
 
 
+@pytest.mark.parametrize("status", [409, 413, 429, 500, 507])
+async def test_streaming_records_only_status_400_as_a_rejected_document(
+    es, connector_index, source, status
+):
+    stored_position(connector_index, 0)
+    es.rejected = ids(STREAM, 2)
+    es.rejected_status = status
+    source.changes = changes(1, 2, 3)
+
+    runner, job_index, task = start(connector_index)
+    await asyncio.wait_for(task, timeout=10)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert job_index.source["rejected_document_count"] == 0
+    assert offset(connector_index) < 2
+    assert "t-2" not in es.docs
+
+
 async def test_position_waits_for_the_record_of_a_rejected_document(
     es, connector_index, source
 ):

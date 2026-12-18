@@ -127,6 +127,7 @@ class FakeElasticsearch:
         self.searchable = {}
         self.bulk_requests = []
         self.rejected = set()
+        self.rejected_status = 400
         self.transient_failures = {}
         self.removed_fields = ()
         self.mappings = {}
@@ -210,7 +211,7 @@ class FakeElasticsearch:
             }
         if doc_id in self.rejected:
             return item | {
-                "status": 400,
+                "status": self.rejected_status,
                 "error": {"type": "document_parsing_exception", "reason": "no"},
             }
 
@@ -884,6 +885,24 @@ async def test_checkpoint_is_not_saved_past_an_unresolved_bulk_request(
         "streams": [{"stream": "t", "state": {"key": 6}, "complete": True}],
         "snapshot": None,
     }
+
+
+@pytest.mark.parametrize("status", [409, 413, 507])
+async def test_full_sync_fails_on_an_item_error_that_is_no_400(
+    es, connector_index, source, status
+):
+    source.tables = {"t": rows(1, 2, 3)}
+    es.seed(previously_synced("t", 9))
+    es.rejected = {"t-2"}
+    es.rejected_status = status
+
+    runner, job_index = await run_job(connector_index, max_retries=2)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert f"status {status}" in job_index.source["error"]
+    assert job_index.source["rejected_document_count"] == 0
+    assert es.written_ids().count("t-2") == 3
+    assert "t-9" in es.docs
 
 
 async def test_rejected_update_keeps_the_previous_copy(es, connector_index, source):
