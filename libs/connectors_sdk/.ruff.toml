@@ -1,4 +1,4 @@
-target-version = "py311"
+target-version = "py310"
 
 [lint]
 select = ["A", "ASYNC", "I", "E", "F", "B", "C4", "T10", "T20", "EM", "ISC", "S", "CPY001"]
