@@ -462,7 +462,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
             raise
 
     async def _snapshot_table(self, table):
-        """Reads a table in primary key order, from the position an interrupted full sync saved."""
+        """Reads a table in primary key order, unless an interrupted full sync read all of it."""
         stream = self._table_stream(table)
         checkpoint = self.checkpoint(stream)
         if checkpoint is not None and checkpoint.complete:
@@ -487,25 +487,21 @@ class PostgreSQLDataSource(SqlDocumentIds):
             await self._warn_ambiguous_key(
                 table, self._key_id_values, [column.name for column in key]
             )
-        state = (checkpoint.state if checkpoint is not None else None) or {}
-        position = state.get("pk")
-        where, parameters = None, None
-        if position is not None:
-            queries = self.postgresql_client.queries
-            where = queries.after(key)
-            parameters = queries.position_parameters(position)
+        if checkpoint is not None and checkpoint.state:
+            # A row whose key moved in front of the saved key since then is in neither part of the table.
+            self._logger.info(
+                f"Reading table '{table}' from its start, the interrupted sync did not finish it"
+            )
 
         # Read page by page without one, a row whose key moves behind the reader is missed and its document deleted.
         snapshot = await self.postgresql_client.table_snapshot()
+        position = None
         unsaved = 0
         try:
-            if "cursor" in state:
-                cursor_state = state["cursor"]
-            else:
-                # Read in the snapshot of the rows, the first incremental sync starts at the changes they don't have.
-                cursor_state = await self._cursor_high_water(table, columns, snapshot)
+            # Read in the snapshot of the rows, the first incremental sync starts at the changes they don't have.
+            cursor_state = await self._cursor_high_water(table, columns, snapshot)
             async for doc, position in self._table_docs(
-                table, key, key, where, parameters, snapshot=snapshot
+                table, key, key, snapshot=snapshot
             ):
                 yield doc, None
                 unsaved += 1

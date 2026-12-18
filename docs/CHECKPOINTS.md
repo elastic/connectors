@@ -106,7 +106,7 @@ Every table is a stream named `table:<schema>.<table>`. With advanced sync rules
 
 ### Full sync
 
-A table is read in primary key order, `fetch_size` rows per statement. Every 1000 rows a checkpoint saves the primary key of the last row as text, which the next statement casts back to the column types. An interrupted full sync continues after the saved row and does not read complete tables again. A query of an advanced sync rule cannot be continued: it is complete or it is run again.
+A table is read in primary key order, `fetch_size` rows per statement. Every 1000 rows a checkpoint saves the primary key of the last row as text. An interrupted full sync does not read complete tables again. A table it did not finish is read again from its start, in a new transaction: continued after the saved key, a row whose key moved from behind that key to in front of it while no sync ran would be in neither part, and its document would be deleted. A query of an advanced sync rule cannot be continued: it is complete or it is run again.
 
 Every table is read in one `REPEATABLE READ`, `READ ONLY` transaction of its own, so all its pages see the table as it was when the transaction started. Read in separate statements, a row whose primary key moved from in front of the reader to behind it was in no page: the sync missed it and deleted its document, and a row that moved the other way was indexed twice. Changes made after the transaction started are not in the documents until the next sync.
 
@@ -118,9 +118,10 @@ When the snapshot is not there for all of a table, the rows are read as they are
 | --- | --- |
 | The transaction can't be opened, for example behind a pooler in statement mode | The whole table, with a warning |
 | The transaction is lost, because the connection dropped or a standby cancelled it for a recovery conflict | The rest of the table, with a warning |
-| The full sync was interrupted and continues | The rest of the table is read in a new transaction, which starts later than the one of the interrupted part |
 
-In these cases a row whose key moves across the position of the reader, or across the saved position between the start of the interrupted sync and the continued one, is missed and its document deleted, or it is indexed under both keys. The next full sync repairs both, and an incremental sync indexes a missed row if the change also moved its cursor column. Tables whose primary keys are never updated are not affected. To get one snapshot after an interruption, start the full sync over with `elasticsearch.bulk.checkpoint.resume: false`.
+In these cases a row whose key moves across the position of the reader is missed and its document deleted, or it is indexed under both keys. The next full sync repairs both, and an incremental sync indexes a missed row if the change also moved its cursor column. Tables whose primary keys are never updated are not affected.
+
+A continued full sync leaves one thing to the next full sync: the document of a row that the interrupted sync wrote and that was deleted, or got another key, before the table was read again.
 
 Measured on PostgreSQL 17 with a table of 300,000 rows, while two writers moved about 150 keys per second to the front of the table and as many to its end, deleted 80 rows per second and updated 1,500:
 
@@ -128,7 +129,6 @@ Measured on PostgreSQL 17 with a table of 300,000 rows, while two writers moved 
 | --- | --- | --- |
 | Every page in its own statement, as before, 2 runs | 1,892 and 2,696 | 1,924 and 2,691 |
 | One transaction per table, 4 runs | 0 | 0 |
-| Stopped half way and continued 20 seconds later, 2 runs | 2,552 and 2,656 | 3,106 and 2,709 |
 
 The transaction was open for 24 to 27 seconds per sync and the table collected up to 68,000 dead tuples in that time, against 27,000 without it. Autovacuum removed them afterwards.
 
@@ -145,7 +145,7 @@ What a full sync does with the documents of a table:
 | Query of an advanced sync rule that runs and returns no rows | Its documents are deleted |
 | Two tables of the sync are certain to give rows the same document id, with "Deconflicted document ids" off | The sync fails before it reads and deletes nothing |
 
-While the documents of a table are kept, a full sync only deletes in the streams it read completely. Documents from before PostgreSQL saved checkpoints have no `_sync_stream` and are deleted by the first full sync that keeps no table. To delete kept documents, drop the table or list the tables to sync in `tables`.
+While the documents of a table are kept, a full sync only deletes in the streams it read completely. Documents from before PostgreSQL saved checkpoints have no `_sync_snapshot` and are [never deleted by a full sync](#deleting-documents). To delete kept documents, drop the table or list the tables to sync in `tables`.
 
 ### Document ids
 
@@ -153,7 +153,7 @@ The setting "Deconflicted document ids" (`deconflicted_ids`) chooses between the
 
 - An interrupted full sync from before the change is not continued, because the configuration is part of what a snapshot is resumed for.
 - Incremental syncs fail with `'Deconflicted document ids' is on and no full sync has completed with that setting` and index nothing. A completed full sync stores the setting in `sync_cursor`, and an incremental sync compares it.
-- The next full sync indexes every row under its new id and deletes the documents with the old ids when it completes. Until then the index has both. A table whose documents it keeps, because it can't read the table, keeps the old ids.
+- The next full sync indexes every row under its new id and deletes the documents with the old ids when it completes. Until then the index has both. A table whose documents it keeps, because it can't read the table, keeps the old ids. Documents from before PostgreSQL saved checkpoints keep their old ids too, because they have no `_sync_snapshot`: delete them by hand, or run one full sync before changing the setting so every document has the field.
 
 ### Incremental sync
 
