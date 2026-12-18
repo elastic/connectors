@@ -3,4 +3,5 @@
 -r aarch64.txt
 
 SQLAlchemy[asyncio]==2.0.1
-pymongo[srv]==4.18.3
+pymongo[srv]==4.18.3; python_version<'3.11'
+pymongo[srv]==4.20.3; python_version>='3.11'
