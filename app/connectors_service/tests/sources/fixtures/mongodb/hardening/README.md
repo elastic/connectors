@@ -16,7 +16,7 @@ make .venv/bin/elastic-ingest .venv/bin/pytest
 
 # A stock Elasticsearch. The first three rounds of the report used a prototype build with the streaming job type on the same port.
 docker run -d --name mdbh-es -p 127.0.0.1:19750:9200 -e discovery.type=single-node -e xpack.security.enabled=false \
-  -e xpack.license.self_generated.type=trial -e ES_JAVA_OPTS="-Xms2g -Xmx2g" docker.elastic.co/elasticsearch/elasticsearch:8.19.14
+  -e xpack.license.self_generated.type=trial -e ES_JAVA_OPTS="-Xms2g -Xmx2g" docker.elastic.co/elasticsearch/elasticsearch:9.6.0
 export MDBH_STOCK=1 ALLOW_ES_VERSION_MISMATCH=true
 
 cd tests/sources/fixtures/mongodb/hardening
@@ -69,9 +69,9 @@ Runtimes are from the last runs on a 14 core machine with the arguments shown.
 | `$PY r4_security.py tls` | `mongod` that requires TLS with a private CA | 4 | Authentication and TLS |
 | `$PY r5_srv.py` | `mongodb+srv://` with a DNS server in the script | 2 | Authentication and TLS |
 | `$PY r6_rules.py` | Advanced rules and resuming | 9 | Resumable full sync |
-| `$PY r7_tail.py legacy tail kills lost --docs 1000000 --rate 600` | Full sync that reads the change stream while the oplog rolls | 28 | Full sync without the oplog constraint |
+| `$PY r7_tail.py legacy tail kills lost --docs 2500000 --rate 600` | Full sync that reads the change stream while the oplog rolls. With fewer documents the full sync is over before the oplog rolled three times | 27 | Full sync without the oplog constraint |
 | `$PY r8_secondary.py --rate 600 --docs 20000 [--broken]` | Reads from a secondary that is 4 seconds behind. `--broken` takes the fix out to show that the oracle sees it | 10 | Full sync without the oplog constraint |
-| `$PY r11_resume_twice.py 6 --docs 60000 [--select]` | A full sync next to streaming is killed, continued, killed again and continued under writes. The oracle runs while the full sync is unfinished and after it completed | 12 | |
+| `$PY r11_resume_twice.py 6 --docs 200000 [--select]` | A full sync next to streaming is killed, continued, killed again and continued under writes. The oracle runs while the full sync is unfinished and after it completed | 28 | |
 | `$PY r10_natural.py --docs 1500000` | Collection larger than the memory of the server: `read_order` `_id` and `natural`, natural with a kill | 20 | A collection that does not fit into the memory of the server |
 | `$PY bench_live.py <label>`, `$PY bench_backlog.py <label>` | Throughput of repeated writes to one id, plain streaming, full sync, catch-up after downtime. Needs a running server, see below | 4 each | Repeated writes to one id |
 | `$PY soak3.py --hours 3` | Three connectors on a three-member replica set, one fault per round, oracle per round | 193 | Soak |

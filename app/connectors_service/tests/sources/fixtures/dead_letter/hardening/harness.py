@@ -3,7 +3,7 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
-"""Harness for the dead letter data stream: PostgreSQL 17, Elasticsearch 8.19.14 with security, the real service with a connector API key."""
+"""Harness for the dead letter data stream: PostgreSQL 17, Elasticsearch 9.6.0 with security, the real service with a connector API key."""
 
 import asyncio
 import json

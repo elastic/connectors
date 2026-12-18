@@ -7,6 +7,8 @@
 # Output: $MDBH_FINAL (default logs/final next to this script), one .out per scenario. Service logs go to $MDBH_FINAL/work.
 # upgrade and typed need MDBH_OLD_DIR, deadletter needs DLQ_ES_URL (an Elasticsearch with security, see ../../dead_letter/hardening).
 # The soak is not part of it: soak3.py --hours 4. MDBH_RESUME=1 skips the scenarios whose output is already in $MDBH_FINAL.
+# MDBH_ES_CONTAINER names the container of the Elasticsearch: its state is written to $MDBH_FINAL/es_state.log after every
+# scenario, and the pass stops when it no longer runs, so a kill for memory does not fail every scenario after it.
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
 PY=${PY:-$(cd ../../../../.. && pwd)/.venv/bin/python}
@@ -21,6 +23,21 @@ containers() {
   docker ps -a --format '{{.Names}}' | grep "^$prefix-" | grep -v -- '-es$'
 }
 
+es_state() {
+  if [ -z "$MDBH_ES_CONTAINER" ]; then
+    return
+  fi
+  state=$(docker inspect -f '{{.State.Status}} OOMKilled={{.State.OOMKilled}}' "$MDBH_ES_CONTAINER" 2>&1)
+  echo "$(date +%H:%M:%S) $1: $state" >> "$L/es_state.log"
+  case $state in
+    running*) ;;
+    *)
+      echo "Elasticsearch container $MDBH_ES_CONTAINER after $1: $state. The output of $1 is void, remove it and run again."
+      exit 1
+      ;;
+  esac
+}
+
 run() {
   label=$1
   shift
@@ -31,6 +48,7 @@ run() {
   "$PY" -u "$@" > "$L/$label.out" 2>&1
   containers | xargs docker rm -f -v > /dev/null 2>&1
   (cd "$here" && "$PY" -c "import harness as h; h.cleanup_es()" > /dev/null 2>&1)
+  es_state "$label"
 }
 
 brackets() {
@@ -59,10 +77,10 @@ versioned() {
   run r1_tail_$tag r1_resume.py --docs 1000000 --kills 8 --payload 100 --rate 300 --seed 6$n --action mix --checkpoint 30 --gap 40 --tail
   run r1_mongo_tail_$tag r1_resume.py --docs 400000 --kills 8 --payload 100 --rate 300 --seed 3$n --action mongo --checkpoint 10 --gap 6 --tail
   run r1_mongo_legacy_$tag r1_resume.py --docs 400000 --kills 8 --payload 100 --rate 300 --seed 4$n --action mongo --checkpoint 10 --gap 6
-  run r11_$tag r11_resume_twice.py 6 --docs 60000 --seed 5$n
-  run r11_select_$tag r11_resume_twice.py 6 --docs 60000 --seed 7$n --select
+  run r11_$tag r11_resume_twice.py 6 --docs 200000 --seed 5$n
+  run r11_select_$tag r11_resume_twice.py 6 --docs 200000 --seed 7$n --select
   if [ "$image" != mongo:7 ]; then
-    run r7_$tag r7_tail.py tail kills lost --docs 1500000 --rate 600 --seed 2$n
+    run r7_$tag r7_tail.py tail kills lost --docs 2500000 --rate 600 --seed 2$n
   fi
   brackets r2_$tag
   unset MDBH_MONGO_IMAGE MDBH_IDLE
@@ -86,7 +104,7 @@ for stage in $stages; do
       run r1_legacy_7 r1_resume.py --docs 1000000 --kills 8 --payload 100 --rate 300 --seed 71 --action mix --checkpoint 30 --gap 40
       run r1_zoo r1_resume.py --docs 150000 --kills 4 --zoo --seed 75
       run r1_zoo_tail r1_resume.py --docs 150000 --kills 4 --zoo --seed 76 --tail
-      run r7_7 r7_tail.py legacy tail kills lost --docs 1500000 --rate 600 --seed 31
+      run r7_7 r7_tail.py legacy tail kills lost --docs 2500000 --rate 600 --seed 31
       "$PY" -u -c "import harness as h; h.start_sharded()" > "$L/r2_sharded.out" 2>&1
       "$PY" -u r2_brackets.py "mongodb://localhost:$((base + 23))/" --sharded >> "$L/r2_sharded.out" 2>&1
       containers | xargs docker rm -f -v > /dev/null 2>&1

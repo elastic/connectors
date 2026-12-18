@@ -54,8 +54,10 @@ def serve_dns():
 
 
 PATCH = (
-    "import socket, dns.resolver; "
+    "import socket, dns.resolver, dns.asyncresolver; "
     f"r = dns.resolver.Resolver(configure=False); r.nameservers = ['127.0.0.1']; r.port = {DNS_PORT}; dns.resolver.default_resolver = r; "
+    # The asynchronous client of PyMongo resolves through dns.asyncresolver, which has a default resolver of its own.
+    f"a = dns.asyncresolver.Resolver(configure=False); a.nameservers = ['127.0.0.1']; a.port = {DNS_PORT}; dns.asyncresolver.default_resolver = a; "
     "g = socket.getaddrinfo; "
     "socket.getaddrinfo = lambda host, *a, **k: g('127.0.0.1' if isinstance(host, str) and host.endswith('.mdbr.test') else host, *a, **k)"
 )

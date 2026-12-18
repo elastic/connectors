@@ -13,7 +13,7 @@ cd app/connectors_service
 make .venv/bin/elastic-ingest .venv/bin/pytest
 
 docker run -d --name sfen-es -p 127.0.0.1:19551:9200 -e discovery.type=single-node -e xpack.security.enabled=false \
-  -e xpack.license.self_generated.type=trial -e ES_JAVA_OPTS="-Xms1g -Xmx1g" docker.elastic.co/elasticsearch/elasticsearch:8.19.14
+  -e xpack.license.self_generated.type=trial -e ES_JAVA_OPTS="-Xms1g -Xmx1g" docker.elastic.co/elasticsearch/elasticsearch:9.6.0
 export MDBH_STOCK=1 ALLOW_ES_VERSION_MISMATCH=true
 
 cd tests/sources/fixtures/streaming/hardening

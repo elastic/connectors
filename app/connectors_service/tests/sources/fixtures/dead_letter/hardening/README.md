@@ -10,7 +10,7 @@ make .venv/bin/elastic-ingest .venv/bin/pytest
 
 docker run -d --name dlq-es -p 127.0.0.1:19900:9200 -e discovery.type=single-node -e xpack.security.enabled=true \
   -e xpack.security.http.ssl.enabled=false -e ELASTIC_PASSWORD=dlqpass123 -e xpack.license.self_generated.type=trial \
-  -e ES_JAVA_OPTS="-Xms1g -Xmx1g" docker.elastic.co/elasticsearch/elasticsearch:8.19.14
+  -e ES_JAVA_OPTS="-Xms1g -Xmx1g" docker.elastic.co/elasticsearch/elasticsearch:9.6.0
 docker run -d --name dlq-pg -p 127.0.0.1:19901:5432 -e POSTGRES_PASSWORD=dlqpass postgres:17 -c wal_level=logical
 
 cd tests/sources/fixtures/dead_letter/hardening
