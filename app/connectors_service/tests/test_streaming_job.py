@@ -548,6 +548,7 @@ async def test_bridge_store_writes_with_a_conditional_scripted_update():
         (True, [{"supported": None}], BridgeStreamingJobStore),
         (True, [ApiError("no handler", Mock(status=400), {})], BridgeStreamingJobStore),
         (True, [ApiError("forbidden", Mock(status=403), {})], BridgeStreamingJobStore),
+        (True, [ApiError("gone", Mock(status=410), {})], BridgeStreamingJobStore),
         (False, [], BridgeStreamingJobStore),
     ],
 )

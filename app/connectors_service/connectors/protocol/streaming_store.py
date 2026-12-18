@@ -339,7 +339,8 @@ async def _supported(index, method, path, capabilities):
             headers={"accept": "application/json"},
         )
     except ApiError as e:
-        if e.status_code not in (400, 403, 404, 405):
+        # Serverless answers 410 for an API it does not offer.
+        if e.status_code not in (400, 403, 404, 405, 410):
             raise
         return False
     return response.get("supported") is True
