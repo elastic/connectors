@@ -27,6 +27,7 @@ from connectors.sync_job_runner import SyncJobRunner
 from tests.test_checkpointing import (
     BULK_OPTIONS,
     INDEX,
+    PREVIOUS_SNAPSHOT,
     FakeElasticsearch,
     FakeIndex,
     checkpoint_state,
@@ -391,6 +392,11 @@ def legacy(doc_id):
     return {doc_id: {"id": doc_id}}
 
 
+def stale(doc_id):
+    """A document of an earlier checkpointed sync whose row is gone."""
+    return {doc_id: {"id": doc_id, SNAPSHOT_FIELD: PREVIOUS_SNAPSHOT}}
+
+
 def advanced_rules(*rules):
     return {"advanced_snippet": {"value": list(rules)}}
 
@@ -401,7 +407,7 @@ def cursor(value, pk=None):
 
 async def test_full_sync_reads_every_table_as_a_stream(es, connector_index, database):
     database.data = {"a": table(1, 2, 3), "b": table(1)}
-    es.seed(legacy("gone"))
+    es.seed(stale("gone"))
 
     await full_sync(connector_index)
 
@@ -430,13 +436,30 @@ async def test_full_sync_reads_every_table_as_a_stream(es, connector_index, data
     }
 
 
-async def test_interrupted_full_sync_continues_after_the_last_saved_row(
+async def test_documents_from_before_checkpoints_are_kept(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    es.seed(legacy("xe_public_a_1") | legacy("unmarked"))
+
+    await full_sync(connector_index)
+
+    assert set(es.docs) == ids("a", 1) | {"unmarked"}
+    assert SNAPSHOT_FIELD in es.docs["xe_public_a_1"]
+
+
+async def test_continued_full_sync_reads_only_the_unfinished_tables_again(
     es, connector_index, database
 ):
     database.data = {"a": table(1, 2, 3, 4), "b": table(1, 2, 3, 4, 5, 6)}
     es.seed(
         {
-            doc_id: {"id": doc_id, STREAM_FIELD: stream(doc_id[10]), "name": "old"}
+            doc_id: {
+                "id": doc_id,
+                STREAM_FIELD: stream(doc_id[10]),
+                SNAPSHOT_FIELD: PREVIOUS_SNAPSHOT,
+                "name": "old",
+            }
             for doc_id in ids("a", 1, 9) | ids("b", 1, 6, 9)
         }
     )
@@ -463,9 +486,9 @@ async def test_interrupted_full_sync_continues_after_the_last_saved_row(
     es.bulk_requests.clear()
     await full_sync(connector_index)
 
-    assert database.read_ids == ["b_5", "b_6"]
+    assert database.read_ids == ["b_1", "b_3", "b_4", "b_5", "b_6"]
     assert sorted(es.written_ids()) == sorted(
-        ids("b", 5, 6) | ids("a", 9) | ids("b", 9)
+        ids("b", 1, 3, 4, 5, 6) | ids("a", 9) | ids("b", 9)
     )
     assert set(es.docs) == ids("a", 1, 2, 3, 4) | ids("b", 1, 2, 3, 4, 5, 6)
     assert es.docs["xe_public_b_6"]["public_b_name"] == "row 6"
@@ -474,6 +497,30 @@ async def test_interrupted_full_sync_continues_after_the_last_saved_row(
     await full_sync(connector_index)
 
     assert set(es.docs) == ids("a", 1, 2, 3, 4, 5) | ids("b", 1, 3, 4, 5, 6)
+
+
+async def test_continued_full_sync_reads_an_unfinished_table_from_its_start(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2), "b": table(1, 2, 3, 4, 5, 6)}
+    es.hold("xe_public_b_5")
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(
+        lambda: (
+            (snapshot_streams(connector_index).get(stream("b")) or {}).get("state")
+            == {"pk": ["4"], "cursor": cursor("1")}
+        )
+    )
+    await crash(job, connector_index, es)
+
+    # The key of row 6 moves in front of the saved position while no sync runs.
+    database.data["b"].rows[-1]["id"] = 0
+    database.read_ids.clear()
+    await full_sync(connector_index)
+
+    assert database.read_ids == ["b_0", "b_1", "b_2", "b_3", "b_4", "b_5"]
+    assert set(es.docs) == ids("a", 1, 2) | ids("b", 0, 1, 2, 3, 4, 5)
 
 
 async def test_full_sync_starts_over_when_resuming_is_disabled(
@@ -529,7 +576,7 @@ async def test_table_that_never_had_a_primary_key_is_skipped(
     es, connector_index, database
 ):
     database.data = {"a": table(1, 2), "b": table(1, 2, key=())}
-    es.seed(legacy("gone"))
+    es.seed(stale("gone"))
 
     await full_sync(connector_index)
 
@@ -567,7 +614,7 @@ async def test_table_the_user_can_no_longer_see_keeps_its_documents(
 ):
     database.data = {"a": table(1, 2), "b": table(1, 2), "never_visible": table(1)}
     database.hidden = {"never_visible"}
-    es.seed(legacy("gone"))
+    es.seed(stale("gone"))
     await full_sync(connector_index)
     assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2)
 
@@ -669,7 +716,11 @@ async def test_table_partly_read_before_an_interruption_and_then_hidden_is_not_s
     database.data = {"a": table(1, 2), "b": table(1, 2, 3, 4, 5, 6)}
     es.seed(
         {
-            doc_id: {"id": doc_id, STREAM_FIELD: stream(doc_id[10])}
+            doc_id: {
+                "id": doc_id,
+                STREAM_FIELD: stream(doc_id[10]),
+                SNAPSHOT_FIELD: PREVIOUS_SNAPSHOT,
+            }
             for doc_id in ids("a", 9) | ids("b", 9)
         }
     )
@@ -1083,13 +1134,13 @@ async def test_incremental_sync_reads_the_overlap_again(
 
 async def test_incremental_sync_deletes_nothing(es, connector_index, database):
     database.data = {"a": FakeTable(row(1, 10), row(2, 20)), "b": table(1)}
-    es.seed(legacy("gone"))
+    es.seed(stale("gone"))
     await full_sync(connector_index)
 
     database.data["a"].rows.pop(0)
     del database.data["b"]
     database.data["a"].rows.append(row(3, 30))
-    es.seed(legacy("unrelated"))
+    es.seed(stale("unrelated"))
     _, job_index = await run_job(connector_index, job_type=JobType.INCREMENTAL)
 
     assert job_index.source["status"] == JobStatus.COMPLETED.value

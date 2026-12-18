@@ -40,6 +40,7 @@ from connectors_sdk.source import (
 )
 from pymongo import AsyncMongoClient
 from pymongo.errors import OperationFailure
+from pymongo.read_concern import ReadConcern
 
 from connectors.sources.mongo.validator import (
     MongoAdvancedRulesValidator,
@@ -57,6 +58,7 @@ CHANGE_STREAM_CHECKPOINT_CHANGES = 500
 CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS = 2
 # ChangeStreamFatalError and ChangeStreamHistoryLost
 CHANGE_STREAM_UNRESUMABLE_CODES = (280, 286)
+READ_CONCERN_MAJORITY_NOT_ENABLED = 148
 CHANGE_STREAM_WRITES = ("insert", "update", "replace")
 CHANGE_STREAM_INVALIDATIONS = ("drop", "rename", "dropDatabase", "invalidate")
 # MongoDB opens no change stream on these databases and on `system.` collections.
@@ -141,6 +143,15 @@ def _token_time(token):
     """The cluster time of a resume token in seconds since the epoch."""
     timestamp = _token_timestamp(token)
     return None if timestamp is None else timestamp.time
+
+
+class MajorityReadConcernUnavailable(Exception):
+    def __init__(self):
+        super().__init__(
+            "The MongoDB server does not support majority read concern, which a full sync reads with "
+            "so that it does not index writes a failover rolls back. "
+            "Use a server with the WiredTiger storage engine and without 'enableMajorityReadConcern: false'."
+        )
 
 
 class MongoDataSource(BaseDataSource):
@@ -414,7 +425,10 @@ class MongoDataSource(BaseDataSource):
     async def get_docs(self, filtering=None):  # type: ignore
         client = self.get_client()
         db = client[self.configuration["database"]]
-        collection = db[self.configuration["collection"]]
+        # A write read with a weaker read concern can be rolled back by a failover, and no change event takes it out of the index.
+        collection = db.get_collection(
+            self.configuration["collection"], read_concern=ReadConcern("majority")
+        )
 
         # In a causally consistent session a secondary that is behind waits until it has caught up with the start position.
         session = client.start_session(causal_consistency=True)
@@ -447,6 +461,10 @@ class MongoDataSource(BaseDataSource):
                 async with collection.find(session=session) as cursor:
                     async for doc in cursor:
                         yield self._stream_doc(doc), None  # noqa: ASYNC119
+        except OperationFailure as e:
+            if e.code == READ_CONCERN_MAJORITY_NOT_ENABLED:
+                raise MajorityReadConcernUnavailable from e
+            raise
         finally:
             await session.end_session()
 
