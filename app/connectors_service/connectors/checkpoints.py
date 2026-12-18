@@ -35,6 +35,8 @@ from connectors.protocol import JobType
 
 CHECKPOINT_KEY = "checkpoint"
 SNAPSHOT_FIELD = "_sync_snapshot"
+# The marker of documents written while no snapshot is unfinished.
+NO_SNAPSHOT = "none"
 CHECKPOINT_FIELDS_MAPPING = {
     SNAPSHOT_FIELD: {"type": "keyword"},
     STREAM_FIELD: {"type": "keyword"},
@@ -129,8 +131,12 @@ class SyncCheckpoints:
 
     @property
     def snapshot_id(self):
-        """Stamped on every document written while a snapshot is unfinished."""
         return None if self._snapshot is None else self._snapshot.id
+
+    @property
+    def marker(self):
+        """Stamped on every document, a full sync only deletes documents that have one."""
+        return NO_SNAPSHOT if self._snapshot is None else self._snapshot.id
 
     @property
     def unwritten_ids(self):
@@ -163,18 +169,24 @@ class SyncCheckpoints:
         """Matches the documents a full sync may delete once its generator finished, `None` if there are none.
 
         Covers the whole index when every stream is complete, otherwise the complete streams.
+        Documents without a marker are never matched.
         """
         snapshot = self._snapshot
         if not snapshot.sweepable:
             return None
 
-        stale = {"must_not": [{"term": {SNAPSHOT_FIELD: snapshot.id}}]}
         complete = [c.stream for c in snapshot.streams.values() if c.complete]
-        if len(complete) == len(snapshot.streams):
-            return {"bool": stale}
         if not complete:
             return None
-        return {"bool": stale | {"filter": [{"terms": {STREAM_FIELD: complete}}]}}
+        marked: list[dict] = [{"exists": {"field": SNAPSHOT_FIELD}}]
+        if len(complete) < len(snapshot.streams):
+            marked.append({"terms": {STREAM_FIELD: complete}})
+        return {
+            "bool": {
+                "filter": marked,
+                "must_not": [{"term": {SNAPSHOT_FIELD: snapshot.id}}],
+            }
+        }
 
     def cursor(self):
         """The sync cursor of an unfinished job."""
