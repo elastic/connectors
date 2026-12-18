@@ -520,6 +520,7 @@ class FakeIndex:
             self.client.get = jobs.get
             self.client.mget = jobs.mget
             self.client.create = jobs.create
+            self.client.indices.exists = AsyncMock(return_value=True)
             self.client.perform_request = jobs.perform_request
         self.streaming_sync_running = AsyncMock(return_value=False)
 

@@ -37,7 +37,7 @@ from functools import partial
 
 from connectors_sdk.logger import logger
 from connectors_sdk.utils import iso_utc
-from elasticsearch import ApiError, ConflictError
+from elasticsearch import ApiError, BadRequestError, ConflictError
 from elasticsearch import NotFoundError as ElasticNotFoundError
 
 from connectors.streaming_state import (
@@ -48,6 +48,8 @@ from connectors.streaming_state import (
     streaming_job_id,
 )
 
+# The index template of Elasticsearch matches this name and adds the alias the jobs are read by.
+CONCRETE_INDEX_SUFFIX = "-v1"
 STREAMING_JOB_PATH = "/_connector/{connector_id}/_streaming_job"
 JSON_HEADERS = {"accept": "application/json", "content-type": "application/json"}
 # What an Elasticsearch has to offer for the API store: the fixed-id job and the job level checkpoint with its lease.
@@ -150,7 +152,24 @@ class BridgeStreamingJobStore:
         )
         return [dict(doc) for doc in response["docs"] if doc.get("found")]
 
+    async def _ensure_index(self):
+        """A document written under the alias of a missing index creates a plain index of that name, and the sync job API fails from then on."""
+        indices = self._index.client.indices
+        name = self._index.index_name
+        if await self._index._retrier.execute_with_retry(
+            partial(indices.exists, index=name)
+        ):
+            return
+        try:
+            await self._index._retrier.execute_with_retry(
+                partial(indices.create, index=f"{name}{CONCRETE_INDEX_SUFFIX}")
+            )
+        except BadRequestError as e:
+            if "resource_already_exists_exception" not in str(e):
+                raise
+
     async def create(self, connector):
+        await self._ensure_index()
         now = iso_utc()
         document = {
             "connector": connector_snapshot(connector),
