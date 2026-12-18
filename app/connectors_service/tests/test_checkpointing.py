@@ -20,7 +20,12 @@ from connectors_sdk.source import (
 )
 from elasticsearch import ApiError, AuthorizationException, ConflictError, NotFoundError
 
-from connectors.checkpoints import CHECKPOINT_KEY, SNAPSHOT_FIELD, SyncCheckpoints
+from connectors.checkpoints import (
+    CHECKPOINT_KEY,
+    SNAPSHOT_FIELD,
+    SyncCheckpoints,
+    same_index,
+)
 from connectors.es.sink import (
     BULK_RESPONSES,
     DOCS_DROPPED_TOO_LARGE,
@@ -61,7 +66,7 @@ from tests.fake_sources import FakeCheckpointingSource
 INDEX = "search-fake"
 INDEX_UUID = "uuid-of-search-fake"
 OTHER_INDEX = "search-other"
-DESTINATION = "destination"
+DESTINATION = "index/uuid"
 COMPLETED = "completed_snapshot"
 PREVIOUS_SNAPSHOT = "previous-snapshot"
 BULK_OPTIONS = {
@@ -1645,6 +1650,54 @@ def test_checkpoints_of_another_destination_are_dropped(job_type):
         "own": "value",
         CHECKPOINT_KEY: {"destination": DESTINATION, "streams": [], "snapshot": None},
     }
+
+
+@pytest.mark.parametrize("job_type", [JobType.FULL, JobType.INCREMENTAL])
+def test_checkpoints_are_dropped_for_a_destination_without_uuids(job_type):
+    saved = SyncCheckpoints(None, JobType.FULL, "fingerprint", "index")
+    saved.acknowledge(Checkpoint("t", 1), operations=1)
+    saved.destination_documents = 3
+
+    checkpoints = SyncCheckpoints(
+        saved.final_cursor({}), job_type, "fingerprint", "index"
+    )
+
+    assert checkpoints.invalidated
+    assert checkpoints.streams == {}
+    # What the last full sync counted in the index is kept for the streaming sync.
+    assert checkpoints.cursor()[CHECKPOINT_KEY]["destination_documents"] == 3
+
+
+def test_document_count_of_another_destination_is_dropped():
+    saved = SyncCheckpoints(None, JobType.FULL, "fingerprint", "index")
+    saved.destination_documents = 3
+
+    checkpoints = SyncCheckpoints(
+        saved.final_cursor({}), JobType.FULL, "fingerprint", "another"
+    )
+
+    assert "destination_documents" not in checkpoints.cursor()[CHECKPOINT_KEY]
+
+
+@pytest.mark.parametrize(
+    "stored, current, same",
+    [
+        ("index/a", "index/a", True),
+        ("index/a", "index/b", False),
+        ("index/a", "another/a", False),
+        ("index/a", None, False),
+        ("index", "index", True),
+        ("index", "another", False),
+        ("index", None, False),
+        ("index", "index/a", True),
+        ("index/a", "index", True),
+        (None, "index", True),
+        (None, "index/a", False),
+        (None, None, False),
+    ],
+)
+def test_destinations_are_compared_by_name_when_one_has_no_uuids(stored, current, same):
+    assert same_index(stored, current) is same
 
 
 def test_checkpoints_are_dropped_without_a_destination():

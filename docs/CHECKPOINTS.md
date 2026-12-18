@@ -68,7 +68,7 @@ The position of a streaming sync is not in `sync_cursor`. It is on the streaming
 
 If the index name is an alias, the UUIDs of all its indices count, so pointing the alias to another index or adding an index to it drops the checkpoints. The same goes for the backing indices of a data stream, which change on every rollover.
 
-A sync that creates the index saves its checkpoints for the index it created. If Elasticsearch returns no UUID for an index, checkpoints are never reused. A sync that may not read the index fails before it loads the checkpoints and leaves them as they are.
+A sync that creates the index saves its checkpoints for the index it created. If Elasticsearch returns no UUID for an index, as Serverless does, the destination is the index name alone and checkpoints are never reused: every full sync starts a new snapshot and an incremental sync gets no checkpoints. A streaming sync does continue on such an index, see [Another index](STREAMING.md#another-index). A sync that may not read the index fails before it loads the checkpoints and leaves them as they are.
 
 The index is looked up when a sync starts, and when a streaming job is claimed. If it is replaced while a sync runs, that sync does not notice and the next one drops the checkpoints.
 

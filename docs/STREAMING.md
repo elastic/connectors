@@ -150,6 +150,13 @@ The position continues what a full sync wrote to one index. A claim compares the
 
 The job then fails like one whose source lost its position: it ends as `error` with "Run a full sync" before the source is asked for anything, its streams go back to `snapshot: pending` and `position` is cleared. It does not start again until a full sync completed on the index. That full sync leaves its destination with its snapshots in the cursor of the connector, and the next claim takes both.
 
+Where Elasticsearch names no UUID for an index, as Serverless does, the destination is the index name alone and a missing identity never stops the job:
+
+- Destinations are compared by name when one of them has no UUIDs. A stream entry with a `destination` of `null` continues on any index without UUIDs.
+- A full sync that completes stores the number of documents it left in the index as `sync_cursor.checkpoint.destination_documents`. A claim that finds the index empty while that number is above zero fails with "Run a full sync", because the index was created again. An index the full sync left empty continues.
+- An index that was emptied by the stream itself, every document deleted at the source, looks the same and also needs a full sync after the next restart.
+- The count is what a search sees. If the full sync's documents were not searchable yet when it completed, it stores a lower number or zero and the check does less.
+
 The index is looked up at every claim. A job that is running does not notice that its index is replaced, the next claim does. What the source holds for the position, such as a replication slot, stays until the full sync on the new index replaces it or streaming is turned off.
 
 ### Deleted job document
