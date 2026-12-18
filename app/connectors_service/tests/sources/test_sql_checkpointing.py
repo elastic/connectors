@@ -1438,7 +1438,7 @@ async def test_mysql_rule_query_reads_rows_that_tie_in_its_order_once(es):
             "sync_cursor": None,
         }
     )
-    es.seed(legacy("gone"))
+    es.seed(stale("gone"))
 
     with (
         patch("aiomysql.create_pool", AsyncMock(return_value=server)),
