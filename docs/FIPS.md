@@ -90,7 +90,7 @@ The legacy Outlook connector in `outlook_server` mode uses the same code path. I
 | Dependency | Usage | FIPS Status |
 |------------|-------|-------------|
 | `httpx-ntlm==1.4.0` | SharePoint Server auth | **Not Compliant** |
-| `pywinrm==0.4.3` | Network Drive WinRM | **Not Compliant** |
+| `pywinrm==0.5.0` | Network Drive WinRM | **Not Compliant** |
 | `smbprotocol==1.10.1` | Network Drive SMB | **Not Compliant** (when using NTLM auth) |
 | `exchangelib==5.4.0` (`requests_ntlm`) | Exchange Server EWS auth | **Not Compliant** (when using NTLM auth) |
 | `requests-gssapi` (optional `[kerberos]` extra) | Exchange Server EWS/LDAP Kerberos | **Compliant** (when using Kerberos auth) |

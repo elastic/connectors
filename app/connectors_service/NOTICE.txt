@@ -7248,7 +7248,7 @@ DEALINGS IN THE SOFTWARE.
 
 
 pywinrm
-0.4.3
+0.5.0
 MIT License
 Copyright (c) 2013 Alexey Diyan
 

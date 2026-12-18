@@ -71,7 +71,7 @@ dependencies = [
     "python-dateutil==2.8.2",
     "python-tds==1.15.0",
     "pytz==2019.3",
-    "pywinrm==0.4.3",
+    "pywinrm==0.5.0",
     "pyyaml==6.0.1",
     "redis==5.0.1",
     "requests==2.33.0",
