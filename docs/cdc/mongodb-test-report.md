@@ -8,6 +8,8 @@ Full, checkpointed and streaming syncs of the MongoDB connector were run against
 - After the fixes every scenario below ends with an index that equals the collection, except where a documented limit applies.
 - Streaming is not production ready yet. The blockers are listed in [Verdict](#verdict).
 
+- **Changed after these runs, on 18 December 2026, and not rerun:** every full sync read uses majority read concern, so the rollback rows below describe the default of before. A full sync no longer deletes documents without `_sync_snapshot`, which changes the upgrade scenarios (`upgrade/u1.py`, `upgrade/u3.py`, the upgrade part of `t1_typed_ids.py`): old ids a released version wrote stay until they are deleted by hand. See [mongodb.md](mongodb.md) and [CHECKPOINTS.md](../CHECKPOINTS.md).
+
 ## Setup
 
 | Part | Version |

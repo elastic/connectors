@@ -4,6 +4,8 @@ What was run against the PostgreSQL connector to find defects before production 
 
 The verdict is at the end. In short: 25 defects were found and fixed, the scenarios below pass on the merged code, and four things still stand between this connector and production.
 
+**Changed after these runs, on 18 December 2026, and not rerun:** a timeline change now asks for a full sync unless the slot is a synchronized failover slot and `synchronized_standby_slots` is set, so the rows below where streaming continued after a failover on a copied or altered slot no longer hold as written. Slots and publications have the cluster in their names, and a slot that is read is not dropped. A continued full sync reads unfinished tables outside the slot from their start. A full sync no longer deletes documents without `_sync_snapshot`, which a connector version from before checkpoints wrote. See [postgresql.md](postgresql.md) and [CHECKPOINTS.md](../CHECKPOINTS.md).
+
 ## Setup
 
 - The real connector service (`elastic-ingest`), one process per scenario, with `service.idling: 2` and `elasticsearch.bulk.checkpoint.interval: 2`.
