@@ -50,6 +50,7 @@ from connectors.sources.shared.database.generic_database import (
 from connectors.sources.shared.database.sql_source import (
     TABLE_STREAM_PREFIX,
     CheckpointedSqlSource,
+    TableNotReadableError,
     cursor_configuration,
     document_id_configuration,
     primary_key,
@@ -671,7 +672,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 if lsn is not None and any(
                     table.position.next_lsn <= lsn for table in tables
                 ):
-                    self._capture_instances = await client.capture_instances()
+                    await self._reload_capture_instances()
                     read = 0
                     for table in tables:
                         async for item in self._table_changes(table, lsn):
@@ -820,6 +821,23 @@ class MSSQLDataSource(CheckpointedSqlSource):
             else None,
         )
 
+    async def _reload_capture_instances(self):
+        """Loads the capture instances again and fails when a streamed table that still has one can't be read anymore."""
+        client = self.mssql_client
+        instances = await client.capture_instances()
+        for table in self._streamed:
+            if table_instances(instances, table.name):
+                continue
+            for known in table_instances(self._capture_instances, table.name):
+                # Dropping the table or disabling change data capture removes the capture instance, losing SELECT on the table only hides it from the user.
+                if await client.capture_instance_start_lsn(known.name) is not None:
+                    msg = (
+                        f"User '{client.user}' may not read table '{table.name}', which is streamed. Its capture instance '{known.name}' still exists. "
+                        f"Grant it SELECT on the table, streaming then continues from its position: GRANT SELECT ON {client.queries.quote(self.schema)}.{client.queries.quote(table.name)} TO {client.queries.quote(client.user)}"
+                    )
+                    raise TableNotReadableError(msg)
+        self._capture_instances = instances
+
     def _instance_to_read(self, table):
         instances = table_instances(self._capture_instances, table.name)
         if not instances:
@@ -853,7 +871,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 yield item
         except ProgrammingError:
             # The change table is gone when its capture instance was dropped.
-            self._capture_instances = await self.mssql_client.capture_instances()
+            await self._reload_capture_instances()
             if instance.name in {
                 existing.name
                 for existing in table_instances(self._capture_instances, table.name)
@@ -910,7 +928,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
 
     async def _save_read_positions(self, tables, lsn, committed_at):
         """Moves every table to the end of what was read of it, unless the cleanup job ran into the range meanwhile."""
-        self._capture_instances = await self.mssql_client.capture_instances()
+        await self._reload_capture_instances()
         for table in tables:
             if table.read is None:
                 continue
