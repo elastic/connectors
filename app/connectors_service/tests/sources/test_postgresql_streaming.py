@@ -11,6 +11,7 @@ and the slot handling are the real ones too."""
 
 import asyncio
 import json
+import time
 from collections import deque
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -51,6 +52,7 @@ from connectors.sources.postgresql.replication import (
     format_lsn,
 )
 from connectors.sources.shared.database.generic_database import deconflicted_id
+from connectors.sync_job_runner import SYNC_HEALTH
 from tests.sources.test_postgresql_checkpointing import (
     COLUMNS,
     TABLE_SNAPSHOT,
@@ -2389,6 +2391,56 @@ async def test_change_stream_tells_how_far_the_server_was_read(database):
 
     assert caught_up == Position(0x1100)
     assert caught_up.source_time == 1_700_000_000.5
+
+
+async def test_change_stream_is_caught_up_when_the_server_sent_everything(database):
+    database.data = {"a": table(1)}
+    database.slot = {"confirmed_flush_lsn": "0/1000", "wal_status": "reserved"}
+    changes = change_stream(database)
+    database.changes(Keepalive(0x1100, False, 1_700_000_000.5))
+
+    events = changes.events()
+    position = await anext(events)
+    await events.aclose()
+
+    assert position == Position(0x1100)
+    assert position.caught_up
+    assert position.source_time == 1_700_000_000.5
+
+
+async def test_change_stream_is_not_caught_up_by_silence_after_a_commit(database):
+    database.data = {"a": table(1)}
+    database.slot = {"confirmed_flush_lsn": "0/1000", "wal_status": "reserved"}
+    oid = database.oid("a")
+    changes = change_stream(database)
+    database.changes(
+        database.relation("a"),
+        *database.transaction(0x1100, update(oid, ("1", "x", "1"))),
+        QUIET,
+        Keepalive(0x1200, False),
+    )
+
+    events = await events_until_position(changes, 0x1200)
+
+    # The server has not said that it sent everything until its keepalive.
+    positions = [event for event in events if isinstance(event, Position)]
+    assert positions == [Position(0x1100), Position(0x1200)]
+    assert [position.caught_up for position in positions] == [False, True]
+
+
+async def test_streaming_reports_no_lag_while_the_server_has_nothing_to_send(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.changes(Keepalive(0x1100, False, time.time() - 5))
+    _, job_index, task = start_streaming(connector_index)
+
+    await streamed(connector_index, database, 0x1100)
+    await until(lambda: job_index.source.get(SYNC_HEALTH, {}).get("caught_up"))
+
+    assert job_index.source[SYNC_HEALTH]["lag_seconds"] == 0
+    await stop(task)
 
 
 def test_commit_message_has_its_commit_time():
