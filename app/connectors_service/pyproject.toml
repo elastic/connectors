@@ -14,10 +14,11 @@ license = "Elastic-2.0"
 license-files = ["LICENSE"]
 classifiers = [
     "Programming Language :: Python",
+    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3 :: Only",
 ]
-requires-python = ">=3.11,<3.12"
+requires-python = ">=3.10,<3.12"
 dependencies = [
     "SQLAlchemy==2.0.1",
     "aioboto3==12.4.0",
@@ -174,7 +175,7 @@ venvPath = "."
 venv = ".venv"
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py310"
 
 [tool.ruff.lint]
 select = ["A", "ASYNC", "I", "E", "F", "B", "C4", "T10", "T20", "EM", "ISC", "S", "CPY001"]
