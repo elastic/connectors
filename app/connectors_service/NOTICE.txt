@@ -7821,8 +7821,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-sqlalchemy-pytds
-0.3.5
+sqlalchemy_pytds
+1.0.3
 MIT
 The MIT License (MIT)
 
