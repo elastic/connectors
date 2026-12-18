@@ -106,7 +106,7 @@ With a selection:
 
 - The selection replaces the `tables` field, and `cursor_field` replaces `cursor_column` and `table_cursor_columns`. `cursor_overlap` still applies.
 - Advanced sync rules ignore the selection.
-- An empty selection (`[]`) selects no table. A full sync reads nothing and deletes the documents of every table that was synced before, an incremental sync reads nothing and deletes nothing, and the streaming job is stopped as when streaming is turned off. Without a selection (the field is absent or `null`) the `tables` field decides.
+- An empty selection (`[]`) selects no table. A full sync reads nothing and deletes the documents of every table that a completed sync read before, an incremental sync reads nothing and deletes nothing, and the streaming job is stopped as when streaming is turned off. If no sync completed before, the full sync deletes nothing and logs that. Without a selection (the field is absent or `null`) the `tables` field decides.
 - Columns of selected tables are mapped before the sync: `smallint`, `integer`, `bigint` as `long`, `real`, `double precision`, `numeric` as `double`, `boolean` as `boolean`, `date` and `timestamp` as `date`, `uuid` as `keyword`. Other types are mapped dynamically.
 
 ## MySQL

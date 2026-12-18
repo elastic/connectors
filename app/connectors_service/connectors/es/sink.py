@@ -108,6 +108,8 @@ SUCCESSFUL_RESULTS = ("created", "deleted", "updated", "noop")
 
 # Per-item bulk failures that should be retried (aligned with TransientElasticsearchRetrier).
 TRANSIENT_ITEM_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+# The per-item bulk failure that says the document is at fault, and skipping it is right.
+REJECTED_ITEM_STATUS_CODE = 400
 # Per-item bulk failures that say the index can't be written, which skipping documents does not fix.
 INDEX_NOT_WRITABLE_STATUS_CODES = frozenset({401, 403, 404})
 # The same, answered with another status.
@@ -151,6 +153,10 @@ class ElasticsearchOverloadedError(Exception):
         msg = "Connector was unable to ingest data into overloaded Elasticsearch. Make sure Elasticsearch instance is healthy, has enough resources and content index is healthy."
         super().__init__(msg)
         self.__cause__ = cause
+
+
+class BulkItemsFailedError(Exception):
+    """Operations still failed after the retries with a status that does not say the document is at fault."""
 
 
 class DocumentIngestionError(Exception):
@@ -397,7 +403,34 @@ class Sink:
             status = item[action].get("status")
             if status in TRANSIENT_ITEM_STATUS_CODES:
                 return True
+            error = item[action].get("error")
+            if (
+                self.rejected is not None
+                and error is not None
+                and status != REJECTED_ITEM_STATUS_CODE
+                and not is_destination_error(status, error)
+            ):
+                return True
         return False
+
+    def _failed_items_error(self, items):
+        """What fails the sync for operations that still fail after the retries."""
+        failures = [
+            result
+            for item in items
+            if self._is_transient_item_failure(item)
+            for result in item.values()
+        ]
+        statuses = sorted({str(result.get("status")) for result in failures})
+        msg = (
+            f"{len(failures)} operations still failed after {self.max_retries} retries "
+            f"with status {', '.join(statuses)}. Last error: {failures[-1].get('error')}"
+        )
+        if all(
+            result.get("status") in TRANSIENT_ITEM_STATUS_CODES for result in failures
+        ):
+            return ElasticsearchOverloadedError(RuntimeError(msg))
+        return BulkItemsFailedError(msg)
 
     def _bulk_response_from_items(self, items):
         errors = False
@@ -479,10 +512,11 @@ class Sink:
                 for item in items
                 if self._is_transient_item_failure(item)
             ]
-            if still_failing and self.checkpoints is not None:
+            if still_failing and (
+                self.checkpoints is not None or self.rejected is not None
+            ):
                 # Dropping them would move the checkpoint past changes that were never applied.
-                msg = f"{len(still_failing)} operations still failed after {self.max_retries} retries"
-                raise ElasticsearchOverloadedError(RuntimeError(msg))
+                raise self._failed_items_error(items)
             if still_failing:
                 self._logger.warning(
                     f"Dropping {len(still_failing)} document(s) after transient bulk item "
@@ -576,6 +610,8 @@ class Sink:
                         if is_destination_error(status, error):
                             msg = f"Index '{item[action_item].get('_index')}' can't be written. {message}"
                             raise IndexNotWritableError(msg)
+                        if status != REJECTED_ITEM_STATUS_CODE:
+                            raise self._failed_items_error([item])
                         document = self._document_of(entries, position, doc_id)
                         self.rejected.add(
                             doc_id,
@@ -1161,8 +1197,8 @@ class Extractor:
                 if TIMESTAMP_FIELD not in doc:
                     doc[TIMESTAMP_FIELD] = iso_utc()
 
-                if self.checkpoints is not None and self.checkpoints.snapshot_id:
-                    doc[SNAPSHOT_FIELD] = self.checkpoints.snapshot_id
+                if self.checkpoints is not None:
+                    doc[SNAPSHOT_FIELD] = self.checkpoints.marker
 
                 # if we need to call lazy_download we push it in lazy_downloads
                 if self.content_extraction_enabled and lazy_download is not None:
@@ -1227,13 +1263,24 @@ class Extractor:
 
         query = self.checkpoints.sweep_query()
         if query is None:
-            self._logger.info(
-                "Not deleting documents: no stream was enumerated completely or too many writes failed"
+            reason = (
+                "no stream was enumerated completely or too many writes failed"
+                if self.checkpoints.streams
+                else "the sync read no stream, check which tables or collections are selected"
             )
+            self._logger.info(f"Not deleting documents: {reason}")
             return
 
         # Without a refresh the search still returns the old copy of a document this sync rewrote.
         await self.client.refresh(self.index)
+        unmarked = await self.client.count_documents(
+            self.index, {"bool": {"must_not": [{"exists": {"field": SNAPSHOT_FIELD}}]}}
+        )
+        if unmarked:
+            self._logger.warning(
+                f"{unmarked} documents have no '{SNAPSHOT_FIELD}' field and are never deleted by a full sync. "
+                "They were written before the field existed or by an ingest pipeline that removes it"
+            )
         snapshot_id = self.checkpoints.snapshot_id
         if (
             self.checkpoints.expects_snapshot_documents()

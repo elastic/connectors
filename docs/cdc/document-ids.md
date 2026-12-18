@@ -128,6 +128,7 @@ How the connector knows: a completed full sync with deconflicted ids stores `"de
 
 What a full sync does not repair:
 
+- Documents without `_sync_snapshot`, which a connector version from before checkpoints wrote: a full sync never deletes them ([CHECKPOINTS.md](../CHECKPOINTS.md#deleting-documents)), so they stay under their old ids next to the new ones. Run one full sync before changing the setting, which stamps every document, or delete them by hand afterwards.
 - Documents of a table it keeps because it can't read it: a table the user lost its privileges on, or one that lost its primary key ([CHECKPOINTS.md](../CHECKPOINTS.md#full-sync)). They keep their old ids until a full sync reads the table again. An incremental sync that reads the table before that indexes its rows a second time.
 - A full sync that fails or is canceled after the change leaves the documents it wrote. Run it again. If the setting is changed back instead, incremental and streaming syncs continue and those documents stay until a full sync completes.
 - Everything outside the connector that refers to `_id`: applications that store document ids, curations and pinned documents, click analytics keyed by id, documents updated by other writers.
