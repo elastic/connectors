@@ -1845,6 +1845,27 @@ async def test_streaming_checkpoints_of_a_table_that_is_caught_up_have_the_serve
     }
 
 
+async def test_streaming_is_caught_up_when_every_table_is_at_the_last_captured_lsn(
+    es, sync, database, orders
+):
+    await sync.full()
+    database.insert("orders", row(4))
+    checkpoints = []
+    make_position = MSSQLDataSource._cdc_position
+
+    def collect(self):
+        checkpoints.append(make_position(self))
+        return checkpoints[-1]
+
+    with patch.object(MSSQLDataSource, "_cdc_position", collect):
+        _, task = sync.start()
+        await until(lambda: any(c.caught_up for c in checkpoints))
+        await stop(task)
+
+    assert "xe_dbo_orders_4" in es.docs
+    assert all(c.source_time is not None for c in checkpoints if c.caught_up)
+
+
 @pytest.fixture
 def order_items(database):
     database.data["order_items"] = table(1, 2, 3)
