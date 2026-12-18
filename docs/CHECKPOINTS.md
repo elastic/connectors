@@ -75,7 +75,7 @@ When `get_docs` returns, the sync deletes the documents whose `_sync_snapshot` h
 - in the whole index if every checkpointed stream is complete,
 - otherwise only in the complete streams.
 
-A sync that completed no stream deletes nothing and logs that. This includes a sync with no tables selected: deselecting everything does not empty the index.
+A sync that completed no stream deletes nothing and logs that, for example a first sync that selects no table.
 
 Documents without `_sync_snapshot` are never deleted. These are documents written before the field existed and documents an ingest pipeline removed it from. The sync logs how many there are once, as a warning, before it deletes. Delete them by hand with a query on `must_not: exists: _sync_snapshot` once the pipeline keeps the field and a full sync has rewritten the current documents.
 
