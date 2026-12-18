@@ -1289,7 +1289,7 @@ async def test_deselecting_every_stream_deletes_their_documents_like_deselecting
     }
 
 
-async def test_empty_selection_does_not_resume_a_full_sync_without_a_selection(
+async def test_empty_selection_keeps_the_documents_of_a_full_sync_that_completed_no_table(
     es, mysql
 ):
     database = mysql.database
@@ -1305,7 +1305,7 @@ async def test_empty_selection_does_not_resume_a_full_sync_without_a_selection(
     await mysql.full()
 
     assert database.read_ids == []
-    assert es.docs == {}
+    assert set(es.docs) == mysql.ids("a", 1, 2, 3, 4)
 
 
 async def test_mysql_keeps_the_documents_of_a_selected_table_it_can_no_longer_see(
