@@ -237,6 +237,8 @@ class SyncJobRunner:
         self._rejected_reported = 0
         self._health_logged_at = time.monotonic()
         self._lag_warned_at = None
+        # The last position the source yielded, `None` once it yielded something after it.
+        self._newest_position = None
         self.running = False
         self._enable_bulk_operations_logging = self.bulk_options.get(
             "enable_operations_logging"
@@ -719,8 +721,13 @@ class SyncJobRunner:
         if self.checkpoints is not None:
             source_time = self.checkpoints.applied_source_time() if streaming else None
             checkpoint_at = self.checkpoints.acknowledged_at
+        caught_up = False
         if source_time is not None:
             lag = round(max(now - source_time, 0), 3)
+            # A source that says it read everything and then goes silent is behind by an unknown amount.
+            caught_up = self._caught_up() and not (threshold and lag > threshold)
+            if caught_up:
+                lag = 0
         if checkpoint_at is not None:
             checkpoint_age = round(max(now - checkpoint_at, 0), 3)
 
@@ -754,6 +761,7 @@ class SyncJobRunner:
             "job_status": job_status.value,
             "updated_at": iso_utc(),
             "lag_seconds": lag,
+            "caught_up": caught_up,
             "source_time": _iso(source_time),
             "last_checkpoint_at": _iso(checkpoint_at),
             "last_checkpoint_age_seconds": checkpoint_age,
@@ -763,6 +771,15 @@ class SyncJobRunner:
             "recently_rejected_document_count": recently_rejected,
             "write_epoch": self._write_epoch(),
         }
+
+    def _caught_up(self):
+        """Whether the source had nothing newer than its last position and everything up to it is acknowledged."""
+        newest = self._newest_position
+        return (
+            newest is not None
+            and newest.caught_up
+            and self.checkpoints.streams.get(POSITION_STREAM) is newest
+        )
 
     def _log_health(self, health):
         now = time.monotonic()
@@ -1624,17 +1641,20 @@ class SyncJobRunner:
         try:
             async for item in docs:
                 if isinstance(item, StreamPosition):
-                    yield Checkpoint(
+                    self._newest_position = Checkpoint(
                         POSITION_STREAM,
                         item.state,
                         complete=True,
                         source_time=item.source_time,
+                        caught_up=item.caught_up,
                     )
+                    yield self._newest_position
                     # Everything yielded so far is covered by this position, so the job can end here.
                     if self._stopping:
                         return
                     continue
 
+                self._newest_position = None
                 self._job_streams.count(item)
                 yield item
         finally:

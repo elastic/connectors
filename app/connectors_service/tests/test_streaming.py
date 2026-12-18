@@ -76,6 +76,7 @@ class FakeStreamingSource(FakeCheckpointingSource):
     saving_fails = False
     released = []
     source_time = None
+    caught_up = False
 
     async def position_saved(self, position):
         self.saved.append(position)
@@ -101,7 +102,11 @@ class FakeStreamingSource(FakeCheckpointingSource):
                 else:
                     yield self._doc(STREAM, key, row), None, operation
                 offset += 1
-            yield StreamPosition({"offset": offset}, source_time=self.source_time)
+            yield StreamPosition(
+                {"offset": offset},
+                source_time=self.source_time,
+                caught_up=self.caught_up,
+            )
             if self.fails_with is not None:
                 raise self.fails_with
             while self.hangs:
@@ -159,6 +164,7 @@ def fake_source(monkeypatch):
         ("saving_fails", False),
         ("released", []),
         ("source_time", None),
+        ("caught_up", False),
     ):
         monkeypatch.setattr(FakeStreamingSource, attribute, value)
     return FakeStreamingSource
