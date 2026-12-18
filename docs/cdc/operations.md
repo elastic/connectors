@@ -502,15 +502,25 @@ yield StreamPosition(state, source_time=commit_time)
 
 A source must take the time from the backend and only say "nothing left to read" when the backend said so. Then a source that lost its connection stops moving the time, and the lag grows.
 
+A source that knows the backend has nothing newer than a position also sets `caught_up` on it:
+
+```python
+yield StreamPosition(state, source_time=server_clock, caught_up=True)
+```
+
+It may say so when it read everything it was sent and the backend's own position is not ahead of the one it yields. `source_time` is then when the backend was last heard from.
+
 | Source | Commit time | Nothing left to read |
 | --- | --- | --- |
-| MongoDB | The cluster time in the resume token of the last event | The resume token of an empty batch, which is the newest oplog entry the server scanned. A replica set writes one at least every 10 seconds |
-| PostgreSQL | The timestamp of the commit message | The clock in a keepalive message, which the server sends when it has sent everything. The stream asks for one every 10 seconds |
+| MongoDB | The cluster time in the resume token of the last event | The resume token of an empty batch, which is the newest oplog entry the server scanned. A replica set writes one at least every 10 seconds. Such a position has `caught_up` |
+| PostgreSQL | The timestamp of the commit message | The clock in a keepalive message, which the server sends when it has sent everything. The stream asks for one every 10 seconds. A position that follows a keepalive without anything after it has `caught_up` |
 | SQL Server | The commit time of the last captured LSN (`sys.fn_cdc_map_lsn_to_time`) | The clock of the server, in the same statement, when a table is at the last captured LSN. The position has the time of the table that is furthest behind, and none until every table was at the last captured LSN once. This is the lag behind the change tables: a stopped capture job is not visible here, the stream warns about that separately |
 
 ### What the framework publishes
 
-Lag is the time now minus the `source_time` of the last acknowledged position. A position is acknowledged when everything before it has an outcome in Elasticsearch, so the lag includes the time Elasticsearch takes. The clocks of the backend and the service both count: a clock that is off by 2 seconds shifts the lag by 2 seconds. Negative values are reported as 0.
+Lag is 0 while the stream is caught up: the last position the source yielded has `caught_up`, it is acknowledged and the source yielded nothing after it. A stream that is caught up but whose `source_time` is older than `service.streaming_lag_warning_threshold` counts as behind again, because its source went silent.
+
+Otherwise lag is the time now minus the `source_time` of the last acknowledged position. A position is acknowledged when everything before it has an outcome in Elasticsearch, so the lag includes the time Elasticsearch takes. The clocks of the backend and the service both count: a clock that is off by 2 seconds shifts the lag by 2 seconds. Negative values are reported as 0.
 
 `sync_health` is written to the job document with every report. The connector document does not have it:
 
@@ -523,8 +533,9 @@ GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming?_source=sync_hea
 | --- | --- |
 | `status` | `healthy`, `degraded` (see `issues`) or `stopped` (the job ended, see `job_status`) |
 | `issues` | `lagging`: lag above the threshold. `stalled`: no position acknowledged for longer than the threshold. `rejected_documents`: documents were rejected in the last `error_window_seconds` |
-| `lag_seconds` | `null` until a position with a `source_time` was acknowledged |
-| `source_time` | Every change the source committed up to this time is in Elasticsearch |
+| `lag_seconds` | `null` until a position with a `source_time` was acknowledged, 0 while the stream is caught up |
+| `caught_up` | The source read everything its backend has and all of it is in Elasticsearch |
+| `source_time` | Every change the source committed up to this time is in Elasticsearch. For a stream that is caught up this is when the backend was last heard from |
 | `last_checkpoint_at`, `last_checkpoint_age_seconds` | When a position was last acknowledged. Sources yield one every few seconds when idle, so this is the liveness of source and Elasticsearch together |
 | `rejected_document_count`, `recently_rejected_document_count` | In this generation of the job, and within the last `error_window_seconds` |
 | `job_id`, `job_type`, `job_status`, `write_epoch`, `updated_at` | Which job and claim wrote it, and when. `updated_at` is at most one report old while a job runs |

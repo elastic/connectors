@@ -152,6 +152,13 @@ The position continues what a full sync wrote to one index. A claim compares the
 
 The job then fails like one whose source lost its position: it ends as `error` with "Run a full sync" before the source is asked for anything, its streams go back to `snapshot: pending` and `position` is cleared. It does not start again until a full sync completed on the index. That full sync leaves its destination with its snapshots in the cursor of the connector, and the next claim takes both.
 
+Where Elasticsearch names no UUID for an index, as Serverless does, the destination is the index name alone and a missing identity never stops the job:
+
+- Destinations are compared by name when one of them has no UUIDs. A stream entry with a `destination` of `null` continues on any index without UUIDs.
+- A full sync that completes stores the number of documents it left in the index as `sync_cursor.checkpoint.destination_documents`. A claim that finds the index empty while that number is above zero fails with "Run a full sync", because the index was created again. An index the full sync left empty continues.
+- An index that was emptied by the stream itself, every document deleted at the source, looks the same and also needs a full sync after the next restart.
+- The count is what a search sees. If the full sync's documents were not searchable yet when it completed, it stores a lower number or zero and the check does less.
+
 The index is looked up at every claim. A job that is running does not notice that its index is replaced, the next claim does. What the source holds for the position, such as a replication slot, stays until the full sync on the new index replaces it or streaming is turned off.
 
 ### Deleted job document
@@ -235,7 +242,7 @@ The framework reads and writes the streaming job through one interface with two 
 | | Connector API | Bridge |
 | --- | --- | --- |
 | Used when | Elasticsearch has the fixed-id job, its restart and the job level checkpoint with a lease | It has not, as 8.19 and 9.x releases |
-| Create | `PUT _connector/{connector_id}/_streaming_job`, which answers with `created` | Index with `op_type=create` and the fixed id. A 409 means the job exists |
+| Create | `PUT _connector/{connector_id}/_streaming_job`, which answers with `created` | Index with `op_type=create` and the fixed id. A 409 means the job exists. If the jobs index is missing, `.elastic-connectors-sync-jobs-v1` is created first, so its index template applies |
 | Read | `GET _connector/_sync_job/{id}` | Multi-get by id, with `_seq_no` and `_primary_term` |
 | Every write | `PUT _connector/_sync_job/{id}/_checkpoint` with `worker_id`, `write_epoch` and, after the first write, `if_seq_no` and `if_primary_term` | A scripted update with `if_seq_no` and `if_primary_term` |
 | Who may write | Elasticsearch compares `worker_id` and `write_epoch` with the stored ones: the same worker may write, another one only with a higher epoch | The script does the same: a worker has to be the one the document names with the epoch of its claim, anyone else needs a higher epoch |
@@ -245,4 +252,4 @@ The framework reads and writes the streaming job through one interface with two 
 
 Every writer of the job has a `worker_id` and takes a higher `write_epoch` than the one before: a worker at its claim, the scheduler (`scheduler`) when it moves a job no worker holds.
 
-The service asks once per connection which one applies and uses it for every job: `GET _capabilities` for `PUT /_connector/c/_streaming_job` (`streaming_job`), `POST /_connector/c/_streaming_job/_restart` (`streaming_job`) and `PUT /_connector/_sync_job/j/_checkpoint` (`streaming_job_checkpoint,if_seq_no`). The unit tests of the job run against both, where the endpoints store what a test looks at. The API store is written against the endpoints of the Elasticsearch prototype and was not run against it.
+The service asks once per connection which one applies and uses it for every job: `GET _capabilities` for `PUT /_connector/c/_streaming_job` (`streaming_job`), `POST /_connector/c/_streaming_job/_restart` (`streaming_job`) and `PUT /_connector/_sync_job/j/_checkpoint` (`streaming_job_checkpoint,if_seq_no`). An answer of 400, 403, 404, 405 or 410, which is what Serverless gives, means the endpoints are not there. The unit tests of the job run against both, where the endpoints store what a test looks at. The API store is written against the endpoints of the Elasticsearch prototype and was not run against it.

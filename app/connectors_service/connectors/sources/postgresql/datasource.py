@@ -1367,6 +1367,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
                             "slot": slot,
                         },
                         source_time=event.source_time,
+                        caught_up=event.caught_up,
                     )
         finally:
             await events.aclose()

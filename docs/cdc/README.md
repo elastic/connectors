@@ -82,6 +82,7 @@ A document that Elasticsearch rejects does not hold the position back: it is ski
 `source_time` on a position is the commit time of the last change yielded before it, or the current time of the backend when the backend has nothing more to send. It is a timezone-aware `datetime` or seconds since the epoch. The framework subtracts it from the current time once the position is acknowledged and publishes the result as the lag of the job, see [operations.md](operations.md#lag-and-health).
 
 - Take the time from the backend: a commit timestamp, or a message in which the backend says it is idle, such as a keepalive or a heartbeat. A source that uses its own clock while it waits reports no lag during an outage of the backend.
+- Set `caught_up=True` on a position when the source read everything it was sent and the backend's own position is not ahead. The lag is then 0 instead of the age of the last message, which stays visible as `source_time`.
 - Leave it out when the source can't tell. The last value stays, so the lag grows until the source knows more.
 - It is not stored and not part of what makes two positions equal.
 
