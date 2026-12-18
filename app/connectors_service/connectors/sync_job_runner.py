@@ -43,6 +43,8 @@ UTF_8 = "utf-8"
 JOB_REPORTING_INTERVAL = 10
 JOB_CHECK_INTERVAL = 5
 ES_ID_SIZE_LIMIT = 512
+# The name Elasticsearch reserves for "run no ingest pipeline".
+NO_PIPELINE = "_none"
 
 _RETRIABLE_INGESTION_STATS_ERRORS = (
     ApiError,
@@ -457,12 +459,13 @@ class SyncJobRunner:
 
                 doc["_id"] = hashed_id
 
-            # adapt doc for pipeline settings
-            doc["_extract_binary_content"] = self.sync_job.pipeline[
-                "extract_binary_content"
-            ]
-            doc["_reduce_whitespace"] = self.sync_job.pipeline["reduce_whitespace"]
-            doc["_run_ml_inference"] = self.sync_job.pipeline["run_ml_inference"]
+            # The pipeline reads these fields and removes them, so without a pipeline they would stay in the index.
+            if self.sync_job.pipeline["name"] != NO_PIPELINE:
+                doc["_extract_binary_content"] = self.sync_job.pipeline[
+                    "extract_binary_content"
+                ]
+                doc["_reduce_whitespace"] = self.sync_job.pipeline["reduce_whitespace"]
+                doc["_run_ml_inference"] = self.sync_job.pipeline["run_ml_inference"]
             yield doc, lazy_download, operation
 
     async def generator(self):
@@ -554,7 +557,10 @@ class SyncJobRunner:
             )
             return True
 
-        if pipeline_config.get("extract_binary_content"):
+        if (
+            pipeline_config.get("extract_binary_content")
+            and pipeline_config.get("name") != NO_PIPELINE
+        ):
             logger.debug(
                 f"Binary content extraction via pipelines is enabled for connector {self.connector.id} during sync job {self.sync_job.id}."
             )
