@@ -46,8 +46,8 @@ MySQL --COM_BINLOG_DUMP[_GTID]--> reader thread --bounded buffer--> get_docs_str
 ```
 
 - `BinlogReader` (`sources/mysql/binlog.py`) owns the thread. It registers as a replica with a server id, asks for the events after the position and hands the result to the event loop.
-- `BinlogTranslator` turns events into `RowChanges` (the rows one event changed in one table, with values as a `SELECT` returns them) and `Commit`s (the position after a transaction).
-- `ChangeBuffer` holds at most 10,000 rows or 32 MB. When it is full the thread waits, stops reading from its socket and the server stops sending. Memory does not grow with the size of a transaction or the speed of Elasticsearch.
+- `BinlogTranslator` turns events into `RowChanges` (the rows one event changed in one table, with values as a `SELECT` returns them) and `Commit`s (the position after a transaction). It holds the changes of a transaction until the transaction commits, see [Transactions](#transactions).
+- `ChangeBuffer` holds at most 10,000 rows or 32 MB of what the translator handed over. When it is full the thread waits, stops reading from its socket and the server stops sending. Memory does not grow with the speed of Elasticsearch.
 - `get_docs_streaming` (`sources/mysql/datasource.py`) builds the documents and yields them with checkpoints.
 
 The reader asks the server for a heartbeat every 2 seconds, so a read never waits longer than that, and treats 60 seconds without any data as a lost connection.
@@ -78,7 +78,27 @@ The source yields its position after a committed transaction (an XID event, a `C
 
 The position also moves for transactions that change other tables or databases, so a quiet table does not hold the position back.
 
-The rows of a transaction are sent to Elasticsearch while the transaction is read, so a transaction of any size is never held in memory. Inside a large transaction the yielded position is the one before the transaction, so the job can be stopped and its position saved at any of them. A job that stops or crashes inside a transaction applies that transaction again from its start.
+The rows of a transaction are sent to Elasticsearch once the transaction committed. While they are sent the yielded position is the one before the transaction, so the job can be stopped and its position saved at any of them. A job that stops or crashes in between applies that transaction again from its start.
+
+### Transactions
+
+The reader holds the changed rows of a transaction in memory and hands them over when the transaction ends:
+
+| The transaction ends with | What is applied |
+| --- | --- |
+| An XID event or `COMMIT` | Every change |
+| `ROLLBACK` | Nothing |
+| `ROLLBACK TO <savepoint>`, then a commit | The changes before the savepoint and those after the rollback |
+| `XA PREPARE` | Nothing yet. The changes are held until `XA COMMIT` applies them or `XA ROLLBACK` drops them, also when that comes in a later binary log file |
+| `XA COMMIT ... ONE PHASE` | Every change |
+
+**Tables without transactions.** A rollback does not undo the rows of a MyISAM table, or of another engine without transactions, on the server. The changes of such a table are applied when the transaction ends, whether it commits or is rolled back.
+
+**Prepared XA transactions hold the position back.** While an XA transaction that changed a streamed table is prepared, the saved position stays before it: a file position stays at the start of the earliest prepared transaction, a GTID set leaves the GTID of the prepared transaction out. A job that restarts reads the prepared transaction again and applies the transactions after it a second time. An XA transaction that stays prepared for longer than the binary log is kept costs a full sync after the next restart. XA transactions that change no streamed table do not hold the position.
+
+An XA transaction that was prepared before the full sync took its position and is committed after the full sync read its table is in neither. Its changes are missing until the next full sync, and the stream can't tell it from an XA transaction of other tables.
+
+**Size.** The reader holds at most 100,000 changed rows (`binlog_max_transaction_rows`) and 256 MB of binlog events, prepared XA transactions included. A transaction that changes more rows of the streamed tables fails the job with "Run a full sync": the stream can't apply part of a transaction that may still roll back. The full sync reads the result of the transaction and the stream continues after it. Changes of tables that are not streamed do not count. Expect a few times the size of the binlog events in memory.
 
 ### Tables and stream selection
 
@@ -125,7 +145,6 @@ When the job is suspended, canceled or fails, the reader is closed: the socket o
 | `binlog_row_image` | `FULL` | when it starts, and per change: a row without all columns fails the job |
 | `binlog_row_value_options` | empty (no `PARTIAL_JSON`) | when it starts, and per change |
 | `binlog_transaction_compression` | `OFF` | when it starts, and per transaction |
-| No two-phase XA transactions on streamed tables | yes | per transaction: `XA PREPARE` after a change of a followed table fails the job |
 | `binlog_row_metadata` | `FULL` recommended | logged when it is not |
 | `gtid_mode` | `ON` recommended | |
 | `binlog_expire_logs_seconds` | longer than the longest time streaming is stopped, including the duration of a full sync | when a streaming sync starts, by comparing the position with what the server still has |
@@ -133,18 +152,6 @@ When the job is suspended, canceled or fails, the reader is closed: the socket o
 The checks at the start read global variables. A session can override `binlog_format`, `binlog_row_image`, `binlog_row_value_options` and `binlog_transaction_compression`, which is why they are also checked on what arrives.
 
 The start checks fail the job with one error that lists every problem, for example `Streaming syncs can't read the binary log of this server: binlog_format is MIXED, set it to ROW; binlog_row_image is MINIMAL, set it to FULL.`
-
-### XA transactions are not supported
-
-A table that is written with two-phase XA transactions (`XA PREPARE`, then `XA COMMIT` or `XA ROLLBACK`) can't be streamed. Select it with the sync mode `full` or `incremental`.
-
-The server logs the rows of an XA transaction at `XA PREPARE`, before it is known whether the transaction commits, and the connector sends rows to Elasticsearch while it reads them. What happens:
-
-- A streaming sync stops at the `XA PREPARE` of a transaction that changed a followed table. The job fails with `StreamingResyncRequired` and an error that names the table, the position of that table is removed, and it needs a full sync. A job that is started again follows the other tables.
-- Until that full sync ran, the index can hold the changes of the prepared transaction, also when it is rolled back afterwards. The full sync removes them.
-- An XA transaction that is prepared when a full sync starts and committed later is in neither the full sync nor the stream. Its changes are missing until the next full sync, and nothing reports it.
-- `XA COMMIT ... ONE PHASE` is committed when it is logged and is streamed like any other transaction.
-- XA transactions that only change tables that are not streamed do not stop the stream.
 
 Reading from a replica works when the replica writes its own binary log (`log_replica_updates`, on by default) with the settings above.
 
@@ -170,6 +177,7 @@ A missing privilege fails the job with the `GRANT` statement to run. If the priv
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `binlog_server_id` | empty | The server id the streaming sync registers with. It must differ from the id of every server, replica and other connector of the topology. Empty picks a random id between 2,000,000,000 and 4,294,967,294 for every connection |
+| `binlog_max_transaction_rows` | 100,000 | How many changed rows of transactions that did not commit yet a streaming sync holds in memory, see [Transactions](#transactions) |
 
 "Deconflicted document ids" (`deconflicted_ids`) chooses how document ids are built, for every sync type. See [document-ids.md](document-ids.md) before changing it.
 
@@ -191,7 +199,7 @@ The connector registers with the host name `elastic-connectors`, so `SHOW REPLIC
 | The primary key of a followed table changed | Full sync of that table | Run a full sync |
 | "Deconflicted document ids" was changed | Full sync of every followed table, which indexes every row under its new id and deletes the documents with the old ids | Run a full sync, see [document-ids.md](document-ids.md#changing-it) |
 | `DROP DATABASE` of the configured database | Full sync of every followed table | |
-| A followed table was changed by an XA transaction that was prepared (`XA PREPARE`) | Full sync of that table | Run a full sync. Select the table as `full` or `incremental`, or write to it without two-phase XA transactions, see [XA transactions are not supported](#xa-transactions-are-not-supported) |
+| A transaction changed more rows of the streamed tables than `binlog_max_transaction_rows`, or more than 256 MB of binlog events | Full sync of every followed table | Run a full sync. Raise `binlog_max_transaction_rows` or change fewer rows per transaction, see [Transactions](#transactions) |
 | A followed table was changed by a statement that is not in row format, by a row without all columns, or by a partial JSON update | Full sync of that table | Fix the session setting, run a full sync |
 | A compressed transaction, or a transaction with a tagged GTID while the position is a GTID set | Full sync of every followed table | Turn compression off. Tagged GTIDs: the full sync then stores a file position |
 | With `binlog_row_metadata=MINIMAL`: the column types of a change don't match the table anymore | Full sync of that table | Set `binlog_row_metadata=FULL`, run a full sync |
@@ -204,7 +212,7 @@ The connector registers with the host name `elastic-connectors`, so `SHOW REPLIC
 
 Streaming is turned on with `scheduling.streaming.enabled` on the connector. A job that failed is started again by the scheduler at `restart.next_attempt_at`, with a delay that grows from 15 seconds to 15 minutes per failure in a row. A job that failed with its position kept therefore fails again at that pace until its cause is fixed. A job whose followed tables all wait for a snapshot is not started again before a full sync ran.
 
-A change of `password`, `fetch_size`, `retry_count` or `binlog_server_id` restarts the reader at its position. A change of any other configuration field, such as host, database or tables, clears the position and asks for a full sync. Turning streaming off keeps the position until `release_at` on the job, see [Turning streaming off](../STREAMING.md#turning-streaming-off). The binary log has to cover that time.
+A change of `password`, `fetch_size`, `retry_count`, `binlog_server_id` or `binlog_max_transaction_rows` restarts the reader at its position. A change of any other configuration field, such as host, database or tables, clears the position and asks for a full sync. Turning streaming off keeps the position until `release_at` on the job, see [Turning streaming off](../STREAMING.md#turning-streaming-off). The binary log has to cover that time.
 
 ## Operations
 

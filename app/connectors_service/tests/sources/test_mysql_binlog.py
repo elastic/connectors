@@ -464,6 +464,23 @@ def test_server_schema_reads_columns_tables_and_local_times():
     )
 
 
+def test_server_schema_reads_the_tables_a_rollback_undoes():
+    cursor = MagicMock()
+    cursor.__enter__.return_value = cursor
+    cursor.fetchall.return_value = [("orders",)]
+    connection = MagicMock()
+    connection.cursor.return_value = cursor
+    settings = {"host": "h", "port": 1, "user": "u", "password": "p"}
+
+    with patch.object(binlog.pymysql, "connect", return_value=connection):
+        tables = ServerSchema(settings, DATABASE).transactional_tables()
+
+    assert tables == {"orders"}
+    query, parameters = cursor.execute.call_args.args
+    assert "e.TRANSACTIONS = 'YES'" in query
+    assert parameters == (DATABASE,)
+
+
 def event(klass, **attributes):
     instance = object.__new__(klass)
     instance.timestamp = 1_700_000_000
@@ -512,11 +529,19 @@ def query(text, schema=DATABASE):
 
 class FakeSchema:
     def __init__(
-        self, columns=None, tables=("orders", "events"), sees_every_table=True
+        self,
+        columns=None,
+        tables=("orders", "events"),
+        sees_every_table=True,
+        transactional=None,
     ):
         self.table_columns = columns or {}
         self.tables = set(tables)
         self.every_table_visible = sees_every_table
+        self.transactional = set(tables) if transactional is None else transactional
+
+    def transactional_tables(self):
+        return self.transactional
 
     def columns(self, table):
         return self.table_columns.get(table, [])
@@ -534,14 +559,39 @@ class FakeSchema:
         pass
 
 
-def translator(position=None, schema=None, tables=("orders", "events")):
+def translator(position=None, schema=None, tables=("orders", "events"), **limits):
     return BinlogTranslator(
         DATABASE,
         tables,
         position or {"gtid": f"{SERVER}:1-5"},
         schema or FakeSchema(),
         Mock(),
+        **limits,
     )
+
+
+def read(t, *events):
+    items = []
+    for binlog_event in events:
+        items += t.handle(binlog_event)
+    return items
+
+
+def changed(t, binlog_event, *position):
+    """The changes of a row event, which the translator holds until the transaction commits."""
+    held = len(t._transaction.changes)
+    assert t.handle(binlog_event, *position) == []
+    return t._transaction.changes[held:]
+
+
+def notes(items):
+    """The `note` of every row that was inserted, in order."""
+    return [
+        row.after["note"]
+        for item in items
+        if isinstance(item, RowChanges)
+        for row in item.rows
+    ]
 
 
 def test_translator_turns_a_transaction_into_changes_and_a_commit():
@@ -623,13 +673,13 @@ def test_translator_tracks_file_positions():
 
     t.handle(query("BEGIN"))
     t.handle(table_map())
-    assert t.handle(write({"id": 1, "note": "a"}))[0].table == "orders"
+    assert t.handle(write({"id": 1, "note": "a"})) == []
     # A rotation never happens inside a transaction, so this one is not a position.
     assert t.handle(event(RotateEvent, next_binlog="x", position=4)) == []
     t.handle(table_map())
-    assert t.handle(event(XidEvent), "binlog.000002", 500) == [
-        Commit(file_position(SERVER, "binlog.000002", 500))
-    ]
+    changes, commit = t.handle(event(XidEvent), "binlog.000002", 500)
+    assert changes.table == "orders"
+    assert commit == Commit(file_position(SERVER, "binlog.000002", 500))
     assert t.handle(event(RotateEvent, next_binlog="binlog.000003", position=4)) == [
         Commit(file_position(SERVER, "binlog.000003", 4))
     ]
@@ -655,9 +705,10 @@ def test_translator_keeps_the_position_of_the_full_sync_until_it_passed_it():
     assert t.handle(announced, "binlog.000002", 100) == [Commit(stored)]
     t.handle(query("BEGIN"), "binlog.000002", 150)
     t.handle(table_map(), "binlog.000002", 200)
-    (changes,) = t.handle(write({"id": 1, "note": "a"}), "binlog.000002", 250)
+    assert t.handle(write({"id": 1, "note": "a"}), "binlog.000002", 250) == []
+    changes, commit = t.handle(event(XidEvent), "binlog.000002", 300)
     assert changes.rows[0].after == {"id": 1, "note": "a"}
-    assert t.handle(event(XidEvent), "binlog.000002", 300) == [Commit(stored)]
+    assert commit == Commit(stored)
     assert t.resume_position == file_position(SERVER, "binlog.000002", 100)
 
     passed = file_position(SERVER, "binlog.000002", 500)
@@ -671,12 +722,12 @@ def test_translator_keeps_the_position_of_the_full_sync_until_it_passed_it():
 def test_translator_skips_changes_a_ddl_statement_proves_to_be_in_the_full_sync():
     t = window_translator({"orders": 300})
     t.handle(table_map("orders", table_id=1), "binlog.000002", 200)
-    assert t.handle(write({"id": 1, "note": "a"}), "binlog.000002", 250) == []
+    assert changed(t, write({"id": 1, "note": "a"}), "binlog.000002", 250) == []
     t.handle(table_map("events", table_id=2), "binlog.000002", 260)
-    assert len(t.handle(write({"id": 1, "note": "a"}, 2), "binlog.000002", 270)) == 1
+    assert len(changed(t, write({"id": 1, "note": "a"}, 2), "binlog.000002", 270)) == 1
 
     t.handle(table_map("orders", table_id=3), "binlog.000002", 350)
-    assert len(t.handle(write({"id": 2, "note": "b"}, 3), "binlog.000002", 400)) == 1
+    assert len(changed(t, write({"id": 2, "note": "b"}, 3), "binlog.000002", 400)) == 1
 
 
 @pytest.mark.parametrize(
@@ -703,7 +754,7 @@ def test_translator_does_not_fail_for_ddl_from_before_the_full_sync(statement):
 def test_translator_leaves_tables_with_unreadable_changes_to_the_full_sync():
     t = window_translator({"orders": 350, "events": 350})
     t.handle(table_map(), "binlog.000002", 200)
-    assert t.handle(write({"id": 1, "note": "a"}), "binlog.000002", 250) == []
+    assert changed(t, write({"id": 1, "note": "a"}), "binlog.000002", 250) == []
     t.handle(query("BEGIN"), "binlog.000002", 260)
     assert t.handle(query("UPDATE orders SET note = 'x'"), "binlog.000002", 300) == []
     t.handle(event(XidEvent), "binlog.000002", 310)
@@ -851,7 +902,7 @@ def test_translator_commits_after_ddl_and_reads_the_columns_again():
         table_id=2,
     )
     t.handle(wider)
-    (changes,) = t.handle(write({"id": 1, "note": "a", "total": 3}, table_id=2))
+    (changes,) = changed(t, write({"id": 1, "note": "a", "total": 3}, table_id=2))
     assert changes.rows[0].after == {"id": 1, "note": "a", "total": 3}
 
 
@@ -865,27 +916,322 @@ def test_translator_does_not_commit_statements_inside_a_transaction():
     assert len(t.handle(query("XA COMMIT 'x'"))) == 1
 
 
-def xa_transaction(number, one_phase, table="orders"):
+def xa_transaction(number, one_phase, table="orders", xid="X'78',X'',1", note="a"):
+    """The events of an XA transaction, without a GTID when `number` is `None`."""
     return [
-        gtid(number),
-        query("XA START X'78',X'',1"),
+        *([] if number is None else [gtid(number)]),
+        query(f"XA START {xid}"),
         table_map(table=table),
-        write({"id": 1, "note": "a"}),
-        query("XA END X'78',X'',1"),
+        write({"id": 1, "note": note}),
+        query(f"XA END {xid}"),
         event(XAPrepareEvent, one_phase=one_phase),
     ]
 
 
-def test_translator_needs_a_resync_when_a_prepared_xa_transaction_changed_a_followed_table():
+def test_translator_hands_over_the_rows_of_a_transaction_when_it_commits():
     t = translator()
-    *transaction, prepare = xa_transaction(6, one_phase=False)
-    for binlog_event in transaction:
-        t.handle(binlog_event)
+    t.handle(gtid(6))
+    t.handle(query("BEGIN"))
+    t.handle(table_map())
 
-    with pytest.raises(BinlogResyncRequired, match="XA transaction") as e:
-        t.handle(prepare)
-    assert e.value.table == "orders"
-    assert t.position == {"gtid": f"{SERVER}:1-5"}
+    assert t.handle(write({"id": 1, "note": "a"})) == []
+    assert t.handle(write({"id": 2, "note": "b"})) == []
+    items = t.handle(query("COMMIT"))
+
+    assert notes(items) == ["a", "b"]
+    assert [item.size for item in items[:-1]] == [100, 100]
+    assert items[-1] == Commit({"gtid": f"{SERVER}:1-6"})
+
+
+def test_translator_drops_the_rows_of_a_transaction_that_is_rolled_back():
+    t = translator()
+    items = read(
+        t,
+        gtid(6),
+        query("BEGIN"),
+        table_map(),
+        write({"id": 1, "note": "a"}),
+        query("ROLLBACK"),
+        gtid(7),
+        query("BEGIN"),
+        table_map(),
+        write({"id": 2, "note": "b"}),
+        event(XidEvent),
+    )
+
+    assert notes(items) == ["b"]
+    assert [item for item in items if isinstance(item, Commit)] == [
+        Commit({"gtid": f"{SERVER}:1-6"}),
+        Commit({"gtid": f"{SERVER}:1-7"}),
+    ]
+
+
+@pytest.mark.parametrize(
+    "rollback",
+    ["ROLLBACK TO `a`", "ROLLBACK TO SAVEPOINT a", "rollback work to savepoint `A`"],
+)
+def test_translator_drops_the_rows_after_a_savepoint_that_is_rolled_back_to(rollback):
+    start = file_position(SERVER, "binlog.000002", 154)
+    t = translator(start)
+    t.handle(query("BEGIN"))
+    t.handle(table_map())
+    t.handle(write({"id": 1, "note": "before"}))
+    t.handle(query("SAVEPOINT `a`"))
+    t.handle(write({"id": 2, "note": "undone"}))
+    t.handle(query("SAVEPOINT `b`"))
+    t.handle(write({"id": 3, "note": "undone too"}))
+
+    # The transaction goes on, so this is not a position.
+    assert t.handle(query(rollback), "binlog.000002", 400) == []
+    assert t.position == start
+    t.handle(write({"id": 4, "note": "after"}))
+    items = t.handle(event(XidEvent), "binlog.000002", 500)
+
+    assert notes(items) == ["before", "after"]
+    assert items[-1] == Commit(file_position(SERVER, "binlog.000002", 500))
+
+
+def test_translator_keeps_a_savepoint_it_rolled_back_to():
+    t = translator()
+    t.handle(query("BEGIN"))
+    t.handle(table_map())
+    t.handle(query("SAVEPOINT `a`"))
+    t.handle(write({"id": 1, "note": "undone"}))
+    t.handle(query("ROLLBACK TO `a`"))
+    t.handle(write({"id": 2, "note": "undone again"}))
+    t.handle(query("ROLLBACK TO `a`"))
+    t.handle(write({"id": 3, "note": "kept"}))
+
+    assert notes(t.handle(event(XidEvent))) == ["kept"]
+
+
+def test_translator_keeps_the_savepoints_before_the_one_it_rolled_back_to():
+    t = translator()
+    t.handle(query("BEGIN"))
+    t.handle(table_map())
+    t.handle(query("SAVEPOINT `first`"))
+    t.handle(query("SAVEPOINT `second`"))
+    t.handle(query("SAVEPOINT `third`"))
+    t.handle(write({"id": 1, "note": "undone"}))
+    t.handle(query("ROLLBACK TO `second`"))
+    t.handle(write({"id": 2, "note": "undone too"}))
+    t.handle(query("ROLLBACK TO `first`"))
+    t.handle(write({"id": 3, "note": "kept"}))
+
+    # The third one went with the rollback to the second.
+    with pytest.raises(BinlogResyncRequired, match="savepoint"):
+        t.handle(query("ROLLBACK TO `third`"))
+
+
+def test_translator_needs_a_resync_after_a_rollback_to_a_savepoint_it_did_not_read():
+    t = translator()
+    t.handle(query("BEGIN"))
+    t.handle(table_map())
+    t.handle(write({"id": 1, "note": "a"}))
+
+    with pytest.raises(BinlogResyncRequired, match="savepoint"):
+        t.handle(query("ROLLBACK TO `a`"))
+
+
+def test_translator_keeps_the_rows_of_tables_a_rollback_does_not_undo():
+    schema = FakeSchema(transactional={"orders"})
+    t = translator(schema=schema)
+    items = read(
+        t,
+        query("BEGIN"),
+        table_map(),
+        table_map("events", table_id=2),
+        write({"id": 1, "note": "innodb"}),
+        write({"id": 1, "note": "myisam"}, table_id=2),
+        query("SAVEPOINT `a`"),
+        write({"id": 2, "note": "innodb after"}),
+        write({"id": 2, "note": "myisam after"}, table_id=2),
+        query("ROLLBACK TO `a`"),
+        event(XidEvent),
+        query("BEGIN"),
+        write({"id": 3, "note": "innodb rolled back"}),
+        write({"id": 3, "note": "myisam rolled back"}, table_id=2),
+        query("ROLLBACK"),
+    )
+
+    assert notes(items) == [
+        "innodb",
+        "myisam",
+        "myisam after",
+        "myisam rolled back",
+    ]
+
+
+def test_translator_holds_a_prepared_xa_transaction_until_it_is_committed():
+    t = translator()
+    prepared = read(t, *xa_transaction(6, one_phase=False))
+
+    # A restart has to read the prepared transaction again, so its GTID stays out of the position.
+    assert prepared == [Commit({"gtid": f"{SERVER}:1-5"})]
+
+    other = read(
+        t,
+        gtid(7),
+        query("BEGIN"),
+        table_map(),
+        write({"id": 2, "note": "other"}),
+        event(XidEvent),
+    )
+    assert notes(other) == ["other"]
+    assert other[-1] == Commit({"gtid": f"{SERVER}:1-5:7"})
+
+    committed = read(t, gtid(8), query("XA COMMIT X'78',X'',1"))
+    assert notes(committed) == ["a"]
+    assert committed[-1] == Commit({"gtid": f"{SERVER}:1-8"})
+
+
+def test_translator_drops_a_prepared_xa_transaction_that_is_rolled_back():
+    t = translator()
+    read(t, *xa_transaction(6, one_phase=False))
+
+    assert read(t, gtid(7), query("XA ROLLBACK X'78',X'',1")) == [
+        Commit({"gtid": f"{SERVER}:1-7"})
+    ]
+    # The identifier is free again and belongs to another transaction.
+    read(t, *xa_transaction(8, one_phase=False))
+    assert notes(read(t, gtid(9), query("XA COMMIT X'78',X'',1"))) == ["a"]
+
+
+def test_translator_tells_prepared_xa_transactions_apart():
+    t = translator()
+    read(
+        t,
+        *xa_transaction(6, one_phase=False, xid="X'31',X'',1", note="one"),
+        *xa_transaction(7, one_phase=False, xid="X'32',X'',1", note="two"),
+    )
+
+    assert notes(read(t, gtid(8), query("XA COMMIT X'32',X'',1"))) == ["two"]
+    assert t.position == {"gtid": f"{SERVER}:1-5:7-8"}
+    assert notes(read(t, gtid(9), query("XA COMMIT X'31',X'',1"))) == ["one"]
+    assert t.position == {"gtid": f"{SERVER}:1-9"}
+
+
+def test_translator_keeps_a_file_position_before_a_prepared_xa_transaction():
+    start = file_position(SERVER, "binlog.000002", 154)
+    t = translator(start)
+    *transaction, prepare = xa_transaction(None, one_phase=False)
+    read(t, *transaction)
+
+    assert t.handle(prepare, "binlog.000002", 300) == [Commit(start)]
+    t.handle(query("BEGIN"))
+    assert t.handle(event(XidEvent), "binlog.000002", 400) == [Commit(start)]
+    # Also not in the next file.
+    assert t.handle(event(RotateEvent, next_binlog="binlog.000003", position=4)) == [
+        Commit(start)
+    ]
+
+    items = t.handle(query("XA COMMIT X'78',X'',1"), "binlog.000003", 200)
+    assert notes(items) == ["a"]
+    assert items[-1] == Commit(file_position(SERVER, "binlog.000003", 200))
+
+
+def test_translator_keeps_a_file_position_at_the_earliest_prepared_xa_transaction():
+    start = file_position(SERVER, "binlog.000002", 154)
+    t = translator(start)
+    *first, first_prepare = xa_transaction(None, one_phase=False, xid="X'31',X'',1")
+    *second, second_prepare = xa_transaction(None, one_phase=False, xid="X'32',X'',1")
+    read(t, *first)
+    t.handle(first_prepare, "binlog.000002", 300)
+    read(t, *second)
+    t.handle(second_prepare, "binlog.000002", 450)
+
+    assert t.handle(query("XA ROLLBACK X'31',X'',1"), "binlog.000002", 500) == [
+        Commit(file_position(SERVER, "binlog.000002", 300))
+    ]
+    assert t.handle(query("XA COMMIT X'32',X'',1"), "binlog.000002", 550)[-1] == (
+        Commit(file_position(SERVER, "binlog.000002", 550))
+    )
+
+
+@pytest.mark.parametrize(
+    "position",
+    [{"gtid": f"{SERVER}:1-5:7"}, file_position(SERVER, "binlog.000002", 154)],
+    ids=["gtid", "file"],
+)
+def test_translator_reads_a_prepared_xa_transaction_again_after_a_restart(position):
+    # The position a stream saved while the transaction was prepared.
+    t = translator(position)
+    *transaction, prepare = xa_transaction(6, one_phase=False)
+    read(t, *transaction)
+    t.handle(prepare, "binlog.000002", 300)
+
+    items = t.handle(query("XA COMMIT X'78',X'',1"), "binlog.000002", 600)
+
+    assert notes(items) == ["a"]
+
+
+def test_translator_keeps_prepared_xa_transactions_when_it_connects_again():
+    start = file_position(SERVER, "binlog.000002", 154)
+    t = translator(start)
+    *transaction, prepare = xa_transaction(None, one_phase=False)
+    read(t, *transaction)
+    t.handle(prepare, "binlog.000002", 300)
+    t.handle(query("BEGIN"))
+    t.handle(event(XidEvent), "binlog.000002", 400)
+
+    t.reset()
+    # The new connection reads from the position, which is before the prepared transaction.
+    assert t.resume_position == start
+    read(t, *transaction)
+    assert t.handle(prepare, "binlog.000002", 300) == [Commit(start)]
+    t.handle(query("BEGIN"))
+    assert t.handle(event(XidEvent), "binlog.000002", 400) == [Commit(start)]
+
+    assert notes(t.handle(query("XA COMMIT X'78',X'',1"), "binlog.000002", 500)) == [
+        "a"
+    ]
+
+
+def test_translator_keeps_the_position_of_the_full_sync_for_an_xa_transaction_prepared_before_it():
+    stored = file_position(SERVER, "binlog.000002", 500, snapshot=True)
+    t = window_translator()
+    *transaction, prepare = xa_transaction(None, one_phase=False)
+    for binlog_event in transaction:
+        t.handle(binlog_event, "binlog.000002", 150)
+    t.handle(prepare, "binlog.000002", 200)
+
+    # A restart reads the range before the full sync again, which has the prepared transaction.
+    t.handle(query("BEGIN"), "binlog.000002", 550)
+    assert t.handle(event(XidEvent), "binlog.000002", 600) == [Commit(stored)]
+
+    items = t.handle(query("XA COMMIT X'78',X'',1"), "binlog.000002", 700)
+    assert notes(items) == ["a"]
+    assert items[-1] == Commit(file_position(SERVER, "binlog.000002", 700))
+
+
+@pytest.mark.parametrize("limit", [{"max_rows": 2}, {"max_bytes": 250}])
+def test_translator_needs_a_resync_for_a_transaction_it_can_not_hold(limit):
+    t = translator(**limit)
+    t.handle(query("BEGIN"))
+    t.handle(table_map())
+    t.handle(write({"id": 1, "note": "a"}))
+    t.handle(write({"id": 2, "note": "b"}))
+
+    with pytest.raises(BinlogResyncRequired, match="holds in memory") as e:
+        t.handle(write({"id": 3, "note": "c"}))
+    assert e.value.table is None
+
+
+def test_translator_counts_prepared_xa_transactions_as_held_rows():
+    t = translator(max_rows=2)
+    read(
+        t,
+        *xa_transaction(6, one_phase=False, xid="X'31',X'',1"),
+        *xa_transaction(7, one_phase=False, xid="X'32',X'',1"),
+        gtid(8),
+        query("XA ROLLBACK X'31',X'',1"),
+        query("BEGIN"),
+        table_map(),
+        write({"id": 1, "note": "a"}),
+    )
+
+    with pytest.raises(BinlogResyncRequired, match="holds in memory"):
+        t.handle(write({"id": 2, "note": "b"}))
 
 
 def test_translator_commits_an_xa_transaction_that_is_committed_in_one_phase():
@@ -964,7 +1310,7 @@ def test_translator_leaves_invisible_columns_out_and_reads_prefix_keys():
             ),
         )
     )
-    (changes,) = t.handle(write({"id": "a", "hidden": 5}))
+    (changes,) = changed(t, write({"id": "a", "hidden": 5}))
 
     assert changes.primary_key == ["id"]
     assert changes.rows[0].after == {"id": "a"}
@@ -1006,8 +1352,8 @@ def test_translator_names_columns_from_the_table_when_the_binlog_has_no_names():
     assert [c.name for c in second.columns] == ["id", "flags", "secret", "doc"]
     assert second.columns[3].character_set_name == "binary"
 
-    (changes,) = t.handle(
-        write({"id": 1, "flags": {"b", "a"}, "secret": 1, "doc": b"\x04\x01"})
+    (changes,) = changed(
+        t, write({"id": 1, "flags": {"b", "a"}, "secret": 1, "doc": b"\x04\x01"})
     )
     assert changes.primary_key == ["id"]
     assert changes.rows[0].after == {"id": 1, "flags": "a,b", "doc": "true"}
@@ -1040,12 +1386,12 @@ def test_translator_keeps_table_maps_when_the_client_connects_again():
     t._logger.warning.assert_not_called()
     t.handle(announced)
     assert "lost and made again" in t._logger.warning.call_args.args[0]
-    (changes,) = t.handle(write({"id": 1, "note": "a"}))
+    (changes,) = changed(t, write({"id": 1, "note": "a"}))
     assert changes.table == "orders"
 
     t.handle(event(XidEvent), "binlog.000002", 500)
     t.handle(event(RotateEvent, next_binlog="binlog.000003", position=4))
-    assert t.handle(write({"id": 2, "note": "b"})) == []
+    assert changed(t, write({"id": 2, "note": "b"})) == []
 
 
 def test_translator_does_not_trust_a_table_number_that_was_given_out_again():
@@ -1061,12 +1407,12 @@ def test_translator_does_not_trust_a_table_number_that_was_given_out_again():
             ],
         )
     )
-    (changes,) = t.handle(write({"seq": 1, "kind": "a"}, table_id=5))
+    (changes,) = changed(t, write({"seq": 1, "kind": "a"}, table_id=5))
     assert changes.table == "events"
     assert changes.primary_key == ["seq"]
 
     t.handle(table_map("unrelated", table_id=5))
-    assert t.handle(write({"id": 1}, table_id=5)) == []
+    assert changed(t, write({"id": 1}, table_id=5)) == []
 
 
 def test_translator_reset_forgets_the_open_transaction():
@@ -1076,7 +1422,7 @@ def test_translator_reset_forgets_the_open_transaction():
     t.handle(table_map())
     t.reset()
 
-    assert t.handle(write({"id": 1, "note": "a"})) == []
+    assert changed(t, write({"id": 1, "note": "a"})) == []
     assert t.handle(event(XidEvent)) == [Commit({"gtid": f"{SERVER}:1-5"})]
 
 
@@ -1156,6 +1502,9 @@ class FakeStream:
             raise pymysql.OperationalError(2013, "Lost connection")
         if isinstance(step, BaseException):
             raise step
+        if callable(step):
+            step()
+            return next(self)
         if hasattr(step, "packet"):
             self.log_pos = step.packet.log_pos
         return step
@@ -1386,6 +1735,37 @@ async def test_reader_reads_the_transactions_before_a_full_sync_again_after_a_re
     assert [stream.settings["log_pos"] for stream in opened] == [4, 100, 100]
 
 
+async def test_reader_holds_a_transaction_until_its_commit_arrives():
+    arrived = threading.Event()
+
+    def wait_for_the_test():
+        arrived.wait(5)
+
+    *transaction, commit = TRANSACTION
+    opened, streams = fake_streams([*transaction, wait_for_the_test, commit])
+    with streams:
+        async with reader() as r:
+            assert await r.get(0.2) is None
+            arrived.set()
+            items = [await r.get(5), await r.get(5)]
+
+    assert [type(item) for item in items] == [RowChanges, Commit]
+
+
+async def test_reader_gives_the_translator_its_limit_of_held_rows():
+    many = [
+        gtid(6),
+        query("BEGIN"),
+        table_map(),
+        *(write({"id": i, "note": "a"}) for i in range(3)),
+    ]
+    _, streams = fake_streams(many)
+    with streams:
+        async with reader(max_transaction_rows=2) as r:
+            with pytest.raises(BinlogResyncRequired, match="holds in memory"):
+                await r.get(5)
+
+
 async def test_reader_connects_again_from_the_last_commit():
     lost = pymysql.OperationalError(2003, "Can't connect")
     opened, streams = fake_streams(
@@ -1507,8 +1887,12 @@ async def test_reader_takes_another_server_id_when_its_random_one_is_taken():
 
 
 async def test_reader_stops_while_its_thread_waits_for_space():
-    many = [gtid(6), query("BEGIN"), table_map()] + [
-        write({"id": i, "note": "a"}) for i in range(50)
+    many = [
+        gtid(6),
+        query("BEGIN"),
+        table_map(),
+        *(write({"id": i, "note": "a"}) for i in range(50)),
+        event(XidEvent),
     ]
     _, streams = fake_streams(many)
     with streams:

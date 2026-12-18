@@ -959,6 +959,15 @@ async def test_streaming_checkpoints_tell_how_far_the_binary_log_was_read(
     assert checkpoints[-1].source_time == 1_700_000_050.0
 
 
+async def test_streaming_gives_the_reader_the_configured_limit_of_held_rows(es, mysql):
+    await mysql.full()
+    _, task = start(mysql, binlog_max_transaction_rows=5000)
+    await until(lambda: FakeReader.opened)
+    await stop(task)
+
+    assert FakeReader.opened[0].settings["max_transaction_rows"] == 5000
+
+
 async def test_streaming_reads_from_the_saved_position_of_the_job(mysql):
     data_source = await source(mysql)
     data_source.set_checkpoints(
