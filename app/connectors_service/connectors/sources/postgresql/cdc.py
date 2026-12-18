@@ -199,10 +199,12 @@ class Position:
     """Every change committed before `lsn` was handed on.
 
     `source_time` is the commit time of the last of them, or the clock of the server when it had nothing more to send.
+    `caught_up` says that the last message of the server was a keepalive and `lsn` is at the end of the WAL it named.
     """
 
     lsn: int
     source_time: float | None = field(default=None, compare=False)
+    caught_up: bool = field(default=False, compare=False)
 
 
 class LogicalReplication:
@@ -844,6 +846,7 @@ class ChangeStream:
         in_transaction = False
         received = self._position
         source_time = None
+        caught_up = False
         last_position = time.monotonic()
         silent = 0.0
 
@@ -867,7 +870,7 @@ class ChangeStream:
                 ):
                     self._position = received
                     last_position = time.monotonic()
-                    yield Position(received, source_time)
+                    yield Position(received, source_time, caught_up)
                 continue
 
             silent = 0.0
@@ -877,10 +880,12 @@ class ChangeStream:
                 if not in_transaction:
                     received = max(received, message.wal_end)
                     source_time = message.server_time
+                    caught_up = True
                 if message.reply_requested:
                     self._send_status()
                 continue
 
+            caught_up = False
             change = pgoutput.decode(message.data)
             if isinstance(change, (pgoutput.Insert, pgoutput.Update, pgoutput.Delete)):
                 table = self._tables.get(change.relation)

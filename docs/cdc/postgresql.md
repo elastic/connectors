@@ -125,6 +125,8 @@ A position is only taken at the end of a transaction: the `end_lsn` of its `Comm
 
 When no streamed table changes, PostgreSQL sends keepalive messages with the end of the WAL it has read. Outside a transaction that is a valid position too, and the connector yields it. Without this an idle stream would pin the WAL that other tables and databases write.
 
+While the last message of the server is such a keepalive, the stream is caught up and `sync_health.lag_seconds` is 0. `sync_health.source_time` is the clock of that keepalive, so it shows when PostgreSQL was last heard from.
+
 The slot only advances when the connector sends a standby status update, and the connector only reports positions that the framework saved: `position_saved` passes the saved LSN on as the flushed position. A status update is sent on every save, every 10 seconds, and when the server asks for one, always with the last saved LSN. `confirmed_flush_lsn` of the slot is therefore never ahead of `position` on the streaming job, and a job that dies loses nothing.
 
 On start, a slot whose `confirmed_flush_lsn` is ahead of the stored position means someone else moved the slot, or a full sync that did not complete replaced it. Changes between the two positions may be gone, so the job asks for a full sync.

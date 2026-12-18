@@ -135,6 +135,8 @@ class MSSQLDataSource(CheckpointedSqlSource):
         )
         self._capture_instances = {}
         self._streamed = []
+        # Whether every streamed table was at the last captured LSN when the server was last asked for it.
+        self._caught_up = False
         self._sees_capture_job = False
 
     def _set_internal_logger(self):
@@ -673,6 +675,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
                     table.position.next_lsn <= lsn for table in tables
                 ):
                     await self._reload_capture_instances()
+                    self._caught_up = False
                     read = 0
                     for table in tables:
                         async for item in self._table_changes(table, lsn):
@@ -708,6 +711,10 @@ class MSSQLDataSource(CheckpointedSqlSource):
                     and table.position.next_lsn > captured[0]
                 ):
                     table.caught_up_at = captured[1]
+            if captured is not None:
+                self._caught_up = all(
+                    table.caught_up_at == captured[1] for table in tables
+                )
             yield self._cdc_position()
             await asyncio.sleep(pause)
             since_poll += pause
@@ -819,6 +826,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
             source_time=min(caught_up)
             if len(caught_up) == len(self._streamed)
             else None,
+            caught_up=self._caught_up,
         )
 
     async def _reload_capture_instances(self):
