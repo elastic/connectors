@@ -12,7 +12,7 @@ import time
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from connectors_sdk.source import Checkpoint
+from connectors_sdk.source import Checkpoint, StreamPosition
 from elastic_transport import ConnectionError as TransportConnectionError
 
 from connectors.checkpoints import SyncCheckpoints
@@ -40,6 +40,7 @@ from connectors.rejections import (
     MAX_RECORDED,
     RejectedDocuments,
 )
+from connectors.streaming_state import parse_time
 from connectors.sync_job_runner import SYNC_HEALTH
 from tests.services.test_streaming_job_scheduling import (
     schedule,
@@ -121,6 +122,7 @@ def fake_source(monkeypatch):
         ("saving_fails", False),
         ("released", []),
         ("source_time", None),
+        ("caught_up", False),
     ):
         monkeypatch.setattr(FakeStreamingSource, attribute, value)
     return FakeStreamingSource
@@ -975,6 +977,72 @@ async def test_streaming_publishes_its_lag(es, connector_index, source):
     assert job_index.source[SYNC_HEALTH]["status"] == "stopped"
     assert job_index.source[SYNC_HEALTH]["job_status"] == "suspended"
     assert SYNC_HEALTH not in connector_index.source
+
+
+async def test_stream_that_read_everything_reports_no_lag(es, connector_index, source):
+    stored_position(connector_index, 0)
+    source.changes = changes(1)
+    source.source_time = time.time() - 5
+    source.caught_up = True
+    runner, job_index, task = start(connector_index)
+
+    await until(lambda: job_index.source.get(SYNC_HEALTH, {}).get("caught_up"))
+
+    health = job_index.source[SYNC_HEALTH]
+    assert health["lag_seconds"] == 0
+    assert health["issues"] == []
+    # When the source last heard from its backend stays visible.
+    contact = parse_time(health["source_time"]).timestamp()
+    assert time.time() - 10 < contact <= time.time() - 5
+    await stop(task)
+
+
+async def test_stream_with_changes_after_its_last_position_reports_its_lag(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    reading = asyncio.Event()
+
+    async def _changes_after_an_idle_position(self, filtering=None):
+        yield StreamPosition({"offset": 0}, source_time=time.time() - 5, caught_up=True)
+        await reading.wait()
+        yield self._doc(STREAM, 1, {"title": "not acknowledged"}), None, OP_INDEX
+        while True:
+            await real_sleep(0)
+
+    with patch.object(
+        FakeStreamingSource, "get_docs_streaming", _changes_after_an_idle_position
+    ):
+        runner, job_index, task = start(connector_index)
+        await until(lambda: job_index.source.get(SYNC_HEALTH, {}).get("caught_up"))
+        reading.set()
+        await until(lambda: job_index.source[SYNC_HEALTH]["caught_up"] is False)
+
+        assert 5 <= job_index.source[SYNC_HEALTH]["lag_seconds"] < 10
+        await stop(task)
+
+
+async def test_stream_that_read_everything_lags_once_its_source_was_silent_too_long(
+    es, connector_index, source
+):
+    stored_position(connector_index, 0)
+    source.source_time = time.time() - 1000
+    source.caught_up = True
+    runner, job_index, task = start(connector_index)
+
+    await until(lambda: job_index.source.get(SYNC_HEALTH, {}).get("issues"))
+
+    health = job_index.source[SYNC_HEALTH]
+    assert health["issues"] == ["lagging"]
+    assert health["lag_seconds"] >= 1000
+    assert health["caught_up"] is False
+    await stop(task)
+
+
+def test_position_is_the_same_whether_or_not_the_source_read_everything():
+    assert StreamPosition({"lsn": 1}, caught_up=True) == StreamPosition({"lsn": 1})
+    assert Checkpoint("t", {"p": 1}, caught_up=True) == Checkpoint("t", {"p": 1})
+    assert StreamPosition({"lsn": 1}).caught_up is False
 
 
 async def test_streaming_that_is_behind_is_degraded_and_warns_once(

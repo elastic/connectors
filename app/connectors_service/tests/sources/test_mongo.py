@@ -2928,6 +2928,28 @@ async def test_streaming_checkpoints_carry_the_time_of_the_resume_token():
     assert item.source_time == 0x69000000
 
 
+@pytest.mark.asyncio
+async def test_streaming_is_caught_up_at_a_poll_without_a_change():
+    polls = [change("insert", key, {"title": "new"}) for key in (1, 2, 3)] + [None]
+    async with streaming_source(polls, {"resume_token": {"_data": "start"}}) as (
+        source,
+        collection,
+        changes,
+    ):
+        with mock.patch(
+            "connectors.sources.mongo.datasource.CHANGE_STREAM_CHECKPOINT_CHANGES", 2
+        ):
+            positions = []
+            # The fake stream closes after its last poll.
+            with pytest.raises(StreamingResyncRequired, match="was closed"):
+                async for item in source.get_docs_streaming():
+                    if isinstance(item, StreamPosition):
+                        positions.append(item)
+
+    # The first position follows a change, so the server may have more.
+    assert [position.caught_up for position in positions] == [False, True]
+
+
 TYPE_BITS_TOKEN = {"_data": "8269000000000000012B", "_typeBits": b"\x82\x80\x00"}
 
 
