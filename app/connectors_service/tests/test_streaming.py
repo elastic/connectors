@@ -76,6 +76,7 @@ class FakeStreamingSource(FakeCheckpointingSource):
     saving_fails = False
     released = []
     source_time = None
+    caught_up = False
 
     async def position_saved(self, position):
         self.saved.append(position)
@@ -101,7 +102,11 @@ class FakeStreamingSource(FakeCheckpointingSource):
                 else:
                     yield self._doc(STREAM, key, row), None, operation
                 offset += 1
-            yield StreamPosition({"offset": offset}, source_time=self.source_time)
+            yield StreamPosition(
+                {"offset": offset},
+                source_time=self.source_time,
+                caught_up=self.caught_up,
+            )
             if self.fails_with is not None:
                 raise self.fails_with
             while self.hangs:
@@ -159,6 +164,7 @@ def fake_source(monkeypatch):
         ("saving_fails", False),
         ("released", []),
         ("source_time", None),
+        ("caught_up", False),
     ):
         monkeypatch.setattr(FakeStreamingSource, attribute, value)
     return FakeStreamingSource
@@ -1537,6 +1543,126 @@ async def test_streaming_fails_on_a_changed_index_that_an_incremental_sync_wrote
     _, _, task = start(connector_index)
     await task
     assert job["status"] == JobStatus.SUSPENDED.value
+    assert source.started_from == []
+
+
+def without_uuids(es, connector_index):
+    """An Elasticsearch that names no UUID for the index, as Serverless does."""
+    es.get_index_uuids = AsyncMock(
+        side_effect=lambda index: None if index in es.indices else {}
+    )
+    connector_index.client.count = AsyncMock(
+        side_effect=lambda **_: {"count": len(es.docs)}
+    )
+
+
+async def test_streaming_continues_on_an_index_without_a_uuid(
+    es, connector_index, source
+):
+    without_uuids(es, connector_index)
+    source.tables = {STREAM: {1: {"title": "row"}}}
+    source.changes = [(1, OP_INDEX, {}), (2, OP_INDEX, {"title": "streamed"})]
+    await run_job(connector_index, source_klass=FakeStreamingSource)
+    checkpoint = connector_index.source["sync_cursor"]["checkpoint"]
+    assert checkpoint["destination"] == INDEX
+    assert checkpoint["destination_documents"] == 1
+
+    for _ in range(2):
+        _, _, task = start(connector_index)
+        await until(lambda: position(connector_index) == {"offset": 2})
+        await stop(task)
+
+    job = streaming_job(connector_index)
+    assert job.get("error") is None
+    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
+    assert job["streams"][STREAM]["start_position"]["destination"] == INDEX
+    assert es.docs["t-2"]["title"] == "streamed"
+
+
+async def test_streaming_does_not_continue_on_an_emptied_index_without_a_uuid(
+    es, connector_index, source
+):
+    without_uuids(es, connector_index)
+    source.tables = {STREAM: {1: {"title": "row"}}}
+    await run_job(connector_index, source_klass=FakeStreamingSource)
+    _, _, task = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 0})
+    await stop(task)
+
+    es.docs.clear()
+    _, _, task = start(connector_index)
+    await task
+
+    job = streaming_job(connector_index)
+    assert job["status"] == JobStatus.ERROR.value
+    assert f"the index {INDEX} is empty" in job["error"]
+    assert "Run a full sync" in job["error"]
+    assert job["position"] is None
+    assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_PENDING
+
+
+async def test_streaming_continues_on_an_index_without_a_uuid_that_the_full_sync_left_empty(
+    es, connector_index, source
+):
+    without_uuids(es, connector_index)
+    source.tables = {STREAM: {}}
+    source.changes = [(1, OP_INDEX, {"title": "streamed"})]
+    await run_job(connector_index, source_klass=FakeStreamingSource)
+    checkpoint = connector_index.source["sync_cursor"]["checkpoint"]
+    assert checkpoint["destination_documents"] == 0
+    assert es.docs == {}
+
+    _, _, task = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 1})
+    await stop(task)
+
+    assert streaming_job(connector_index).get("error") is None
+    assert es.docs["t-1"]["title"] == "streamed"
+
+
+async def test_streaming_does_not_continue_under_another_name_without_a_uuid(
+    es, connector_index, source
+):
+    without_uuids(es, connector_index)
+    stored_position(connector_index, 1, position={"offset": 1}, destination=INDEX)
+
+    index_name = _another_index(es, connector_index)
+    _, _, task = start(connector_index)
+    await task
+
+    job = streaming_job(connector_index)
+    assert job["status"] == JobStatus.ERROR.value
+    assert f"the index {index_name} is not the one" in job["error"]
+    assert source.started_from == []
+
+
+async def test_streaming_continues_from_a_destination_that_was_stored_without_a_name(
+    es, connector_index, source
+):
+    without_uuids(es, connector_index)
+    es.seed(previously_synced(STREAM, 1))
+    stored_position(connector_index, 1, position={"offset": 1}, destination=None)
+    source.changes = [(1, OP_INDEX, {}), (2, OP_INDEX, {})]
+
+    _, _, task = start(connector_index)
+    await until(lambda: position(connector_index) == {"offset": 2})
+    await stop(task)
+
+    assert source.started_from == [1]
+    assert streaming_job(connector_index).get("error") is None
+
+
+async def test_streaming_does_not_continue_without_a_stored_destination_on_an_index_with_a_uuid(
+    es, connector_index, source
+):
+    stored_position(connector_index, 1, position={"offset": 1}, destination=None)
+
+    _, _, task = start(connector_index)
+    await task
+
+    job = streaming_job(connector_index)
+    assert job["status"] == JobStatus.ERROR.value
+    assert "Run a full sync" in job["error"]
     assert source.started_from == []
 
 

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from elasticsearch import ApiError, ConflictError
+from elasticsearch import ApiError, BadRequestError, ConflictError
 
 from connectors.fencing import StaleWorkerError
 from connectors.protocol import Connector
@@ -35,7 +35,7 @@ from connectors.streaming_state import (
     stream_definition,
     wanted_definitions,
 )
-from tests.test_checkpointing import INDEX, FakeIndex, FakeJobsServer
+from tests.test_checkpointing import INDEX, FakeIndex, FakeJobsServer, _NoRetries
 from tests.test_streaming import FakeStreamingSource
 
 DESTINATION = f"{INDEX}/uuid"
@@ -44,7 +44,6 @@ JOB_ID = "1-streaming"
 LEASE = 60
 
 
-@pytest.fixture(name="jobs", params=["bridge", "api"])
 def jobs_server(request):
     server = FakeJobsServer(api=request.param == "api")
     server.connectors["1"] = {
@@ -55,6 +54,11 @@ def jobs_server(request):
         "selected_streams": [{"name": "t", "sync_mode": "streaming"}],
     }
     return server
+
+
+@pytest.fixture(name="jobs", params=["bridge", "api"])
+def jobs_fixture(request):
+    return jobs_server(request)
 
 
 def bridge_only(jobs, what):
@@ -536,6 +540,76 @@ async def test_bridge_store_writes_with_a_conditional_scripted_update():
     assert call["script"]["params"] == {"doc": {"position": 1}, "lease": 60000}
 
 
+def jobs_index(exists, create_index=None):
+    index = Mock(index_name=".elastic-connectors-sync-jobs", _retrier=_NoRetries())
+    calls = Mock()
+    calls.exists = index.client.indices.exists = AsyncMock(return_value=exists)
+    calls.create_index = index.client.indices.create = create_index or AsyncMock()
+    calls.create = index.client.create = AsyncMock()
+    return index, calls
+
+
+async def test_bridge_store_creates_the_jobs_index_before_the_first_job():
+    jobs = jobs_server(Mock(param="bridge"))
+    index, calls = jobs_index(exists=False)
+
+    assert await BridgeStreamingJobStore(index).create(connector(jobs)) is True
+
+    assert [call[0] for call in calls.mock_calls] == [
+        "exists",
+        "create_index",
+        "create",
+    ]
+    calls.exists.assert_awaited_once_with(index=".elastic-connectors-sync-jobs")
+    # The index template of Elasticsearch matches this name and adds the alias.
+    calls.create_index.assert_awaited_once_with(
+        index=".elastic-connectors-sync-jobs-v1"
+    )
+
+
+async def test_bridge_store_leaves_a_jobs_index_that_exists():
+    jobs = jobs_server(Mock(param="bridge"))
+    index, calls = jobs_index(exists=True)
+
+    assert await BridgeStreamingJobStore(index).create(connector(jobs)) is True
+
+    calls.create_index.assert_not_awaited()
+    calls.create.assert_awaited_once()
+
+
+async def test_bridge_store_accepts_a_jobs_index_that_another_process_created():
+    jobs = jobs_server(Mock(param="bridge"))
+    index, calls = jobs_index(
+        exists=False,
+        create_index=AsyncMock(
+            side_effect=BadRequestError(
+                "resource_already_exists_exception", Mock(status=400), {}
+            )
+        ),
+    )
+
+    assert await BridgeStreamingJobStore(index).create(connector(jobs)) is True
+
+    calls.create.assert_awaited_once()
+
+
+async def test_bridge_store_does_not_write_a_job_when_the_jobs_index_is_refused():
+    jobs = jobs_server(Mock(param="bridge"))
+    index, calls = jobs_index(
+        exists=False,
+        create_index=AsyncMock(
+            side_effect=BadRequestError(
+                "invalid_index_name_exception", Mock(status=400), {}
+            )
+        ),
+    )
+
+    with pytest.raises(BadRequestError):
+        await BridgeStreamingJobStore(index).create(connector(jobs))
+
+    calls.create.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "use_api, capabilities, expected",
     [
@@ -548,6 +622,7 @@ async def test_bridge_store_writes_with_a_conditional_scripted_update():
         (True, [{"supported": None}], BridgeStreamingJobStore),
         (True, [ApiError("no handler", Mock(status=400), {})], BridgeStreamingJobStore),
         (True, [ApiError("forbidden", Mock(status=403), {})], BridgeStreamingJobStore),
+        (True, [ApiError("gone", Mock(status=410), {})], BridgeStreamingJobStore),
         (False, [], BridgeStreamingJobStore),
     ],
 )
