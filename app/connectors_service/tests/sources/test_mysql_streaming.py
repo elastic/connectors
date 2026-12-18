@@ -21,6 +21,7 @@ from connectors_sdk.source import (
 )
 from pymysql.constants import ER
 
+from connectors.checkpoints import NO_SNAPSHOT
 from connectors.protocol import JobStatus, JobType
 from connectors.sources.mysql import MySqlDataSource
 from connectors.sources.mysql.binlog import (
@@ -306,6 +307,7 @@ async def test_streaming_writes_the_documents_of_a_full_sync(es, mysql):
     assert streamed.pop("_timestamp") == "2023-11-14T22:13:20+00:00"
     synced.pop("_timestamp")
     synced.pop("_sync_snapshot")
+    assert streamed.pop("_sync_snapshot") == NO_SNAPSHOT
     assert streamed == synced
     assert es.docs["orders_3"]["name"] == "changed"
     assert es.docs["orders_4"][STREAM_FIELD] == "table:orders"
@@ -1044,6 +1046,7 @@ async def test_streaming_writes_the_deconflicted_ids_of_a_full_sync(es, mysql):
     streamed.pop("_timestamp")
     synced.pop("_timestamp")
     synced.pop("_sync_snapshot")
+    assert streamed.pop("_sync_snapshot") == NO_SNAPSHOT
     assert streamed == synced
     assert mysql.streams()["table:order_items"]["state"]["deconflicted_ids"] is True
 

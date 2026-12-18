@@ -61,6 +61,7 @@ from pymongo.errors import (
     OperationFailure,
     PyMongoError,
 )
+from pymongo.read_concern import ReadConcern
 
 from connectors.sources.mongo.ids import (
     decode_position,
@@ -139,6 +140,7 @@ CHANGE_STREAM_RETRY_MAX_INTERVAL_SECONDS = 30
 CHANGE_STREAM_UNRESUMABLE_CODES = (280, 286)
 UNAUTHORIZED_CODE = 13
 AUTHENTICATION_FAILED_CODE = 18
+READ_CONCERN_MAJORITY_NOT_ENABLED = 148
 CHANGE_STREAM_WRITES = ("insert", "update", "replace")
 # An update event carries the changed fields next to the document, which can push it over the 16 MB an event may have.
 CHANGE_STREAM_PIPELINE = [
@@ -403,6 +405,15 @@ def _token_time(token):
     return None if timestamp is None else timestamp.time
 
 
+class MajorityReadConcernUnavailable(Exception):
+    def __init__(self):
+        super().__init__(
+            "The MongoDB server does not support majority read concern, which a full sync reads with "
+            "so that it does not index writes a failover rolls back. "
+            "Use a server with the WiredTiger storage engine and without 'enableMajorityReadConcern: false'."
+        )
+
+
 class SessionRead:
     """The collection and the causally consistent session a full sync reads with."""
 
@@ -414,7 +425,10 @@ class SessionRead:
     async def open(self):
         client = self._source.get_client()
         configuration = self._source.configuration
-        self.collection = client[configuration["database"]][configuration["collection"]]
+        # A write read with a weaker read concern can be rolled back by a failover, and no change event takes it out of the index.
+        self.collection = client[configuration["database"]].get_collection(
+            configuration["collection"], read_concern=ReadConcern("majority")
+        )
         self.session = client.start_session(causal_consistency=True)
 
     async def reopen(self):
@@ -1100,6 +1114,8 @@ class MongoDataSource(BaseDataSource):
             async for item in self._full_sync(filtering):
                 yield item
         except OperationFailure as e:
+            if e.code == READ_CONCERN_MAJORITY_NOT_ENABLED:
+                raise MajorityReadConcernUnavailable from e
             if e.code != UNAUTHORIZED_CODE:
                 raise
             msg = (

@@ -522,6 +522,8 @@ def mongo_client(ping_response=None, collection_type="collection"):
         items=[{"name": DEFAULT_COLLECTION, "type": collection_type}],
         reusable=True,
     )
+    # Tests replace the collection after the client is made.
+    database.get_collection.side_effect = lambda name, **options: database[name]
     client.start_session.return_value = MagicMock(spec=AsyncClientSession)
     return client
 

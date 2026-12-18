@@ -19,6 +19,7 @@ from connectors_sdk.source import STREAM_FIELD, Checkpoint, DataSourceConfigurat
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.catalog import NOT_DISCOVERED, CatalogPublisher
+from connectors.checkpoints import SNAPSHOT_FIELD
 from connectors.protocol import Connector, JobStatus, JobType
 from connectors.sources.mssql import MSSQLDataSource, MSSQLQueries
 from connectors.sources.mysql import MySqlDataSource
@@ -41,6 +42,7 @@ from connectors.sync_job_runner import SyncJobRunner
 from tests.test_checkpointing import (
     BULK_OPTIONS,
     INDEX,
+    PREVIOUS_SNAPSHOT,
     FakeElasticsearch,
     FakeIndex,
     checkpoint_state,
@@ -490,9 +492,9 @@ def database(sync):
     return sync.database
 
 
-def legacy(doc_id):
-    """A document from before the source saved checkpoints."""
-    return {doc_id: {"id": doc_id}}
+def stale(doc_id):
+    """A document of an earlier checkpointed sync whose row is gone."""
+    return {doc_id: {"id": doc_id, SNAPSHOT_FIELD: PREVIOUS_SNAPSHOT}}
 
 
 def cursor(value, pk=None):
@@ -501,7 +503,7 @@ def cursor(value, pk=None):
 
 async def test_full_sync_reads_every_table_as_a_stream(es, sync, database):
     database.data = {"a": table(1, 2, 3), "b": table(1)}
-    es.seed(legacy("gone"))
+    es.seed(stale("gone"))
 
     await sync.full()
 
@@ -533,7 +535,12 @@ async def test_interrupted_full_sync_continues_after_the_last_saved_row(
     database.data = {"a": table(1, 2, 3, 4), "b": table(1, 2, 3, 4, 5, 6)}
     es.seed(
         {
-            doc_id: {"id": doc_id, STREAM_FIELD: sync.stream(name), "name": "old"}
+            doc_id: {
+                "id": doc_id,
+                STREAM_FIELD: sync.stream(name),
+                SNAPSHOT_FIELD: PREVIOUS_SNAPSHOT,
+                "name": "old",
+            }
             for name, keys in (("a", (1, 9)), ("b", (1, 6, 9)))
             for doc_id in sync.ids(name, *keys)
         }
@@ -925,13 +932,13 @@ async def test_incremental_sync_reads_the_overlap_again(
 
 async def test_incremental_sync_deletes_nothing(es, sync, database):
     database.data = {"a": FakeTable(row(1, 10), row(2, 20)), "b": table(1)}
-    es.seed(legacy("gone"))
+    es.seed(stale("gone"))
     await sync.full()
 
     database.data["a"].rows.pop(0)
     del database.data["b"]
     database.data["a"].rows.append(row(3, 30))
-    es.seed(legacy("unrelated"))
+    es.seed(stale("unrelated"))
     job_index = await sync.run_job(job_type=JobType.INCREMENTAL)
 
     assert job_index.source["status"] == JobStatus.COMPLETED.value
@@ -1321,7 +1328,7 @@ async def test_deselecting_every_stream_deletes_their_documents_like_deselecting
     }
 
 
-async def test_empty_selection_does_not_resume_a_full_sync_without_a_selection(
+async def test_empty_selection_keeps_the_documents_of_a_full_sync_that_completed_no_table(
     es, mysql
 ):
     database = mysql.database
@@ -1337,7 +1344,7 @@ async def test_empty_selection_does_not_resume_a_full_sync_without_a_selection(
     await mysql.full()
 
     assert database.read_ids == []
-    assert es.docs == {}
+    assert set(es.docs) == mysql.ids("a", 1, 2, 3, 4)
 
 
 async def test_mysql_keeps_the_documents_of_a_selected_table_it_can_no_longer_see(
@@ -1470,7 +1477,7 @@ async def test_mysql_rule_query_reads_rows_that_tie_in_its_order_once(es):
             "sync_cursor": None,
         }
     )
-    es.seed(legacy("gone"))
+    es.seed(stale("gone"))
 
     with (
         patch("aiomysql.create_pool", AsyncMock(return_value=server)),
