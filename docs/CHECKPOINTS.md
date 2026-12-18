@@ -31,7 +31,7 @@ class MyDataSource(BaseDataSource):
 
 - `Checkpoint(stream, state, complete=False)`: `stream` names an independent part of the source, such as a table. `state` is any JSON value from which the source can continue that stream. `complete=True` says the stream was enumerated to its end.
 - `self.checkpoint(stream)` returns the last acknowledged checkpoint of a stream or `None`. A full sync gets the checkpoints of the interrupted full sync it resumes, so it gets none when it starts from scratch. An incremental sync gets the checkpoints of the last sync, full or incremental.
-- Set `STREAM_FIELD` on every document to the stream it belongs to, in full and incremental syncs. Documents without it are only deleted when every stream is complete.
+- Set `STREAM_FIELD` (`_sync_stream`) on every document to the stream it belongs to, in full and incremental syncs. Documents without it are only deleted when every stream is complete.
 - An incremental sync must implement `get_docs_incrementally` and yields checkpoints the same way.
 - `self.synced_streams()` returns the checkpoints of the last sync by stream. A full sync uses it to decide about a stream it no longer reads: a complete checkpoint has its documents deleted, an incomplete one keeps them.
 - `self._sync_cursor` still works and is written when a sync completes.
@@ -52,7 +52,7 @@ A full sync of a checkpointing source is a snapshot. It writes every document it
 
 The next full sync resumes an unfinished snapshot when the job has the same configuration, sync rules and pipeline settings, and writes to the same [destination index](#destination-index). Otherwise it starts a new snapshot and rewrites everything. Set `elasticsearch.bulk.checkpoint.resume: false` to always start a new one, for example after changing the ingest pipeline itself.
 
-Documents written by an incremental sync while a snapshot is unfinished get its snapshot id too.
+Documents written by an incremental sync while a snapshot is unfinished get its snapshot id too. Without an unfinished snapshot an incremental sync sets `_sync_snapshot` to `none`, so every document a checkpointing source writes has the field.
 
 ## Destination index
 
@@ -71,10 +71,16 @@ Only checkpoints are bound to the index. What a source keeps in `self._sync_curs
 
 ## Deleting documents
 
-When `get_docs` returns, the sync deletes the documents that do not have the snapshot id:
+When `get_docs` returns, the sync deletes the documents whose `_sync_snapshot` holds another value than the snapshot id:
 
 - in the whole index if every checkpointed stream is complete,
 - otherwise only in the complete streams.
+
+A sync that completed no stream deletes nothing and logs that. This includes a sync with no tables selected: deselecting everything does not empty the index.
+
+Documents without `_sync_snapshot` are never deleted. These are documents written before the field existed and documents an ingest pipeline removed it from. The sync logs how many there are once, as a warning, before it deletes. Delete them by hand with a query on `must_not: exists: _sync_snapshot` once the pipeline keeps the field and a full sync has rewritten the current documents.
+
+The marker fields are `_sync_snapshot` and `_sync_stream`. An ingest pipeline has to keep both: a document without `_sync_snapshot` is never deleted by a full sync, and one without `_sync_stream` is only deleted by a full sync that completed every stream.
 
 Returning from `get_docs` therefore means that everything was enumerated, except for the streams whose last checkpoint is not complete. Raise if the source could not be read.
 
