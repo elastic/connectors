@@ -335,7 +335,7 @@ async def test_deselecting_every_table_deletes_their_documents_like_deselecting_
     } == {True}
 
 
-async def test_empty_selection_does_not_resume_a_full_sync_without_a_selection(
+async def test_empty_selection_keeps_the_documents_of_a_full_sync_that_completed_no_table(
     es, connector_index, database
 ):
     database.data = {"a": table(1, 2, 3, 4, 5, 6)}
@@ -350,7 +350,7 @@ async def test_empty_selection_does_not_resume_a_full_sync_without_a_selection(
     await full_sync(connector_index)
 
     assert database.read_ids == []
-    assert es.docs == {}
+    assert set(es.docs) == ids("a", 1, 2, 3, 4)
 
 
 async def test_full_sync_reads_only_the_selected_tables(es, connector_index, database):
@@ -510,19 +510,19 @@ async def test_changed_selection_does_not_resume_the_unfinished_full_sync(
 async def test_unchanged_selection_resumes_the_unfinished_full_sync(
     es, connector_index, database
 ):
-    database.data = {"a": table(1, 2, 3, 4, 5, 6)}
-    select(connector_index, full("a"))
-    es.hold("xe_public_a_5")
+    database.data = {"a": table(1, 2), "b": table(1, 2, 3, 4, 5, 6)}
+    select(connector_index, full("a"), full("b"))
+    es.hold("xe_public_b_5")
     runner, _ = create_job(connector_index)
     job = asyncio.create_task(runner.execute())
-    await until(lambda: stream("a") in snapshot_streams(connector_index))
+    await until(lambda: stream("b") in snapshot_streams(connector_index))
     await crash(job, connector_index, es)
 
     database.read_ids.clear()
     await full_sync(connector_index)
 
-    assert "a_1" not in database.read_ids
-    assert set(es.docs) == ids("a", 1, 2, 3, 4, 5, 6)
+    assert database.read_ids == [f"b_{key}" for key in range(1, 7)]
+    assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2, 3, 4, 5, 6)
 
 
 async def test_selected_streams_get_explicit_mappings(es, connector_index, database):

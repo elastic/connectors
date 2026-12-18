@@ -496,6 +496,7 @@ class BaseDataSource:
         self._streaming_position = None
         self._selected_streams = None
         self.connector_id = None
+        self.cluster_uuid = None
 
         if self.configuration.get("use_text_extraction_service"):
             self.extraction_service = ContentExtraction()
@@ -815,6 +816,14 @@ class BaseDataSource:
     def set_connector_id(self, connector_id):
         """Receives the id of the connector, for sources that keep state per connector on the backend."""
         self.connector_id = connector_id
+
+    def set_cluster_uuid(self, cluster_uuid):
+        """Receives the UUID of the Elasticsearch cluster of the connector, `None` if it is not known.
+
+        Called for sources with `streaming_sync_enabled`. What a source keeps on the backend has to be named
+        after the connector id and this UUID: two deployments can have a connector with the same id.
+        """
+        self.cluster_uuid = cluster_uuid
 
     def set_streaming_position(self, position):
         """Receives the state of the last saved `StreamPosition` of the connector before a content sync starts, `None` if there is none."""
