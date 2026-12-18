@@ -43,6 +43,14 @@ def _retry_after_seconds(retry_after):
         return DEFAULT_RETRY_SECONDS
 
 
+def _to_data_source_query(query):
+    """Notion-Version 2025-09-03 replaced the "database" search object type with
+    "data_source". Sync rules keep using "database", so translate it here."""
+    if query and query.get("filter", {}).get("value") == "database":
+        query = {**query, "filter": {**query["filter"], "value": "data_source"}}
+    return query
+
+
 class NotionClient:
     """Notion API client"""
 
@@ -60,6 +68,10 @@ class NotionClient:
         return AsyncClient(
             auth=self.notion_secret_key,
             base_url=BASE_URL,
+            # notion-client >= 3 retries 429/5xx on its own; the connector has its
+            # own retry handling (Retry-After aware, cancellable), so keep the
+            # pre-3.x behavior of a single attempt per call.
+            retry=False,
         )
 
     @cached_property
@@ -205,13 +217,15 @@ class NotionClient:
                 raise
 
     async def fetch_by_query(self, query):
+        query = _to_data_source_query(query)
         async for document in self.async_iterate_paginated_api(
             self._get_client.search, **query
         ):
             yield document
-            if query and query.get("filter", {}).get("value") == "database":
-                async for database in self.query_database(document.get("id")):
-                    yield database
+            if query and query.get("filter", {}).get("value") == "data_source":
+                # Search returns data sources, which are queried directly.
+                async for record in self.query_data_source(document.get("id")):
+                    yield record
 
     async def fetch_comments(self, block_id):
         async for block_comment in self.async_iterate_paginated_api(
@@ -220,9 +234,20 @@ class NotionClient:
             yield block_comment
 
     async def query_database(self, database_id, body=None):
+        """Query all data sources of a database (a database has one or more)."""
+        # databases.retrieve ignores start_cursor, but going through fetch_results
+        # keeps the rate limit handling.
+        database = await self.fetch_results(
+            self._get_client.databases.retrieve, database_id=database_id
+        )
+        for data_source in database.get("data_sources", []):
+            async for result in self.query_data_source(data_source.get("id"), body):
+                yield result
+
+    async def query_data_source(self, data_source_id, body=None):
         if body is None:
             body = {}
         async for result in self.async_iterate_paginated_api(
-            self._get_client.databases.query, database_id=database_id, **body
+            self._get_client.data_sources.query, data_source_id=data_source_id, **body
         ):
             yield result

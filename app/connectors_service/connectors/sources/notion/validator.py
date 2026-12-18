@@ -87,11 +87,14 @@ class NotionAdvancedRulesValidator(AdvancedRulesValidator):
         databases = []
         page_title = []
         database_title = []
-        query = {"filter": {"property": "object", "value": "database"}}
+        query = {"filter": {"property": "object", "value": "data_source"}}
         async for document in self.source.notion_client.async_iterate_paginated_api(
             self.source.notion_client._get_client.search, **query
         ):
-            databases.append(document.get("id").replace("-", ""))
+            # search returns data sources; rules reference their parent database
+            databases.append(
+                document.get("parent", {}).get("database_id", "").replace("-", "")
+            )
         for rule in advanced_rules:
             if "database_query_filters" in rule:
                 self._logger.info("Validating database query filters")

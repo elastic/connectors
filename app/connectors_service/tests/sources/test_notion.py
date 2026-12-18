@@ -9,7 +9,7 @@ import aiohttp
 import pytest
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
 from connectors_sdk.source import ConfigurableFieldValueError, DataSourceConfiguration
-from httpx import Response
+from httpx import Headers
 from notion_client import APIResponseError
 
 from connectors.sources.notion import (
@@ -22,6 +22,18 @@ from tests.commons import AsyncIterator
 from tests.sources.support import create_source
 
 ADVANCED_SNIPPET = "advanced_snippet"
+
+
+def _api_error(code, status, message, body="", headers=None):
+    return APIResponseError(
+        code=code,
+        status=status,
+        message=message,
+        headers=Headers(headers or {}),
+        raw_body_text=body,
+    )
+
+
 DATABASE = {
     "object": "database",
     "id": "database_id",
@@ -46,6 +58,11 @@ DATABASE = {
             "href": None,
         }
     ],
+}
+DATA_SOURCE = {
+    "object": "data_source",
+    "id": "data_source_id",
+    "parent": {"type": "database_id", "database_id": "database_id"},
 }
 BLOCK = {
     "object": "page",
@@ -220,10 +237,8 @@ async def test_ping(mock_notion_client):
 @pytest.mark.asyncio
 @patch("connectors.sources.notion.datasource.NotionClient", autospec=True)
 async def test_ping_negative(mock_notion_client):
-    mock_notion_client.return_value.fetch_owner.side_effect = APIResponseError(
-        message="Invalid API key",
-        code=401,
-        response=Response(status_code=401, text="Unauthorized"),
+    mock_notion_client.return_value.fetch_owner.side_effect = _api_error(
+        code="unauthorized", status=401, message="Invalid API key"
     )
 
     async with create_source(
@@ -566,16 +581,142 @@ async def test_query_database():
         NotionDataSource,
         notion_secret_key="test_query_database_key",
     ) as source:
-        with patch.object(
-            NotionClient,
-            "async_iterate_paginated_api",
-            return_value=AsyncIterator([DATABASE]),
+        client = source.notion_client
+        retrieve = AsyncMock(
+            return_value={"data_sources": [{"id": "ds_1"}, {"id": "ds_2"}]}
+        )
+        pages = {"ds_1": [{"id": "page_1"}], "ds_2": [{"id": "page_2"}]}
+        queried = []
+
+        def query_data_source(data_source_id, body=None):
+            queried.append((data_source_id, body))
+            return AsyncIterator(pages[data_source_id])
+
+        with (
+            patch.object(client._get_client.databases, "retrieve", retrieve),
+            patch.object(client, "query_data_source", query_data_source),
         ):
-            async for database in source.notion_client.query_database(
-                "some_database_id"
-            ):
-                assert database["object"] == "database"
-                assert database["title"][0]["plain_text"] == "This is a test database."
+            records = [
+                record
+                async for record in client.query_database(
+                    "some_database_id", {"filter": {"property": "Done"}}
+                )
+            ]
+
+        # every data source of the database is queried, with the same filter
+        retrieve.assert_awaited_once_with(
+            start_cursor=None, database_id="some_database_id"
+        )
+        assert [record["id"] for record in records] == ["page_1", "page_2"]
+        assert queried == [
+            ("ds_1", {"filter": {"property": "Done"}}),
+            ("ds_2", {"filter": {"property": "Done"}}),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_query_database_without_data_sources():
+    async with create_source(
+        NotionDataSource, notion_secret_key="secret_key"
+    ) as source:
+        with patch.object(
+            source.notion_client._get_client.databases,
+            "retrieve",
+            AsyncMock(return_value={"id": "db"}),
+        ):
+            assert [r async for r in source.notion_client.query_database("db")] == []
+
+
+@pytest.mark.asyncio
+async def test_query_data_source_uses_data_sources_endpoint():
+    async with create_source(
+        NotionDataSource, notion_secret_key="secret_key"
+    ) as source:
+        client = source.notion_client
+        query = AsyncMock(
+            side_effect=[
+                {"results": [{"id": "p1"}], "has_more": True, "next_cursor": "c1"},
+                {"results": [{"id": "p2"}], "has_more": False, "next_cursor": None},
+            ]
+        )
+        with patch.object(client._get_client.data_sources, "query", query):
+            records = [
+                r
+                async for r in client.query_data_source(
+                    "ds_1", {"filter": {"property": "Done"}}
+                )
+            ]
+
+        assert [r["id"] for r in records] == ["p1", "p2"]
+        assert query.await_args_list[0].kwargs == {
+            "data_source_id": "ds_1",
+            "start_cursor": None,
+            "filter": {"property": "Done"},
+        }
+        assert query.await_args_list[1].kwargs["start_cursor"] == "c1"
+
+
+@pytest.mark.asyncio
+async def test_fetch_by_query_translates_database_filter_to_data_source():
+    async with create_source(
+        NotionDataSource, notion_secret_key="secret_key"
+    ) as source:
+        client = source.notion_client
+        search = AsyncMock(
+            return_value={
+                "results": [{"object": "data_source", "id": "ds_1"}],
+                "has_more": False,
+                "next_cursor": None,
+            }
+        )
+        query = {"query": "db", "filter": {"value": "database", "property": "object"}}
+        with (
+            patch.object(client._get_client, "search", search),
+            patch.object(
+                client, "query_data_source", return_value=AsyncIterator([{"id": "p1"}])
+            ) as query_data_source,
+        ):
+            ids = [doc["id"] async for doc in client.fetch_by_query(query)]
+
+        assert ids == ["ds_1", "p1"]
+        query_data_source.assert_called_once_with("ds_1")
+        assert search.await_args.kwargs["filter"] == {
+            "value": "data_source",
+            "property": "object",
+        }
+        # the caller's sync rule is not modified
+        assert query["filter"]["value"] == "database"
+
+
+@pytest.mark.asyncio
+async def test_fetch_by_query_page_filter_is_unchanged():
+    async with create_source(
+        NotionDataSource, notion_secret_key="secret_key"
+    ) as source:
+        client = source.notion_client
+        search = AsyncMock(
+            return_value={
+                "results": [{"object": "page", "id": "p1"}],
+                "has_more": False,
+                "next_cursor": None,
+            }
+        )
+        with patch.object(client._get_client, "search", search):
+            ids = [
+                doc["id"]
+                async for doc in client.fetch_by_query(
+                    {"filter": {"value": "page", "property": "object"}}
+                )
+            ]
+        assert ids == ["p1"]
+        assert search.await_args.kwargs["filter"]["value"] == "page"
+
+
+def test_client_disables_sdk_retries():
+    from connectors.sources.notion.client import NotionClient
+
+    client = NotionClient({"notion_secret_key": "secret_key"})
+    assert client._get_client.options.retry is False
 
 
 @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
@@ -893,7 +1034,7 @@ async def test_advanced_rules_validation(advanced_rules, expected_validation_res
             patch.object(
                 NotionClient,
                 "async_iterate_paginated_api",
-                return_value=AsyncIterator([DATABASE]),
+                return_value=AsyncIterator([DATA_SOURCE]),
             ),
             patch.object(
                 NotionDataSource, "get_entities", return_value=[DATABASE, BLOCK]
@@ -936,10 +1077,8 @@ async def test_fetch_results_rate_limit_exceeded():
 
         # Initial call and first retry would raise rate-limited error
         if mock_function_with_429.call_count <= 2:
-            raise APIResponseError(
-                code="rate_limited",
-                message="Rate limit exceeded.",
-                response=Response(status_code=429, text="Rate limit exceeded."),
+            raise _api_error(
+                code="rate_limited", status=429, message="Rate limit exceeded."
             )
         else:
             return {"success": True}
@@ -971,12 +1110,11 @@ async def test_fetch_results_rate_limit_exceeded():
 async def test_fetch_results_rate_limit_waits_for_retry_after(headers, expected_sleep):
     mock_function = AsyncMock(
         side_effect=[
-            APIResponseError(
+            _api_error(
                 code="rate_limited",
+                status=429,
                 message="Rate limit exceeded.",
-                response=Response(
-                    status_code=429, text="Rate limit exceeded.", headers=headers
-                ),
+                headers=headers,
             ),
             {"success": True},
         ]
@@ -999,10 +1137,8 @@ async def test_fetch_results_rate_limit_waits_for_retry_after(headers, expected_
 @pytest.mark.asyncio
 async def test_fetch_results_other_errors_not_retried():
     async def mock_function_with_other_error(**kwargs):
-        raise APIResponseError(
-            code="object_not_found",
-            message="Object Not Found",
-            response=Response(status_code=404, text="Object Not Found"),
+        raise _api_error(
+            code="object_not_found", status=404, message="Object Not Found"
         )
 
     async with create_source(
@@ -1032,7 +1168,7 @@ async def test_original_async_iterate_paginated_api_not_called():
             async with create_source(
                 NotionDataSource, notion_secret_key="secret_key"
             ) as source:
-                async for _ in source.notion_client.query_database("database_id"):
+                async for _ in source.notion_client.query_data_source("ds_id"):
                     assert not mock_async_iterate_paginated_api.called
 
 
@@ -1042,13 +1178,11 @@ async def test_fetch_child_blocks_for_external_object_instance_page(caplog):
     caplog.set_level("WARNING")
     with patch(
         "connectors.sources.notion.NotionClient.async_iterate_paginated_api",
-        side_effect=APIResponseError(
+        side_effect=_api_error(
             code="validation_error",
+            status=400,
             message="external_object_instance_page is not supported via the API",
-            response=Response(
-                status_code=400,
-                text='{"message": "external_object_instance_page is not supported via the API"}',
-            ),
+            body='{"message": "external_object_instance_page is not supported via the API"}',
         ),
     ):
         async with create_source(
@@ -1107,10 +1241,8 @@ async def test_fetch_child_blocks_with_not_found_object(caplog):
     caplog.set_level("WARNING")
     with patch(
         "connectors.sources.notion.NotionClient.async_iterate_paginated_api",
-        side_effect=APIResponseError(
-            code="object_not_found",
-            message="Object Not Found",
-            response=Response(status_code=404, text="Object Not Found"),
+        side_effect=_api_error(
+            code="object_not_found", status=404, message="Object Not Found"
         ),
     ):
         async with create_source(
@@ -1118,3 +1250,29 @@ async def test_fetch_child_blocks_with_not_found_object(caplog):
         ) as source:
             async for _ in source.notion_client.fetch_child_blocks(block_id):
                 assert "Object not found" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_retrieve_and_process_blocks_uses_parent_database_for_data_source():
+    async with create_source(
+        NotionDataSource, notion_secret_key="secret_key", index_comments=True
+    ) as source:
+        client = source.notion_client
+        fetch_child_blocks = Mock(return_value=AsyncIterator([]))
+        fetch_comments = Mock(return_value=AsyncIterator([]))
+        with (
+            patch.object(
+                client, "fetch_by_query", return_value=AsyncIterator([DATA_SOURCE])
+            ),
+            patch.object(client, "fetch_child_blocks", fetch_child_blocks),
+            patch.object(client, "fetch_comments", fetch_comments),
+        ):
+            docs = [
+                doc
+                async for doc, _ in source.retrieve_and_process_blocks({"query": ""})
+            ]
+
+        # the document keeps the data source id, children/comments use the database id
+        assert [doc["_id"] for doc in docs] == ["data_source_id"]
+        fetch_child_blocks.assert_called_once_with(block_id="database_id")
+        fetch_comments.assert_called_once_with(block_id="database_id")
