@@ -37,7 +37,9 @@ tests = [
     "pytest-cov==7.1.0",
     "pytest-asyncio==1.5.0",
     "pytest-mock==3.11.1",
-    "pytest-randomly==5.1.0",
+    # pytest-randomly 5.1.0 requires Python >=3.11
+    "pytest-randomly==5.1.0; python_version>='3.11'",
+    "pytest-randomly==5.0.0; python_version<'3.11'",
     "pytest-fail-slow==0.6.0",
     "pyright==1.1.414",
     "requests==2.33.0",
