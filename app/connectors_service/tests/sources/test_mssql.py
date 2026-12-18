@@ -612,20 +612,27 @@ def mock_data_streamer(column_names, rows):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "query_columns, id_columns, expected_ids",
+    "query_columns, id_columns, expected_ids, expected_error",
     [
         # the query selects the primary key: one document per row
-        (["ids", "names"], None, ["xe_dbo_emp_table_1", "xe_dbo_emp_table_2"]),
-        # the query does not select the primary key: the sync fails
-        (["names"], None, None),
+        (["ids", "names"], None, ["xe_dbo_emp_table_1", "xe_dbo_emp_table_2"], None),
+        # the query does not select the primary key: the sync fails with the SQL column name
+        (["names"], None, None, r"does not return its id columns ids\."),
         # the query selects the configured id column: one document per row
-        (["names"], ["names"], ["xe_dbo_emp_table_abcd", "xe_dbo_emp_table_xyz"]),
-        # the query does not select the configured id column: the sync fails
-        (["ids"], ["names"], None),
+        (
+            ["names"],
+            ["names"],
+            ["xe_dbo_emp_table_abcd", "xe_dbo_emp_table_xyz"],
+            None,
+        ),
+        # the query does not select the configured id column: the sync fails with the SQL column name
+        (["ids"], ["names"], None, r"does not return its id columns names\."),
+        # mixed-case id column omitted from query: preserves the SQL column name
+        (["ids"], ["OrderID"], None, r"does not return its id columns OrderID\."),
     ],
 )
 async def test_yield_docs_custom_query_requires_id_columns_in_query(
-    query_columns, id_columns, expected_ids
+    query_columns, id_columns, expected_ids, expected_error
 ):
     rows = {
         ("ids", "names"): [[1, "abcd"], [2, "xyz"]],
@@ -638,18 +645,46 @@ async def test_yield_docs_custom_query_requires_id_columns_in_query(
         source.mssql_client.get_table_primary_key = AsyncMock(return_value=["ids"])
         source.mssql_client.get_table_last_update_time = AsyncMock(return_value=None)
         source.mssql_client.data_streamer = mock_data_streamer(query_columns, rows)
-        if id_columns:
-            id_columns = [f"dbo_emp_table_{column}" for column in id_columns]
 
         docs = source._yield_docs_custom_query(
             ["emp_table"], "select ... from emp_table", id_columns=id_columns
         )
 
         if expected_ids is None:
-            with pytest.raises(QueryIdColumnsError, match="does not return"):
+            with pytest.raises(QueryIdColumnsError, match=expected_error):
                 await anext(docs)
         else:
             assert [doc["_id"] async for doc in docs] == expected_ids
+
+
+@pytest.mark.asyncio
+async def test_get_docs_with_advanced_rules_reports_unprefixed_missing_id_columns():
+    filtering = Filter(
+        {
+            ADVANCED_SNIPPET: {
+                "value": [
+                    {
+                        "tables": ["emp_table"],
+                        "query": "select names from emp_table",
+                        "id_columns": ["ids"],
+                    }
+                ]
+            }
+        }
+    )
+
+    async with create_source(
+        MSSQLDataSource, database="xe", tables="*", schema="dbo"
+    ) as source:
+        source.mssql_client.get_table_primary_key = AsyncMock(return_value=["ids"])
+        source.mssql_client.get_table_last_update_time = AsyncMock(return_value=None)
+        source.mssql_client.data_streamer = mock_data_streamer(["names"], [["abcd"]])
+
+        with pytest.raises(
+            QueryIdColumnsError, match=r"does not return its id columns ids\."
+        ):
+            async for _ in source.get_docs(filtering=filtering):
+                pass
 
 
 def test_table_last_update_time_query_reads_the_current_database_only():
