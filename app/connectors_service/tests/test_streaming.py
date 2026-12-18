@@ -20,7 +20,7 @@ from connectors_sdk.source import (
 )
 from elasticsearch import ApiError
 
-from connectors.checkpoints import SNAPSHOT_FIELD
+from connectors.checkpoints import NO_SNAPSHOT, SNAPSHOT_FIELD
 from connectors.es.index import DocumentNotFoundError
 from connectors.es.sink import OP_DELETE, OP_INDEX
 from connectors.protocol import JobStatus, JobType
@@ -347,7 +347,7 @@ async def test_streaming_stamps_documents_while_a_full_sync_is_unfinished(
     await stop(task)
 
 
-async def test_streaming_does_not_stamp_for_a_full_sync_of_another_index(
+async def test_streaming_does_not_stamp_the_id_of_a_full_sync_of_another_index(
     es, connector_index, source
 ):
     es.seed(previously_synced(STREAM, 1, 2))
@@ -359,7 +359,7 @@ async def test_streaming_does_not_stamp_for_a_full_sync_of_another_index(
 
     await until(lambda: es.docs["t-1"].get("title") == "changed")
 
-    assert SNAPSHOT_FIELD not in es.docs["t-1"]
+    assert es.docs["t-1"][SNAPSHOT_FIELD] == NO_SNAPSHOT
     await stop(task)
 
 
