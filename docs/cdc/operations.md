@@ -515,7 +515,7 @@ It may say so when it read everything it was sent and the backend's own position
 | MongoDB | The cluster time in the resume token of the last event | The resume token of an empty batch, which is the newest oplog entry the server scanned. A replica set writes one at least every 10 seconds. Such a position has `caught_up` |
 | PostgreSQL | The timestamp of the commit message | The clock in a keepalive message, which the server sends when it has sent everything. The stream asks for one every 10 seconds. A position that follows a keepalive without anything after it has `caught_up` |
 | SQL Server | The commit time of the last captured LSN (`sys.fn_cdc_map_lsn_to_time`) | The clock of the server, in the same statement, when a table is at the last captured LSN. The position has the time of the table that is furthest behind, and none until every table was at the last captured LSN once. This is the lag behind the change tables: a stopped capture job is not visible here, the stream warns about that separately. A position has `caught_up` while every table is at the last captured LSN of the last poll |
-| MySQL | The timestamp of the row event | The time a heartbeat event arrived, which the server sends every 2 seconds when it has nothing else |
+| MySQL | The timestamp of the row event | The time a heartbeat event arrived, which the server sends every 2 seconds when it has nothing else. A position has `caught_up` while a heartbeat is the last thing the server sent |
 
 ### What the framework publishes
 

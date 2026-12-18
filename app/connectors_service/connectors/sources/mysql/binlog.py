@@ -1284,6 +1284,7 @@ class BinlogReader:
         self._stopped = threading.Event()
         # When the server last said it has nothing to send.
         self.idle_at = None
+        self._idle = False
         self._stream = None
         self._thread = None
         self._buffer = None
@@ -1332,6 +1333,11 @@ class BinlogReader:
 
     def pending(self):
         return self._buffer is not None and len(self._buffer) > 0
+
+    @property
+    def caught_up(self):
+        """Whether a heartbeat is the last thing the server sent and everything before it was handed over."""
+        return self._idle and not self.pending()
 
     async def get(self, seconds):
         """Returns the next `RowChanges` or `Commit`, or `None` when nothing arrived in `seconds`."""
@@ -1517,7 +1523,8 @@ class BinlogReader:
                     for event in self._stream:
                         if self._stopped.is_set():
                             return
-                        if isinstance(event, HeartbeatLogEvent):
+                        self._idle = isinstance(event, HeartbeatLogEvent)
+                        if self._idle:
                             failures = 0
                             self.idle_at = time.time()
                         for item in translator.handle(
@@ -1534,6 +1541,7 @@ class BinlogReader:
                                 if is_gtid_position(item.position):
                                     self._stream.auto_position = item.position[GTID]
                 except (pymysql.MySQLError, OSError, EOFError) as error:
+                    self._idle = False
                     if self._stopped.is_set():
                         return
                     code = error.args[0] if error.args else None

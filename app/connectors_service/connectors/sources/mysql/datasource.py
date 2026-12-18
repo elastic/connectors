@@ -633,7 +633,12 @@ class MySqlDataSource(CheckpointedSqlSource):
                             or waited >= BINLOG_CHECKPOINT_SECONDS
                         )
                     if due:
-                        yield StreamPosition(position, source_time=source_time)  # noqa: ASYNC119
+                        yield StreamPosition(  # noqa: ASYNC119
+                            position,
+                            source_time=source_time,
+                            # A heartbeat is the server saying that its binary log has nothing more.
+                            caught_up=item is None and reader.caught_up,
+                        )
                         unsaved = 0
                         moved = False
                         last_checkpoint = time.monotonic()

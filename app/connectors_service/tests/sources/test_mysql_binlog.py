@@ -1766,6 +1766,28 @@ async def test_reader_gives_the_translator_its_limit_of_held_rows():
                 await r.get(5)
 
 
+async def test_reader_is_caught_up_while_a_heartbeat_is_the_last_thing_it_read():
+    _, streams = fake_streams([*TRANSACTION, event(HeartbeatLogEvent)])
+    with streams:
+        async with reader() as r:
+            assert not r.caught_up
+            await r.get(5)
+            # The commit waits in the buffer.
+            while r.idle_at is None:
+                await asyncio.sleep(0.01)
+            assert not r.caught_up
+            await r.get(5)
+            assert r.caught_up
+
+    _, streams = fake_streams(TRANSACTION)
+    with streams:
+        async with reader() as r:
+            await r.get(5)
+            await r.get(5)
+            assert await r.get(0.05) is None
+            assert not r.caught_up
+
+
 async def test_reader_connects_again_from_the_last_commit():
     lost = pymysql.OperationalError(2003, "Can't connect")
     opened, streams = fake_streams(

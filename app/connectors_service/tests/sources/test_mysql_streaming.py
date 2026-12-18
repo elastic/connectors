@@ -90,6 +90,7 @@ class FakeReader:
     script = []
     opened = []
     idle_at = None
+    caught_up = False
 
     def __init__(self, **settings):
         self.settings = settings
@@ -956,6 +957,32 @@ async def test_streaming_checkpoints_tell_how_far_the_binary_log_was_read(
     await docs.aclose()
 
     assert checkpoints[0].source_time == 1_700_000_000
+    assert checkpoints[-1].source_time == 1_700_000_050.0
+
+
+async def test_streaming_is_caught_up_while_the_server_has_nothing_to_send(
+    mysql, monkeypatch
+):
+    data_source = await source(mysql)
+    data_source.set_checkpoints(
+        {"table:orders": Checkpoint("table:orders", {"pk": ["3"], "binlog": START})}
+    )
+    FakeReader.script = [
+        changes("orders", RowChange(INSERT, None, row(4))),
+        Commit(gtid(6)),
+    ]
+    checkpoints = []
+    docs = data_source.get_docs_streaming()
+    async for item in docs:
+        if isinstance(item, StreamPosition):
+            checkpoints.append(item)
+            monkeypatch.setattr(FakeReader, "idle_at", 1_700_000_050.0)
+            monkeypatch.setattr(FakeReader, "caught_up", True)
+            if len(checkpoints) == 3:
+                break
+    await docs.aclose()
+
+    assert [checkpoint.caught_up for checkpoint in checkpoints] == [False, True, True]
     assert checkpoints[-1].source_time == 1_700_000_050.0
 
 
