@@ -58,6 +58,26 @@ async def test_run_and_stop_work_as_intended(patch_get_services, config_mock):
 
 @pytest.mark.asyncio
 @patch("connectors.agent.service_manager.get_services", return_value=StubMultiService())
+async def test_run_starts_the_streaming_sync_service(patch_get_services, config_mock):
+    service_manager = ConnectorServiceManager(config_mock)
+
+    async def stop_service_after_timeout():
+        await asyncio.sleep(0.1)
+        service_manager.stop()
+
+    await asyncio.gather(service_manager.run(), stop_service_after_timeout())
+
+    assert patch_get_services.call_args.args[0] == [
+        "schedule",
+        "sync_content",
+        "sync_access_control",
+        "sync_streaming",
+        "cleanup",
+    ]
+
+
+@pytest.mark.asyncio
+@patch("connectors.agent.service_manager.get_services", return_value=StubMultiService())
 async def test_restart_starts_another_multiservice(patch_get_services, config_mock):
     service_manager = ConnectorServiceManager(config_mock)
 

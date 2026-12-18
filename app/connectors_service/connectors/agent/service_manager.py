@@ -63,7 +63,13 @@ class ConnectorServiceManager:
                     logger.info("Starting connector services")
                     config = self._agent_config.get()
                     self._multi_service = get_services(
-                        ["schedule", "sync_content", "sync_access_control", "cleanup"],
+                        [
+                            "schedule",
+                            "sync_content",
+                            "sync_access_control",
+                            "sync_streaming",
+                            "cleanup",
+                        ],
                         config,
                     )
                     log_level = config.get("service", {}).get(
