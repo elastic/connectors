@@ -805,3 +805,185 @@ docker run -d --name mid-es -p 127.0.0.1:19960:9200 -e discovery.type=single-nod
 PY=<repository>/app/connectors_service/.venv/bin/python
 $PY live.py old a b c d e
 ```
+
+## Fifth round: PyMongo's asynchronous client, Elasticsearch 9.6.0 (2026-12-17 and 2026-12-18)
+
+The MongoDB source no longer uses Motor. It uses `AsyncMongoClient` of PyMongo. This round measures the change stream before and after that change and runs every scenario of the harness once more on the new code, on the released Elasticsearch 9.6.0 where the earlier rounds used 8.19.14.
+
+### Setup
+
+| | |
+| --- | --- |
+| Code | Pass 1: `poc/hardening-harnesses` at 66a13fed. Pass 2: 6aaebe57, which is 66a13fed plus the fix of defect 33 |
+| Driver | PyMongo 4.18.3, `AsyncMongoClient`. Motor is not installed |
+| Elasticsearch | 9.6.0 in Docker, one node, 1 GB heap, security off. The dead letter scenarios use a second 9.6.0 node with security on |
+| Job storage | Written directly to `.elastic-connectors-sync-jobs` (`MDBH_STOCK=1`): 9.6.0 has no streaming job endpoints. The service is 9.7.0 and refuses 9.6.0 at startup without `ALLOW_ES_VERSION_MISMATCH=true` |
+| MongoDB | 6.0, 7.0 and 8.0 in Docker: single-member and three-member replica sets, sharded clusters, servers with `--auth` and with TLS |
+| Released code for the upgrade and typed id scenarios | `main` at 2f306bd3 with its own virtual environment |
+
+One topology ran at a time. The state of the Elasticsearch container was read after every scenario: it was never killed for memory.
+
+### Change stream throughput before and after
+
+Before is 8d44e84b with Motor 3.7.1 on PyMongo 4.18.3, after is 66a13fed. Both ran on Elasticsearch 8.19.14 and MongoDB 7.0, so the two differ by the code only. Two workloads, written while nothing reads, so every run is a catch-up: 150,000 inserts of 100-byte documents, and 60,000 updates spread over 200 ids. Every operation is one change event. Three runs each.
+
+At the source: `get_docs_streaming()` of the connector in a process of its own, with nothing behind it. Time from before the stream is opened until the last change was yielded.
+
+| Workload | Code | Changes per second | CPU user, s | CPU system, s | Context switches |
+| --- | --- | --- | --- | --- | --- |
+| Inserts | Motor | 19,051, 16,808, 19,006 | 4.2 to 4.9 | 1.5 to 3.1 | 458,000 to 935,000 |
+| Inserts | PyMongo async | 74,687, 75,327, 75,479 | 1.2 | 0.1 | 3,200 |
+| Updates | Motor | 16,088, 16,042, 15,827 | 1.8 | 0.6 | 184,000 |
+| Updates | PyMongo async | 42,990, 39,225, 43,530 | 0.6 | 0.1 | 1,800 |
+
+Through the service into Elasticsearch: time from the claim of the streaming job until a marker document written after the workload is in the index. CPU, memory and context switches are of the whole service process.
+
+| Workload | Code | Elasticsearch | Changes per second | CPU user, s | CPU system, s | Largest memory, MB | Context switches |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Inserts | Motor | 8.19.14 | 7,141, 7,104, 7,148 | 14.7 to 15.0 | 3.8 | 193 | 1,170,000 to 1,190,000 |
+| Inserts | PyMongo async | 8.19.14 | 12,396, 12,551, 12,431 | 8.9 to 9.1 | 0.5 | 189 | 155,000 |
+| Inserts | PyMongo async | 9.6.0 | 12,076, 12,572, 12,610 | 8.8 to 9.2 | 0.5 | 189 | 155,000 |
+| Updates | Motor | 8.19.14 | 6,400, 6,541, 6,581 | 6.0 to 6.1 | 1.5 to 1.6 | 193 to 196 | 438,000 to 471,000 |
+| Updates | PyMongo async | 8.19.14 | 10,488, 10,685, 10,666 | 3.7 | 0.3 | 193 to 198 | 63,000 |
+| Updates | PyMongo async | 9.6.0 | 10,060, 10,083, 10,254 | 3.9 to 4.0 | 0.3 | 191 to 197 | 63,000 to 65,000 |
+
+Motor handed every change event to a thread: 3 context switches per event at the source, 8 in the service. With the asynchronous client the source alone reads 2.7 to 4 times as many changes per second and the service applies 1.6 to 1.75 times as many, with a seventh of the system time. The write path still sets the rate: the source reads 40,000 to 75,000 changes per second, the service applies 10,000 to 12,600. The service numbers after the change include the other commits between the two revisions, among them the polling changes of the service. A start of the service with nothing to read costs 0.4 s of CPU and 95 to 99 MB on both.
+
+The scale scenario of the final pass agrees: a full sync of 1,000,000 documents ran at 12,281 documents per second, and streaming followed 500, 2,000 and 4,337 writes per second with a lag under a second, and 6,551 with 1.2 s.
+
+### Pass 1, on 66a13fed
+
+Stopped after its first defect. The streaming job scenarios (82 of 83 checks), the fencing and health scenarios (37 of 37) and the kill scenario without long polling (10 of 10) had run.
+
+| # | Severity | Where | Defect | Found by | Fix |
+| --- | --- | --- | --- | --- | --- |
+| 33 | Low | Scheduler, `StreamingJob.take` | After the streaming job document was deleted, the first full sync could fail once with "Elasticsearch rejected the write of document ... because a later claim of the connector wrote it". The scheduler wrote the new document with write epoch 1, so the full sync found an epoch on the job and did not look up the highest version in the index, which [Deleted job document](../STREAMING.md#deleted-job-document) promises. It then took an epoch below the one of the deleted job whenever that job had been claimed more than once since the last content sync. The job raised its counter and the next full sync completed, no document was lost or wrong. | `s9_job.py deleted --select`: the stream had epoch 5, the full sync took 4 | 43b708d9: the scheduler writes through `StreamingJob.manage`, which raises the epoch only to end the claim of a worker. A job no worker claimed has no epoch. Rerun in pass 2: 4 of 4 with and without `--select` |
+
+The rest of pass 1 is void: its runner was not stopped when pass 2 started, and for half an hour the cleanup of each removed the containers and connectors of the other. The second-round scenarios of pass 1 that ran in that time, and the first start of pass 2, are not counted.
+
+### Pass 2, on 6aaebe57
+
+Every scenario of the harness once. A cell is passed checks of all checks, "-" means the scenario runs on 7.0 only.
+
+| Scenarios | Script | 6.0 | 7.0 | 8.0 |
+| --- | --- | --- | --- | --- |
+| Data shapes, 32 collections | `s1_shapes.py` | - | 32/32 | - |
+| Change stream semantics, capped and time series collections, views, invalidations, TTL | `s2_semantics.py` | 19/19 | 19/19 | 19/19 |
+| Service killed while streaming, twice in a row, clean stop, at the handoff, during a full sync | `s3_kill.py` | 10/10 | 10/10 | 10/10 |
+| The same without long polling | `s3_kill.py`, `MDBH_LONG_POLL=0` | - | 10/10 | - |
+| Two service instances | `s3_compete.py` | - | 10/10 | - |
+| Replica set failover: step-down, primary killed or frozen, secondary frozen, step-down during a full sync | `s4_rs3.py failover` | 12/12 | 12/12 | 12/12 |
+| Full sync from a secondary that is behind | `s4_rs3.py secondary_lag` | 1/1 | 1/1 | 1/1 |
+| Sharded cluster: chunk moves while streaming and during full syncs in both modes, shard frozen or killed, `mongos` restart | `s5_sharded.py` | 13/13 | 13/13 | 13/13 |
+| Elasticsearch faults through the proxy | `s6_es_faults.py` | - | 10/10 | - |
+| Scale: full sync of 1,000,000 documents, streaming at four rates | `s7_scale.py load` | - | 6/6 | - |
+| Rules, configuration change, incremental job, standalone server, failed read, lost oplog history, poison date | `s8_misc.py` | - | 10/10 | - |
+| The streaming job: claims after stops and kills, two services, pause, cancel, dead worker, deleted document, changed settings, changed destination, 13 runs | `s9_job.py` | - | 92/92 | - |
+| Resumable full sync of 1,000,000 documents under writes, kills and stops, without and with the change stream | `r1_resume.py --action mix` | 1/1 | 2/2 | 1/1 |
+| The same with ids of every type, 150,000 documents, both modes | `r1_resume.py --zoo` | - | 2/2 | - |
+| `mongod` restarted every 6 to 10 s under a full sync of 400,000 documents, both modes | `r1_resume.py --action mongo` | 2/2 | 2/2 | 2/2 |
+| Resume at every position: plain, collation, clustered, 9 MB documents with two chunk sizes | `r2_brackets.py` | 5/5 | 5/5 | 5/5 |
+| The same through `mongos` | `r2_brackets.py --sharded` | - | 1/1 | - |
+| Oplog shorter than a full sync | `r3_oplog.py` | - | 3/3 | - |
+| Users with exactly the needed actions, users that miss one, revokes | `r4_security.py auth` | - | 13/13 | - |
+| TLS with a private CA | `r4_security.py tls` | 5/5 | 5/5 | 5/5 |
+| `mongodb+srv://` with a DNS server in the script | `r5_srv.py` | - | 1/1, second run | - |
+| Advanced rules and resuming | `r6_rules.py` | - | 3/3 | - |
+| Full sync that reads the change stream while the oplog rolls: clean stops, kills, token lost. On 7.0 also with the stream not selected | `r7_tail.py` | 3/3 | 4/4, second run | 3/3 |
+| Reads from a secondary that is 4 seconds behind | `r8_secondary.py` | - | 1/1 | - |
+| Larger than memory: `_id` order, natural order, natural order with a kill | `r10_natural.py` | - | 3/3 | - |
+| A full sync next to streaming is killed, continued, killed again and continued | `r11_resume_twice.py`, without and with `--select` | 12/12, second run | 12/12, second run | 12/12, second run |
+| Paused reads with short cursor and session timeouts, `killAllSessions`, `killCursors` | `misc6/m6_idle.py` | - | 6/6 | - |
+| Rollback | `misc6/m6_rollback.py` | - | 4/4 | - |
+| x.509 client certificates, server certificate rotated, expired, replaced by one of another CA | `misc6/m6_tls.py` | - | 5/5 | - |
+| Connection to MongoDB held in both directions, in one direction, slow link | `misc6/m6_blackhole.py`, 3 runs | - | 13/13 | - |
+| Connection to Elasticsearch held past the takeover timeout | `misc6/m6_esblackhole.py` | - | 4/4 | - |
+| Typed ids as a setting | `t1_typed_ids.py` | - | 27/27 | - |
+| Upgrade from the released code | `upgrade/u1.py`, `u2.py`, `u3.py`, 4 runs | - | 27/27 | - |
+| Fencing: frozen worker, partitioned worker, requests delivered 90 s late, frozen full sync | `f1_fence.py`, `f4_idle.py` | - | 30/30 | - |
+| Rejected documents, error thresholds, write block, lag | `f2_health.py` | - | 8/8 | - |
+| Dead letter data stream with MongoDB as the source | `dead_letter/hardening/m1` to `m4` | - | 51/51 | - |
+
+93 scenario runs, 623 checks, all passed. Eight more runs are not in the table because a second run replaced them: the first runs of `r5_srv.py`, of `r7_tail.py` on 7.0 and of the six `r11_resume_twice.py` runs, see [Harness defects](#harness-defects).
+
+Not one check failed on the product. Two scenarios failed on their first run because of the harness and passed on the second, and a third passed without doing what it is for and was run again.
+
+The two TLS scenarios that did not finish in the last campaign ran: private CA on all three versions, client certificates and certificate rotation on 7.0.
+
+What the conversion changed was in these scenarios in particular. A change stream that is refused when it is opened: `r4_security.py auth` and the views and time series collections of `s2_semantics.py`. The temporary CA file that lives as long as the client: `r4_security.py tls`, `m6_tls.py`. `close()` and a job that is canceled while it waits for the server: the kill, takeover and fencing scenarios. The time limit around every read: `m6_blackhole.py`. A `mongod` that restarts under a full sync: the three `--action mongo` runs per version completed, and none of them met the case "Sessions are not supported", so the reconnect of defect 29 did not run in this pass.
+
+Kills and stops of the service in pass 2: 52 in the four kill scenarios, 18 in the job ladders, 31 in the resumable full sync and rolling oplog scenarios, 72 in the scenario that kills a full sync twice, and those of the takeover, dead worker, dead letter, upgrade and typed id scenarios. The resumable full syncs of 1,000,000 documents with the change stream were interrupted 1, 2 and 3 times where the script plans 8: the full sync was over after 169 to 252 s.
+
+Seen and not a failed check: every time a full sync is requested next to a running stream, the service logs an error with a traceback, "The streaming sync of connector ... has to stop before a full sync can start", and the full sync starts at the next poll, 25 to 30 s later.
+
+### Soak
+
+Three connectors on a three-member replica set (7.0), one service that reaches Elasticsearch 9.6.0 through the fault proxy, one connector with its stream selected. It ran alone, after the scenarios.
+
+| | |
+| --- | --- |
+| Duration | 241 minutes, 122 rounds |
+| Writes | 5,560,904 |
+| Faults | 11 `SIGKILL` and 11 `SIGINT` of the service, 12 `SIGKILL` during a full sync, 4 step-downs and 10 step-downs during a full sync, 8 primaries killed, 6 primaries and 1 secondary frozen, Elasticsearch hanging 5 times and 7 times during a full sync, answering 503 9 times, 429 9 times, slow 11 times, 10 full syncs next to streaming, 8 rounds without a fault |
+| Oracle | 122 of 122 rounds equal, no failed streaming job at a check, no restart of a streaming job counted. Half of the rounds converged within 1.4 s of the last write, nine in ten within 10.4 s, the slowest took 47.7 s |
+| Full syncs | 117 completed, none failed |
+| Clean stops | 11 of 11, in 2.1 to 7.5 s |
+| Memory of the service | 67 to 213 MB, see below |
+
+The memory is the resident set size of the service process that is running at the end of a round, read with `ps`. The soak stopped or killed the service 34 times, so no process was older than 7 rounds, about 14 minutes, and the series cannot show a slow leak. Per round, in MB:
+
+```
+122 109 119 119 135 135 125 127 155 164 155 159 132 157 157 178 150 143 109 157 107 114 114 154 146 131  94 113 118 130 213
+146 135 135 136 125 129 153 104 116 115 161 131 134 134 137 111 110 111 141 165  97 108 112 140 148 135 136 136 156 147 129
+ 98 144 104  67 101 115 115 109 116 120 122 134 134 117 128 127 139 119 119 118 106 111 111 108 104  99 111 118 173 141 115
+105 153 135 134 161 166 126 110 112 129 130 134 129 133 178 158 155 142 158 115 135 164 190 183 181 179 180 172 171
+```
+
+Mean per quarter of the run: 134, 133, 116, 146 MB. A straight line through the series rises by 3 MB per hour. By rounds since the process started, 0 to 7: 128, 133, 137, 139, 133, 142, 132, 134 MB. By fault: 170 MB after rounds in which Elasticsearch answered 503, 154 and 142 MB after rounds in which it hung, 99 to 140 MB after the others. The summary of the script compares the first five rounds (109 to 135 MB) with the last five (171 to 181 MB), which reads as growth of 55 MB. The last seven rounds are the highest stretch of the run and nothing like them comes before, so the series does not rule growth out either. The soak of the third round, with Motor, on Elasticsearch 8.19.14 and with a third of the writes, measured 51 to 140 MB.
+
+Open when this section was written: a run of 60 minutes of steady streaming without faults and a run of 60 minutes of replica set faults, each with one service process and `tracemalloc` snapshots after 3, 30 and 59 minutes, were started after the soak to settle this.
+
+The line "soak: 0 rounds passed, 0 failed" in the log of the campaign is a mistake of the campaign script, which counted records named `soak.round`. The records are named after the fault of the round. The soak counted 122 rounds, each with one oracle check per connector, 5,560,904 writes and the 34 kills and stops of the service listed above.
+
+### Harness defects
+
+- `r5_srv.py` failed on its first run: the connector never connected, "The DNS query name does not exist: _mongodb._tcp.cluster.mdbr.test.". The script points the resolver of the service process at its own DNS server, and it set `dns.resolver.default_resolver` only. The asynchronous client resolves through `dns.asyncresolver`, which has a default resolver of its own. The script now sets both.
+- `r7_tail.py` on 7.0 failed its step `tail` on the first run. The index was equal to the collection and no job failed. The condition that failed is `seconds > 3 * max(covers)`: the full sync has to take more than three times as long as the oplog covers, so that the run shows a full sync the oplog does not cover. The full sync took 160 s and the oplog covered at most 55 s, and 160 is not more than 165. The full sync has become faster, the oplog has not. `final_pass.sh` now runs the scenario with 2,500,000 documents, where it ran with 1,500,000: the second run on 7.0 took 259 s against 58 s, and 6.0 and 8.0 ran with the larger collection from the start.
+- `r11_resume_twice.py` ran 6 rounds per run and only the first of them did anything: in the others the full sync of 60,000 documents ended after 6 s, before the script saw a saved position to kill it at. The first position of a full sync is saved about 5 s after it starts. `final_pass.sh` now runs the scenario with 200,000 documents. The second runs did all 6 rounds on every version, 36 rounds with two kills each, every index equal while the full sync was unfinished and after it completed.
+- `final_pass.sh` takes `MDBH_ES_CONTAINER`, writes the state of that container after every scenario and stops when it is gone.
+- The setup of the MongoDB, streaming and dead letter harnesses starts Elasticsearch 9.6.0.
+
+### Elasticsearch 9.6.0
+
+Nothing in the harness or in the connector worked on 8.19.14 only. The job documents, the mappings of the job index, the write fence with external versions, `index.gc_deletes`, the dead letter data stream with its template and API keys, and the fault proxy behaved the same.
+
+### Not run
+
+- The prototype Elasticsearch with the streaming job endpoints (9.7.0-SNAPSHOT). It runs with security on and the MongoDB harness has no credentials, so this pass has no run against the API job store.
+- `bench_live.py` and `bench_backlog.py`. The measurements above replace them for this round.
+- `bigcoll/` ran, and its numbers do not repeat the third round. With a 256 MB cache and a container of 640 MB the read of 5,830,000 documents along `_id` ran at 19,500 to 20,700 documents per second, where the third round measured 221 to 712: the collection of this run fitted into the page cache of the container. Natural order read 426,644 documents per second. `m5_resume_source.py`, the one script there that checks something, passed: 600,000 documents in 7 attempts, none missing, none twice.
+- The cases of "Not tested" of the earlier rounds are still not tested.
+- Most scenarios ran once.
+
+### PostgreSQL scenario `s17` and the SQL sources
+
+`s17.py` of the PostgreSQL harness ran next to this pass, on PostgreSQL 17 and Elasticsearch 9.6.0 with direct job storage. It takes `SELECT` on a streamed table away while the catalog is discovered, once for one discovery and once for more than three. It is not a MongoDB scenario and its fix changes no MongoDB or framework code: `git diff --stat 6aaebe57 70b85fae` lists `connectors/sources/postgresql/datasource.py`, `connectors/sources/mssql/datasource.py`, `connectors/sources/mysql/binlog.py`, their four test files and one row in each of `docs/cdc/postgresql.md`, `mssql.md` and `mysql.md`. Pass 2 of the MongoDB scenarios therefore stands on 6aaebe57.
+
+- On 6aaebe57: 20 of 23 checks. The phase with one discovery passed, 8 of 8. The long phase failed 3 checks: the streaming job was claimed again while `SELECT` was revoked, the source raised `StreamingResyncRequired` ("table 'orders' does not exist anymore or user 'pghc' may not read it"), the stream went back to `snapshot: pending` without a position, and after the grant 1 row was missing and 172 were stale until a full sync. Severity medium: a stream loses its position, and the changes made meanwhile arrive only with the next full sync.
+- Fix 1b0f4c7b on the PostgreSQL piece: a table that still exists and that the user may not read fails the claim with a setup error and keeps the position. A table that no longer exists still asks for a full sync.
+- On 70b85fae: 23 of 23. The claim inside the revoke happened again and failed with "User 'pghc' may not read table 'orders', which is streamed. Grant it SELECT on the table, streaming then continues from its position". The position was kept and the index was equal to the tables 2 s after the grant, without a full sync.
+
+The other sources were read for the same path. SQL Server had it while streaming: the list of capture instances joins `sys.tables`, which leaves out a table the user has no privilege on, and a table without an instance asked for a full sync (fixed in 124117e7). MySQL had it in two places of the binary log reader, which ask `INFORMATION_SCHEMA` whether a table still exists (fixed in db395e6c). Both have unit tests and no run against a server. MongoDB does not have it: a revoked `find` or `changeStream` is error 13, which fails the job with the missing privilege and keeps the position, as `r4_security.py auth` shows.
+
+### Rerun
+
+```sh
+docker run -d --name mdbh-es -p 127.0.0.1:19750:9200 -e discovery.type=single-node -e xpack.security.enabled=false \
+  -e xpack.license.self_generated.type=trial -e ES_JAVA_OPTS="-Xms1g -Xmx1g" docker.elastic.co/elasticsearch/elasticsearch:9.6.0
+export MDBH_STOCK=1 ALLOW_ES_VERSION_MISMATCH=true MDBH_ES_CONTAINER=mdbh-es
+export MDBH_OLD_DIR=<checkout of main>/app/connectors_service
+cd app/connectors_service/tests/sources/fixtures/mongodb/hardening
+./final_pass.sh job fence nolongpoll misc6 typed upgrade single v7 v6.0 v8.0
+DLQ_ES_URL=<Elasticsearch 9.6.0 with security> ./final_pass.sh deadletter
+MDBH_IDLE=60 ../../../../../.venv/bin/python soak3.py --hours 4
+```
