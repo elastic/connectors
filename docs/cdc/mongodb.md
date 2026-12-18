@@ -14,7 +14,7 @@ The connector talks to MongoDB with the asynchronous client of PyMongo (`pymongo
 
 1. The connector opens a causally consistent session and sends `ping`. The `operationTime` of the answer is the start position.
 2. It reads the collection in `_id` order through the `_id` index, in chunks of 1000 documents, and writes every document. Each chunk is one `find` that starts after the last `_id` and is read in one answer of the server, at most 16 MB. After each chunk it yields a [checkpoint](../CHECKPOINTS.md) with the last `_id`, the start position and the number of documents read.
-3. When the read ends it deletes the documents of the index it did not read, and yields the position of the stream with its final checkpoint. It stays in the cursor of the connector, and the next claim of the streaming job of the connector, `<connector id>-streaming`, takes it as `streams.<stream>.start_position.state` and clears `position`.
+3. When the read ends it deletes the documents of the index it did not read, except documents without `_sync_snapshot` ([CHECKPOINTS.md](../CHECKPOINTS.md#deleting-documents)), and yields the position of the stream with its final checkpoint. It stays in the cursor of the connector, and the next claim of the streaming job of the connector, `<connector id>-streaming`, takes it as `streams.<stream>.start_position.state` and clears `position`.
 
 The position is taken before the read, so every change the read can have missed is at or after it. With a read preference that allows secondaries, the session makes a secondary that is behind wait until it has the start position.
 
@@ -257,9 +257,9 @@ Changing the setting changes the Elasticsearch `_id` of every document whose `_i
 Off to on:
 
 - Streaming stays off until a full sync with the setting on completed, because no position is stored. A streaming job before that fails with "Run a full sync" and writes nothing.
-- The full sync writes every document with a changed id under its new id. The documents with the old ids are deleted when the whole collection was read. Until then both copies are in the index, searches return those documents twice, and no document is missing.
+- The full sync writes every document with a changed id under its new id. The documents with the old ids are deleted when the whole collection was read, if a full sync of this version wrote them. Until then both copies are in the index, searches return those documents twice, and no document is missing. Documents a released version wrote have no `_sync_snapshot` and are never deleted by a full sync: run one full sync with the setting off before turning it on, which writes every document with the field, or delete the old ids by hand afterwards. The sync logs how many documents have no `_sync_snapshot`.
 - A full sync that fails or whose worker is killed deletes nothing. The next full sync continues it and deletes the old ids when it ends.
-- Every document of the index that the sync did not write is deleted, as before. That includes documents another writer put into the index.
+- Every document of the index that the sync did not write and that has `_sync_snapshot` is deleted. Documents without the field are kept: those of a released version, and documents another writer put into the index.
 - Documents with the `_id` `0`, `false`, `null` or `""` are indexed for the first time.
 - One exception to "no document is missing": a string `_id` that reads like the new id of another document of the collection, for example the string `int:1` next to the number 1. The number takes over the Elasticsearch document `int:1` when it is read, and the string is written as `string:int:1` when the read reaches the strings. In between the string document is not in the index.
 
@@ -284,7 +284,7 @@ Release note:
 
 What the upgrade does to a connector that exists:
 
-- The service adds `typed_document_ids` with the value off and `read_order` with its default when it first sees the connector. Nothing else changes: the ids stay, a full sync rewrites every document under the id it had and deletes what it did not read, as before.
+- The service adds `typed_document_ids` with the value off and `read_order` with its default when it first sees the connector. The ids stay, and a full sync rewrites every document under the id it had. One thing changes: a full sync only deletes documents that have `_sync_snapshot`, which a sync of this version writes. A document a released version wrote and whose MongoDB document is gone before the first full sync of this version stays in the index. That sync logs how many such documents there are, delete them with a query on `must_not: exists: _sync_snapshot` once it completed.
 - A sync job that was created before that runs with the setting off and the default read order. A full sync that was interrupted before that starts again from the first document, because the new settings count as a changed configuration.
 - The sync cursor of a connector from before this version has no `checkpoint` key and needs no migration.
 
