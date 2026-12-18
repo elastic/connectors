@@ -29,6 +29,7 @@ from connectors.sources.mysql.binlog import (
     UPDATE,
     BinlogError,
     BinlogResyncRequired,
+    BinlogTranslator,
     Commit,
     RowChange,
     RowChanges,
@@ -47,6 +48,7 @@ from connectors.sources.mysql.streaming import (
     uncommitted_transactions,
 )
 from connectors.sources.shared.database.generic_database import deconflicted_id
+from tests.sources.test_mysql_binlog import FakeSchema, query
 from tests.sources.test_sql_checkpointing import (
     MYSQL,
     FakeTable,
@@ -511,6 +513,32 @@ async def test_streaming_fails_without_removing_positions_for_other_errors(es, m
 
     assert job_index.source["status"] == JobStatus.ERROR.value
     assert "server id 7" in job_index.source["error"]
+    assert positions(mysql) == {"table:orders": START, "table:events": START}
+
+
+async def test_streaming_keeps_the_position_of_a_table_the_user_may_not_read(es, mysql):
+    await mysql.full()
+    translator = BinlogTranslator(
+        "shop",
+        ["orders", "events"],
+        START,
+        FakeSchema(tables=("orders",), sees_every_table=False),
+        Mock(),
+    )
+
+    def revoked():
+        try:
+            translator.handle(query("REVOKE SELECT ON shop.events FROM 'admin'@'%'"))
+        except (BinlogError, BinlogResyncRequired) as error:
+            return error
+
+    FakeReader.script = [revoked()]
+    job_index, task = start(mysql)
+    await task
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "can't see table 'events' anymore" in job_index.source["error"]
+    assert "full sync" not in job_index.source["error"]
     assert positions(mysql) == {"table:orders": START, "table:events": START}
 
 

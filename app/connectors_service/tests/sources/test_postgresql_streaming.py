@@ -1694,7 +1694,6 @@ async def test_streaming_needs_a_full_sync_when_the_slot_is_lost_while_it_runs(
             "type of a primary key column changed",
         ),
         (lambda database: database.data.pop("a"), "does not exist anymore"),
-        (lambda database: database.hidden.add("a"), "may not read it"),
         (
             lambda database: database.publication["tables"].discard(("public", "a")),
             "does not contain the table anymore",
@@ -3282,3 +3281,22 @@ async def test_streaming_hashes_an_over_long_deconflicted_id_as_the_full_sync_do
 
     assert set(es.docs) == {updated}
     assert es.docs[updated]["public_user_name"] == "changed"
+
+
+async def test_streaming_keeps_the_position_of_a_table_the_user_may_not_read(
+    es, connector_index, database
+):
+    """A table whose SELECT is taken away for a while is still the table the position belongs to."""
+    database.data = {"a": table(1), "b": table(1)}
+    await prepared(es, connector_index, database, "a", "b")
+    database.hidden.add("a")
+
+    error = await failed_streaming(connector_index)
+
+    assert "may not read table 'a'" in error
+    assert "full sync" not in error
+    entry = stream_entry(connector_index, "a")
+    assert entry.get("snapshot") != "pending"
+    assert (entry.get("start_position") or {"state": True})["state"] is not None
+    assert position(connector_index, "a") == "0/1000"
+    assert position(connector_index, "b") == "0/1000"
