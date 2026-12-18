@@ -6,6 +6,7 @@
 """Tests the Github source class methods"""
 
 import json
+import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from http import HTTPStatus
@@ -1065,10 +1066,14 @@ async def test_graphql_reraises_rate_limiting_error_on_rate_limited_query_error(
 @patch("connectors.sources.github.client.get_jwt", Mock(return_value="jwt"))
 async def test_github_app_get_reraises_rate_limiting_error():
     async with create_github_source(auth_method=GITHUB_APP) as source:
-        source.github_client._get_retry_after = AsyncMock(return_value=0)
         source.github_client._get_client._make_request = AsyncMock(
-            side_effect=gidgethub.RateLimitExceeded(rate_limit=None)
+            side_effect=gidgethub.RateLimitExceeded(
+                rate_limit=gidgethub.sansio.RateLimit(
+                    limit=5000, remaining=0, reset_epoch=0
+                )
+            )
         )
+        source.github_client._sleeps.sleep = AsyncMock()
         with pytest.raises(RateLimitingError):
             await source.github_client._github_app_get("/app")
 
@@ -2860,3 +2865,42 @@ async def test_fetch_repos_batch_empty_list():
     async with create_github_source() as source:
         results = await source.github_client._fetch_repos_batch([])
         assert results == {}
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+@pytest.mark.parametrize("operation", ["ping", "installations", "access_token"])
+async def test_github_app_exhausted_rate_limit_before_installation_token(operation):
+    # No installation token exists yet, so the /rate_limit lookup is unavailable:
+    # the reset time must come from the rate-limited response itself.
+    async with create_github_source(auth_method=GITHUB_APP) as source:
+        client = source.github_client
+        assert client._installation_access_token is None
+        client._sleeps.sleep = AsyncMock()
+        client._get_client._request = AsyncMock(
+            return_value=raw_github_response(
+                403,
+                {"message": "API rate limit exceeded"},
+                **{
+                    "x-ratelimit-limit": "5000",
+                    "x-ratelimit-remaining": "0",
+                    "x-ratelimit-reset": str(int(time.time()) + 600),
+                },
+            )
+        )
+        client._installation_id = 1
+        with (
+            patch("connectors.sources.github.client.get_jwt", return_value="jwt"),
+            patch("gidgethub.apps.get_jwt", return_value="jwt"),
+            pytest.raises(RateLimitingError),
+        ):
+            if operation == "ping":
+                await client.ping()
+            elif operation == "installations":
+                async for _ in client.get_installations():
+                    pass
+            else:
+                await client._update_installation_access_token()
+
+        client._sleeps.sleep.assert_awaited()
+        assert 500 < client._sleeps.sleep.await_args.args[0] <= 610
