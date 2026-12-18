@@ -1223,11 +1223,14 @@ class PostgreSQLDataSource(SqlDocumentIds):
                 unprepared.append(stream)
                 continue
             identity = identities.get(table)
-            if identity is None or table not in readable:
+            if identity is None:
                 raise StreamingResyncRequired(
-                    stream,
-                    f"table '{table}' does not exist anymore or user '{self.postgresql_client.user}' may not read it",
+                    stream, f"table '{table}' does not exist anymore"
                 )
+            if table not in readable:
+                # The table is still the one the position belongs to, so the position is kept until the user can read it again.
+                msg = f"User '{self.postgresql_client.user}' may not read table '{table}', which is streamed. Grant it SELECT on the table, streaming then continues from its position."
+                raise StreamingSetupError(msg)
             key = primary_key(readable[table])
             if identity.oid != state.get("oid"):
                 raise StreamingResyncRequired(
