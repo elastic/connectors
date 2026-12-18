@@ -33,7 +33,13 @@ from elasticsearch import (
 )
 
 from connectors.catalog import selection_fingerprint
-from connectors.checkpoints import SyncCheckpoints, unfinished_snapshot_id
+from connectors.checkpoints import (
+    SyncCheckpoints,
+    destination_documents,
+    has_uuids,
+    same_index,
+    unfinished_snapshot_id,
+)
 from connectors.config import (
     DEFAULT_CHECKPOINT_INTERVAL,
     DEFAULT_CHECKPOINT_MAX_DOCS,
@@ -233,6 +239,8 @@ class SyncJobRunner:
         self._rejected_reported = 0
         self._health_logged_at = time.monotonic()
         self._lag_warned_at = None
+        # The last position the source yielded, `None` once it yielded something after it.
+        self._newest_position = None
         self.running = False
         self._enable_bulk_operations_logging = self.bulk_options.get(
             "enable_operations_logging"
@@ -402,7 +410,7 @@ class SyncJobRunner:
         self.checkpoints = await self._load_checkpoints()
         streaming = self.sync_job.job_type == JobType.STREAMING
         if self.checkpoints is not None and streaming:
-            self._require_snapshots_of_destination()
+            await self._require_snapshots_of_destination()
             self._saved_position = self.sync_job.position
             self.data_provider.set_streaming_position(self._saved_position)
             self.data_provider.set_checkpoints(
@@ -460,19 +468,28 @@ class SyncJobRunner:
                 ),
             )
 
-    def _require_snapshots_of_destination(self):
+    async def _require_snapshots_of_destination(self):
         """The position follows snapshots that a full sync wrote to one index, so another index does not hold what it continues."""
         destination = self.checkpoints.destination
+        started = list(self.sync_job.started_streams())
         moved = [
             name
-            for name in self.sync_job.started_streams()
-            if destination is None
-            or destination_of(self.sync_job.streams[name]) != destination
+            for name in started
+            if not same_index(destination_of(self.sync_job.streams[name]), destination)
         ]
         if moved:
             raise StreamingResyncRequired(
                 moved,
                 f"the index {self.sync_job.index_name} is not the one the last full sync wrote to",
+            )
+        if not started or has_uuids(destination):
+            return
+        # Without UUIDs an index that was created again looks the same, except that it is empty.
+        documents = destination_documents(self.connector.sync_cursor, destination)
+        if documents and await self.connector.document_count() == 0:
+            raise StreamingResyncRequired(
+                started,
+                f"the index {self.sync_job.index_name} is empty and the last full sync left {documents} documents in it",
             )
 
     async def _watch_job(self, job_type):
@@ -718,8 +735,13 @@ class SyncJobRunner:
         if self.checkpoints is not None:
             source_time = self.checkpoints.applied_source_time() if streaming else None
             checkpoint_at = self.checkpoints.acknowledged_at
+        caught_up = False
         if source_time is not None:
             lag = round(max(now - source_time, 0), 3)
+            # A source that says it read everything and then goes silent is behind by an unknown amount.
+            caught_up = self._caught_up() and not (threshold and lag > threshold)
+            if caught_up:
+                lag = 0
         if checkpoint_at is not None:
             checkpoint_age = round(max(now - checkpoint_at, 0), 3)
 
@@ -753,6 +775,7 @@ class SyncJobRunner:
             "job_status": job_status.value,
             "updated_at": iso_utc(),
             "lag_seconds": lag,
+            "caught_up": caught_up,
             "source_time": _iso(source_time),
             "last_checkpoint_at": _iso(checkpoint_at),
             "last_checkpoint_age_seconds": checkpoint_age,
@@ -762,6 +785,15 @@ class SyncJobRunner:
             "recently_rejected_document_count": recently_rejected,
             "write_epoch": self._write_epoch(),
         }
+
+    def _caught_up(self):
+        """Whether the source had nothing newer than its last position and everything up to it is acknowledged."""
+        newest = self._newest_position
+        return (
+            newest is not None
+            and newest.caught_up
+            and self.checkpoints.streams.get(POSITION_STREAM) is newest
+        )
 
     def _log_health(self, health):
         now = time.monotonic()
@@ -815,9 +847,11 @@ class SyncJobRunner:
     async def _destination(self, client):
         """Changes when the index name changes, the index is created again or an alias gets other indices.
 
-        `None` if the index does not exist or has no UUID.
+        The index name alone where Elasticsearch names no UUIDs, `None` if the index does not exist.
         """
         uuids = await client.get_index_uuids(self.sync_job.index_name)
+        if uuids is None:
+            return self.sync_job.index_name
         if not uuids:
             return None
         return f"{self.sync_job.index_name}/{','.join(sorted(uuids.values()))}"
@@ -1423,6 +1457,12 @@ class SyncJobRunner:
             and self.sync_orchestrator is not None
             and self.data_provider
         ):
+            if self.sync_job.job_type == JobType.FULL and not has_uuids(
+                self.checkpoints.destination
+            ):
+                self.checkpoints.destination_documents = (
+                    await self.connector.document_count()
+                )
             # A job that is completed while the cursor still has its snapshot would be continued by the next full sync, which then reads nothing.
             try:
                 await self._save_cursor(
@@ -1621,17 +1661,20 @@ class SyncJobRunner:
         try:
             async for item in docs:
                 if isinstance(item, StreamPosition):
-                    yield Checkpoint(
+                    self._newest_position = Checkpoint(
                         POSITION_STREAM,
                         item.state,
                         complete=True,
                         source_time=item.source_time,
+                        caught_up=item.caught_up,
                     )
+                    yield self._newest_position
                     # Everything yielded so far is covered by this position, so the job can end here.
                     if self._stopping:
                         return
                     continue
 
+                self._newest_position = None
                 self._job_streams.count(item)
                 yield item
         finally:
