@@ -53,6 +53,8 @@ from pymysqlreplication.row_event import (
 )
 from pymysqlreplication.util.bytes import decode_decimal
 
+from connectors.sources.mysql.queries import MySQLQueries
+
 GTID = "gtid"
 FILE = "file"
 POSITION = "pos"
@@ -696,6 +698,12 @@ class ServerSchema:
         )
         return {row[0] for row in rows}
 
+    def sees_every_table(self):
+        """Whether a table that INFORMATION_SCHEMA does not list is certain to be gone."""
+        return bool(
+            self._query(MySQLQueries().can_select_every_table(), (self._database,))
+        )
+
     def local_time(self, instants):
         placeholders = ", ".join(["FROM_UNIXTIME(%s)"] * len(instants))
         return list(self._query(f"SELECT {placeholders}", instants)[0])
@@ -901,12 +909,23 @@ class BinlogTranslator:
             if schema == self._database or kind is not None:
                 missing = sorted(self._tables - self._schema.existing_tables())
                 if missing:
-                    msg = f"table '{missing[0]}' does not exist anymore"
-                    raise BinlogResyncRequired(msg, missing[0])
+                    raise self._table_gone(missing[0])
 
         if self._in_transaction:
             return []
         return [self._commit(log_file, log_pos)]
+
+    def _table_gone(self, table):
+        if self._schema.sees_every_table():
+            return BinlogResyncRequired(
+                f"table '{table}' does not exist anymore", table
+            )
+        # INFORMATION_SCHEMA leaves out the tables this user has no privilege on.
+        return BinlogError(
+            f"The user can't see table '{table}' anymore, which is streamed. It was dropped or the user lost its privileges on it. "
+            "Grant the user SELECT on the table, streaming then continues from its position. "
+            "If the table was dropped, grant the user SELECT on the whole database so the stream can tell."
+        )
 
     def _table_map(self, event):
         table = event.table
@@ -945,8 +964,7 @@ class BinlogTranslator:
         else:
             known = self._schema.columns(table)
             if not known:
-                msg = f"table '{table}' does not exist anymore"
-                raise BinlogResyncRequired(msg, table)
+                raise self._table_gone(table)
             complete_columns(table, columns, known)
             names = [
                 None if known_column.invisible else known_column.name

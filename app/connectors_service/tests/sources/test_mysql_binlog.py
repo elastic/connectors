@@ -64,6 +64,7 @@ from connectors.sources.mysql.binlog import (
     quoted_values,
     statement_tables,
 )
+from connectors.sources.mysql.queries import MySQLQueries
 
 SERVER = "3e11fa47-71ca-11e1-9e33-c80aa9429562"
 OTHER_SERVER = "7c5f228e-f8cd-11f1-96b4-5e8e52681f2d"
@@ -423,6 +424,8 @@ def test_server_schema_reads_columns_tables_and_local_times():
             ("secret", "int", "int", None, "", "INVISIBLE"),
         ],
         [("orders",), ("events",)],
+        [(1,)],
+        [],
         [(datetime(2026, 1, 1, 1), datetime(2026, 7, 1, 2))],
     ]
     connection = MagicMock()
@@ -433,13 +436,14 @@ def test_server_schema_reads_columns_tables_and_local_times():
         schema = ServerSchema(settings, DATABASE)
         columns = schema.columns("orders")
         tables = schema.existing_tables()
+        sees_every_table = [schema.sees_every_table(), schema.sees_every_table()]
         times = schema.local_time([1, 2])
         schema.close()
         schema.close()
 
     connect.assert_called_once_with(**settings, autocommit=True)
     # The connection is checked before it is used again.
-    assert connection.ping.call_count == 2
+    assert connection.ping.call_count == 4
     connection.close.assert_called_once()
     assert columns == [
         schema_column("id", "bigint", "bigint unsigned", primary=True),
@@ -447,9 +451,14 @@ def test_server_schema_reads_columns_tables_and_local_times():
         schema_column("secret", "int", invisible=True),
     ]
     assert tables == {"orders", "events"}
+    assert sees_every_table == [True, False]
     assert times == [datetime(2026, 1, 1, 1), datetime(2026, 7, 1, 2)]
     assert cursor.execute.call_args_list[0].args[1] == (DATABASE, "orders")
     assert cursor.execute.call_args_list[2].args == (
+        MySQLQueries().can_select_every_table(),
+        (DATABASE,),
+    )
+    assert cursor.execute.call_args_list[4].args == (
         "SELECT FROM_UNIXTIME(%s), FROM_UNIXTIME(%s)",
         [1, 2],
     )
@@ -502,15 +511,21 @@ def query(text, schema=DATABASE):
 
 
 class FakeSchema:
-    def __init__(self, columns=None, tables=("orders", "events")):
+    def __init__(
+        self, columns=None, tables=("orders", "events"), sees_every_table=True
+    ):
         self.table_columns = columns or {}
         self.tables = set(tables)
+        self.every_table_visible = sees_every_table
 
     def columns(self, table):
         return self.table_columns.get(table, [])
 
     def existing_tables(self):
         return self.tables
+
+    def sees_every_table(self):
+        return self.every_table_visible
 
     def local_time(self, instants):
         return [datetime.utcfromtimestamp(instant) for instant in instants]
@@ -801,6 +816,17 @@ def test_translator_needs_a_resync_when_a_table_is_gone_after_ddl():
     assert e.value.table == "events"
 
 
+def test_translator_fails_without_a_resync_when_a_table_may_be_hidden_from_the_user():
+    """A user without SELECT on the whole database does not see a table it lost its privilege on."""
+    t = translator(schema=FakeSchema(tables=("orders",), sees_every_table=False))
+
+    with pytest.raises(BinlogError, match="can't see table 'events' anymore"):
+        t.handle(query("REVOKE SELECT ON shop.events FROM 'admin'@'%'"))
+
+    with pytest.raises(BinlogResyncRequired, match="table 'events' was dropped"):
+        t.handle(query("DROP TABLE events"))
+
+
 def test_translator_commits_after_ddl_and_reads_the_columns_again():
     t = translator()
     t.handle(table_map())
@@ -991,6 +1017,13 @@ def test_translator_needs_a_resync_when_an_unnamed_table_is_gone():
     t = translator(schema=FakeSchema())
 
     with pytest.raises(BinlogResyncRequired, match="does not exist anymore"):
+        t.handle(table_map(columns=[unnamed(FIELD_TYPE.LONG)]))
+
+
+def test_translator_fails_without_a_resync_when_an_unnamed_table_may_be_hidden_from_the_user():
+    t = translator(schema=FakeSchema(sees_every_table=False))
+
+    with pytest.raises(BinlogError, match="can't see table 'orders' anymore"):
         t.handle(table_map(columns=[unnamed(FIELD_TYPE.LONG)]))
 
 
