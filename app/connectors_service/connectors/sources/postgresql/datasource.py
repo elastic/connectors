@@ -1276,6 +1276,13 @@ class PostgreSQLDataSource(SqlDocumentIds):
                 missing,
                 f"publication '{replication.name}' does not contain the table anymore",
             )
+        unpublished = await replication.unpublished_operations()
+        if unpublished:
+            raise StreamingResyncRequired(
+                [table.stream for table in tables],
+                f"publication '{replication.name}' no longer publishes {', '.join(unpublished)}, so the index lacks such changes made since. "
+                f"The next full sync runs this, or run it before: {replication.publish_everything()}",
+            )
         await replication.check_row_filters({table.name for table in tables})
         return tables
 
@@ -1371,7 +1378,8 @@ class PostgreSQLDataSource(SqlDocumentIds):
                     yield StreamTruncated(event.table.stream)
                 else:
                     if time.monotonic() - checked >= TABLE_CHECK_SECONDS:
-                        # A table that was dropped, created again or taken out of the publication sends no change that says so.
+                        # A table that was dropped, created again or taken out of the publication sends no change that says so,
+                        # and neither does a publication that stops publishing a kind of change.
                         await self._streamed_tables()
                         checked = time.monotonic()
                     yield StreamPosition(

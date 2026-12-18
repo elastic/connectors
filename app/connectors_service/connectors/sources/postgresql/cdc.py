@@ -47,6 +47,8 @@ STATUS_INTERVAL = 10
 RETRY_INTERVAL = 2
 MAX_RETRY_INTERVAL = 30
 
+# What a publication has to publish, in the order of the columns of `pg_publication`.
+PUBLISHED_OPERATIONS = ("insert", "update", "delete", "truncate")
 # pg_class.relpersistence of a table that is neither unlogged nor temporary.
 PERMANENT = "p"
 
@@ -333,6 +335,23 @@ class LogicalReplication:
             if schema == self._client.schema
         }
 
+    def publish_everything(self):
+        """The statement that makes the publication publish every kind of change."""
+        return f"ALTER PUBLICATION {quote_identifier(self.name)} SET (publish = '{', '.join(PUBLISHED_OPERATIONS)}')"
+
+    async def unpublished_operations(self):
+        """The kinds of change the publication does not publish, which streaming would never see."""
+        rows = await self._rows(
+            self._client.queries.publication_operations(name=self.name)
+        )
+        if not rows:
+            return []
+        return [
+            operation
+            for operation, published in zip(PUBLISHED_OPERATIONS, rows[0], strict=True)
+            if not published
+        ]
+
     async def check_row_filters(self, tables):
         """Raises if the publication leaves out rows of `tables`, whose changes streaming would never see."""
         filtered = sorted(
@@ -375,9 +394,7 @@ class LogicalReplication:
 
         ((all_tables, publishes_everything),) = rows
         if not publishes_everything:
-            await self._change_publication(
-                f"ALTER PUBLICATION {name} SET (publish = 'insert, update, delete, truncate')"
-            )
+            await self._change_publication(self.publish_everything())
         if all_tables:
             return
 

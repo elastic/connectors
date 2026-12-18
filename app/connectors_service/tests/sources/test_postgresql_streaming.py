@@ -284,6 +284,16 @@ class FakeReplicatedDatabase(FakeDatabase):
             if self.publication is None:
                 return []
             return [(self.publication["all"], self.publication["complete"])]
+        if query == queries.publication_operations(name=NAME):
+            if self.publication is None:
+                return []
+            unpublished = self.publication.get("unpublished", ())
+            return [
+                tuple(
+                    self.publication["complete"] and operation not in unpublished
+                    for operation in ("insert", "update", "delete", "truncate")
+                )
+            ]
         if query == queries.publication_tables(name=NAME):
             return sorted(self.publication["tables"])
         for name in SLOTS:
@@ -341,6 +351,7 @@ class FakeReplicatedDatabase(FakeDatabase):
             self.publication = {"all": False, "complete": True, "tables": set()}
         if "publish =" in statement:
             self.publication["complete"] = True
+            self.publication.pop("unpublished", None)
         else:
             names = statement.split(" TABLE ", 1)[1].split(", ")
             self.publication["tables"] = {
@@ -1069,6 +1080,35 @@ async def test_interrupted_full_sync_continues_with_its_slot(
     assert set(es.docs) == ids("a", 1, 2, 3, 4)
 
 
+async def test_continued_full_sync_reads_an_unfinished_table_outside_the_slot_from_its_start(
+    es, connector_index, database
+):
+    database.data = {"a": table(1, 2, 3, 4), "b": table(1, 2, 3, 4)}
+    select(connector_index, streaming=["a"], full=["b"])
+    es.hold("xe_public_b_3")
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(
+        lambda: (
+            (
+                (snapshot_streams(connector_index).get(stream("b")) or {}).get("state")
+                or {}
+            ).get("pk")
+            == ["2"]
+        )
+    )
+    await crash(job, connector_index, es)
+    assert snapshot_streams(connector_index)[stream("a")]["complete"] is True
+    # The key of row 4 moves in front of the saved key while no sync runs, and no slot repeats that for `b`.
+    database.data["b"].rows[-1]["id"] = 0
+    database.read_ids.clear()
+
+    await full_sync(connector_index)
+
+    assert database.read_ids == ["b_0", "b_1", "b_2", "b_3"]
+    assert set(es.docs) == ids("a", 1, 2, 3, 4) | ids("b", 0, 1, 2, 3)
+
+
 @pytest.mark.parametrize(
     "slot",
     [
@@ -1743,6 +1783,67 @@ async def test_streaming_notices_a_table_that_changed_without_a_change_in_the_lo
     assert reason in job_index.source["error"]
     assert stream_entry(connector_index, "a")["snapshot"] == "pending"
     assert position(connector_index, "b") == "0/1100"
+
+
+PUBLISH_EVERYTHING = (
+    f"ALTER PUBLICATION \"{NAME}\" SET (publish = 'insert, update, delete, truncate')"
+)
+
+
+@pytest.mark.parametrize(
+    "unpublished, named",
+    [
+        ({"insert"}, "insert"),
+        ({"update"}, "update"),
+        ({"delete"}, "delete"),
+        ({"truncate"}, "truncate"),
+        ({"delete", "truncate"}, "delete, truncate"),
+    ],
+)
+async def test_streaming_needs_a_full_sync_when_the_publication_no_longer_publishes_an_operation(
+    es, connector_index, database, unpublished, named
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.publication["unpublished"] = unpublished
+
+    error = await failed_streaming(connector_index)
+
+    assert f"publication '{NAME}' no longer publishes {named}" in error
+    assert PUBLISH_EVERYTHING in error
+    assert database.started_from == []
+    assert position(connector_index, "a") is None
+
+
+async def test_streaming_notices_a_publication_that_stops_publishing_deletes_while_it_runs(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.changes(Keepalive(0x1100, False), QUIET)
+    with patch("connectors.sources.postgresql.datasource.TABLE_CHECK_SECONDS", 0):
+        _, job_index, task = start_streaming(connector_index)
+        await streamed(connector_index, database, 0x1100)
+        database.publication["unpublished"] = {"delete"}
+        database.changes(Keepalive(0x1200, False), QUIET)
+        await task
+
+    assert "no longer publishes delete" in job_index.source["error"]
+    assert PUBLISH_EVERYTHING in job_index.source["error"]
+    assert position(connector_index, "a") is None
+
+
+async def test_full_sync_makes_its_publication_publish_every_operation_again(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.publication["complete"] = False
+
+    await full_sync(connector_index)
+
+    assert PUBLISH_EVERYTHING in database.executed
+    assert position(connector_index, "a") is not None
 
 
 @pytest.mark.parametrize(

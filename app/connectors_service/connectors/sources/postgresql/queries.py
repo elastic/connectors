@@ -348,6 +348,13 @@ class PostgreSQLQueries(Queries):
             f"FROM pg_publication WHERE pubname = {literal(kwargs['name'])}"
         )
 
+    def publication_operations(self, **kwargs):
+        """Query to get whether a publication publishes inserts, updates, deletes and truncates"""
+        return (
+            f"SELECT pubinsert, pubupdate, pubdelete, pubtruncate "
+            f"FROM pg_publication WHERE pubname = {literal(kwargs['name'])}"
+        )
+
     def publication_tables(self, **kwargs):
         return (
             f"SELECT CAST(schemaname AS text), CAST(tablename AS text) "
