@@ -204,6 +204,8 @@ Proof of concept. These sources sync like PostgreSQL: the same streams, checkpoi
 
 A row comparison `(cursor, key) > (last cursor, last key)` is written out with `OR`, which all three understand.
 
+These sources read every page in its own statement, and an interrupted full sync continues an unfinished table after the saved key, where PostgreSQL reads it again from its start. A row whose key moves across the reader or the saved key is missed and its document deleted, or it is indexed under both keys, until the next full sync.
+
 When a synced table is no longer listed and the user cannot see tables it has no privilege on, the connector cannot tell a dropped table from a hidden one. The sync fails and deletes nothing. Grant the privilege from the table above, or list the tables to sync in `tables`: a table that is listed and cannot be read fails the sync, and one that is no longer listed has its documents deleted.
 
 An advanced sync rule query of MySQL or SQL Server that does not return its id columns, or whose tables have no primary key while the rule has no `id_columns`, fails the sync and deletes nothing, as for PostgreSQL. A query that runs and returns no rows is complete, so its documents are deleted.
