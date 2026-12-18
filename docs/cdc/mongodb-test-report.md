@@ -941,7 +941,14 @@ The memory is the resident set size of the service process that is running at th
 
 Mean per quarter of the run: 134, 133, 116, 146 MB. A straight line through the series rises by 3 MB per hour. By rounds since the process started, 0 to 7: 128, 133, 137, 139, 133, 142, 132, 134 MB. By fault: 170 MB after rounds in which Elasticsearch answered 503, 154 and 142 MB after rounds in which it hung, 99 to 140 MB after the others. The summary of the script compares the first five rounds (109 to 135 MB) with the last five (171 to 181 MB), which reads as growth of 55 MB. The last seven rounds are the highest stretch of the run and nothing like them comes before, so the series does not rule growth out either. The soak of the third round, with Motor, on Elasticsearch 8.19.14 and with a third of the writes, measured 51 to 140 MB.
 
-Open when this section was written: a run of 60 minutes of steady streaming without faults and a run of 60 minutes of replica set faults, each with one service process and `tracemalloc` snapshots after 3, 30 and 59 minutes, were started after the soak to settle this.
+Two runs after the soak looked for a leak, each with one service process that was never restarted and with `tracemalloc` snapshots after 3, 30 and 59 minutes, on 70b85fae, whose MongoDB and framework code is that of 6aaebe57.
+
+| Run | Python heap at 3, 30, 59 minutes | Objects the collector tracks | Resident set size |
+| --- | --- | --- | --- |
+| 61 minutes of streaming at 300 writes per second, no fault, 6 of 6 checks equal | 58.7, 64.3, 63.1 MB | 108,913, 119,604, 110,241 | 185 to 197 MB in the first 20 minutes, then steps between about 225 and 450 MB in both directions |
+| 61 minutes of replica set faults, 31 rounds (8 step-downs, 8 primaries killed, 8 primaries and 7 secondaries frozen), 31 of 31 equal | 64.4, 67.9, 66.4 MB | 117,475, 141,898, 117,427 | 293 to 498 MB, the first five rounds 372 to 378, the last five 293 to 476 |
+
+The Python heap and the number of objects do not grow, with or without reconnects: no client, task or buffer is kept. The resident set size is higher than in the soak because `tracemalloc` is on, and it moves in steps of about 200 MB up and down (442, 320, 226 MB within one check of the first run), which is memory the allocator holds and gives back, and the snapshots themselves raise it (traced peak 98.7 and 104.2 MB). What these runs do not show is the resident set size of an untraced process over hours: that needs a soak that does not restart the service, which no scenario does. It stays an open observation, and no defect is counted for it.
 
 The line "soak: 0 rounds passed, 0 failed" in the log of the campaign is a mistake of the campaign script, which counted records named `soak.round`. The records are named after the fault of the round. The soak counted 122 rounds, each with one oracle check per connector, 5,560,904 writes and the 34 kills and stops of the service listed above.
 
