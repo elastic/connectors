@@ -994,8 +994,8 @@ class Extractor:
                 if TIMESTAMP_FIELD not in doc:
                     doc[TIMESTAMP_FIELD] = iso_utc()
 
-                if self.checkpoints is not None and self.checkpoints.snapshot_id:
-                    doc[SNAPSHOT_FIELD] = self.checkpoints.snapshot_id
+                if self.checkpoints is not None:
+                    doc[SNAPSHOT_FIELD] = self.checkpoints.marker
 
                 # if we need to call lazy_download we push it in lazy_downloads
                 if self.content_extraction_enabled and lazy_download is not None:
@@ -1037,13 +1037,24 @@ class Extractor:
 
         query = self.checkpoints.sweep_query()
         if query is None:
-            self._logger.info(
-                "Not deleting documents: no stream was enumerated completely or too many writes failed"
+            reason = (
+                "no stream was enumerated completely or too many writes failed"
+                if self.checkpoints.streams
+                else "the sync read no stream, check which tables or collections are selected"
             )
+            self._logger.info(f"Not deleting documents: {reason}")
             return
 
         # Without a refresh the search still returns the old copy of a document this sync rewrote.
         await self.client.refresh(self.index)
+        unmarked = await self.client.count_documents(
+            self.index, {"bool": {"must_not": [{"exists": {"field": SNAPSHOT_FIELD}}]}}
+        )
+        if unmarked:
+            self._logger.warning(
+                f"{unmarked} documents have no '{SNAPSHOT_FIELD}' field and are never deleted by a full sync. "
+                "They were written before the field existed or by an ingest pipeline that removes it"
+            )
         snapshot_id = self.checkpoints.snapshot_id
         if (
             self.checkpoints.expects_snapshot_documents()
