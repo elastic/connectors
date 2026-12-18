@@ -22,6 +22,7 @@ from elasticsearch import ApiError, AuthorizationException, ConflictError, NotFo
 
 from connectors.checkpoints import (
     CHECKPOINT_KEY,
+    NO_SNAPSHOT,
     SNAPSHOT_FIELD,
     SyncCheckpoints,
     same_index,
@@ -102,6 +103,8 @@ def _matches(doc, query):
         case "terms":
             ((field, values),) = body.items()
             return doc.get(field) in values
+        case "exists":
+            return body["field"] in doc
         case "bool":
             return all(_matches(doc, q) for q in body.get("filter", [])) and not any(
                 _matches(doc, q) for q in body.get("must_not", [])
@@ -131,6 +134,7 @@ class FakeElasticsearch:
         self.before_bulk = None
         self.item_error = None
         self.gc_deletes = 60
+        self.unmarked_ids = set()
         self._held = {}
         self._failed = []
 
@@ -214,7 +218,10 @@ class FakeElasticsearch:
             self.versions[doc_id] = version
         existed = doc_id in self.docs
         doc = body["doc"] if op == OP_UPDATE else body
-        doc = {k: v for k, v in doc.items() if k not in self.removed_fields}
+        removed = self.removed_fields + (
+            (SNAPSHOT_FIELD,) if doc_id in self.unmarked_ids else ()
+        )
+        doc = {k: v for k, v in doc.items() if k not in removed}
         self.docs[doc_id] = (self.docs.get(doc_id, {}) if op == OP_UPDATE else {}) | doc
         return item | {
             "status": 200 if existed else 201,
@@ -1121,6 +1128,66 @@ async def test_nothing_is_deleted_without_a_complete_stream(
     assert job_index.source["deleted_document_count"] == 0
 
 
+async def test_full_sync_that_reads_no_stream_deletes_nothing(
+    es, connector_index, source, caplog
+):
+    source.tables = {}
+    es.seed(previously_synced("t", 1, 2))
+
+    with caplog.at_level("INFO"):
+        _, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert set(es.docs) == ids("t", 1, 2)
+    assert job_index.source["deleted_document_count"] == 0
+    assert "Not deleting documents: the sync read no stream" in caplog.text
+
+
+async def test_document_whose_marker_the_pipeline_removed_is_kept(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2)}
+    es.seed(previously_synced("t", 9))
+    es.unmarked_ids = {"t-2"}
+
+    await run_job(connector_index)
+
+    assert set(es.docs) == ids("t", 1, 2)
+
+
+async def test_documents_without_a_marker_are_kept_and_counted(
+    es, connector_index, source, caplog
+):
+    source.tables = {"t": rows(1)}
+    es.seed(
+        previously_synced("t", 9)
+        | {
+            "t-7": {"id": "t-7", STREAM_FIELD: "t"},
+            "t-8": {"id": "t-8", STREAM_FIELD: "t"},
+        }
+    )
+
+    with caplog.at_level("WARNING"):
+        await run_job(connector_index)
+
+    assert set(es.docs) == ids("t", 1, 7, 8)
+    assert caplog.text.count(f"2 documents have no '{SNAPSHOT_FIELD}' field") == 1
+
+
+async def test_full_sync_deletes_what_an_incremental_sync_wrote(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2)}
+    await run_job(connector_index)
+    source.changes = [("t", 3, OP_INDEX, {"title": "new"})]
+    await run_job(connector_index, job_type=JobType.INCREMENTAL)
+    assert es.docs["t-3"][SNAPSHOT_FIELD] == NO_SNAPSHOT
+
+    await run_job(connector_index)
+
+    assert set(es.docs) == ids("t", 1, 2)
+
+
 async def test_emptied_source_deletes_everything(es, connector_index, source):
     source.tables = {"t": {}}
     es.seed(previously_synced("t", 1, 2))
@@ -1222,23 +1289,30 @@ def test_incremental_sync_starts_from_the_last_sync():
 def test_sweep_query_covers_complete_streams():
     checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint", DESTINATION)
     stale = {"term": {SNAPSHOT_FIELD: checkpoints.snapshot_id}}
+    marked = {"exists": {"field": SNAPSHOT_FIELD}}
 
-    assert checkpoints.sweep_query() == {"bool": {"must_not": [stale]}}
+    assert checkpoints.sweep_query() is None
 
     checkpoints.acknowledge(Checkpoint("a", 1), operations=1)
     assert checkpoints.sweep_query() is None
 
     checkpoints.acknowledge(Checkpoint("b", 1, complete=True), operations=2)
     assert checkpoints.sweep_query() == {
-        "bool": {"must_not": [stale], "filter": [{"terms": {STREAM_FIELD: ["b"]}}]}
+        "bool": {
+            "filter": [marked, {"terms": {STREAM_FIELD: ["b"]}}],
+            "must_not": [stale],
+        }
     }
 
     checkpoints.acknowledge(Checkpoint("a", 2, complete=True), operations=3)
-    assert checkpoints.sweep_query() == {"bool": {"must_not": [stale]}}
+    assert checkpoints.sweep_query() == {
+        "bool": {"filter": [marked], "must_not": [stale]}
+    }
 
 
 def test_nothing_is_swept_when_too_many_writes_failed():
     checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint", DESTINATION)
+    checkpoints.acknowledge(Checkpoint("t", 1, complete=True), operations=3)
 
     with patch("connectors.checkpoints.MAX_UNWRITTEN_IDS", 2):
         for doc_id in ("1", "2", "2"):
@@ -1247,7 +1321,6 @@ def test_nothing_is_swept_when_too_many_writes_failed():
 
         checkpoints.unwritten("3")
 
-    checkpoints.acknowledge(Checkpoint("t", 1, complete=True), operations=3)
     assert checkpoints.unwritten_ids == {"1", "2"}
     assert checkpoints.sweep_query() is None
     assert checkpoints.cursor()[CHECKPOINT_KEY]["snapshot"]["sweepable"] is False

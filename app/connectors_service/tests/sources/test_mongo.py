@@ -446,6 +446,7 @@ def mongo_client(ping_response=None, collection_type="collection"):
         items=[{"name": DEFAULT_COLLECTION, "type": collection_type}],
         reusable=True,
     )
+    database.get_collection.return_value = database.__getitem__.return_value
     client.start_session.return_value = MagicMock(spec=AsyncClientSession)
     return client
 
