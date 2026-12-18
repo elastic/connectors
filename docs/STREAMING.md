@@ -217,7 +217,7 @@ class MyDataSource(BaseDataSource):
 - Needs a replica set or sharded cluster. On a standalone server full syncs work as before and store no position.
 - The stream is `<database>.<collection>`. A full sync stores `{"cluster_time": [seconds, increment]}`, a streaming sync `{"resume_token": {...}}`.
 - A full sync takes the position and reads the collection in one causally consistent session. With a read preference that allows secondaries, a secondary that is behind waits until it has the position.
-- A full sync reads with the read concern of the connection string, `local` by default. A write that is rolled back after the sync read it stays in the index until the next full sync. `readConcernLevel=majority` in the host avoids that.
+- A full sync reads with majority read concern, whatever the connection string says and also on a secondary, so it does not index a write that a failover rolls back. A standalone server accepts majority read concern (checked on 6.0, 7.0 and 8.0). A server that refuses it fails the sync with a message that says so; there is no fallback to a weaker read concern.
 - Inserts, updates and replaces index the current document (`updateLookup`), deletes delete it.
 - Dropping or renaming the collection, and a resume token that is no longer in the oplog, need a full sync.
 - Advanced sync rules are not supported by streaming syncs.
