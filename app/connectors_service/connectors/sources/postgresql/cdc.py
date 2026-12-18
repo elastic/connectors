@@ -68,15 +68,25 @@ class StreamingSetupError(Exception):
     """The server, the user or a table is not set up for streaming. The message says what to change."""
 
 
+class SlotInUseError(StreamingSetupError):
+    """A backend reads the replication slot, so it is not dropped."""
+
+
 class StreamNotSelectedError(Exception):
     pass
 
 
-def object_name(connector_id):
-    """The name of the replication slot and of the publication of a connector."""
+def _digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()[:8]
+
+
+def object_name(connector_id, cluster_uuid):
+    """The name of the replication slot and of the publication of a connector of one Elasticsearch cluster.
+
+    At most 61 bytes, so the name of the second slot fits in the 63 bytes of a PostgreSQL identifier.
+    """
     readable = re.sub(r"[^a-z0-9_]", "_", connector_id.lower())[:32]
-    digest = hashlib.sha256(connector_id.encode()).hexdigest()[:8]
-    return f"elastic_{readable}_{digest}"
+    return f"elastic_{readable}_{_digest(cluster_uuid)}_{_digest(connector_id)}"
 
 
 def sqlstate(error):
@@ -216,6 +226,7 @@ class LogicalReplication:
         self,
         client,
         connector_id,
+        cluster_uuid,
         logger_,
         slot_creation_timeout=DEFAULT_SLOT_CREATION_TIMEOUT,
     ):
@@ -224,7 +235,16 @@ class LogicalReplication:
         self._slot_creation_timeout = (
             slot_creation_timeout or DEFAULT_SLOT_CREATION_TIMEOUT
         )
-        self.name = object_name(connector_id) if connector_id else None
+        self.unnamed = None
+        if not connector_id:
+            self.unnamed = "Streaming needs the id of the connector to name its replication slot and publication."
+        elif not cluster_uuid:
+            self.unnamed = (
+                "Streaming needs the UUID of the Elasticsearch cluster to name its replication slot and publication, "
+                "so that two deployments with the same connector id do not share them. Elasticsearch reported none: "
+                "check that `GET /` returns `cluster_uuid` for the API key of the connector, which needs the `monitor` cluster privilege."
+            )
+        self.name = None if self.unnamed else object_name(connector_id, cluster_uuid)
         # A full sync creates the slot that is not in use, so the other one serves the stream until that sync completed.
         self.slots = (self.name, f"{self.name}_b") if self.name else ()
 
@@ -693,25 +713,43 @@ class LogicalReplication:
             raise StreamingSetupError(msg) from e
 
     async def drop_slot(self, name):
-        if await self.slot(name) is None:
+        """Drops the slot if it exists. Raises `SlotInUseError` while a backend reads it."""
+        slot = await self.slot(name)
+        if slot is None:
             return False
-        await self.end_reader(name)
+        # Whoever reads the slot may be a job that still streams from it, so its backend is not ended here.
+        if slot.get("active_pid"):
+            raise SlotInUseError(self._in_use(name, slot["active_pid"]))
 
         try:
             await self._rows(self._client.queries.drop_replication_slot(name=name))
         except ProgrammingError as e:
+            if sqlstate(e) == OBJECT_IN_USE:
+                raise SlotInUseError(self._in_use(name, "that connected since")) from e
             if sqlstate(e) != UNDEFINED_OBJECT:
                 raise
             return False
         self._logger.info(f"Dropped replication slot '{name}'")
         return True
 
+    def _in_use(self, name, pid):
+        return (
+            f"Replication slot '{name}' is read by backend {pid} and is not dropped while it is: a job of the connector may still stream from it. "
+            "It is dropped once nothing reads it. If the backend is a leftover, end it as an administrator with pg_terminate_backend."
+        )
+
     async def release(self):
-        """Drops the slots and the publication, if they exist."""
+        """Drops the slots and the publication, if they exist. Raises `SlotInUseError` and keeps the publication while a slot is read."""
         if self.name is None:
             return
+        in_use = None
         for name in self.slots:
-            await self.drop_slot(name)
+            try:
+                await self.drop_slot(name)
+            except SlotInUseError as e:
+                in_use = e
+        if in_use is not None:
+            raise in_use
         if await self._rows(self._client.queries.publication(name=self.name)):
             try:
                 await self._client.execute(

@@ -71,6 +71,7 @@ OTHER_INDEX = "search-other"
 DESTINATION = "index/uuid"
 COMPLETED = "completed_snapshot"
 PREVIOUS_SNAPSHOT = "previous-snapshot"
+CLUSTER_UUID = "Zt2nsaeoQ_qY3MvIzVPo8w"
 BULK_OPTIONS = {
     "chunk_size": 4,
     "max_concurrency": 2,
@@ -552,6 +553,9 @@ class FakeIndex:
         store = ApiStreamingJobStore(self)
         store.now = self.jobs.clock
         return store
+
+    async def cluster_uuid(self):
+        return CLUSTER_UUID
 
     async def fetch_response_by_id(self, doc_id):
         return {

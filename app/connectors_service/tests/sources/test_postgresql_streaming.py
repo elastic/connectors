@@ -30,6 +30,7 @@ from connectors.sources.postgresql.cdc import (
     KeyBatch,
     LogicalReplication,
     Position,
+    SlotInUseError,
     StreamedTable,
     StreamingSetupError,
     StreamNotSelectedError,
@@ -76,6 +77,7 @@ from tests.sources.test_postgresql_replication import (
     update,
 )
 from tests.test_checkpointing import (
+    CLUSTER_UUID,
     INDEX,
     FakeElasticsearch,
     FakeIndex,
@@ -89,7 +91,7 @@ from tests.test_checkpointing import (
     until,
 )
 
-NAME = object_name("1")
+NAME = object_name("1", CLUSTER_UUID)
 OTHER = f"{NAME}_b"
 SLOTS = (NAME, OTHER)
 QUIET = None
@@ -312,6 +314,11 @@ class FakeReplicatedDatabase(FakeDatabase):
                 del self.slots[name]
                 self.executed.append("drop slot" if name == NAME else "drop other slot")
                 return [("",)]
+        # The slot or the publication of another connector or cluster.
+        if query.startswith(queries.replication_slot(name="")[:-2]):
+            return []
+        if query.startswith(queries.publication(name="")[:-2]):
+            return []
         assert query.startswith("SELECT pg_terminate_backend(")
         readers = [
             slot
@@ -530,11 +537,12 @@ async def failed_streaming(connector_index):
     return job_index.source["error"]
 
 
-def source(database, connector_id="1", selected=()):
+def source(database, connector_id="1", selected=(), cluster_uuid=CLUSTER_UUID):
     data_source = PostgreSQLDataSource(
         configuration=DataSourceConfiguration(configuration())
     )
     data_source.set_connector_id(connector_id)
+    data_source.set_cluster_uuid(cluster_uuid)
     data_source.set_selected_streams(
         [{"name": stream(name), "sync_mode": "streaming"} for name in selected]
     )
@@ -947,18 +955,19 @@ async def test_failed_full_sync_leaves_the_slot_of_the_stream_alone(
     assert database.started_from == ["0/1000"]
 
 
-async def test_full_sync_replaces_a_slot_someone_still_reads(
+async def test_full_sync_does_not_replace_a_slot_someone_still_reads(
     es, connector_index, database
 ):
     database.data = {"a": table(1, 2)}
     select(connector_index, streaming=["a"])
     database.slots[NAME] = {"active_pid": 4711, "wal_status": "reserved"}
 
-    await full_sync(connector_index)
+    error = await failed_full_sync(connector_index)
 
-    assert database.terminated == [4711]
-    assert database.executed.count("drop slot") == 1
-    assert position(connector_index, "a") == "0/1000"
+    assert f"Replication slot '{NAME}' is read by backend 4711" in error
+    assert database.terminated == []
+    assert "drop slot" not in database.executed
+    assert database.slots[NAME]["active_pid"] == 4711
 
 
 async def test_streaming_needs_a_full_sync_when_the_server_lacks_changes_it_read(
@@ -1478,7 +1487,7 @@ def change_stream(
         for name in database.data
     ]
     return ChangeStream(
-        LogicalReplication(database, "1", Mock()),
+        LogicalReplication(database, "1", CLUSTER_UUID, Mock()),
         database,
         tables,
         NAME,
@@ -2090,7 +2099,7 @@ async def test_cleanup_without_a_connector_id_does_nothing(database):
 
 
 async def test_dropping_a_slot_that_just_disappeared_is_not_an_error(database):
-    replication = LogicalReplication(database, "1", Mock())
+    replication = LogicalReplication(database, "1", CLUSTER_UUID, Mock())
     database.slot = {"active_pid": None}
 
     async def _vanished(name):
@@ -2147,21 +2156,120 @@ async def test_full_sync_needs_the_connector_id_to_name_the_slot(database):
         await data_source._streaming_snapshot()
 
 
+OTHER_CLUSTER_UUID = "h4Lq0ZbXQfSnpmWl1Vb3Dg"
+
+
 @pytest.mark.parametrize(
     "connector_id, name",
     [
-        ("pg-int-demo", "elastic_pg_int_demo_4a8c2a45"),
-        ("8_MAe6IB80a-Ski6QTLc", "elastic_8_mae6ib80a_ski6qtlc_"),
-        ("x" * 80, "elastic_" + "x" * 32 + "_"),
+        ("pg-int-demo", "elastic_pg_int_demo_6d99cbeb_5709f243"),
+        ("8_MAe6IB80a-Ski6QTLc", "elastic_8_mae6ib80a_ski6qtlc_6d99cbeb_"),
+        ("x" * 80, "elastic_" + "x" * 32 + "_6d99cbeb_"),
     ],
 )
-def test_slot_name_is_a_valid_identifier_that_shows_the_connector(connector_id, name):
-    assert object_name(connector_id).startswith(
-        name[: len(name) - 8 if name.endswith("45") else None]
+def test_slot_name_is_a_valid_identifier_that_shows_the_connector_and_the_cluster(
+    connector_id, name
+):
+    assert object_name(connector_id, CLUSTER_UUID).startswith(name)
+    # The second slot of the connector has two more characters.
+    assert len(object_name(connector_id, CLUSTER_UUID)) <= 61
+    assert object_name(connector_id, CLUSTER_UUID) == object_name(
+        connector_id, CLUSTER_UUID
     )
-    assert len(object_name(connector_id)) <= 63
-    assert object_name(connector_id) == object_name(connector_id)
-    assert object_name(connector_id) != object_name(connector_id + "2")
+    assert object_name(connector_id, CLUSTER_UUID) != object_name(
+        connector_id + "2", CLUSTER_UUID
+    )
+    assert object_name(connector_id, CLUSTER_UUID) != object_name(
+        connector_id, OTHER_CLUSTER_UUID
+    )
+
+
+async def test_cleanup_of_another_cluster_leaves_slots_and_publication_alone(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    slots = dict(database.slots)
+    database.executed.clear()
+
+    # A restored or staging deployment has the same connector id and another cluster UUID.
+    await LogicalReplication(database, "1", OTHER_CLUSTER_UUID, Mock()).release()
+
+    assert database.slots == slots
+    assert database.publication is not None
+    assert database.executed == []
+    assert database.terminated == []
+
+
+async def test_cleanup_does_not_drop_a_slot_that_is_read(database):
+    database.publication = {"all": False, "complete": True, "tables": set()}
+    database.slots = {NAME: {"active_pid": 4711}, OTHER: {"active_pid": None}}
+    checked, _ = replication(database)
+
+    with pytest.raises(SlotInUseError, match=f"'{NAME}' is read by backend 4711"):
+        await checked.release()
+
+    assert set(database.slots) == {NAME}
+    assert database.terminated == []
+    # The reader needs the publication.
+    assert database.publication is not None
+
+
+async def test_streaming_leaves_the_slot_it_does_not_use_while_someone_reads_it(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.slots[OTHER] = {"active_pid": 815}
+    database.changes(Keepalive(0x1100, False))
+
+    _, job_index, task = start_streaming(connector_index)
+    await streamed(connector_index, database, 0x1100)
+    await stop(task)
+
+    assert database.slots[OTHER] == {"active_pid": 815}
+    assert 815 not in database.terminated
+    assert database.started_from == ["0/1000"]
+
+
+async def test_slots_named_without_the_cluster_are_left_alone(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    # What this stack created before the names had the cluster in them.
+    database.slots["elastic_1_6b86b273"] = {"active_pid": None}
+
+    await source(database).release_streaming_resources()
+
+    assert set(database.slots) == {"elastic_1_6b86b273"}
+
+
+async def test_streaming_needs_the_cluster_uuid_to_name_the_slot(database):
+    database.data = {"a": table(1)}
+    data_source = source(database, selected=["a"], cluster_uuid=None)
+
+    with pytest.raises(StreamingSetupError, match="UUID of the Elasticsearch cluster"):
+        await data_source._streaming_snapshot()
+    with pytest.raises(StreamingSetupError, match="UUID of the Elasticsearch cluster"):
+        await data_source._streamed_tables()
+    await data_source.release_streaming_resources()
+    assert database.executed == []
+
+
+async def test_full_sync_names_the_slot_after_the_cluster_elasticsearch_reports(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    select(connector_index, streaming=["a"])
+
+    with patch.object(FakeIndex, "cluster_uuid", AsyncMock(return_value=None)):
+        error = await failed_full_sync(connector_index)
+    assert "UUID of the Elasticsearch cluster" in error
+    assert database.slots == {}
+
+    await full_sync(connector_index)
+    assert set(database.slots) == {object_name("1", CLUSTER_UUID)}
 
 
 def test_table_identity_without_a_problem():
@@ -2402,8 +2510,8 @@ async def test_change_stream_survives_a_status_update_that_cannot_be_sent(databa
     assert events == [Position(0x1100)]
 
 
-async def test_dropping_a_slot_waits_for_its_reader_to_go(database):
-    replication = LogicalReplication(database, "1", Mock())
+async def test_ending_a_reader_waits_for_it_to_go(database):
+    replication = LogicalReplication(database, "1", CLUSTER_UUID, Mock())
     database.slot = {"active_pid": 4711}
     seen = []
 
@@ -2418,10 +2526,10 @@ async def test_dropping_a_slot_waits_for_its_reader_to_go(database):
 
     with patch.object(replication, "slot", _slot):
         with patch.object(database, "rows", side_effect=_terminate) as rows:
-            assert await replication.drop_slot(NAME) is True
+            await replication.end_reader(NAME)
 
     assert len(seen) == 3
-    assert rows.await_count == 2
+    assert rows.await_count == 1
 
 
 @pytest.mark.parametrize(
@@ -2446,7 +2554,7 @@ async def test_unexpected_errors_of_the_server_are_passed_on(
 ):
     database.data = {"a": table(1)}
     failure = ProgrammingError(statement, None, ServerError("XX000", "internal error"))
-    replication = LogicalReplication(database, "1", Mock())
+    replication = LogicalReplication(database, "1", CLUSTER_UUID, Mock())
     if statement == "drop slot":
         database.slot = {"active_pid": None}
         target = patch.object(
@@ -2611,7 +2719,7 @@ async def test_streaming_does_not_start_when_ids_can_collide(
 
 def replication(database, **kwargs):
     logger = Mock()
-    return LogicalReplication(database, "1", logger, **kwargs), logger
+    return LogicalReplication(database, "1", CLUSTER_UUID, logger, **kwargs), logger
 
 
 SYNCED_SLOT = {"failover": True, "synced": True}
@@ -3249,7 +3357,7 @@ def test_client_bounds_statements_and_connecting():
     }
 
 
-async def test_slot_read_by_a_backend_the_user_may_not_end_is_not_dropped(database):
+async def test_reader_of_another_user_is_named_when_it_can_not_be_ended(database):
     database.slots[NAME] = {"confirmed_flush_lsn": "0/1000", "active_pid": 815}
     rows = database.rows
 
@@ -3262,7 +3370,7 @@ async def test_slot_read_by_a_backend_the_user_may_not_end_is_not_dropped(databa
     dropped, _ = replication(database)
 
     with pytest.raises(StreamingSetupError) as error:
-        await dropped.drop_slot(NAME)
+        await dropped.end_reader(NAME)
 
     assert "read by backend 815 of another user" in str(error.value)
     assert "SELECT pg_terminate_backend(815)" in str(error.value)
@@ -3356,7 +3464,7 @@ async def test_full_sync_that_lost_its_slot_deletes_what_it_wrote_for_rows_that_
 
 
 async def test_reader_that_does_not_end_is_asked_again(database):
-    replication = LogicalReplication(database, "1", Mock())
+    replication = LogicalReplication(database, "1", CLUSTER_UUID, Mock())
     database.slot = {"active_pid": 4711}
     asked = []
 

@@ -60,6 +60,7 @@ from connectors.sources.postgresql.cdc import (
     ChangeStream,
     KeyBatch,
     LogicalReplication,
+    SlotInUseError,
     StreamedTable,
     StreamingSetupError,
     StreamNotSelectedError,
@@ -310,6 +311,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
         return LogicalReplication(
             self.postgresql_client,
             self.connector_id,
+            self.cluster_uuid,
             self._logger,
             slot_creation_timeout=self.configuration["slot_creation_timeout"],
         )
@@ -1141,11 +1143,8 @@ class PostgreSQLDataSource(SqlDocumentIds):
             return None
 
         replication = self._replication
-        if replication.name is None:
-            msg = (
-                "Streaming needs the id of the connector to name its replication slot."
-            )
-            raise StreamingSetupError(msg)
+        if replication.unnamed:
+            raise StreamingSetupError(replication.unnamed)
         problem = await replication.server_problem(warn=True)
         if problem is not None:
             raise StreamingSetupError(problem)
@@ -1224,6 +1223,8 @@ class PostgreSQLDataSource(SqlDocumentIds):
             raise StreamNotSelectedError(msg)
 
         replication = self._replication
+        if replication.unnamed:
+            raise StreamingSetupError(replication.unnamed)
         problem = await replication.server_problem()
         if problem is not None:
             raise StreamingSetupError(problem)
@@ -1351,7 +1352,10 @@ class PostgreSQLDataSource(SqlDocumentIds):
             )
         (slot,) = slots
         # What a full sync that did not complete, or the full sync before the last, left behind only retains WAL.
-        await replication.drop_slot(replication.other_slot(slot))
+        try:
+            await replication.drop_slot(replication.other_slot(slot))
+        except SlotInUseError as e:
+            self._logger.warning(f"{e} The next streaming job tries again.")
         start = min(parse_lsn(table.state["lsn"]) for table in tables)
         self._logger.info(
             f"Streaming the changes of {len(tables)} tables from replication slot '{slot}' at {format_lsn(start)}"

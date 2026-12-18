@@ -37,7 +37,9 @@ Streaming needs selected streams. A connector without a selection does not strea
 
 ### One publication and two slot names per connector
 
-The publication is named `elastic_<connector id>_<hash>`: the connector id in lower case with everything outside `a-z0-9_` replaced by `_`, cut to 32 characters, followed by the first 8 hex digits of the SHA-256 of the id. The name is a valid identifier for every connector id, two connectors never share one, and an operator can tell from `pg_replication_slots` which connector a slot belongs to.
+The publication is named `elastic_<connector id>_<cluster hash>_<connector hash>`: the connector id in lower case with everything outside `a-z0-9_` replaced by `_`, cut to 32 characters, followed by the first 8 hex digits of the SHA-256 of the cluster UUID of Elasticsearch (`cluster_uuid` of `GET /`) and the first 8 of the SHA-256 of the connector id. That is at most 61 bytes, a valid identifier for every connector id. Two connectors never share a name, and neither do two deployments with the same connector id: a restored or staging cluster that points at the same database has another cluster UUID, so it creates and cleans up its own slot and publication and does not touch those of the other. An operator can tell from `pg_replication_slots` which connector and which cluster a slot belongs to: `printf %s <cluster_uuid> | sha256sum | cut -c1-8` gives the cluster part.
+
+If Elasticsearch reports no cluster UUID, or the API key may not call `GET /` (`monitor` cluster privilege), a full sync of streamed tables and the streaming job fail with a message that says so, and nothing is created.
 
 A slot has that name or that name followed by `_b`. One of them serves the stream. A full sync creates the other one, and the first is dropped when the first streaming job after that full sync starts. Outside a full sync a connector has one slot.
 
@@ -267,7 +269,8 @@ The values still cross the network once per change, from the slot. A publication
 | Two tables of the connector can give rows the same document id, and "Deconflicted document ids" is off | Every sync fails before it reads, with the names of the tables. When the ids are only equal for a key value that contains `_`, the sync runs and logs a warning, see [document-ids.md](document-ids.md#the-check) |
 | "Deconflicted document ids" was changed | The streaming job ends, the next one asks for a full sync, which indexes every row under its new id, deletes the documents with the old ids and creates a new slot, see [document-ids.md](document-ids.md#changing-it) |
 | A row has a value above "Largest column value" | Text is cut, other types are indexed as null, a warning names table and key, see "Wide rows" |
-| A worker that was replaced still reads the slot: it hangs, or the server has not noticed that its connection is gone | The job that starts terminates that backend (`pg_terminate_backend`) and reads the slot. Without this the new job fails with "replication slot is active" until `wal_sender_timeout` ends the old connection, 60 seconds by default and never when it is 0. A job that connects again after a lost connection only ends its own old backend, so a replaced worker that wakes up does not end its successor. Its writes are refused by the fence of the framework ([operations.md](operations.md)) |
+| Cleanup, or a full sync that needs the name, finds a slot that a backend reads (`active_pid`) | The slot is not dropped and its reader is not ended: a job may still stream from it. Cleanup keeps the publication too, logs a warning that names the backend and tries again on the next scheduler pass. A full sync fails with the same message. A streaming job that finds the slot it does not use still read logs a warning and streams on |
+| A worker that was replaced still reads the slot: it hangs, or the server has not noticed that its connection is gone | The job that starts terminates that backend (`pg_terminate_backend`) and reads the slot. The slot has the cluster in its name, so the reader is a worker of this deployment. Without this the new job fails with "replication slot is active" until `wal_sender_timeout` ends the old connection, 60 seconds by default and never when it is 0. A job that connects again after a lost connection only ends its own old backend, so a replaced worker that wakes up does not end its successor. Its writes are refused by the fence of the framework ([operations.md](operations.md)) |
 | A long transaction is open on the server | Changes of other transactions are still delivered. The WAL since the start of the long transaction is retained, as for every logical slot |
 | A transaction changes millions of rows | PostgreSQL decodes it at commit and spills to disk above `logical_decoding_work_mem`. The connector processes it in batches. The position moves when its commit is processed, so a job that restarts in the middle starts the transaction again |
 | A write is rejected by Elasticsearch | It is skipped and recorded on the job, the position moves on ([operations.md](operations.md#rejected-documents)). The next full sync writes the row again |
@@ -298,8 +301,8 @@ FROM pg_replication_slots WHERE slot_name LIKE 'elastic_%';
 
 ```sql
 SELECT slot_name, active, wal_status FROM pg_replication_slots WHERE slot_name LIKE 'elastic_%';
-SELECT pg_drop_replication_slot('elastic_my_connector_1a2b3c4d');
-DROP PUBLICATION "elastic_my_connector_1a2b3c4d";
+SELECT pg_drop_replication_slot('elastic_my_connector_9f8e7d6c_1a2b3c4d');
+DROP PUBLICATION "elastic_my_connector_9f8e7d6c_1a2b3c4d";
 ```
 
 **Full syncs.** Keep a full sync schedule. It is the recovery from every resync error and the only thing that picks up a table that was added to the selection, dropped, or changed in a way streaming can't follow. Each full sync pauses streaming and replaces the slot.

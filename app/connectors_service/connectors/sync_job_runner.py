@@ -274,6 +274,10 @@ class SyncJobRunner:
             )
             self.data_provider.set_logger(self.sync_job.logger)
             self.data_provider.set_connector_id(self.connector.id)
+            if getattr(self.source_klass, "streaming_sync_enabled", False) is True:
+                self.data_provider.set_cluster_uuid(
+                    await self.sync_job.index.cluster_uuid()
+                )
             self.data_provider.set_framework_config(
                 self._data_source_framework_config()
             )
@@ -944,6 +948,7 @@ class SyncJobRunner:
             self.source_klass,
             self.sync_job.configuration,
             self.connector.id,
+            await self.sync_job.index.cluster_uuid(),
             self.sync_job.logger,
         )
 
