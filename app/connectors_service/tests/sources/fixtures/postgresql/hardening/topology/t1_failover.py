@@ -5,7 +5,7 @@
 #
 """Failover: the connector streams from the primary, the primary dies, the standby is promoted and the connector reaches it.
 
-    python t1_failover.py <major> <primary port> <standby port> [failover-slot] [manual-slot] [lagging-standby] [write-past] [repoint]
+    python t1_failover.py <major> <primary port> <standby port> [failover-slot] [held-back] [manual-slot] [lagging-standby] [write-past] [repoint]
 
 The connector connects to an address that stays (a proxy on PGH_T_VIP, by default the primary port plus 200) and that
 leads to the new primary after the failover, as a virtual address or a DNS name does. With `repoint` the port in the
@@ -13,6 +13,8 @@ configuration of the connector is changed, which clears the position of the stre
 
 With `failover-slot` (PostgreSQL 17) the slot of the connector is altered to FAILOVER after the full sync,
 and the standby synchronizes it (sync_replication_slots), to see what a failover slot would give.
+With `held-back` the pair was made with synchronized_standby_slots: only then, and with `failover-slot`, the stream
+has to continue after the failover. Every other failover has to end in a resync error.
 With `manual-slot` (PostgreSQL 16) a slot of the same name is created on the standby, as a tool that copies slots would.
 With `lagging-standby` the standby stops replaying before the primary dies, so the connector is ahead of it.
 With `write-past` the new primary then writes until its log reaches past the stored position.
@@ -51,6 +53,8 @@ from tcommon import (
 
 VER, PPORT, SPORT = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 FAILOVER_SLOT = "failover-slot" in sys.argv[4:]
+# The pair was made with synchronized_standby_slots, so the primary sends nothing its standby lacks.
+HELD_BACK = "held-back" in sys.argv[4:]
 MANUAL_SLOT = "manual-slot" in sys.argv[4:]
 LAGGING = "lagging-standby" in sys.argv[4:]
 WRITE_PAST = "write-past" in sys.argv[4:]
@@ -283,7 +287,7 @@ async def main():
             await connector.expect_clean(
                 standby, TABLES, "streaming from the new primary", timeout=90
             )
-        elif (FAILOVER_SLOT or MANUAL_SLOT) and not ahead:
+        elif FAILOVER_SLOT and HELD_BACK and not ahead:
             await connector.wait_streaming(180)
             await asyncio.sleep(5)
             jobs = await connector.jobs("streaming")

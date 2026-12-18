@@ -11,6 +11,8 @@ Prerequisites
 Scenarios (./bg.sh <name> <script> <args> runs one in the background, output in logs/out-<name>.txt, service log in logs/service-*.log)
   t1_failover.py <major> <primary port> <standby port> [failover-slot] [lagging-standby]
       rebuild the pair with mkpair.sh before every run; for failover-slot add: -c sync_replication_slots=on
+      with held-back the stream has to continue after the failover; make the pair with: -c sync_replication_slots=on -c synchronized_standby_slots=standby_slot
+      without it every failover has to end in a resync error, also with failover-slot and manual-slot
   t2_standby.py <major> <primary port> <standby port> [quick]
   PGH_PG_PORT=19529 t3_pgbouncer.py            (T3_BOUNCER=19531 T3_ID=0 for the pgbouncer without prepared statements)
   PGH_ES=http://localhost:<port> PGH_PG_PORT=19529 t4_stock.py <label>      (T4_SKIP_RESUME=1 skips the three kill and resume rounds,

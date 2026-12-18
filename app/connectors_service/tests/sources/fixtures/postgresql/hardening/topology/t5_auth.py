@@ -74,6 +74,10 @@ def lit(value):
     return "'" + value.replace("'", "''") + "'"
 
 
+# No Elasticsearch takes part, the source only needs a UUID to name its slot.
+CLUSTER_UUID = "t5-auth-no-elasticsearch"
+
+
 def source(user, password, cid, ssl_enabled=False, ssl_ca="", host="127.0.0.1"):
     config = PostgreSQLDataSource.get_default_configuration()
     values = {
@@ -94,6 +98,7 @@ def source(user, password, cid, ssl_enabled=False, ssl_ca="", host="127.0.0.1"):
     s = PostgreSQLDataSource(DataSourceConfiguration(config))
     s.set_logger(logging.getLogger("quiet"))
     s.set_connector_id(cid)
+    s.set_cluster_uuid(CLUSTER_UUID)
     s.set_selected_streams([{"name": "table:public.a", "sync_mode": "streaming"}])
     s.set_checkpoints({})
     return s
@@ -107,7 +112,7 @@ def short(e):
 async def attempt(label, user, password, expect=(True, True), **kwargs):
     """Tries both connections. `expect`: (reads work, replication works)."""
     cid = f"pgh-t-auth-{abs(hash((user, password))) % 100000}"
-    name = object_name(cid)
+    name = object_name(cid, CLUSTER_UUID)
     psql(
         f"DROP PUBLICATION IF EXISTS {q(name)}; CREATE PUBLICATION {q(name)} FOR TABLE a",
         "t_auth",

@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass, field
 
 import asyncpg
-from elasticsearch import AsyncElasticsearch, NotFoundError
+from elasticsearch import AsyncElasticsearch, Elasticsearch, NotFoundError
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The repository to run the service from: this one, or a copy of another commit in PGHX_SRC.
@@ -72,9 +72,25 @@ def lsn_int(text):
     return (int(high, 16) << 32) | int(low, 16)
 
 
-def object_name(connector_id):
+def object_name(connector_id, cluster_uuid):
     readable = re.sub(r"[^a-z0-9_]", "_", connector_id.lower())[:32]
-    return f"elastic_{readable}_{hashlib.sha256(connector_id.encode()).hexdigest()[:8]}"
+    cluster, connector = (
+        hashlib.sha256(value.encode()).hexdigest()[:8]
+        for value in (cluster_uuid, connector_id)
+    )
+    return f"elastic_{readable}_{cluster}_{connector}"
+
+
+_cluster_uuids = {}
+
+
+def cluster_uuid(client):
+    """The UUID of the cluster behind an async client, which is part of the name of a slot."""
+    urls = tuple(node.base_url for node in client.transport.node_pool.all())
+    if urls not in _cluster_uuids:
+        with Elasticsearch(list(urls), request_timeout=30) as sync_client:
+            _cluster_uuids[urls] = sync_client.info()["cluster_uuid"]
+    return _cluster_uuids[urls]
 
 
 def encode(value):
@@ -305,7 +321,7 @@ class Connector:
         self.database = database
         self.schema = schema
         self.es = es_client or es
-        self.slot = object_name(cid)
+        self.slot = object_name(cid, cluster_uuid(self.es))
         self.values = {
             "host": host,
             "port": port or PG_PORT,
