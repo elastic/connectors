@@ -180,6 +180,7 @@ PostgreSQL describes a table before its first change on a connection and again a
 | Replica identity changed to one without the key | The job fails with the statement that fixes it. The position is kept |
 | Table removed from the publication | `StreamingResyncRequired` within a minute |
 | Table dropped | `StreamingResyncRequired` within a minute. The next full sync deletes its documents |
+| The user loses `SELECT` on a streamed table | The job fails with "may not read table" and starts again with its delay. The position of the table is kept, and streaming continues from it when the user can read the table again. No full sync is needed while the slot still has the changes |
 | Partition attached or detached | Streaming continues, a partition is a table of its own |
 
 A drop, a new table under an old name and a table that leaves the publication send no change. The job checks its tables against the catalog once a minute.

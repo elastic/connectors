@@ -266,7 +266,7 @@ class FakeCdcDatabase(FakeDatabase):
                 for instance in instances
             ]
             for table_name, instances in self.instances.items()
-            if instances
+            if instances and table_name not in self.hidden
         }
 
     def _instance(self, name):
@@ -948,6 +948,56 @@ async def test_streaming_fails_when_change_data_capture_is_disabled_for_a_table_
     )
     assert sync.state("orders") is None
     assert sync.position("other") is not None
+
+
+async def test_streaming_keeps_the_position_of_a_table_the_user_may_not_read(
+    es, sync, database, orders
+):
+    """A table whose SELECT is taken away for a while still has its capture instance, so nothing was lost."""
+    database.data["other"] = table(1)
+    database.enable_cdc("other")
+    await sync.full()
+    job_index, task = sync.start()
+    database.insert("orders", row(4))
+    await until(lambda: sync.caught_up("orders", "other"))
+    stored = sync.position("orders")
+
+    database.hidden = {"orders"}
+    database.insert("orders", row(5))
+    await task
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    error = job_index.source["error"]
+    assert "User 'admin' may not read table 'orders'" in error
+    assert "full sync" not in error
+    assert sync.position("orders") == stored
+    assert sync.position("other") is not None
+
+    database.hidden = set()
+    _, task = sync.start()
+    await until(lambda: sync.caught_up("orders", "other"))
+    await stop(task)
+
+    assert indexed(es) == sync.expected()
+
+
+async def test_streaming_keeps_the_position_when_the_table_becomes_unreadable_while_it_is_read(
+    es, sync, database, orders
+):
+    await sync.full()
+    stored = sync.position("orders")
+    database.insert("orders", row(4))
+
+    def revoke():
+        database.hidden = {"orders"}
+        raise MISSING_CHANGE_TABLE
+
+    database.before_change_page = revoke
+
+    error = await sync.failed()
+
+    assert "User 'admin' may not read table 'orders'" in error
+    assert sync.position("orders") == stored
 
 
 # Two streaming runs with a held write take longer than the limit of the suite when coverage is measured.
