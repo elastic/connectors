@@ -80,13 +80,13 @@ A table that is selected as `full` or `incremental`, and every table of a connec
 
 What it costs: the transaction holds back vacuum in the whole database for as long as the table is read, like `pg_dump` of that table. In the same run the table collected 12,000 to 33,000 dead tuples in 55 seconds of reading under 400 writes per second, which autovacuum removed afterwards. The transaction turns `idle_in_transaction_session_timeout` off for itself, because it is idle while Elasticsearch indexes a page.
 
-When the transaction is lost, because the connection dropped or a standby cancelled it for a recovery conflict, a warning is logged and the rest of the table is read without it, as before. A full sync that continues after an interruption reads the rest of a table in a new transaction.
+When the transaction is lost, because the connection dropped or a standby cancelled it for a recovery conflict, a warning is logged and the rest of the table is read without it, as before. A full sync that continues after an interruption skips the tables it had finished and reads an unfinished table again from its start, in a new transaction. Continued after the saved key, a row whose key moved from behind that key to in front of it while no sync ran would be in neither part, and its document would be deleted. What stays until the next full sync is the document of a row the interrupted sync wrote and that was deleted, or got another key, before the table was read again.
 
 Changes made after the first page of a table are not in its documents until the next sync, as with any copy.
 
 ### Interrupted full syncs
 
-A full sync that is interrupted continues from its saved checkpoints ([CHECKPOINTS.md](../CHECKPOINTS.md)). Its snapshot is gone with the connection, the slot is not. The resumed sync keeps the slot when it exists, is not invalidated and still starts at the position in the checkpoints. It reads the remaining rows as they are now, and streaming repeats every change since the start of the slot over them, which ends in the current rows.
+A full sync that is interrupted continues from its saved checkpoints ([CHECKPOINTS.md](../CHECKPOINTS.md)). Its snapshot is gone with the connection, the slot is not. The resumed sync keeps the slot when it exists, is not invalidated and still starts at the position in the checkpoints. For the streamed tables it reads the remaining rows after the saved key as they are now, and streaming repeats every change since the start of the slot over them, which ends in the current rows. Tables the slot does not cover are read again from their start, see "Tables that are not streamed".
 
 If the slot can't be kept, because it is gone, invalidated, on a server that lacks its history, or was read by a streaming job that ran in between, the full sync does not continue. It starts over as a new full sync with a new slot and reads every table again. What the interrupted sync wrote can't be completed into a consistent copy: a row it read and that was deleted before the new slot starts is in no slot, and a continued sync does not delete documents it wrote itself.
 
@@ -135,22 +135,35 @@ On start, a slot whose `confirmed_flush_lsn` is ahead of the stored position mea
 
 An LSN only means something on the history it was read from. A standby that is promoted starts a new timeline at the point up to which it had replayed the log of the old primary. If the connector had read further than that, it holds a position, and documents, of changes the new primary never had. Once the new primary has written past that LSN on its own timeline, nothing about the number says so.
 
+The stored position is not enough to tell. It is saved at most every `elasticsearch.bulk.checkpoint.interval` seconds, and the index already has the changes read since. A promoted server that has the stored position can still lack those. So a timeline change needs a full sync, with one exception: a failover slot on servers where the primary waits for its standby before it sends a change to the connector.
+
 A full sync therefore stores what `IDENTIFY_SYSTEM` reports with the start positions: the system identifier of the cluster and the timeline. Every time a streaming job connects, it compares them with the server it reached:
 
 | The server reports | The job |
 | --- | --- |
 | The stored system identifier and timeline | continues |
-| A later timeline that left the stored one at or after the stored position (`TIMELINE_HISTORY`) | continues, and stores the new timeline in its next `position`. The log says so |
+| A later timeline that left the stored one at or after the stored position (`TIMELINE_HISTORY`), and the slot is a synchronized failover slot, see below | continues, and stores the new timeline in its next `position`. The log says so |
+| A later timeline that left the stored one at or after the stored position, with any other slot | fails with `StreamingResyncRequired`: "the server left timeline 1 at 0/3BA5C30 and is on timeline 2: it was promoted, and the index can hold changes the connector read after the stored position ..." followed by what is missing |
 | A later timeline that left the stored one before the stored position | fails with `StreamingResyncRequired`: "the server left timeline 1 at 0/3BA5C30, before the stored position 0/411CEC8" |
 | A timeline whose history does not contain the stored one | the same |
 | Another system identifier: another cluster, or one restored from a dump | the same |
-| An error for `IDENTIFY_SYSTEM` | continues with a warning that failover can't be detected |
+| An error for `IDENTIFY_SYSTEM` | fails with a setup error and keeps its position: a failover could not be detected. A full sync fails the same way before it creates a slot. A lost connection is retried |
+
+A synchronized failover slot is decided on the server the job reached after the promotion, from three things:
+
+1. `pg_replication_slots.failover` is true for the slot. The column exists from PostgreSQL 17.
+2. `pg_replication_slots.synced` is true for the slot: this server received the slot from the old primary while it was a standby (`sync_replication_slots`). The flag stays set after the promotion.
+3. `synchronized_standby_slots` is not empty. With it a primary does not send a change to a failover slot before the listed standbys have it. The connector can only read the setting of the promoted server and takes it as the configuration of both, so set it on every server that can become primary.
+
+On PostgreSQL 13 to 16 there is no failover slot, so every timeline change needs a full sync, also where an extension or a managed service copied the slot.
+
+The connector creates its slots without the failover option. To use the exception, turn it on once per slot on a replication connection of the primary: `ALTER_REPLICATION_SLOT "<slot>" (FAILOVER true)`. A full sync creates a new slot, which needs it again.
 
 Before that, the checks of the slot apply: a slot that does not exist, which is what a failover leaves unless something copied the slot, and a stored position after the end of the log of the server both ask for a full sync.
 
 All of this is about a connector that reaches the new primary under the host and port it is configured with, through a virtual address or a DNS name. A host or port that is changed in the configuration clears the position, as every changed setting the position depends on does (see [STREAMING.md](../STREAMING.md#changed-settings)), and the stream waits for a full sync whatever the new server has.
 
-This matters where slots survive a failover: PostgreSQL 17 failover slots (`sync_replication_slots`), `pg_failover_slots`, and managed services that copy slots to their standbys. The connector does not create failover slots itself.
+This matters where slots survive a failover: PostgreSQL 17 failover slots (`sync_replication_slots`), `pg_failover_slots`, and managed services that copy slots to their standbys. Only the first can continue without a full sync.
 
 Not detected: a server that was set back in time on the same timeline, such as a file system snapshot that is started without recovery. It has the stored system identifier and timeline, and after it wrote past the stored position it is indistinguishable from the original. Run a full sync after such a restore.
 
@@ -248,7 +261,7 @@ The values still cross the network once per change, from the slot. A publication
 | The slot is dropped by someone | The same |
 | The publication is changed so that it no longer publishes inserts, updates, deletes or truncates (`ALTER PUBLICATION ... SET (publish = ...)`) | Noticed when a job starts and once a minute while it runs: the job fails with `StreamingResyncRequired`, names the missing operations and the statement that publishes them again, and `position` is cleared, because changes of that kind made meanwhile were not streamed. The next full sync runs the statement itself. A change that is reverted between two checks is not noticed |
 | A slot on a standby is invalidated by a recovery conflict | The connection ends with "conflict with recovery", the job connects again, finds the slot invalidated and asks for a full sync. Set `hot_standby_feedback = on` on the standby |
-| Failover to a standby | The slot does not exist on the new primary: the same. If something copied the slot, the job continues when the new primary has everything the connector read, and asks for a full sync when it does not, see "Failover and restored servers" |
+| Failover to a standby | The slot does not exist on the new primary: the same. If something copied the slot, the job asks for a full sync too, unless it is a synchronized failover slot of PostgreSQL 17 and the primary waits for its standby, see "Failover and restored servers" |
 | A connection stays open and delivers nothing | Noticed within the statement timeout or the network timeout, see "Connections that go silent". The sync fails or the stream connects again, nothing is deleted |
 | A transaction that wrote is open, or prepared and never finished, when a full sync creates its slot | The full sync waits, names the transaction in the log and fails after "Wait for open transactions". The stream continues |
 | Two tables of the connector can give rows the same document id, and "Deconflicted document ids" is off | Every sync fails before it reads, with the names of the tables. When the ids are only equal for a key value that contains `_`, the sync runs and logs a warning, see [document-ids.md](document-ids.md#the-check) |
@@ -306,7 +319,7 @@ DROP PUBLICATION "elastic_my_connector_1a2b3c4d";
 - Row-level security applies: the connector reads rows as its user, so a change of a row the user can't see deletes its document.
 - Changes that are not in the WAL of the published tables are not seen: rows changed while the table was out of the publication, and `ALTER TABLE` rewrites, which change no row.
 - A publication someone else created must not have a row filter and must not use `publish_via_partition_root`: the full sync and the streaming job fail with the reason. A column list has to contain the primary key.
-- Failover needs a full sync unless something copies the slot to the new primary. Slots are not created with the failover option of PostgreSQL 17. A server set back in time on its timeline is not detected.
+- Failover needs a full sync, unless the slot is a synchronized failover slot of PostgreSQL 17 and `synchronized_standby_slots` is set. Slots are not created with the failover option. A server set back in time on its timeline is not detected.
 - Table names decide document ids. A connector that existed before "Deconflicted document ids" refuses tables whose ids can collide, and turning the setting on costs a full sync ([document-ids.md](document-ids.md)).
 - Logical decoding on a standby (PostgreSQL 16) needs the publication on the primary and `hot_standby_feedback = on` on the standby.
 - The replication connection supports password authentication only: no GSSAPI, SSPI or client certificates, and no channel binding. It sends a status update every 10 seconds, so `wal_sender_timeout` has to stay above that.
@@ -343,8 +356,8 @@ DROP PUBLICATION "elastic_my_connector_1a2b3c4d";
 | 1 | All | **Token authentication.** A user that authenticates with an IAM or Entra token passes the checks, because they only look at the replication privilege. The token is sent as password and expires after 15 minutes (RDS) to an hour | The first connection works, every later one fails: pool connections, each new replication connection, each reconnect of a stream | Open. Use a password user |
 | 2 | Azure | **Unused slots are dropped under storage pressure**, and the server becomes read-only at 95% storage. `max_slot_wal_keep_size` can't be set. During a full sync both slots of the connector are unread | After a long full sync on a database with a high WAL rate the first streaming job finds no slot and asks for a full sync again | Open. Keep storage headroom, turn storage autogrow on |
 | 3 | RDS, Cloud SQL | **No slot invalidation by default.** A paused stream or a deleted connector leaves a slot that retains WAL until the storage is full | Database outage | The full sync warns. Set `max_slot_wal_keep_size` |
-| 4 | RDS Multi-AZ DB cluster, Azure with `pg_failover_slots`, Aurora Global Database | **A slot that is copied to the new primary.** A logical WAL sender delivers a commit before a standby confirmed it (inferred), so the connector can be ahead of the promoted server | Without detection: the stream continues and misses changes | Closed by the timeline check, if the service reports timelines as PostgreSQL does. Tested on PostgreSQL 16 and 17 only |
-| 5 | Aurora | **Failover inside a cluster is not documented for logical slots.** Aurora keeps its log in the storage layer. Whether a slot survives, and what `IDENTIFY_SYSTEM` and `TIMELINE_HISTORY` return, could not be found | Unknown. An error for `IDENTIFY_SYSTEM` is tolerated with a warning | Open. Run a failover test before relying on streaming on Aurora |
+| 4 | RDS Multi-AZ DB cluster, Azure with `pg_failover_slots`, Aurora Global Database | **A slot that is copied to the new primary.** A logical WAL sender delivers a commit before a standby confirmed it (inferred), so the connector can be ahead of the promoted server | Without detection: the stream continues and misses changes | A timeline change asks for a full sync, if the service reports timelines as PostgreSQL does. Not tested on these services |
+| 5 | Aurora | **Failover inside a cluster is not documented for logical slots.** Aurora keeps its log in the storage layer. Whether a slot survives, and what `IDENTIFY_SYSTEM` and `TIMELINE_HISTORY` return, could not be found | Unknown. An error for `IDENTIFY_SYSTEM` fails the full sync and the streaming job | Open. Run a failover test before relying on streaming on Aurora |
 | 6 | RDS Multi-AZ instance, Cloud SQL HA | **Failover onto the same storage.** The slot survives and the timeline does not change (inferred) | The stream continues. Changes the old primary acknowledged and the storage lost can't be detected, as on any crash recovery | Inferred |
 | 7 | Aurora, RDS Multi-AZ DB cluster | **A reader endpoint.** The checks accept a standby of PostgreSQL 16 or later, Aurora readers can't decode and cluster readers can't create slots | The full sync fails with the error of the server when it creates the slot or the publication | Open, the message could say "use the writer endpoint" |
 | 8 | All | **Poolers and proxies.** RDS Proxy has no replication mode. AlloyDB managed pooling refuses users with the replication privilege. Transaction pooling also breaks reading in a snapshot | Startup error or a hang when the slot is created | Connect to the instance directly |

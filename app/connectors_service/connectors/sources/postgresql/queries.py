@@ -383,6 +383,10 @@ class PostgreSQLQueries(Queries):
         """Query to get how far the log of the server reaches, which on a standby is how far it was replayed"""
         return "SELECT CAST(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END AS text)"
 
+    def synchronized_standby_slots(self):
+        """Query to get the physical slots a primary waits for before it sends changes to failover slots, null before PostgreSQL 17"""
+        return "SELECT current_setting('synchronized_standby_slots', true)"
+
     def wal_sender_timeout(self):
         """Query to get wal_sender_timeout in milliseconds"""
         return "SELECT CAST(setting AS bigint) FROM pg_settings WHERE name = 'wal_sender_timeout'"

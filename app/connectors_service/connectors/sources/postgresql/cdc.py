@@ -465,15 +465,13 @@ class LogicalReplication:
         if problem is not None:
             raise StreamingResyncRequired(streams, problem)
 
-    async def timeline_problem(self, connection, system, timeline, lsn):
-        """Why the server does not have the history the position `lsn` was read from, `None` if it has.
+    async def timeline_problem(self, connection, name, system, timeline, lsn):
+        """Why the server does not have the history the position `lsn` of slot `name` was read from, `None` if it has.
 
         `system` and `timeline` are what the server reported when the position was stored. Returns the problem
         and the timeline the server is on now.
         """
         current_system, current = await self._identify(connection)
-        if current_system is None:
-            return None, timeline
         if current_system != system:
             return (
                 f"the server is database cluster {current_system}, the stored position {format_lsn(lsn)} "
@@ -492,20 +490,54 @@ class LogicalReplication:
                 f"the server left timeline {timeline} at {format_lsn(left_at)}, before the stored position {format_lsn(lsn)}: "
                 "it was promoted without changes the connector already read, for example by a failover to a standby that lagged"
             ), current
+        unprotected = await self._promotion_gap(name)
+        if unprotected is not None:
+            return (
+                f"the server left timeline {timeline} at {format_lsn(left_at)} and is on timeline {current}: it was promoted, "
+                f"and the index can hold changes the connector read after the stored position {format_lsn(lsn)} that this server never had. {unprotected}"
+            ), current
         self._logger.info(
             f"The server moved from timeline {timeline} to timeline {current} at {format_lsn(left_at)}, "
-            f"after the stored position {format_lsn(lsn)}: the position is still valid"
+            f"after the stored position {format_lsn(lsn)}. Replication slot '{name}' was synchronized from the old primary, "
+            "which did not send changes before its standby had them: the position is still valid"
         )
         return None, current
+
+    async def _promotion_gap(self, name):
+        """Why a promoted server can lack changes the connector already read from the old primary, `None` if it can't.
+
+        A stored position only covers what was saved. Only a failover slot on a primary that waits for
+        its standby keeps the connector from reading a change before the standby has it.
+        """
+        slot = await self.slot(name) or {}
+        if not slot.get("failover"):
+            return (
+                f"Replication slot '{name}' is no failover slot, which PostgreSQL has from version 17, "
+                "so nothing kept the old primary from sending changes its standby did not have yet"
+            )
+        if not slot.get("synced"):
+            return f"Replication slot '{name}' was not synchronized from the old primary to this server"
+        ((standby_slots,),) = await self._rows(
+            self._client.queries.synchronized_standby_slots()
+        )
+        if not standby_slots:
+            return (
+                "synchronized_standby_slots is empty on this server, so a primary configured like it "
+                "sends changes to the connector before its standby has them"
+            )
+        return None
 
     async def _identify(self, connection):
         try:
             return await connection.identify_system()
         except ReplicationServerError as e:
-            self._logger.warning(
-                f"The server does not tell which cluster and timeline it is ({e}), so a failover to a server that lacks changes can't be detected"
+            if (e.sqlstate or "").startswith(RETRYABLE_SQLSTATE_CLASSES):
+                raise
+            msg = (
+                f"The server does not tell which cluster and timeline it is ({e}), so a failover to a server that lacks changes "
+                "the connector already read could not be detected. Streaming needs IDENTIFY_SYSTEM on a replication connection."
             )
-            return None, None
+            raise StreamingSetupError(msg) from e
 
     async def slot_serves(self, name, lsn, system, timeline):
         """Whether an interrupted full sync can continue with the slot it created."""
@@ -513,7 +545,9 @@ class LogicalReplication:
             return False
         connection = await self._client.replication_connection()
         try:
-            problem, _ = await self.timeline_problem(connection, system, timeline, lsn)
+            problem, _ = await self.timeline_problem(
+                connection, name, system, timeline, lsn
+            )
         finally:
             connection.close()
         return problem is None
@@ -777,7 +811,7 @@ class ChangeStream:
         connection = await self._client.replication_connection()
         try:
             problem, self.timeline = await self._replication.timeline_problem(
-                connection, self._system, self.timeline, self._position
+                connection, self._slot, self._system, self.timeline, self._position
             )
             if problem is not None:
                 raise StreamingResyncRequired(self.streams, problem)

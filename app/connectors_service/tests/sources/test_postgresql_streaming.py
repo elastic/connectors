@@ -219,6 +219,8 @@ class FakeReplicatedDatabase(FakeDatabase):
         self.timeline = 1
         self.history = {}
         self.identify_error = None
+        # `synchronized_standby_slots`, which PostgreSQL 16 and earlier do not have.
+        self.standby_slots = None
         self.wal_sender_timeout = 60000
         self.blockers = []
         self.slot_wait = None
@@ -267,6 +269,8 @@ class FakeReplicatedDatabase(FakeDatabase):
             ]
         if query == queries.wal_end():
             return [(self.wal_end,)]
+        if query == queries.synchronized_standby_slots():
+            return [(self.standby_slots,)]
         if query == queries.wal_sender_timeout():
             return [(self.wal_sender_timeout,)]
         if query == queries.blocking_transactions(pid=4711):
@@ -2610,26 +2614,107 @@ def replication(database, **kwargs):
     return LogicalReplication(database, "1", logger, **kwargs), logger
 
 
+SYNCED_SLOT = {"failover": True, "synced": True}
+
+
 @pytest.mark.parametrize(
-    "timeline, history, lsn, problem, current",
+    "timeline, history, lsn, slot, standby_slots, problem, current",
     [
-        pytest.param(1, {}, 0x1000, None, 1, id="same-timeline"),
-        pytest.param(2, {1: 0x1000}, 0x1000, None, 2, id="left-at-the-position"),
-        pytest.param(3, {1: 0x2000, 2: 0x3000}, 0x1000, None, 3, id="left-later"),
+        pytest.param(1, {}, 0x1000, {}, None, None, 1, id="same-timeline"),
         pytest.param(
-            2, {1: 0xFFF}, 0x1000, "left timeline 1 at 0/FFF", 2, id="left-earlier"
+            2,
+            {1: 0x1000},
+            0x1000,
+            {},
+            None,
+            "is no failover slot",
+            2,
+            id="left-at-the-position-before-17",
         ),
         pytest.param(
-            3, {2: 0x5000}, 0x1000, "does not continue timeline 1", 3, id="other-past"
+            3,
+            {1: 0x2000, 2: 0x3000},
+            0x1000,
+            {"failover": False, "synced": False},
+            "standby_1",
+            "is no failover slot",
+            3,
+            id="left-later-without-a-failover-slot",
+        ),
+        pytest.param(
+            2,
+            {1: 0x2000},
+            0x1000,
+            {"failover": True, "synced": False},
+            "standby_1",
+            "was not synchronized from the old primary",
+            2,
+            id="failover-slot-that-was-not-synchronized",
+        ),
+        pytest.param(
+            2,
+            {1: 0x2000},
+            0x1000,
+            SYNCED_SLOT,
+            "",
+            "synchronized_standby_slots is empty",
+            2,
+            id="primary-does-not-wait-for-its-standby",
+        ),
+        pytest.param(
+            2,
+            {1: 0x1000},
+            0x1000,
+            SYNCED_SLOT,
+            "standby_1",
+            None,
+            2,
+            id="synchronized-failover-slot-left-at-the-position",
+        ),
+        pytest.param(
+            3,
+            {1: 0x2000, 2: 0x3000},
+            0x1000,
+            SYNCED_SLOT,
+            "standby_1",
+            None,
+            3,
+            id="synchronized-failover-slot-left-later",
+        ),
+        pytest.param(
+            2,
+            {1: 0xFFF},
+            0x1000,
+            SYNCED_SLOT,
+            "standby_1",
+            "left timeline 1 at 0/FFF",
+            2,
+            id="left-earlier",
+        ),
+        pytest.param(
+            3,
+            {2: 0x5000},
+            0x1000,
+            SYNCED_SLOT,
+            "standby_1",
+            "does not continue timeline 1",
+            3,
+            id="other-past",
         ),
     ],
 )
-async def test_timeline_problem(database, timeline, history, lsn, problem, current):
+async def test_timeline_problem(
+    database, timeline, history, lsn, slot, standby_slots, problem, current
+):
     database.timeline = timeline
     database.history = history
+    database.slot = slot
+    database.standby_slots = standby_slots
     checked, _ = replication(database)
 
-    found = await checked.timeline_problem(FakeConnection(database), SYSTEM, 1, lsn)
+    found = await checked.timeline_problem(
+        FakeConnection(database), NAME, SYSTEM, 1, lsn
+    )
 
     assert found[1] == current
     if problem is None:
@@ -2643,30 +2728,53 @@ async def test_timeline_problem_of_another_cluster(database):
     checked, _ = replication(database)
 
     problem, _ = await checked.timeline_problem(
-        FakeConnection(database), SYSTEM, 1, 0x1000
+        FakeConnection(database), NAME, SYSTEM, 1, 0x1000
     )
 
     assert "database cluster 7000000000000000002" in problem
     assert SYSTEM in problem
 
 
-async def test_server_that_does_not_identify_itself_is_not_a_timeline_problem(database):
+async def test_server_that_does_not_identify_itself_can_not_be_streamed_from(database):
     database.identify_error = ReplicationServerError({"C": "0A000", "M": "no"})
-    checked, logger = replication(database)
+    checked, _ = replication(database)
 
-    assert await checked.timeline_problem(
-        FakeConnection(database), SYSTEM, 1, 0x1000
-    ) == (None, 1)
-    assert "can't be detected" in str(logger.warning.call_args)
+    with pytest.raises(StreamingSetupError, match="does not tell which cluster"):
+        await checked.timeline_problem(
+            FakeConnection(database), NAME, SYSTEM, 1, 0x1000
+        )
 
 
-async def test_streaming_continues_on_a_new_timeline_that_has_its_position(
+async def test_lost_connection_while_the_server_identifies_itself_is_retried(database):
+    database.identify_error = ReplicationServerError({"C": "57P01", "M": "shutdown"})
+    checked, _ = replication(database)
+
+    with pytest.raises(ReplicationServerError):
+        await checked.timeline_problem(
+            FakeConnection(database), NAME, SYSTEM, 1, 0x1000
+        )
+
+
+async def test_full_sync_fails_on_a_server_that_does_not_identify_itself(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    database.identify_error = ReplicationServerError({"C": "0A000", "M": "no"})
+    select(connector_index, streaming=["a"])
+
+    assert "does not tell which cluster" in await failed_full_sync(connector_index)
+    assert database.slots == {}
+
+
+async def test_streaming_continues_on_a_new_timeline_with_a_synchronized_failover_slot(
     es, connector_index, database
 ):
     database.data = {"a": table(1)}
     await prepared(es, connector_index, database, "a")
     database.timeline = 2
     database.history = {1: 0x1000}
+    database.slot |= SYNCED_SLOT
+    database.standby_slots = "standby_1"
     database.changes(Keepalive(0x1100, False))
 
     _, job_index, task = start_streaming(connector_index)
@@ -2675,6 +2783,23 @@ async def test_streaming_continues_on_a_new_timeline_that_has_its_position(
 
     assert streaming_job(connector_index)["position"]["timeline"] == 2
     assert database.started_from == ["0/1000"]
+
+
+async def test_streaming_needs_a_full_sync_on_a_new_timeline_that_has_its_position(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    await prepared(es, connector_index, database, "a")
+    database.timeline = 2
+    database.history = {1: 0x1000}
+
+    error = await failed_streaming(connector_index)
+
+    assert "left timeline 1 at 0/1000" in error
+    assert "is no failover slot" in error
+    assert "Run a full sync" in error
+    assert database.started_from == []
+    assert position(connector_index, "a") is None
 
 
 @pytest.mark.parametrize(
