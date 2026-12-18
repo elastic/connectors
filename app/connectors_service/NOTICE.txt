@@ -6015,7 +6015,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
 oauthlib
-4.0.0
+4.0.1
 BSD-3-Clause
 Copyright (c) The OAuthlib Community
 All rights reserved.
