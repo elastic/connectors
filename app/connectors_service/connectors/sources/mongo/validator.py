@@ -23,10 +23,10 @@ def check_find_options(find_options):
 
 class MongoAdvancedRulesValidator(AdvancedRulesValidator):
     """
-    Validate advanced rules for MongoDB, so that they're adhering to the motor asyncio API (see: https://motor.readthedocs.io/en/stable/api-asyncio/asyncio_motor_collection.html)
+    Validate advanced rules for MongoDB against the PyMongo AsyncCollection API.
     """
 
-    # see: https://motor.readthedocs.io/en/stable/api-asyncio/asyncio_motor_collection.html#motor.motor_asyncio.AsyncIOMotorCollection.aggregate
+    # https://pymongo.readthedocs.io/en/stable/api/pymongo/asynchronous/collection.html#pymongo.asynchronous.collection.AsyncCollection.aggregate
     AGGREGATE_SCHEMA_DEFINITION = {
         "type": "object",
         "properties": {
@@ -39,7 +39,7 @@ class MongoAdvancedRulesValidator(AdvancedRulesValidator):
         "additionalProperties": False,
     }
 
-    # see: https://pymongo.readthedocs.io/en/4.3.2/api/pymongo/collection.html#pymongo.collection.Collection.find
+    # https://pymongo.readthedocs.io/en/stable/api/pymongo/asynchronous/collection.html#pymongo.asynchronous.collection.AsyncCollection.find
     FIND_SCHEMA_DEFINITION = {
         "type": "object",
         "properties": {
