@@ -1118,3 +1118,55 @@ In every one of them nothing was missing and nothing was stale: the differences 
 - The whole pass again on `9e5d17aa`. The scheduler scenarios and the soak ran there, the rest ran on `56f64263`, which has the same MongoDB code.
 - The soak ran for 2 hours where the fifth round ran 4.
 - The cases of "Not tested" of the earlier rounds.
+
+## Seventh round: after `main` was merged in, with the framework changes of 19 December (2026-12-19)
+
+The stack took in `main` (PyMongo 4.20.3 among the dependency bumps), the framework keeps the snapshot state of a stream the catalog lists for the first time (`0a678185`), and the PostgreSQL snapshot taken by the streaming job added framework hooks. None of this had run against MongoDB.
+
+In short: no defect in the MongoDB source or the framework. One harness defect, fixed.
+
+### Setup
+
+| | |
+| --- | --- |
+| Code | `poc/postgresql-snapshot-while-streaming` at `e003eb63` |
+| Elasticsearch | 9.6.0 in Docker, one node, 1 GB heap, security off, jobs written directly (`MDBH_STOCK=1`, `ALLOW_ES_VERSION_MISMATCH=true`) |
+| MongoDB | 7.0 in Docker |
+| Lanes | One, the scenarios one after the other |
+
+### Scenarios
+
+| Stage of `final_pass.sh` | Runs | Checks passed |
+| --- | --- | --- |
+| `job`: `s9_job.py` | 13 | 92 of 92 |
+| `fence`: `f1_fence.py`, `f4_idle.py`, `f2_health.py` | 8 | 38 of 38 |
+| `single`: `s1`, `s3_compete`, `s6`, `s7 load`, `s8`, `r3`, `r6`, `r4 auth`, `r5`, `r8`, `r10`, `r1` three times, `r7`, `r2` through `mongos` | 16 | 100 of 100 |
+| `misc6`: `m6_idle`, `m6_rollback`, `m6_tls`, `m6_blackhole` three times, `m6_esblackhole` | 7 | 32 of 32 |
+| `s3_kill.py 10 stream double term handoff snapshot --docs 30000 --payload 2000` | 1 | 10 of 10 |
+
+45 runs, 272 checks, all passed. `m6_rollback.py` passed its 4 steps: with majority reads nothing of the writes that were rolled back reached the index.
+
+Kills: the 10 iterations of `s3_kill.py` (5 during a full sync, 2 while streaming, 2 clean stops, 1 at the handoff), 13 kills and stops in the three `r1_resume.py` runs, and those of `s3_compete.py`, `r7_tail.py`, `r10_natural.py`, `s9_job.py` and `f1_fence.py` inside their scenarios. Every run converged.
+
+### Soak
+
+`soak3.py --hours 1`: three connectors on a three-member replica set, Elasticsearch through the fault proxy.
+
+| | |
+| --- | --- |
+| Duration | 1.05 hours, 27 rounds |
+| Faults | 1 `SIGKILL` and 2 `SIGINT` of the service, 6 `SIGKILL` during a full sync, 1 step-down and 3 during a full sync, 1 primary killed, Elasticsearch hanging once and 3 times during a full sync, down 2 times, answering 429 2 times, 1 full sync next to streaming, 4 rounds without a fault |
+| Oracle | 27 of 27 rounds equal |
+| Clean stops | 2 of 2, in 6.1 and 2.1 s |
+| Memory of the service | 97 to 110 MB in the first five rounds, 132 to 161 MB in the last five, 161 MB at most |
+
+### Harness defect
+
+`f1_fence.py`, `f4_idle.py` and the lag scenario of `f2_health.py` start their Elasticsearch proxy before the setup. A setup step that failed left the proxy on its port, and the next run of the scenario connected its service to that proxy. This showed when the first run of the `fence` stage had no `MDBH_ES_URL` and pointed at a port without Elasticsearch: the stage is in the directory of the streaming harness, whose default is one port above `MDBH_PORT_BASE`. All 8 runs of that stage crashed in the setup, and after `MDBH_ES_URL` was set the 5 that use the proxy crashed again on the proxies left behind. The scenarios now stop their proxy whenever they exit. The table counts the runs after that.
+
+### Not run
+
+- The stages `upgrade` and `typed`, which fail by the open decision of the sixth round, and `v6.0`, `v8.0`, `v7`, `nolongpoll` and `deadletter`.
+- MongoDB 6.0 and 8.0.
+- The three commits that are on the branch after `e003eb63`. They change the harness for secured clusters and one line of `s9_job.py`, and no code of the connector.
+- The soak ran for 1 hour.

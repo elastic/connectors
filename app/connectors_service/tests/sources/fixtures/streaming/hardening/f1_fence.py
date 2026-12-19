@@ -19,6 +19,7 @@ so every difference of the second run was written by A.
 Set MDBH_BASE=1 and MDBH_BASE_DIR to run the code of another checkout (before the fence the takeover is 60 seconds).
 """
 
+import atexit
 import json
 import os
 import random
@@ -99,6 +100,8 @@ def main():
         [sys.executable, os.path.join(h.HERE, "esproxy.py"), str(PROXY_PORT), h.ES_URL.split("//")[1], CONTROL],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )  # fmt: skip
+    # A setup step that fails before the scenario starts would leave the proxy on its port.
+    atexit.register(proxy.kill)
     topology = h.start_single(f"{h.PREFIX}-mongo-f1", MONGO_PORT)
     conn = h.Conn(f"{h.PREFIX}-f1", topology, "f1", "c0")
     conn.reset()

@@ -15,6 +15,7 @@ lag      Lag while idle, while Elasticsearch is slow, and while MongoDB is froze
 Set MDBH_BASE=1 and MDBH_BASE_DIR to run the code of another checkout.
 """
 
+import atexit
 import json
 import os
 import subprocess
@@ -311,6 +312,8 @@ def scenario_lag():
         [sys.executable, os.path.join(h.HERE, "esproxy.py"), str(PROXY_PORT), h.ES_URL.split("//")[1], CONTROL],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )  # fmt: skip
+    # A setup step that fails before the scenario starts would leave the proxy on its port.
+    atexit.register(proxy.kill)
     time.sleep(1)
     topology, conn, svc = setup(
         "f2l", proxied=True,

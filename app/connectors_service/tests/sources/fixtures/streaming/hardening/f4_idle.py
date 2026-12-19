@@ -13,6 +13,7 @@ changes the collection, B converges. Then A continues with the rows it read befo
 Set MDBH_BASE=1 and MDBH_BASE_DIR for the code of another checkout (before the fence the timeout is 300 seconds).
 """
 
+import atexit
 import json
 import os
 import random
@@ -72,6 +73,8 @@ def main():
         [sys.executable, os.path.join(h.HERE, "esproxy.py"), str(PROXY_PORT), h.ES_URL.split("//")[1], CONTROL],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )  # fmt: skip
+    # A setup step that fails before the scenario starts would leave the proxy on its port.
+    atexit.register(proxy.kill)
     topology = h.start_single(f"{h.PREFIX}-mongo-f4", MONGO_PORT)
     conn = h.Conn(f"{h.PREFIX}-f4", topology, "f4", "c0")
     conn.reset()
