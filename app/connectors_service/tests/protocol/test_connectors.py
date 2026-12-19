@@ -2219,6 +2219,53 @@ async def test_pending_jobs(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("total, expected", [(0, False), (1, True)])
+async def test_has_pending_jobs(total, expected, set_env):
+    config = load_config(CONFIG)
+    sync_job_index = SyncJobIndex(elastic_config=config["elasticsearch"])
+    sync_job_index.client.search = AsyncMock(
+        return_value={"hits": {"total": {"value": total}, "hits": []}}
+    )
+
+    assert await sync_job_index.has_pending_jobs([JobType.FULL.value]) is expected
+
+    sync_job_index.client.search.assert_awaited_once_with(
+        index=sync_job_index.index_name,
+        query={
+            "bool": {
+                "must": [
+                    {
+                        "terms": {
+                            "status": [
+                                JobStatus.PENDING.value,
+                                JobStatus.SUSPENDED.value,
+                            ]
+                        }
+                    },
+                    {"terms": {"job_type": [JobType.FULL.value]}},
+                ]
+            }
+        },
+        size=0,
+        terminate_after=1,
+        expand_wildcards="hidden",
+    )
+    await sync_job_index.close()
+
+
+@pytest.mark.asyncio
+async def test_has_pending_jobs_without_job_types(set_env):
+    config = load_config(CONFIG)
+    sync_job_index = SyncJobIndex(elastic_config=config["elasticsearch"])
+    sync_job_index.client.search = AsyncMock()
+
+    assert await sync_job_index.has_pending_jobs([]) is False
+
+    sync_job_index.client.search.assert_not_awaited()
+    await sync_job_index.close()
+
+
+@pytest.mark.asyncio
 @patch("connectors.protocol.SyncJobIndex.get_all_docs")
 async def test_orphaned_idle_jobs(get_all_docs, set_env):
     job = Mock()
