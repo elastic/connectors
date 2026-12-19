@@ -495,10 +495,13 @@ class MSSQLDataSource(CheckpointedSqlSource):
             tables, tables_can_be_hidden = await self._tables()
             await self._check_table_ids(self.mssql_client, tables)
             capture_instances = await self._readable_capture_instances()
+            continues, lsn = self._continued_cdc_lsn()
+            if not continues and capture_instances:
+                lsn, _, _ = await self.mssql_client.cdc_max_lsn()
             for table in tables:
                 read_streams.add(self._table_stream(table))
                 async for item in self._snapshot_table_with_position(
-                    table, table_instances(capture_instances, table)
+                    table, table_instances(capture_instances, table), lsn, continues
                 ):
                     yield item
             if not read_streams:
@@ -610,26 +613,53 @@ class MSSQLDataSource(CheckpointedSqlSource):
             item.stream, {**item.state, CDC_STATE_KEY: position}, item.complete
         )
 
-    async def _snapshot_table_with_position(self, table, capture_instances):
-        """Reads a table and stores the change data capture position from before its first row with its checkpoints."""
+    def _continued_cdc_lsn(self):
+        """Whether this full sync continues an interrupted one, and the LSN that one stored as the position of its tables.
+
+        The interrupted sync wrote documents for rows it has no checkpoint for. Only the position it took covers what happened to those rows since.
+        """
+        positions = [
+            checkpoint.state.get(CDC_STATE_KEY)
+            for checkpoint in self._checkpoints.values()
+            if isinstance(checkpoint.state, dict)
+        ]
+        lsns = []
+        for position in positions:
+            try:
+                lsns.append(Position.from_state(position).lsn)
+            except InvalidCdcPositionError:
+                continue
+        return bool(self._checkpoints), min(lsns, default=None)
+
+    async def _snapshot_table_with_position(
+        self, table, capture_instances, lsn, continues
+    ):
+        """Reads a table and stores the change data capture position of the full sync with its checkpoints.
+
+        Args:
+            capture_instances: The capture instances of the table.
+            lsn: The last captured LSN from before the first row of the first table, `None` if there is none.
+            continues: Whether this sync continues an interrupted one, which took `lsn`.
+        """
         checkpoint = self.checkpoint(self._table_stream(table))
-        if checkpoint is None:
-            position = None
-            if capture_instances:
-                position = await self._current_cdc_position(capture_instances)
-        else:
-            # An interrupted full sync continues with the position from before the rows it already read.
+        if checkpoint is not None:
+            # The rows the interrupted sync read are only covered by the position it took.
             position = (checkpoint.state or {}).get(CDC_STATE_KEY)
+        elif lsn is not None and (continues or not capture_instances):
+            position = Position(lsn).to_state()
+        elif capture_instances and not continues:
+            position = self._cdc_start_position(lsn, capture_instances)
+        else:
+            position = None
 
         async for item in self._snapshot_table(self.mssql_client, table):
             yield self._with_cdc_position(item, position)
 
-    async def _current_cdc_position(self, capture_instances):
+    def _cdc_start_position(self, lsn, capture_instances):
         """The position that has every change after it in a change table, and every change up to it committed."""
         before_instance = decrement_lsn(
             min(instance.start_lsn for instance in capture_instances)
         )
-        lsn, _, _ = await self.mssql_client.cdc_max_lsn()
         # Until the capture job has caught up with a new capture instance, the last captured LSN is below the start of the instance.
         return Position(max(lsn or before_instance, before_instance)).to_state()
 

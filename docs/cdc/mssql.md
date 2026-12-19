@@ -51,7 +51,9 @@ Full and incremental syncs keep their own state, `pk` and `cursor`, in `sync_cur
 
 ### Where a stream starts
 
-A full sync reads `sys.fn_cdc_get_max_lsn()` before the first row of every table that has a capture instance and stores it as the position of that table. An interrupted full sync that is resumed keeps the position it read first.
+A full sync reads `sys.fn_cdc_get_max_lsn()` once, before the first row of its first table, and stores it as the position of every table it reads, also of a table without a capture instance.
+
+A full sync that continues an interrupted one takes no new position. It gives every table the position the interrupted sync stored: the interrupted sync wrote documents for rows it saved no checkpoint for, a table that has no checkpoint is read again from its start, and a row that was deleted in between is in neither read. Only a stream that starts at the first position deletes its document. Before this, a continued full sync took a new position for such a table and the document of a row that was deleted in between stayed in the index until the next full sync that started anew. If the interrupted sync stored no position, because change data capture was not enabled or not readable then, the tables without a checkpoint get none and the stream asks for a full sync.
 
 This is safe because the capture job writes transactions to the change tables in commit order:
 
@@ -60,9 +62,9 @@ This is safe because the capture job writes transactions to the change tables in
 
 The capture job running behind only makes the position older, so more changes are applied twice. Applying a change twice is harmless: writes to one document are applied in order and deleting a missing document is not an error.
 
-Two cases have no usable `fn_cdc_get_max_lsn()`: nothing was captured yet (the function returns `NULL`), or the capture instance of the table was created so recently that the capture job has not reached it. The full sync then stores the LSN just before the start of the capture instance. No change of the table exists in a change table below that LSN, and the changes made before it committed before the table was read.
+Two cases have no usable `fn_cdc_get_max_lsn()`: nothing was captured yet (the function returns `NULL`), or the capture instance of the table was created so recently that the capture job has not reached it. The full sync then stores the LSN just before the start of the capture instance. No change of the table exists in a change table below that LSN, and the changes made before it committed before the table was read. A full sync that continues an interrupted one does not do this for a table without a checkpoint, since the capture instance can be newer than the documents of the first attempt: the table keeps the position of the first attempt, and if its capture instance starts after it the stream asks for a full sync.
 
-A table gets no position when it has no capture instance, when the database has no CDC, or when the connector's user may not read the `cdc` schema. Full and incremental syncs work as before in those cases.
+No table gets a position when the database has no CDC, when no table of the schema has a capture instance, or when the connector's user may not read the `cdc` schema. Full and incremental syncs work as before in those cases. The position of a table without a capture instance only serves a continued full sync: a capture instance that is created later starts after it, and the stream then asks for a full sync.
 
 ### Reading changes
 
@@ -234,7 +236,7 @@ Turn streaming on as described in [Streaming syncs](../STREAMING.md): set `sched
 | CDC is not enabled for the database | The job fails: `Change data capture is not enabled for database 'x'. Enable it with: EXEC sys.sp_cdc_enable_db` | Enable it, enable the tables, run a full sync |
 | The user may not read the `cdc` schema | The job fails with the `GRANT` statement in its error. Full syncs store no position | Grant it, run a full sync |
 | A table to stream has no capture instance | The job fails before reading, with the tables and one `sp_cdc_enable_table` command for each | Run the commands and a full sync, or select the streams to stream |
-| CDC was enabled for a table after the last full sync | `StreamingResyncRequired`: no position for the table | Run a full sync |
+| CDC was enabled for a table after the last full sync | `StreamingResyncRequired`: the table has no position, or one from before its capture instance | Run a full sync |
 | The position is older than the change table (retention, or the stream was off too long) | `StreamingResyncRequired`, the stream of the table waits for a new snapshot | Run a full sync. Raise the retention if it happens again |
 | The cleanup job deletes rows that are being read | `StreamingResyncRequired`. No position past the deleted rows is saved | Run a full sync |
 | CDC is disabled for a table, or the table is dropped | `StreamingResyncRequired` in the next round | Run a full sync, which also removes the documents of a dropped table |
