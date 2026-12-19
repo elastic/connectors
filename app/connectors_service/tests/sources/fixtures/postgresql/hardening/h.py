@@ -211,6 +211,12 @@ class Service:
         env["PYTHONFAULTHANDLER"] = "1"
         env.update(self.env or {})
         command = [os.path.join(SERVICE_DIR, ".venv/bin/elastic-ingest")]
+        if "PGH_CLOCK_OFFSET" in env:
+            # The service runs with a clock that is off, see skewed.py.
+            command = [
+                os.path.join(SERVICE_DIR, ".venv/bin/python"),
+                os.path.join(HERE, "skewed.py"),
+            ]
         if "PGH_KILL" in env:
             # The service kills itself at a named point, see killpoint.py.
             command = [
@@ -464,7 +470,14 @@ class Connector:
         """The one streaming job of the connector, `None` if it has none."""
         try:
             if JOB_API:
-                return await self.job(self.streaming_job_id)
+                # The endpoints create a job without these and remove the ones a direct write sets to null.
+                return {
+                    "position": None,
+                    "streams": {},
+                    "events": [],
+                    "release_at": None,
+                    "error": None,
+                } | await self.job(self.streaming_job_id)
             return (
                 await self.es.get(
                     index=".elastic-connectors-sync-jobs", id=self.streaming_job_id
