@@ -493,20 +493,21 @@ class FakeJobsServer:
             raise self._missing()
         connector = self.connectors[connector_id]
         streaming = (connector.get("scheduling") or {}).get("streaming") or {}
-        if streaming.get("enabled") is False:
-            msg = "streaming is off"
-            raise self._conflict(msg)
         doc = self.docs[job_id]
         source = doc["_source"]
         source["connector"] = self.new_job(connector_id)["connector"]
         source["generation"] = (source.get("generation") or 0) + 1
-        if source.get("status") in ("error", "canceled"):
+        # A job whose streaming is off keeps its status, the flag alone says whether the stream runs.
+        if (
+            source.get("status") in ("error", "canceled")
+            and streaming.get("enabled") is not False
+        ):
             source["status"] = "pending"
             for name in ("error", "canceled_at", "completed_at", "release_at"):
                 source.pop(name, None)
         doc["_seq_no"] += 1
         self.writes.append({"restart": True})
-        return self._seq(job_id)
+        return self._seq(job_id) | {"sync_job": {"status": source["status"]}}
 
     async def _api_checkpoint(self, job_id, body):
         if self.before_write is not None:
