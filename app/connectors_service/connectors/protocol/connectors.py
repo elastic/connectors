@@ -17,6 +17,7 @@ import socket
 from collections import UserDict
 from datetime import datetime, timezone
 from enum import Enum
+from functools import partial
 
 from connectors_sdk.filtering.validation import (
     Filter,
@@ -1063,27 +1064,44 @@ class SyncJobIndex(ESIndex):
 
             return api_response["_id"]
 
+    def _pending_jobs_query(self, job_types, connector_ids=None):
+        if not isinstance(job_types, list):
+            job_types = [str(job_types)]
+        must = [
+            {
+                "terms": {
+                    "status": [
+                        JobStatus.PENDING.value,
+                        JobStatus.SUSPENDED.value,
+                    ]
+                }
+            },
+            {"terms": {"job_type": job_types}},
+        ]
+        if connector_ids is not None:
+            must.insert(1, {"terms": {"connector.id": connector_ids}})
+        return {"bool": {"must": must}}
+
+    async def has_pending_jobs(self, job_types):
+        """Whether any connector has a pending or suspended job, in one search that returns no documents."""
+        if not job_types:
+            return False
+        response = await self._retrier.execute_with_retry(
+            partial(
+                self.client.search,
+                index=self.index_name,
+                query=self._pending_jobs_query(job_types),
+                size=0,
+                terminate_after=1,
+                expand_wildcards="hidden",
+            )
+        )
+        return response["hits"]["total"]["value"] > 0
+
     async def pending_jobs(self, connector_ids, job_types):
         if not job_types:
             return
-        if not isinstance(job_types, list):
-            job_types = [str(job_types)]
-        query = {
-            "bool": {
-                "must": [
-                    {
-                        "terms": {
-                            "status": [
-                                JobStatus.PENDING.value,
-                                JobStatus.SUSPENDED.value,
-                            ]
-                        }
-                    },
-                    {"terms": {"connector.id": connector_ids}},
-                    {"terms": {"job_type": job_types}},
-                ]
-            }
-        }
+        query = self._pending_jobs_query(job_types, connector_ids)
         sort = [{"created_at": Sort.ASC.value}]
         async for job in self.get_all_docs(query=query, sort=sort):
             yield job

@@ -108,7 +108,9 @@ def _default_config():
         "service": {
             "worker_mode": False,
             "service_types": [],
-            "idling": 30,
+            "idling": 3,
+            "idling_after_error": 30,
+            "data_source_check_interval": 30,
             "heartbeat": 300,
             "preflight_max_attempts": 10,
             "preflight_idle": 30,
