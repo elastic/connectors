@@ -713,12 +713,16 @@ class PostgreSQLDataSource(SqlDocumentIds):
         streamer = self.postgresql_client.data_streamer(query)
         try:
             columns = await anext(streamer)
+            returned = {column.lower() for column in columns}
+            missing = {
+                column for column in key_columns if column.lower() not in returned
+            }
+            if missing:
+                raise QueryIdColumnsError.not_returned(tables, query, missing)
+
             column_names = map_column_names(
                 column_names=columns, schema=self.schema, tables=tables
             )
-            missing = set(id_columns) - set(column_names)
-            if missing:
-                raise QueryIdColumnsError.not_returned(tables, query, missing)
 
             async for values in streamer:
                 row = Row(column_names, columns, values)
