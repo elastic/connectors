@@ -547,6 +547,20 @@ def _timestamp(value, source, fsp, time_zone):
     return value + timedelta(seconds=time_zone.offset(seconds))
 
 
+def _time(value, source):
+    if value is None or value >= timedelta(0):
+        return value
+    magnitude = -value
+    if not magnitude.microseconds:
+        return value
+    # The client adds the fraction of a negative time to the seconds below it, which the server stores one higher.
+    return -timedelta(
+        days=magnitude.days,
+        seconds=magnitude.seconds,
+        microseconds=1_000_000 - magnitude.microseconds,
+    )
+
+
 def _is_binary(column):
     return BINARY_CHARSET in (
         getattr(column, "character_set_name", None),
@@ -567,6 +581,8 @@ def converter(column, time_zone):
         return _date
     if column_type == FIELD_TYPE.YEAR:
         return _year
+    if column_type == FIELD_TYPE.TIME2:
+        return _time
     if column_type == FIELD_TYPE.BIT:
         return _bit
     if column_type == FIELD_TYPE.SET:

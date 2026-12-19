@@ -256,6 +256,7 @@ The reader converts the values of a row image to what `aiomysql` returns for a `
 | --- | --- | --- |
 | Integer types, `UNSIGNED`, `DECIMAL`, `DOUBLE`, `DATE`, `DATETIME`, `TIME`, `CHAR`, `VARCHAR`, `TEXT`, `ENUM`, `GEOMETRY` | as a `SELECT` returns them | unchanged |
 | `FLOAT` | 4 byte float | rounded to 6 significant digits, as MySQL prints it |
+| `TIME(n)` with a fraction, negative | seconds and fraction as the client decodes them, which is wrong for negative values (`-12:34:56.789` arrives as `-12:34:56.211`) | the value of the server |
 | `TIMESTAMP` | seconds since 1970 in UTC | date and time in the session time zone of the server. The offsets are asked from the server (`FROM_UNIXTIME`) once per calendar year, so `SYSTEM` and named time zones with daylight saving follow the rules of the server |
 | `BINARY(n)` | without trailing zero bytes | padded to `n` bytes |
 | `BIT(n)` | bits | bytes |
