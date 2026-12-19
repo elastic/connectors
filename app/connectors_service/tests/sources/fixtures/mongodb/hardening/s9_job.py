@@ -29,8 +29,9 @@ import time
 import harness as h
 from elasticsearch import helpers
 
+from connectors.protocol.connectors import PIPELINE_DEFAULT
+
 PORT = h.port(40)
-JOBS = ".elastic-connectors-sync-jobs"
 CONNECTORS = ".elastic-connectors"
 # A version is `epoch * 2^38 + milliseconds since the claim`.
 EPOCH_SHIFT = 38
@@ -837,7 +838,7 @@ def deleted():
             if not running:
                 rig.service.stop()
                 before = job_is(conn, "suspended")
-            h.es.delete(index=JOBS, id=conn.streaming_job_id, refresh=True)
+            conn.delete_streaming_job()
             if not running:
                 writes = content_writes(conn)
                 rig.service.start()
@@ -1005,8 +1006,12 @@ def changes():
             id=pipeline, processors=[{"set": {"field": "piped", "value": "yes"}}]
         )
         before = streaming(conn)
-        # A connector without pipeline settings uses the defaults, which the job has in its copy.
-        original = raw(conn).get("pipeline") or before["connector"]["pipeline"]
+        # A connector without pipeline settings uses the defaults. The copy of a job that Elasticsearch created has no pipeline either.
+        original = (
+            raw(conn).get("pipeline")
+            or before["connector"].get("pipeline")
+            or dict(PIPELINE_DEFAULT)
+        )
         h.es.update(index=CONNECTORS, id=conn.id, doc={"pipeline": {**original, "name": pipeline}}, refresh=True)  # fmt: skip
         after = next_generation(conn, before)
         ids = [d["_id"] for d in conn.coll.find({}, {"_id": 1}).limit(50)]

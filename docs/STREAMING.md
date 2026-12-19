@@ -243,15 +243,35 @@ The framework reads and writes the streaming job through one interface with two 
 
 | | Connector API | Bridge |
 | --- | --- | --- |
-| Used when | Elasticsearch has the fixed-id job, its restart and the job level checkpoint with a lease | It has not, as 8.19 and 9.x releases |
+| Used when | Elasticsearch has the fixed-id job, its restart, a read that says whether the lease has ended and the job level checkpoint with a lease that Elasticsearch enforces | It has not, as 8.19 and 9.x releases |
 | Create | `PUT _connector/{connector_id}/_streaming_job`, which answers with `created` | Index with `op_type=create` and the fixed id. A 409 means the job exists. If the jobs index is missing, `.elastic-connectors-sync-jobs-v1` is created first, so its index template applies |
-| Read | `GET _connector/_sync_job/{id}` | Multi-get by id, with `_seq_no` and `_primary_term` |
+| Read | `GET _connector/_sync_job/{id}`, with `_seq_no`, `_primary_term` and `_lease_expired` | Multi-get by id, with `_seq_no` and `_primary_term` |
 | Every write | `PUT _connector/_sync_job/{id}/_checkpoint` with `worker_id`, `write_epoch` and, after the first write, `if_seq_no` and `if_primary_term` | A scripted update with `if_seq_no` and `if_primary_term` |
-| Who may write | Elasticsearch compares `worker_id` and `write_epoch` with the stored ones: the same worker may write, another one only with a higher epoch | The script does the same: a worker has to be the one the document names with the epoch of its claim, anyone else needs a higher epoch |
-| Lease | `lease_expires_at` is sent by the worker, from its own clock. A claim reads it first and compares with the clock of the claiming host | `last_seen` and `lease_expires_at` are set by the script from the clock of Elasticsearch, and the script refuses a claim while the lease runs |
-| Back to `pending`, new copy of the connector | `POST _connector/{connector_id}/_streaming_job/_restart`, which also starts the new generation | The same scripted update |
-| Not stored | `events`, the counters and rejected documents of the job, `started_at`, `worker_hostname`: the checkpoint endpoint does not take them. Counters per stream are stored | Everything is stored |
+| Who may write | Elasticsearch compares `worker_id` and `write_epoch` with the stored ones: the same worker may write, another one only with a higher epoch. A refused worker gets a 409 `status_exception`, a document that changed a 409 `version_conflict_engine_exception` | The script does the same: a worker has to be the one the document names with the epoch of its claim, anyone else needs a higher epoch |
+| Lease | The worker sends `lease_duration`. Elasticsearch sets `last_seen` and `lease_expires_at` from its own clock, returns them, and refuses another worker with a 409 while the job runs and the lease has not ended, whether or not the write is a claim. A worker that waits to take a job over reads `_lease_expired`, so the clock of its host is not used | `last_seen` and `lease_expires_at` are set by the script from the clock of Elasticsearch, and the script refuses a claim while the lease runs |
+| Back to `pending`, new copy of the connector | `POST _connector/{connector_id}/_streaming_job/_restart`, which also starts the new generation. A claim calls it after Elasticsearch accepted the worker. While streaming is off it refreshes the copy and leaves the status | The same scripted update |
+| Clearing a field | A `null` removes `position`, `checkpointed_at`, `error`, `release_at` and `dead_letter_error`. A `null` in another field is left out of the request, the endpoint answers 400 to it |
+| Rejected documents | `rejected_document_count` and `rejected_documents` are part of the checkpoint that saves the position, so Elasticsearch stores both or neither. It takes at most 100 entries of at most 8192 bytes each and answers 400 to more. The dead letter counts, data stream and error of the job are part of the same checkpoint |
+| Not stored | `generation` as the framework counts it: Elasticsearch counts it at a restart | Everything is stored |
 
 Every writer of the job has a `worker_id` and takes a higher `write_epoch` than the one before: a worker at its claim, the scheduler (`scheduler`) when it moves a job no worker holds.
 
-The service asks once per connection which one applies and uses it for every job: `GET _capabilities` for `PUT /_connector/c/_streaming_job` (`streaming_job`), `POST /_connector/c/_streaming_job/_restart` (`streaming_job`) and `PUT /_connector/_sync_job/j/_checkpoint` (`streaming_job_checkpoint,if_seq_no`). An answer of 400, 403, 404, 405 or 410, which is what Serverless gives, means the endpoints are not there. The unit tests of the job run against both, where the endpoints store what a test looks at. The API store is written against the endpoints of the Elasticsearch prototype and was not run against it.
+The service asks once per connection which one applies and uses it for every job: `GET _capabilities` for `PUT /_connector/c/_streaming_job` (`streaming_job`), `POST /_connector/c/_streaming_job/_restart` (`streaming_job`), `GET /_connector/_sync_job/j` (`seq_no,lease_expired`) and `PUT /_connector/_sync_job/j/_checkpoint` (`streaming_job_checkpoint,if_seq_no,lease_duration,null_clears,job_fields,event,rejected_documents`). An answer of 400, 403, 404, 405 or 410, which is what Serverless gives, means the endpoints are not there. The unit tests of the job run against both. The endpoints the unit tests use are an emulation in `tests/test_checkpointing.py` that follows the Elasticsearch prototype: the fields it takes, the nulls, the lease, both kinds of 409, the size bounds and the status changes it allows.
+
+### What the connector API store guarantees
+
+Checked against the Elasticsearch prototype on 19 December 2026, see [cdc/endpoint-store-test-report.md](cdc/endpoint-store-test-report.md).
+
+- **One writer of the job.** Every write names a worker and the write epoch of its claim. Elasticsearch refuses a worker that is not the one the job names, and refuses any other worker while the job runs and its lease has not ended. Of two workers that take an ended lease at the same moment one gets a version conflict, because both writes carry the sequence number they read.
+- **The lease runs on the clock of Elasticsearch.** A worker sends how long its lease is, never when it ends. Elasticsearch sets the end, compares it with its own clock when another worker asks for the job, and tells a waiting service whether it has ended (`_lease_expired`). A service whose clock is five minutes ahead or behind takes a job over when a service with a right clock would. The write fence of a worker measures the time since the moment before its report on its own host, so nothing compares the clock of one machine with the clock of another.
+- **A worker that lost the job saves nothing.** A worker that was frozen past its lease and wakes up gets a 409 for its position, its report and its end status, and stops without writing the job.
+- **Position and rejected documents are one write.** `rejected_document_count`, the last 100 `rejected_documents` and the dead letter counts are in the request that saves the position. Elasticsearch stores all of it or nothing, and a worker that starts after a restart reads the count and the record back.
+- **Fields are removed with a null.** `position`, `checkpointed_at`, `error`, `release_at` and `dead_letter_error`.
+
+What the store does not guarantee:
+
+- A claim that also brings the copy of the connector up to date is two requests: the checkpoint that takes the job, then the restart. A service that dies in between leaves a claimed job with the copy it had, and the next comparison with the connector finds the difference again.
+- `generation` is counted by Elasticsearch at every restart, so its numbers can differ from the ones the bridge writes. It only goes up in both.
+- `release_at` and `restart.next_attempt_at` are deadlines the services set and compare on their own clocks, with both stores.
+- With the bridge a service that waits to take a job over still compares `lease_expires_at` with its own clock before it tries. Elasticsearch refuses a claim that comes early, and a service whose clock is behind tries late.
+- On a cluster of several nodes the lease is set and compared by the node that receives the request. The check was run on one node.

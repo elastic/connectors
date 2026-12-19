@@ -15,8 +15,9 @@ import signal
 import sys
 import time
 
+from elasticsearch import ApiError
 from f import FULL, INCREMENTAL, PORT, STREAMED, Rig, docker
-from h import SUFFIX, Service, Table, check, log, run, section
+from h import JOB_API, SUFFIX, Service, Table, check, log, run, section, wait_for
 
 PHASE = sys.argv[1]
 EVERYTHING = list(STREAMED | INCREMENTAL | FULL)
@@ -32,9 +33,40 @@ async def seen(service, text, since, timeout):
 
 
 async def job_doc(connector, job_id):
+    if JOB_API:
+        return await connector.job(job_id)
     return (await connector.es.get(index=".elastic-connectors-sync-jobs", id=job_id))[
         "_source"
     ]
+
+
+async def frozen_worker_is_refused(connector, held, i):
+    """What the frozen worker would send when it wakes up: Elasticsearch has to refuse it, whatever the worker itself notices."""
+    answers = []
+    for body in (
+        {"position": {"lsn": "0/0"}},
+        {"lease_duration": "60000ms"},
+        {"status": "suspended"},
+    ):
+        try:
+            await connector.api(
+                "PUT",
+                f"/_connector/_sync_job/{connector.streaming_job_id}/_checkpoint",
+                {"worker_id": held["worker_id"], "write_epoch": held["write_epoch"]}
+                | body,
+            )
+            answers.append(200)
+        except ApiError as e:
+            answers.append((e.status_code, e.body["error"]["type"]))
+    after = await connector.streaming_job()
+    check(
+        answers == [(409, "status_exception")] * 3
+        and after["worker_id"] != held["worker_id"]
+        and after["status"] == "in_progress"
+        and (after.get("position") or {}).get("lsn") != "0/0",
+        f"round {i}: Elasticsearch refuses a position, a heartbeat and a status from the frozen worker "
+        f"({held['worker_id'][:8]} epoch {held['write_epoch']}, the job is held by {after['worker_id'][:8]} epoch {after['write_epoch']}): {answers}",
+    )
 
 
 async def zombie():
@@ -70,6 +102,7 @@ async def zombie():
             stop = rig.writers(3, pause=0.05)
             await asyncio.sleep(8)
             since = other.log_size()
+            held = await connector.streaming_job()
             frozen = time.monotonic()
             running.process.send_signal(signal.SIGSTOP)
             log(f"round {i}: service {running.name} frozen under load")
@@ -78,6 +111,8 @@ async def zombie():
                 took is not None,
                 f"round {i}: the other service streams {took and round(took)} s after the freeze",
             )
+            if JOB_API:
+                await frozen_worker_is_refused(connector, held, i)
             busy = len(other.grep("is active for PID", since))
             log(
                 f"round {i}: 'replication slot is active' was answered {busy} times to the new worker, slot: {await connector.slot_row(rig.admin)}"
@@ -132,6 +167,19 @@ async def rejected():
             "CREATE TABLE typed (k integer PRIMARY KEY, rid bigint NOT NULL DEFAULT nextval('rid_seq'), v text DEFAULT md5(random()::text), n integer); "
             "INSERT INTO typed (k, n) SELECT g, g FROM generate_series(1, 400) g"
         )
+        # The catalog has to know the key of the new table before it streams: a later discovery would
+        # find it, change the definition of the stream and start a new generation, which counts from zero.
+        rig.service.stop()
+        rig.service.start()
+
+        async def _discovered():
+            catalog = (await connector.raw()).get("catalog") or {}
+            return any(
+                str(stream.get("name")).endswith("typed") and stream.get("primary_key")
+                for stream in catalog.get("streams") or []
+            )
+
+        await wait_for("the catalog to have the new table", _discovered, 400)
         selection = dict.fromkeys(STREAMED, "streaming") | {"typed": "streaming"}
         await connector.select(selection)
         typed = Table("typed", ["k"])
@@ -182,6 +230,35 @@ async def rejected():
         check(
             "rejected_documents" in (health.get("issues") or []),
             f"sync_health of the streaming job reports rejected documents ({health.get('status')}, {health.get('issues')})",
+        )
+
+        section("The service is killed and started again")
+        recorded = await job_doc(connector, job)
+        rig.service.kill()
+        rig.service.start()
+
+        async def _claimed_again():
+            current = await job_doc(connector, job)
+            return (
+                current
+                if current["status"] == "in_progress"
+                and current.get("worker_id") != recorded.get("worker_id")
+                else None
+            )
+
+        await wait_for("a new worker of the streaming job", _claimed_again, 300)
+        await asyncio.sleep(10)
+        doc = await job_doc(connector, job)
+        check(
+            doc.get("rejected_document_count") == recorded["rejected_document_count"]
+            and doc.get("rejected_documents") == recorded["rejected_documents"]
+            and len(doc.get("rejected_documents") or []) >= 61,
+            f"after the restart the job has the same count and record of rejected documents "
+            f"({doc.get('rejected_document_count')}, {len(doc.get('rejected_documents') or [])} recorded)",
+        )
+        check(
+            await connector.saved_lsn() is not None,
+            "after the restart the job has its position",
         )
 
         section("The rows are repaired in the database")

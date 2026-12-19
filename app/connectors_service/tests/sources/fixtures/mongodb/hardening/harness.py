@@ -497,12 +497,7 @@ class Conn:
         es.options(ignore_status=404).indices.delete(index=self.index)
         # The delete of the jobs skips one that a service writes at that moment, and a connector with the same id would take it over.
         for _ in range(20):
-            gone = es.options(ignore_status=404).delete(
-                index=".elastic-connectors-sync-jobs",
-                id=self.streaming_job_id,
-                refresh=True,
-            )
-            if gone.get("result") == "not_found":
+            if not self.delete_streaming_job():
                 break
             time.sleep(0.5)
         api(
@@ -546,8 +541,32 @@ class Conn:
             return {"id": hit["_id"], **hit["_source"]}
         return api("GET", f"/_connector/_sync_job/{job_id}")
 
+    def delete_streaming_job(self):
+        """Deletes the streaming job document, through the sync job API where Elasticsearch has the streaming job type. Returns whether there was one."""
+        if STOCK:
+            gone = es.options(ignore_status=404).delete(
+                index=".elastic-connectors-sync-jobs",
+                id=self.streaming_job_id,
+                refresh=True,
+            )
+            return gone.get("result") != "not_found"
+        gone = api(
+            "DELETE",
+            f"/_connector/_sync_job/{self.streaming_job_id}?force=true",
+            ignore=(404,),
+        )
+        es.indices.refresh(
+            index=".elastic-connectors-sync-jobs", expand_wildcards="all"
+        )
+        return gone.get("acknowledged") is True
+
     def streaming_job(self):
         """The streaming job document, `None` while the scheduler has not created it."""
+        if not STOCK:
+            job = api(
+                "GET", f"/_connector/_sync_job/{self.streaming_job_id}", ignore=(404,)
+            )
+            return job if job.get("id") else None
         hit = es.options(ignore_status=404).get(
             index=".elastic-connectors-sync-jobs", id=self.streaming_job_id
         )
