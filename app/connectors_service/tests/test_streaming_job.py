@@ -1264,8 +1264,26 @@ DEAD_LETTER_COUNTS = (
 )
 
 
+async def test_dead_letter_counts_are_saved_with_the_record_they_belong_to(jobs):
+    job, owner = await claimed(jobs)
+    record = rejections(2).to_doc() | {
+        "dead_letter_data_stream": "logs-dead-letters",
+        "dead_letter_error": "the data stream is missing",
+    }
+    record |= dict(zip(DEAD_LETTER_COUNTS, (1, 1, 0), strict=True))
+
+    await job.owner_write(owner, doc={"position": {"lsn": 7}} | record)
+
+    assert {key: stored(jobs)[key] for key in record} == record
+
+    await job.owner_write(owner, doc={"dead_letter_error": None})
+
+    assert stored(jobs)["dead_letter_error"] is None
+    assert [stored(jobs)[key] for key in DEAD_LETTER_COUNTS] == [1, 1, 0]
+    assert stored(jobs)["position"] == {"lsn": 7}
+
+
 async def test_new_generation_counts_dead_letter_entries_from_zero(jobs):
-    bridge_only(jobs, "the counters of a job")
     await create(jobs)
     select(jobs, "t")
     full_sync(jobs, "s1", t={"lsn": 5})
@@ -1288,7 +1306,6 @@ async def test_new_generation_counts_dead_letter_entries_from_zero(jobs):
 
 
 async def test_new_generation_adds_no_dead_letter_counts(jobs):
-    bridge_only(jobs, "the counters of a job")
     await create(jobs)
     select(jobs, "t")
     full_sync(jobs, "s1", t={"lsn": 5})
