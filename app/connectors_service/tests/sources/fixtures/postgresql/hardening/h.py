@@ -164,6 +164,8 @@ async def fresh_database(name, port=None, owner=CONN_USER):
 class Service:
     """One `elastic-ingest` process that serves a list of connector ids."""
 
+    killpoint_script = os.path.join(HERE, "killpoint.py")
+
     def __init__(
         self,
         name,
@@ -176,6 +178,7 @@ class Service:
         env=None,
         service_extra="",
         args=(),
+        service_type="postgresql",
     ):
         self.name = name
         connector_ids = [cid + SUFFIX for cid in connector_ids]
@@ -191,7 +194,7 @@ class Service:
             if line
         )
         connectors = "".join(
-            f"  - connector_id: {cid}\n    service_type: postgresql\n"
+            f"  - connector_id: {cid}\n    service_type: {service_type}\n"
             for cid in connector_ids
         )
         with open(self.config, "w") as f:
@@ -213,7 +216,7 @@ class Service:
             # The service kills itself at a named point, see killpoint.py.
             command = [
                 os.path.join(SERVICE_DIR, ".venv/bin/python"),
-                os.path.join(HERE, "killpoint.py"),
+                self.killpoint_script,
             ]
         self.process = subprocess.Popen(
             [*command, "-c", self.config, *self.args],
@@ -279,6 +282,8 @@ class Table:
     v: str | None = "v"
     # Tables whose rows the connector user can't all see, or that are not synced: (visible predicate SQL)
     where: str | None = None
+    # Off for keys whose text in a document id the harness does not rebuild.
+    check_id: bool = True
 
     @property
     def stream(self):
@@ -322,6 +327,9 @@ class Diff:
 
 
 class Connector:
+    service_type = "postgresql"
+    source_name = "PostgreSQL"
+
     def __init__(
         self,
         cid,
@@ -391,7 +399,11 @@ class Connector:
         await self.api(
             "PUT",
             f"/_connector/{self.cid}",
-            {"index_name": self.index, "name": self.cid, "service_type": "postgresql"},
+            {
+                "index_name": self.index,
+                "name": self.cid,
+                "service_type": self.service_type,
+            },
         )
 
     async def configure(self, timeout=120):
@@ -679,6 +691,18 @@ class Connector:
             await self.es.close_point_in_time(id=pit)
         return docs
 
+    async def table_count(self, pg, t):
+        where = f" WHERE {t.where}" if t.where else ""
+        return await pg.fetchval(f"SELECT count(*) FROM {t.sql()}{where}")
+
+    async def table_rows(self, pg, t):
+        """Every row of a table with `rid`, `v` as text and its key columns."""
+        where = f" WHERE {t.where}" if t.where else ""
+        keys = "".join(f", {q(k)}" for k in t.key)
+        return await pg.fetch(
+            f"SELECT {q(t.rid)} AS rid, {q(t.v)}::text AS v{keys} FROM {t.sql()}{where}"
+        )
+
     async def oracle(self, pg, tables, allow=(), label="", quiet=False):
         """Compares tables with the index. Returns (clean, diffs). `allow` names difference kinds that are expected."""
         fields = set()
@@ -695,19 +719,15 @@ class Connector:
             d = Diff(t.name)
             stream_docs = by_stream.get(t.stream, [])
             d.docs = len(stream_docs)
-            where = f" WHERE {t.where}" if t.where else ""
             if t.rid is None:
-                d.rows = await pg.fetchval(f"SELECT count(*) FROM {t.sql()}{where}")
+                d.rows = await self.table_count(pg, t)
                 if d.rows > d.docs:
                     d.missing = [f"{d.rows - d.docs} rows"]
                 elif d.rows < d.docs:
                     d.resurrected = [f"{d.docs - d.rows} docs"]
                 diffs.append(d)
                 continue
-            keys = "".join(f", {q(k)}" for k in t.key)
-            rows = await pg.fetch(
-                f"SELECT {q(t.rid)} AS rid, {q(t.v)}::text AS v{keys} FROM {t.sql()}{where}"
-            )
+            rows = await self.table_rows(pg, t)
             d.rows = len(rows)
             expected = {}
             for row in rows:
@@ -745,7 +765,7 @@ class Connector:
                     continue
                 if len(found) > 1:
                     d.duplicate.append((rid, [f[0] for f in found]))
-                if all(f[0] != doc_id for f in found):
+                if t.check_id and all(f[0] != doc_id for f in found):
                     d.wrong_id.append((rid, doc_id, found[0][0]))
                 current = next((f for f in found if f[0] == doc_id), found[0])
                 if (None if current[1] is None else str(current[1])) != v:
@@ -799,7 +819,7 @@ class Connector:
         rows = sum(d.rows for d in diffs)
         check(
             clean,
-            f"{self.cid}: {label}: index equals PostgreSQL ({len(tables)} tables, {rows} rows"
+            f"{self.cid}: {label}: index equals {self.source_name} ({len(tables)} tables, {rows} rows"
             + (f", converged after {elapsed:.1f}s)" if timeout else ")"),
         )
         return clean, diffs
