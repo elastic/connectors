@@ -124,6 +124,7 @@ A running job checks the connector every 5 seconds.
 | A stream is selected for streaming | It gets an entry with `snapshot: pending` and is streamed after the next full sync. The other streams continue, `position` does not move |
 | The definition of a stream changed (primary key, cursor field) | Its entry goes back to `snapshot: pending` and it is not streamed until the next full sync. The other streams continue |
 | A selected stream is missing from the catalog, or the connector has no catalog | Its entry and its position stay as they are. A discovery that does not return a stream does not say that its primary key changed |
+| The catalog lists a stream for the first time that already has an entry, because its table was selected or read by a full sync before a discovery found it | The entry takes the primary key of the catalog and keeps its snapshot and its position |
 | A stream is no longer selected for streaming | Its entry is removed |
 | The index name of the connector | The reader is suspended, the next claim copies the name to the job and fails as described under [Another index](#another-index) |
 | Connector deleted | The job ends as `error` and releases what streaming left on the backend |
@@ -230,7 +231,7 @@ class MyDataSource(BaseDataSource):
 ## Microsoft SQL Server
 
 - Needs change data capture for the database and a capture instance for every streamed table, and SQL Server Agent running. See [the design](cdc/mssql.md).
-- A table is the stream `table:<schema>.<table>`. A full sync adds `{"cdc": {"lsn": "0x..."}}` to the state of a table that has a capture instance.
+- A table is the stream `table:<schema>.<table>`. A full sync reads the last captured LSN once, before its first table, and adds it as `{"cdc": {"lsn": "0x..."}}` to the state of every table. A full sync that continues an interrupted one keeps the LSN of the first attempt.
 - Every table has its own change table, which is read on its own. The position of the job is therefore the place in each of them, by stream: `{"table:dbo.orders": {"lsn": "0x..."}, ...}`. A table that was read further than another one does not move the place of the other.
 - With selected streams, the tables selected with the sync mode `streaming` are streamed. Without, every table the connector syncs is, and each needs a capture instance.
 - A position that is older than the change table, and a table whose capture instance was removed, need a full sync.
