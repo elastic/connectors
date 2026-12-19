@@ -84,6 +84,20 @@ class ESApi(ESClient):
             )
         )
 
+    async def connector_update_catalog(self, connector_id, catalog):
+        return await self._retrier.execute_with_retry(
+            partial(
+                self.client.perform_request,
+                "PUT",
+                f"/_connector/{connector_id}/_catalog",
+                headers={
+                    "accept": "application/json",
+                    "content-type": "application/json",
+                },
+                body={"catalog": catalog},
+            )
+        )
+
     async def connector_update_filtering_draft_validation(
         self, connector_id, validation_result
     ):

@@ -99,6 +99,7 @@ class FakeElasticsearch:
         self.rejected = set()
         self.transient_failures = {}
         self.removed_fields = ()
+        self.mappings = {}
         self.unmarked_ids = set()
         self._held = {}
         self._failed = []
@@ -201,6 +202,11 @@ class FakeElasticsearch:
 
     async def ensure_checkpoint_fields_mapping(self, index):
         pass
+
+    async def ensure_field_mappings(self, index, properties):
+        missing = {k: v for k, v in properties.items() if k not in self.mappings}
+        self.mappings.update(missing)
+        return sorted(missing)
 
     async def close(self):
         pass

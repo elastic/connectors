@@ -193,6 +193,12 @@ class CursorAsync:
                 return [(TABLE,), (CUSTOMER_TABLE,)]
             elif self.query == query_object.table_columns(schema=SCHEMA, table=TABLE):
                 return [("ids", "integer", "N", 0), ("names", "text", "S", None)]
+            elif self.query == query_object.schema_columns(schema=SCHEMA):
+                return [
+                    (TABLE, "ids", "integer", "N", 0),
+                    (TABLE, "names", "text", "S", None),
+                    (CUSTOMER_TABLE, "ids", "integer", "N", 0),
+                ]
             elif self.query.startswith("SELECT *, ARRAY"):
                 return [(1, "abcd", ["1"]), (2, "xyz", ["2"])]
             elif self.query.lower() == "select * from customer":
@@ -1623,6 +1629,27 @@ def test_table_columns_query():
         "AND a.attnum > 0 AND NOT a.attisdropped "
         "ORDER BY a.attnum"
     )
+
+
+@pytest.mark.asyncio
+async def test_schema_columns():
+    connection = ConnectionAsync()
+    async with create_postgresql_source() as source:
+        with patch.object(AsyncEngine, "connect", return_value=connection):
+            tables = await source.postgresql_client.schema_columns()
+
+    assert tables == {
+        TABLE: [Column("ids", "integer", "N", 0), Column("names", "text", "S", None)],
+        CUSTOMER_TABLE: [Column("ids", "integer", "N", 0)],
+    }
+
+
+def test_schema_columns_query_lists_the_ordinary_tables_the_user_may_read():
+    query = PostgreSQLQueries().schema_columns(schema=SCHEMA)
+
+    assert "WHERE n.nspname = 'public' AND c.relkind = 'r'" in query
+    assert "has_table_privilege(c.oid, 'SELECT')" in query
+    assert query.endswith("ORDER BY c.relname, a.attnum")
 
 
 @pytest.mark.asyncio
