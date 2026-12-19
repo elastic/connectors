@@ -260,15 +260,19 @@ class ApiStreamingJobStore:
         self._index = index
 
     async def _request(self, method, path, body=None):
-        return await self._index._retrier.execute_with_retry(
-            partial(
-                self._index.client.perform_request,
-                method,
-                path,
-                headers=JSON_HEADERS,
-                body=body,
-            )
-        )
+        async def perform_request():
+            try:
+                return await self._index.client.perform_request(
+                    method, path, headers=JSON_HEADERS, body=body
+                )
+            except (ElasticNotFoundError, ConflictError) as e:
+                # A job that is missing and a write that is refused are answers the store handles, the retries would log a warning for each.
+                return e
+
+        response = await self._index._retrier.execute_with_retry(perform_request)
+        if isinstance(response, ApiError):
+            raise response
+        return response
 
     async def fetch(self, job_id):
         try:

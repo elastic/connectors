@@ -572,13 +572,13 @@ class FakeJobsServer:
             raise self._conflict(msg)
         status = body.get("status")
         previous = source.get("status")
+        if status not in (None, previous, *API_STREAMING_TRANSITIONS.get(previous, ())):
+            msg = f"Invalid transition attempt from [{previous}] to [{status}]."
+            raise self._bad_request(msg)
         if status is not None:
             if status != "error":
                 source["error"] = None
             if status != previous:
-                if status not in API_STREAMING_TRANSITIONS.get(previous, ()):
-                    msg = f"Invalid transition attempt from [{previous}] to [{status}]."
-                    raise self._bad_request(msg)
                 if previous in ("error", "canceled") and status == "pending":
                     source["generation"] = (source.get("generation") or 0) + 1
                     source["release_at"] = None
@@ -636,11 +636,21 @@ class FakeJobsServer:
         connector = Connector(
             Mock(), {"_id": connector_id, "_source": self.connectors[connector_id]}
         )
+        now = self._api_time(self._api_now())
         return {
             "connector": connector_snapshot(connector),
             "job_type": "streaming",
             "status": "pending",
+            "trigger_method": "on_demand",
             "generation": 1,
+            "created_at": now,
+            "last_seen": now,
+            "metadata": {},
+            "total_document_count": 0,
+            "indexed_document_count": 0,
+            "indexed_document_volume": 0,
+            "deleted_document_count": 0,
+            # The endpoint creates the job without these, which reads the same.
             "position": None,
             "streams": {},
             "events": [],
