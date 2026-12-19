@@ -930,6 +930,48 @@ async def test_get_docs_refuses_queries_whose_rows_can_get_the_same_id():
     source.fetch_documents_from_query.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key, id_columns, collide",
+    [
+        ({"year": "int", "month": "int", "number": "int"}, ["year", "number"], True),
+        ({"id": "int"}, ["id"], False),
+    ],
+)
+async def test_get_docs_counts_the_key_columns_of_a_query_without_id_columns(
+    key, id_columns, collide
+):
+    async with create_source(
+        MSSQLDataSource, database="xe", tables="*", schema="dbo"
+    ) as source:
+        mock_keys(source.mssql_client, {"orders": key})
+        source.fetch_documents_from_query = Mock(
+            side_effect=lambda **_: AsyncIterator([])
+        )
+        filtering = Filter(
+            {
+                ADVANCED_SNIPPET: {
+                    "value": [
+                        {"tables": ["orders"], "query": "SELECT * FROM orders"},
+                        {
+                            "tables": ["orders", "shipments"],
+                            "query": "SELECT * FROM orders, shipments",
+                            "id_columns": id_columns,
+                        },
+                    ]
+                }
+            }
+        )
+
+        if collide:
+            with pytest.raises(DocumentIdCollisionError):
+                async for _ in source.get_docs(filtering):
+                    pass
+            source.fetch_documents_from_query.assert_not_called()
+        else:
+            assert [doc async for doc in source.get_docs(filtering)] == []
+
+
 def test_primary_key_types_query_reads_the_key_columns_of_one_table():
     query = MSSQLQueries().table_primary_key_types(schema="dbo", table="orders")
 
