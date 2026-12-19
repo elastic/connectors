@@ -1474,7 +1474,12 @@ async def test_streaming_hands_on_a_large_transaction_before_it_ends(database):
 
 
 def change_stream(
-    database, batch_size=10, retry_count=0, start=FIRST_LSN, network_timeout=60
+    database,
+    batch_size=10,
+    retry_count=0,
+    start=FIRST_LSN,
+    network_timeout=60,
+    logger_=None,
 ):
     tables = [
         StreamedTable(
@@ -1494,7 +1499,7 @@ def change_stream(
         start,
         batch_size=batch_size,
         retry_count=retry_count,
-        logger_=Mock(),
+        logger_=logger_ or Mock(),
         network_timeout=network_timeout,
     )
 
@@ -2654,6 +2659,63 @@ async def test_streaming_reports_no_lag_while_the_server_has_nothing_to_send(
 
     assert job_index.source[SYNC_HEALTH]["lag_seconds"] == 0
     await stop(task)
+
+
+async def test_change_stream_is_not_caught_up_while_the_server_holds_back_wal(
+    database,
+):
+    database.data = {"a": table(1)}
+    database.slot = {"confirmed_flush_lsn": "0/1000", "wal_status": "reserved"}
+    database.wal_end = "0/5000"
+    database.standby_slots = "standby_slot"
+    logger_ = Mock()
+    changes = change_stream(database, logger_=logger_)
+    database.changes(
+        Keepalive(0x1100, False, 1_700_000_000.5),
+        QUIET,
+        Keepalive(0x1100, False, 1_700_000_030.5),
+    )
+
+    stalled = None
+    with (
+        patch("connectors.sources.postgresql.cdc.SENDER_STALL_SECONDS", 0),
+        patch("connectors.sources.postgresql.cdc.IDLE_POSITION_SECONDS", 0),
+    ):
+        events = changes.events()
+        for _ in range(20):
+            event = await anext(events)
+            if not event.caught_up:
+                stalled = event
+                break
+        await events.aclose()
+
+    # The server has WAL after what its sender reached and the sender did not move.
+    assert stalled == Position(0x1100)
+    assert stalled.source_time == 1_700_000_000.5
+    (warning,) = [call.args[0] for call in logger_.warning.call_args_list]
+    assert "0/1100" in warning
+    assert "0/5000" in warning
+    assert "synchronized_standby_slots is 'standby_slot'" in warning
+
+
+async def test_change_stream_is_caught_up_when_the_sender_moves_on(database):
+    database.data = {"a": table(1)}
+    database.slot = {"confirmed_flush_lsn": "0/1000", "wal_status": "reserved"}
+    database.wal_end = "0/5000"
+    logger_ = Mock()
+    changes = change_stream(database, logger_=logger_)
+    database.changes(
+        Keepalive(0x1100, False, 1_700_000_000.5),
+        QUIET,
+        Keepalive(0x1200, False, 1_700_000_030.5),
+    )
+
+    with patch("connectors.sources.postgresql.cdc.SENDER_STALL_SECONDS", 0):
+        events = await events_until_position(changes, 0x1200)
+
+    assert all(event.caught_up for event in events if isinstance(event, Position))
+    assert events[-1].source_time == 1_700_000_030.5
+    logger_.warning.assert_not_called()
 
 
 def test_commit_message_has_its_commit_time():

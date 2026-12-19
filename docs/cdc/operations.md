@@ -514,7 +514,7 @@ It may say so when it read everything it was sent and the backend's own position
 | Source | Commit time | Nothing left to read |
 | --- | --- | --- |
 | MongoDB | The cluster time in the resume token of the last event | The resume token of an empty batch, which is the newest oplog entry the server scanned. A replica set writes one at least every 10 seconds. Such a position has `caught_up` |
-| PostgreSQL | The timestamp of the commit message | The clock in a keepalive message, which the server sends when it has sent everything. The stream asks for one every 10 seconds. A position that follows a keepalive without anything after it has `caught_up` |
+| PostgreSQL | The timestamp of the commit message | The clock in a keepalive message, which the server sends when it has sent everything. The stream asks for one every 10 seconds. A position that follows a keepalive without anything after it has `caught_up`, unless the server has had WAL after the keepalive for 20 seconds |
 
 ### What the framework publishes
 
