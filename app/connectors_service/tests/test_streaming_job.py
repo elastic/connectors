@@ -20,6 +20,7 @@ from connectors.protocol.streaming_store import (
     WRITE_SCRIPT,
     ApiStreamingJobStore,
     BridgeStreamingJobStore,
+    StreamingJobMissingError,
     streaming_job_store,
 )
 from connectors.streaming_state import (
@@ -624,6 +625,45 @@ async def test_error_and_release_time_are_removed_while_the_status_stays(jobs):
     assert await job.manage("scheduler", doc={"release_at": None})
     assert stored(jobs).get("release_at") is None
     assert (await read(jobs)).release_at is None
+
+
+async def test_api_store_keeps_expected_answers_from_the_retries():
+    """The retries log a warning for every error they see, and a job that does not exist is read at every poll."""
+    jobs = FakeJobsServer(api=True)
+    jobs.connectors["1"] = {
+        "index_name": INDEX,
+        "service_type": "fake_streaming",
+        "configuration": {},
+    }
+    index = FakeIndex({}, jobs)
+    seen = []
+
+    class Retries:
+        async def execute_with_retry(self, func):
+            try:
+                return await func()
+            except Exception as e:
+                seen.append(e)
+                raise
+
+    index._retrier = Retries()
+    store = await index.streaming_store()
+
+    assert await store.fetch(JOB_ID) is None
+    await store.create(connector(jobs))
+    claim = {"doc": {"worker_id": "A", "write_epoch": 1, "status": "in_progress"}}
+    assert (await store.write(JOB_ID, None, None, claim | {"lease": 60000}))["applied"]
+    refused = {"doc": {"worker_id": "B", "write_epoch": 3}, "claim": True}
+    assert not (await store.write(JOB_ID, None, None, refused))["applied"]
+    with pytest.raises(ConflictError):
+        await store.write(
+            JOB_ID, 99, 1, {"owner": {"worker_id": "A", "write_epoch": 1}}
+        )
+    del jobs.docs[JOB_ID]
+    with pytest.raises(StreamingJobMissingError):
+        await store.write(JOB_ID, None, None, claim)
+
+    assert seen == []
 
 
 async def test_api_store_tells_a_refused_worker_from_a_document_that_changed():
