@@ -33,6 +33,14 @@ from connectors.sources.shared.database.generic_database import (
 from connectors.utils import RetryStrategy, get_pem_format, retryable
 
 
+@dataclass(frozen=True)
+class Column:
+    name: str
+    type: str
+    category: str
+    key_position: int | None
+
+
 @dataclass
 class TableSnapshot:
     """A REPEATABLE READ transaction in which the pages of one table are read. `connection` is `None` once it is gone."""
@@ -234,22 +242,6 @@ class PostgreSQLClient:
 
         return primary_keys
 
-    async def get_table_primary_key_types(self, table):
-        return {
-            name: (type_, category)
-            async for name, type_, category in fetch(
-                cursor_func=partial(
-                    self.get_cursor,
-                    self.queries.table_primary_key_types(
-                        schema=self.schema,
-                        table=table,
-                    ),
-                ),
-                fetch_size=self.fetch_size,
-                retry_count=self.retry_count,
-            )
-        }
-
     def _retryable(self, func):
         return retryable(
             retries=self.retry_count,
@@ -263,66 +255,85 @@ class PostgreSQLClient:
             ],
         )(func)
 
-    async def data_streamer(
-        self, table=None, query=None, order_by_columns=None, snapshot=None
+    async def existing_tables(self):
+        return {
+            table
+            async for [table] in fetch(
+                cursor_func=partial(
+                    self.get_cursor, self.queries.existing_tables(schema=self.schema)
+                ),
+                fetch_size=self.fetch_size,
+                retry_count=self.retry_count,
+            )
+        }
+
+    async def table_columns(self, table):
+        return [
+            Column(*row)
+            async for row in fetch(
+                cursor_func=partial(
+                    self.get_cursor,
+                    self.queries.table_columns(schema=self.schema, table=table),
+                ),
+                fetch_size=self.fetch_size,
+                retry_count=self.retry_count,
+            )
+        ]
+
+    async def cursor_high_water(self, table, column, snapshot=None):
+        query = self.queries.cursor_high_water(
+            schema=self.schema, table=table, column=column
+        )
+        _, rows = await self._snapshot_page(query, None, snapshot)  # pyright: ignore
+        return rows[0][0] if rows else None
+
+    async def cursor_ceiling(self, column, value):
+        """The cursor value `value`, or the ceiling of the column if that is lower."""
+        query = self.queries.cursor_ceiling(column)
+        if query is None:
+            return value
+        _, rows = await self._page(  # pyright: ignore
+            query, self.queries.position_parameters([value])
+        )
+        return rows[0][0]
+
+    async def table_pages(
+        self, table, order_by, where=None, parameters=None, snapshot=None
     ):
-        """Streams a table in primary key order, or the result of a query.
+        """Reads a table in the order of the columns `order_by`, which have to identify a row.
 
         Args:
             table (str): Table.
-            query (str): Query.
-            order_by_columns (list): Primary key columns of the table.
-            snapshot (TableSnapshot): Snapshot of the database to read every page of the table in.
+            order_by (list): Columns to order by.
+            where (str): Condition for the first page, built by the queries.
+            parameters (dict): Parameters of `where`.
+            snapshot (TableSnapshot): Snapshot of the database to read every page in.
 
         Yields:
-            list: It will first yield the column names, then data in each row
+            tuple: The column names and the rows of one page. The last value of a row is its position.
         """
-        if query is None:
-            self._logger.debug(f"Streaming records from database for table '{table}'")
-            rows = self._table_rows(table, order_by_columns, snapshot)
-            source = f"from table '{table}'"
-        else:
-            self._logger.debug(f"Streaming records from database using query: {query}")
-            rows = self._query_rows(query)
-            source = f"for '{query}' query"
-
+        self._logger.debug(f"Streaming records from database for table '{table}'")
         record_count = 0
-        try:
-            yield await anext(rows)
-            async for row in rows:
-                record_count += 1
-                yield row
-        finally:
-            await rows.aclose()
-        self._logger.info(f"Found {record_count} records {source}")
-
-    async def _table_rows(self, table, primary_key_columns, snapshot=None):
-        last_key = None
         while True:
-            column_names, rows = await self._table_page(  # pyright: ignore
-                table, primary_key_columns, last_key, snapshot
+            query = self.queries.table_data(
+                schema=self.schema,
+                table=table,
+                order_by=order_by,
+                limit=self.fetch_size,
+                where=where,
             )
-            if last_key is None:
-                yield column_names
-            for row in rows:
-                yield row
+            column_names, rows = await self._snapshot_page(  # pyright: ignore
+                query, parameters, snapshot
+            )
+            record_count += len(rows)
+            yield column_names[:-1], rows
 
-            if not rows or len(rows) < self.fetch_size:
-                return
-            key_positions = [column_names.index(key) for key in primary_key_columns]
-            last_key = [rows[-1][position] for position in key_positions]
+            if len(rows) < self.fetch_size:
+                break
+            where = self.queries.after(order_by)
+            parameters = self.queries.position_parameters(rows[-1][-1])
             await asyncio.sleep(0)
-
-    async def _table_page(self, table, primary_key_columns, last_key, snapshot=None):
-        query = self.queries.table_data(
-            schema=self.schema,
-            table=table,
-            columns=primary_key_columns,
-            limit=self.fetch_size,
-            after_key=last_key is not None,
-        )
-        parameters = self.queries.table_data_parameters(last_key or [])
-        return await self._snapshot_page(query, parameters, snapshot)
+        self._logger.info(f"Found {record_count} records from table '{table}'")
 
     async def table_snapshot(self):
         """Opens a snapshot of the database in which a table is read, `None` if it can't be opened."""
@@ -382,6 +393,27 @@ class PostgreSQLClient:
                 return list(result.keys()), result.fetchall()
 
         return await self._retryable(_execute)()  # pyright: ignore
+
+    async def data_streamer(self, query):
+        """Streams the result of a query.
+
+        Args:
+            query (str): Query.
+
+        Yields:
+            list: It will first yield the column names, then data in each row
+        """
+        self._logger.debug(f"Streaming records from database using query: {query}")
+        rows = self._query_rows(query)
+        record_count = 0
+        try:
+            yield await anext(rows)
+            async for row in rows:
+                record_count += 1
+                yield row
+        finally:
+            await rows.aclose()
+        self._logger.info(f"Found {record_count} records for '{query}' query")
 
     async def _query_rows(self, query):
         async def _open():

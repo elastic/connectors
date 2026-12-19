@@ -3,6 +3,8 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+import hashlib
+import json
 import re
 from ipaddress import (
     IPv4Address,
@@ -25,10 +27,20 @@ from asyncpg.types import (
     Point,
     Polygon,
 )
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    Checkpoint,
+    ConfigurableFieldValueError,
+)
 from connectors_sdk.utils import iso_utc
 from sqlalchemy.exc import ProgrammingError
 
+from connectors.es.sink import OP_INDEX
 from connectors.sources.postgresql.client import PostgreSQLClient
+from connectors.sources.postgresql.queries import (
+    DATETIME_CATEGORY,
+    NUMERIC_CATEGORY,
+)
 from connectors.sources.postgresql.validator import PostgreSQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
@@ -39,24 +51,39 @@ from connectors.sources.shared.database.generic_database import (
     ID_NUMBER,
     ID_TEMPORAL,
     ID_UUID,
+    RETIRED,
     QueryIdColumnsError,
     Row,
     SqlDocumentIds,
     check_fetch_size,
+    configured_tables,
     document_id_configuration,
     hash_id,
     id_text,
+    is_wildcard,
     map_column_names,
 )
 
+TABLE_STREAM_PREFIX = "table:"
+QUERY_STREAM_PREFIX = "query:"
+CHECKPOINT_ROWS = 1000
+DEFAULT_CURSOR_OVERLAP = 300
+OVERLAP_CATEGORIES = (DATETIME_CATEGORY, NUMERIC_CATEGORY)
+# Cursor values, as text, that sort above every number. Saved as a position they would hide every row that changes later.
+NOT_A_CURSOR_POSITION = ("NaN", "Infinity")
 INTEGER_TYPES = ("smallint", "integer", "bigint")
 FLOAT_TYPES = ("real", "double precision", "numeric")
 CHARACTER_TYPE = re.compile(r"character(?: varying)?\((\d+)\)")
-DATETIME_CATEGORY = "D"
 
 
-def id_values(type_, category):
-    """The text a key column of this type can put into a document id."""
+def primary_key(columns):
+    key = [column for column in columns if column.key_position is not None]
+    return sorted(key, key=lambda column: column.key_position)
+
+
+def id_values(column):
+    """The text a key column can put into a document id."""
+    type_ = column.type
     if type_ in INTEGER_TYPES:
         return ID_INTEGER
     if type_ == "boolean":
@@ -67,7 +94,7 @@ def id_values(type_, category):
         return ID_ANY
     if type_.startswith(FLOAT_TYPES):
         return ID_NUMBER
-    if category == DATETIME_CATEGORY:
+    if column.category == DATETIME_CATEGORY:
         return ID_TEMPORAL
     limited = CHARACTER_TYPE.fullmatch(type_)
     if limited:
@@ -81,6 +108,8 @@ class PostgreSQLDataSource(SqlDocumentIds):
     name = "PostgreSQL"
     service_type = "postgresql"
     advanced_rules_enabled = True
+    incremental_sync_enabled = True
+    checkpointing_enabled = True
 
     def __init__(self, configuration):
         """Setup connection to the PostgreSQL database-server configured by user
@@ -198,15 +227,38 @@ class PostgreSQLDataSource(SqlDocumentIds):
                 "type": "int",
                 "ui_restrictions": ["advanced"],
             },
-            **document_id_configuration(order=13),
+            "cursor_column": {
+                "label": "Cursor column for incremental syncs",
+                "order": 13,
+                "required": False,
+                "tooltip": "Name of a column that increases whenever a row is inserted or updated, such as updated_at. An incremental sync reads the rows above the last synced value in every table that has this column. Tables without it are only read by full syncs.",
+                "type": "str",
+                "value": "",
+            },
+            "table_cursor_columns": {
+                "display": "textarea",
+                "label": "Cursor columns per table",
+                "order": 14,
+                "required": False,
+                "tooltip": "Comma-separated list of table:column entries for tables whose cursor column has another name.",
+                "type": "list",
+                "value": "",
+            },
+            "cursor_overlap": {
+                "default_value": DEFAULT_CURSOR_OVERLAP,
+                "display": "numeric",
+                "label": "Cursor overlap",
+                "order": 15,
+                "required": False,
+                "tooltip": "An incremental sync reads again from this far below the last synced cursor value, to find rows that were committed late. In seconds for date and time columns, in units of the column for numeric columns.",
+                "type": "int",
+                "ui_restrictions": ["advanced"],
+            },
+            **document_id_configuration(order=16),
         }
 
     def advanced_rules_validators(self):
         return [PostgreSQLAdvancedRulesValidator(self)]
-
-    async def validate_config(self):
-        await super().validate_config()
-        check_fetch_size(self.configuration["fetch_size"])
 
     async def close(self):
         await self.postgresql_client.close()
@@ -317,6 +369,9 @@ class PostgreSQLDataSource(SqlDocumentIds):
             primary_key_columns,
         )
 
+    def _table_stream(self, table):
+        return f"{TABLE_STREAM_PREFIX}{self.schema}.{table}"
+
     def _id_prefix(self, tables):
         return f"{self.database}_{self.schema}_{'_'.join(sorted(tables))}"
 
@@ -329,11 +384,17 @@ class PostgreSQLDataSource(SqlDocumentIds):
         return f"{self.database}_{self.schema}_{hash_id(list(tables), row, key_names)}"
 
     async def _key_id_values(self, table):
-        types = await self.postgresql_client.get_table_primary_key_types(table)
-        return [
-            id_values(*types[column]) if column in types else ID_ANY
-            for column in await self.postgresql_client.get_table_primary_key(table)
-        ]
+        columns = await self.postgresql_client.table_columns(table)
+        return [id_values(column) for column in primary_key(columns)]
+
+    async def _tables(self):
+        """The tables to sync, after a check that no two of them can give rows the same document id."""
+        tables = [table async for table in self.postgresql_client.get_tables_to_fetch()]
+        await self._check_table_ids(
+            {table: self._id_prefix([table]) for table in tables},
+            self._key_id_values,
+        )
+        return tables
 
     async def _check_rule_ids(self, rules):
         queries = []
@@ -345,141 +406,214 @@ class PostgreSQLDataSource(SqlDocumentIds):
             queries.append((tables, self._id_prefix(tables), len(id_columns)))
         self._check_query_ids(queries)
 
-    async def fetch_documents_from_table(self, table):
-        """Fetches all the table entries and format them in Elasticsearch documents
+    def _query_stream(self, rule):
+        digest = hashlib.sha256(json.dumps(rule, sort_keys=True).encode()).hexdigest()
+        return f"{QUERY_STREAM_PREFIX}{digest[:16]}"
 
-        Args:
-            table (str): Name of table
+    def _table_cursor_columns(self):
+        cursor_columns = {}
+        for entry in self.configuration["table_cursor_columns"]:
+            table, separator, column = entry.rpartition(":")
+            if not separator or not table.strip() or not column.strip():
+                msg = f"'{entry}' in the cursor columns per table is not of the form 'table:column'."
+                raise ConfigurableFieldValueError(msg)
+            cursor_columns[table.strip()] = column.strip()
+        return cursor_columns
 
-        Yields:
-            Dict: Document to be indexed
-        """
-        self._logger.info(f"Fetching records for table '{table}'")
+    def _cursor_column(self, table, columns):
+        name = self._table_cursor_columns().get(
+            table, self.configuration["cursor_column"]
+        )
+        return next((column for column in columns if column.name == name), None)
+
+    async def validate_config(self):
+        await super().validate_config()
+        check_fetch_size(self.configuration["fetch_size"])
+        self._table_cursor_columns()
+
+    async def _table_docs(
+        self, table, key, order_by, where=None, parameters=None, snapshot=None
+    ):
+        """Yields the document and the position of every row of a table, in the order of the columns `order_by`."""
+        stream = self._table_stream(table)
+        key_names = map_column_names(
+            column_names=[column.name for column in key],
+            schema=self.schema,
+            tables=[table],
+        )
         try:
-            docs_generator = self._yield_all_docs_from_tables(table=table)
-            async for doc in docs_generator:
-                yield doc
+            key_columns = [column.name for column in key]
+            async for columns, rows in self.postgresql_client.table_pages(
+                table, order_by, where, parameters, snapshot=snapshot
+            ):
+                column_names = map_column_names(
+                    column_names=columns, schema=self.schema, tables=[table]
+                )
+                for *values, position in rows:
+                    row = Row(column_names, columns, values)
+                    doc_id = self._doc_id([table], row, key_names, key_columns)
+                    doc = self.row2doc(row=row, doc_id=doc_id, table=table)
+                    doc[STREAM_FIELD] = stream
+                    yield self.serialize(doc=doc), position
         except (InternalClientError, ProgrammingError) as exception:
             self._logger.warning(
                 f"Something went wrong while fetching document for table '{table}'. Error: {exception}"
             )
             raise
 
-    async def fetch_documents_from_query(self, tables, query, id_columns):
-        """Fetches all the data from the given query and format them in Elasticsearch documents
-
-        Args:
-            tables (str): List of tables
-            query (str): Database Query
-
-        Yields:
-            Dict: Document to be indexed
-        """
-        self._logger.info(
-            f"Fetching records for {tables} tables using custom query: {query}"
-        )
-        try:
-            docs_generator = self._yield_docs_custom_query(
-                tables=tables,
-                query=query,
-                id_columns=id_columns,
-            )
-            async for doc in docs_generator:
-                yield doc
-        except (InternalClientError, ProgrammingError) as exception:
-            self._logger.warning(
-                f"Something went wrong while fetching document for query '{query}' and tables {', '.join(tables)}. Error: {exception}"
-            )
-            raise
-
-    async def _yield_docs_custom_query(self, tables, query, id_columns):
-        primary_key_columns, key_columns = await self.get_primary_key(tables=tables)
-
-        if id_columns:
-            key_columns = id_columns
-            primary_key_columns = map_column_names(
-                column_names=id_columns, schema=self.schema, tables=tables
-            )
-
-        if not primary_key_columns:
-            raise QueryIdColumnsError.no_key(tables, query)
-
-        async for row in self.yield_rows_for_query(
-            primary_key_columns=key_columns, tables=tables, query=query
-        ):
-            doc_id = self._doc_id(tables, row, primary_key_columns, key_columns)
-
-            yield self.serialize(doc=self.row2doc(row=row, doc_id=doc_id, table=tables))
-
-    async def _yield_all_docs_from_tables(self, table):
-        keys, order_by_columns = await self.get_primary_key(tables=[table])
-        if not keys:
-            self._logger.warning(
-                f"Skipping table '{table}' from database '{self.database}' since no primary key is associated with it. Assign primary key to the table to index it in the next sync interval."
+    async def _snapshot_table(self, table):
+        """Reads a table in primary key order, unless an interrupted full sync read all of it."""
+        stream = self._table_stream(table)
+        checkpoint = self.checkpoint(stream)
+        if checkpoint is not None and checkpoint.complete:
+            self._logger.info(
+                f"Skipping table '{table}', the interrupted sync read all of it"
             )
             return
 
-        if len(keys) > 1:
-            await self._warn_ambiguous_key(table, self._key_id_values, order_by_columns)
+        self._logger.info(f"Fetching records for table '{table}'")
+        columns = await self.postgresql_client.table_columns(table)
+        key = primary_key(columns)
+        if not key:
+            self._logger.warning(
+                f"Skipping table '{table}' from database '{self.database}' since no primary key is associated with it. Assign primary key to the table to index it in the next sync interval."
+            )
+            if stream in self.synced_streams():
+                # The table was synced when it had a primary key, an incomplete stream keeps those documents.
+                yield Checkpoint(stream, None)
+            return
+
+        if len(key) > 1:
+            await self._warn_ambiguous_key(
+                table, self._key_id_values, [column.name for column in key]
+            )
+        if checkpoint is not None and checkpoint.state:
+            # A row whose key moved in front of the saved key since then is in neither part of the table.
+            self._logger.info(
+                f"Reading table '{table}' from its start, the interrupted sync did not finish it"
+            )
+
         # Read page by page without one, a row whose key moves behind the reader is missed and its document deleted.
         snapshot = await self.postgresql_client.table_snapshot()
+        position = None
+        unsaved = 0
         try:
-            async for row in self.yield_rows_for_query(
-                primary_key_columns=order_by_columns,
-                tables=[table],
-                order_by_columns=order_by_columns,
-                snapshot=snapshot,
+            # Read in the snapshot of the rows, the first incremental sync starts at the changes they don't have.
+            cursor_state = await self._cursor_high_water(table, columns, snapshot)
+            async for doc, position in self._table_docs(
+                table, key, key, snapshot=snapshot
             ):
-                doc_id = self._doc_id([table], row, keys, order_by_columns)
-                yield self.serialize(
-                    doc=self.row2doc(row=row, doc_id=doc_id, table=table)
-                )
+                yield doc, None
+                unsaved += 1
+                if unsaved == CHECKPOINT_ROWS:
+                    yield Checkpoint(
+                        stream,
+                        {"pk": position, "cursor": cursor_state} | self._id_state(),
+                    )
+                    unsaved = 0
         finally:
             if snapshot is not None:
                 await snapshot.close()
+        yield Checkpoint(
+            stream,
+            {"pk": position, "cursor": cursor_state} | self._id_state(),
+            complete=True,
+        )
 
-    async def yield_rows_for_query(
-        self,
-        primary_key_columns,
-        tables,
-        query=None,
-        order_by_columns=None,
-        snapshot=None,
-    ):
-        if query is None:
-            streamer = self.postgresql_client.data_streamer(
-                table=tables[0], order_by_columns=order_by_columns, snapshot=snapshot
+    async def _cursor_high_water(self, table, columns, snapshot=None):
+        cursor = self._cursor_column(table, columns)
+        if cursor is None:
+            return None
+        value = await self.postgresql_client.cursor_high_water(table, cursor, snapshot)
+        return {"column": cursor.name, "value": value, "pk": None}
+
+    async def _snapshot_query(self, rule):
+        """Reads an advanced rule query from start to end, a query cannot be resumed."""
+        stream = self._query_stream(rule)
+        checkpoint = self.checkpoint(stream)
+        tables, query = rule["tables"], rule["query"]
+        if checkpoint is not None and checkpoint.complete:
+            self._logger.info(
+                f"Skipping query '{query}', the interrupted sync read all of it"
             )
-        else:
-            streamer = self.postgresql_client.data_streamer(query=query)
+            return
 
+        self._logger.info(
+            f"Fetching records for {tables} tables using custom query: {query}"
+        )
+        id_columns, key_columns = await self.get_primary_key(tables=tables)
+        if rule.get("id_columns"):
+            key_columns = rule["id_columns"]
+            id_columns = map_column_names(
+                column_names=key_columns, schema=self.schema, tables=tables
+            )
+        if not id_columns:
+            raise QueryIdColumnsError.no_key(tables, query)
+
+        streamer = self.postgresql_client.data_streamer(query)
         try:
-            raw_column_names = await anext(streamer)
-            returned = {column.lower() for column in raw_column_names}
+            columns = await anext(streamer)
+            returned = {column.lower() for column in columns}
             missing = {
-                column
-                for column in primary_key_columns
-                if column.lower() not in returned
+                column for column in key_columns if column.lower() not in returned
             }
             if missing:
                 raise QueryIdColumnsError.not_returned(tables, query, missing)
 
             column_names = map_column_names(
-                column_names=raw_column_names, schema=self.schema, tables=tables
+                column_names=columns, schema=self.schema, tables=tables
             )
 
-            async for row in streamer:
-                yield Row(column_names, raw_column_names, row)
+            async for values in streamer:
+                row = Row(column_names, columns, values)
+                doc_id = self._doc_id(tables, row, id_columns, key_columns)
+                doc = self.row2doc(row=row, doc_id=doc_id, table=tables)
+                doc[STREAM_FIELD] = stream
+                yield self.serialize(doc=doc), None
+        except (InternalClientError, ProgrammingError) as exception:
+            self._logger.warning(
+                f"Something went wrong while fetching document for query '{query}' and tables {', '.join(tables)}. Error: {exception}"
+            )
+            raise
         finally:
             await streamer.aclose()
+        yield Checkpoint(stream, None, complete=True)
+
+    async def _streams_not_read(self, read_streams, tables_can_be_hidden):
+        """Decides for every stream of an earlier sync that this sync did not read whether its documents are deleted."""
+        synced = self.synced_streams() | self._checkpoints
+        not_read = set(synced) - read_streams
+        if not not_read:
+            return
+
+        hidden = set()
+        if tables_can_be_hidden:
+            hidden = {
+                self._table_stream(table)
+                for table in await self.postgresql_client.existing_tables()
+            }
+        for stream in sorted(not_read):
+            if stream in hidden:
+                self._logger.warning(
+                    f"'{stream}' still exists but user '{self.postgresql_client.user}' has no privilege on it anymore. Its documents are kept and no longer updated."
+                )
+                yield Checkpoint(stream, None)
+            elif synced[stream].state != RETIRED:
+                self._logger.info(
+                    f"'{stream}' does not exist anymore or is no longer configured, its documents are deleted"
+                )
+                yield Checkpoint(stream, RETIRED, complete=True)
 
     async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
-        """Executes the logic to fetch databases, tables and rows in async manner.
+        """Reads every table, or every advanced rule query, as one stream.
 
         Yields:
-            dictionary: Row dictionary containing meta-data of the row.
+            The document of every row, and checkpoints from which an interrupted sync continues.
         """
         self._logger.info("Successfully connected to Postgresql.")
+        self._full_sync_writes_ids()
+        read_streams = set()
+        tables_can_be_hidden = False
         if filtering and filtering.has_advanced_rules():
             advanced_rules = filtering.get_advanced_rules()
             self._logger.info(
@@ -487,31 +621,112 @@ class PostgreSQLDataSource(SqlDocumentIds):
             )
             await self._check_rule_ids(advanced_rules)
             for rule in advanced_rules:
-                query = rule.get("query")
-                tables = rule.get("tables")
-                id_columns = rule.get("id_columns")
-                async for row in self.fetch_documents_from_query(
-                    tables=tables,
-                    query=query,
-                    id_columns=id_columns,
-                ):
-                    yield row, None
-
+                read_streams.add(self._query_stream(rule))
+                async for item in self._snapshot_query(rule):
+                    yield item
         else:
-            tables = [
-                table async for table in self.postgresql_client.get_tables_to_fetch()
-            ]
-            await self._check_table_ids(
-                {table: self._id_prefix([table]) for table in tables},
-                self._key_id_values,
+            # Without a privilege on a table the user no longer sees it in information_schema.
+            tables_can_be_hidden = is_wildcard(
+                configured_tables(self.postgresql_client.tables)
             )
-            for table in tables:
-                async for row in self.fetch_documents_from_table(
-                    table=table,
-                ):
-                    yield row, None
+            for table in await self._tables():
+                read_streams.add(self._table_stream(table))
+                async for item in self._snapshot_table(table):
+                    yield item
 
-            if not tables:
+            if not read_streams:
                 self._logger.warning(
                     f"Fetched 0 tables for schema: {self.schema} and database: {self.database}"
                 )
+
+        async for checkpoint in self._streams_not_read(
+            read_streams, tables_can_be_hidden
+        ):
+            yield checkpoint
+
+    async def get_docs_incrementally(self, sync_cursor, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
+        """Reads the rows of every table whose cursor column is above the last synced value.
+
+        Yields:
+            The document of every such row, and checkpoints from which the next incremental sync continues.
+        """
+        self._incremental_sync_keeps_ids(sync_cursor)
+        if filtering and filtering.has_advanced_rules():
+            self._logger.warning(
+                "Incremental syncs do not run advanced sync rules. Changes are picked up by the next full sync."
+            )
+            return
+
+        for table in await self._tables():
+            async for item in self._incremental_table(table):
+                yield item
+
+    async def _incremental_table(self, table):
+        stream = self._table_stream(table)
+        columns = await self.postgresql_client.table_columns(table)
+        key = primary_key(columns)
+        cursor = self._cursor_column(table, columns)
+        if not key or cursor is None:
+            missing = "primary key" if not key else "cursor column"
+            self._logger.info(
+                f"Skipping table '{table}' since it has no {missing}. Changes are picked up by the next full sync."
+            )
+            return
+
+        if len(key) > 1:
+            await self._warn_ambiguous_key(
+                table, self._key_id_values, [column.name for column in key]
+            )
+        checkpoint = self.checkpoint(stream)
+        state = (checkpoint.state if checkpoint is not None else None) or {}
+        last = state.get("cursor") or {}
+        if last.get("column") != cursor.name:
+            last = {}
+
+        queries = self.postgresql_client.queries
+        order_by = [cursor, *(column for column in key if column != cursor)]
+        overlap = self.configuration["cursor_overlap"]
+        can_overlap = overlap and cursor.category in OVERLAP_CATEGORIES
+        if last.get("value") is None:
+            self._logger.info(
+                f"Reading all of table '{table}', it has no position for cursor column '{cursor.name}' yet"
+            )
+            where, parameters = queries.has_cursor(cursor), None
+        elif last["pk"] is None or can_overlap:
+            where = queries.from_cursor(cursor, overlap)
+            parameters = queries.position_parameters([last["value"]])
+        else:
+            where = queries.after(order_by)
+            parameters = queries.position_parameters([last["value"], *last["pk"]])
+
+        high_water = None
+        if queries.cursor_ceiling(cursor) is not None:
+            # Read before the rows, so every row up to it is one this sync reads.
+            high_water = await self._cursor_high_water(table, columns)
+
+        unsaved = 0
+        last_position = None
+        async for doc, position in self._table_docs(
+            table, key, order_by, where, parameters
+        ):
+            yield doc, None, OP_INDEX
+            if position[0] not in NOT_A_CURSOR_POSITION:
+                last_position = position
+            unsaved += 1
+            if unsaved == CHECKPOINT_ROWS and last_position is not None:
+                yield await self._cursor_checkpoint(
+                    stream, cursor, last_position, high_water
+                )
+                unsaved = 0
+        if unsaved and last_position is not None:
+            yield await self._cursor_checkpoint(
+                stream, cursor, last_position, high_water
+            )
+
+    async def _cursor_checkpoint(self, stream, cursor, position, high_water):
+        value, *pk = position
+        state = {"column": cursor.name, "value": value, "pk": pk}
+        if await self.postgresql_client.cursor_ceiling(cursor, value) != value:
+            # Rows above the ceiling are read again by every sync until the ceiling has passed them.
+            state = high_water
+        return Checkpoint(stream, {"cursor": state} | self._id_state())

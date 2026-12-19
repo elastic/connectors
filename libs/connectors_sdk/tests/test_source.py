@@ -712,6 +712,17 @@ def test_checkpoints():
     assert ds.checkpoint("other") is None
 
 
+def test_synced_streams_are_the_checkpoints_of_the_last_sync():
+    ds = DataSource(configuration=DataSourceConfiguration({}))
+    assert ds.synced_streams() == {}
+
+    synced = {"table": Checkpoint("table", {"key": 9}, complete=True)}
+    ds.set_checkpoints({}, synced_streams=synced)
+
+    assert ds.checkpoint("table") is None
+    assert ds.synced_streams() == synced
+
+
 @pytest.mark.asyncio
 async def test_base_class():
     configuration = DataSourceConfiguration({})

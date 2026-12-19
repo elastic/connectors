@@ -425,6 +425,7 @@ class BaseDataSource:
         # A dictionary, the structure of which is connector dependent, to indicate a point where the sync is at
         self._sync_cursor = None
         self._checkpoints = {}
+        self._synced_streams = {}
 
         if self.configuration.get("use_text_extraction_service"):
             self.extraction_service = ContentExtraction()
@@ -724,16 +725,22 @@ class BaseDataSource:
         """Returns the sync cursor of the current sync"""
         return self._sync_cursor
 
-    def set_checkpoints(self, checkpoints):
+    def set_checkpoints(self, checkpoints, synced_streams=None):
         """Receives the last acknowledged `Checkpoint` of every stream before a sync starts.
 
         Only called when `checkpointing_enabled` is set. A full sync gets the checkpoints of
         the interrupted full sync it resumes, an incremental sync those of the last sync.
+        `synced_streams` are the checkpoints of the last sync, so a full sync can tell which
+        streams may have documents in the index.
         """
         self._checkpoints = checkpoints
+        self._synced_streams = synced_streams or {}
 
     def checkpoint(self, stream):
         return self._checkpoints.get(stream)
+
+    def synced_streams(self):
+        return self._synced_streams
 
     @staticmethod
     def is_premium():

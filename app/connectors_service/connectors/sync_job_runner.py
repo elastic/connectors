@@ -178,7 +178,10 @@ class SyncJobRunner:
                     self.sync_job.log_info(
                         f"Resuming the unfinished full sync {self.checkpoints.snapshot_id}"
                     )
-                self.data_provider.set_checkpoints(dict(self.checkpoints.streams))
+                self.data_provider.set_checkpoints(
+                    dict(self.checkpoints.streams),
+                    synced_streams=self.checkpoints.synced_streams,
+                )
 
             if not await self.data_provider.changed():
                 self.sync_job.log_info("No change in remote source, skipping sync")

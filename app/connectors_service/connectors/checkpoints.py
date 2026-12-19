@@ -125,6 +125,11 @@ class SyncCheckpoints:
         return self._snapshot.streams if self._full else self._committed
 
     @property
+    def synced_streams(self):
+        """The checkpoints of the last sync, whose streams may have documents in the index."""
+        return dict(self._committed)
+
+    @property
     def snapshot_id(self):
         return None if self._snapshot is None else self._snapshot.id
 

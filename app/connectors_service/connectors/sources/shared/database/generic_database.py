@@ -25,6 +25,8 @@ DECONFLICTED_IDS = "deconflicted_ids"
 DECONFLICTED_IDS_LABEL = "Deconflicted document ids"
 # The most bytes Elasticsearch takes as a document id.
 ID_SIZE_LIMIT = 512
+# State of a stream whose documents a full sync deleted, the next one forgets the stream.
+RETIRED = {"retired": True}
 
 
 def document_id_configuration(order):
@@ -33,7 +35,7 @@ def document_id_configuration(order):
             "display": "toggle",
             "label": DECONFLICTED_IDS_LABEL,
             "order": order,
-            "tooltip": "Gives every row an id that no other row can have, so tables such as user and user_role can be synced into one index. Changing this setting changes document ids: the next full sync indexes every row under its new id and deletes the documents with the old ids.",
+            "tooltip": "Gives every row an id that no other row can have, so tables such as user and user_role can be synced into one index. Changing this setting changes document ids and costs a full reindex: incremental syncs fail until a full sync has indexed every row again, which also deletes the documents with the old ids.",
             "type": "bool",
             "ui_restrictions": ["advanced"],
             "value": True,
@@ -379,8 +381,12 @@ def check_document_ids(shapes):
         raise DocumentIdCollisionError(msg)
 
 
+class DocumentIdsChangedError(Exception):
+    """The index holds documents with ids of the other scheme, which only a full sync replaces."""
+
+
 class SqlDocumentIds(BaseDataSource):
-    """Builds the document ids of a SQL source, as released or deconflicted."""
+    """Builds the document ids of a SQL source and keeps the two schemes out of one index."""
 
     _id_suffix = ""
 
@@ -417,6 +423,34 @@ class SqlDocumentIds(BaseDataSource):
         if names:
             seen.update(names)
             self._logger.warning(ambiguous_ids_warning(names))
+
+    def _id_state(self):
+        """What the stored state of a sync says about the ids of its documents."""
+        return {DECONFLICTED_IDS: True} if self._deconflicted_ids else {}
+
+    def _full_sync_writes_ids(self):
+        # The cursor is saved with a partial update, which can't remove a key, so off is written out.
+        self._sync_cursor = {DECONFLICTED_IDS: self._deconflicted_ids}
+        if any(
+            isinstance(checkpoint.state, dict)
+            and checkpoint.state != RETIRED
+            and bool(checkpoint.state.get(DECONFLICTED_IDS)) != self._deconflicted_ids
+            for checkpoint in self.synced_streams().values()
+        ):
+            self._logger.warning(
+                f"'{DECONFLICTED_IDS_LABEL}' was turned {'on' if self._deconflicted_ids else 'off'} since the last full sync. "
+                "This sync indexes every row under its new id and deletes the documents with the old ids when it completes, until then the index has both."
+            )
+
+    def _incremental_sync_keeps_ids(self, sync_cursor):
+        """Raises `DocumentIdsChangedError` unless the last completed full sync wrote the ids this sync would write."""
+        if bool((sync_cursor or {}).get(DECONFLICTED_IDS)) != self._deconflicted_ids:
+            msg = (
+                f"'{DECONFLICTED_IDS_LABEL}' is {'on' if self._deconflicted_ids else 'off'} and no full sync has completed with that setting. "
+                "An incremental sync would index rows under new ids next to the documents they already have, so nothing is synced. Run a full sync."
+            )
+            raise DocumentIdsChangedError(msg)
+        self._sync_cursor = {DECONFLICTED_IDS: self._deconflicted_ids}
 
     async def _check_table_ids(self, prefixes, key_values):
         """Raises `DocumentIdCollisionError` if rows of two tables can get the same document id.
