@@ -67,23 +67,30 @@ async def xa_and_rollbacks(rig):
         cursor = connection.cursor()
         cursor.execute(f"XA START '{name}'")
         cursor.execute("INSERT INTO items (v) VALUES ('xa soak'), ('xa soak')")
-        cursor.execute("UPDATE orders SET v = 'xa soak' WHERE seq BETWEEN 10 AND 30")
+        cursor.execute(
+            "UPDATE orders SET v = 'xa soak' WHERE tenant = 'a_b' AND seq IN (12, 15, 18, 21)"
+        )
         cursor.execute(f"XA END '{name}'")
         cursor.execute(f"XA PREPARE '{name}'")
         connection.close()
 
     await asyncio.to_thread(prepare)
-    for _ in range(20):
-        await rig.db.script(
-            [
-                "START TRANSACTION",
-                "INSERT INTO items (v) VALUES ('rolled back')",
-                "DELETE FROM orders WHERE seq < 50",
-                "ROLLBACK",
-            ]
+    try:
+        for _ in range(20):
+            await rig.db.script(
+                [
+                    "START TRANSACTION",
+                    "INSERT INTO items (v) VALUES ('rolled back')",
+                    "DELETE FROM tags WHERE code LIKE 'new-%' LIMIT 5",
+                    "ROLLBACK",
+                ]
+            )
+        await asyncio.sleep(20)
+    finally:
+        # A transaction that stays prepared holds the position of the stream back for the rest of the soak.
+        await rig.db.execute(
+            f"XA {'COMMIT' if r.random() < 0.7 else 'ROLLBACK'} '{name}'"
         )
-    await asyncio.sleep(20)
-    await rig.db.execute(f"XA {'COMMIT' if r.random() < 0.7 else 'ROLLBACK'} '{name}'")
 
 
 async def ddl(rig, n):
