@@ -6,6 +6,7 @@
 """The streaming job document: both stores, the writes of its owner, and what is derived from the connector."""
 
 import asyncio
+import copy
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock
 
@@ -26,8 +27,11 @@ from connectors.streaming_state import (
     MAX_EVENTS,
     SNAPSHOT_DONE,
     SNAPSHOT_PENDING,
+    after,
+    connector_snapshot,
     event,
     next_write_epoch,
+    parse_time,
     plan_refresh,
     restart_delay,
     saturate,
@@ -99,7 +103,9 @@ def written_by_another_process(jobs, **fields):
 
 
 def lease_runs_out(jobs):
-    jobs.now = datetime.now(timezone.utc) + timedelta(seconds=LEASE + 1)
+    jobs.now = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(
+        seconds=LEASE + 1
+    )
 
 
 async def test_job_is_created_once_and_read_by_its_fixed_id(jobs):
@@ -125,6 +131,8 @@ async def test_claims_get_odd_write_epochs_that_only_go_up(jobs):
     job, first = await claimed(jobs, "A")
     await job.owner_write(first, doc={"status": "suspended"})
     _, second = await claimed(jobs, "B")
+    # The connector API refuses another worker while the lease runs, also for a write that is not a claim.
+    lease_runs_out(jobs)
     job = await read(jobs)
     # A content sync of the connector reserved a higher epoch on the connector document.
     third = await job.take("C", floor=40, doc={"status": "in_progress"})
@@ -145,7 +153,6 @@ async def test_of_two_workers_that_take_a_job_one_gets_it(jobs):
 
 
 async def test_write_applies_only_to_the_document_that_was_read(jobs):
-    bridge_only(jobs, "the sequence number of a job in its answer to a read")
     job, owner = await claimed(jobs)
     written_by_another_process(jobs, note="something")
 
@@ -160,11 +167,8 @@ async def test_job_is_not_taken_with_an_epoch_that_is_not_higher(jobs):
     written_by_another_process(jobs, worker_id="B", write_epoch=5)
     taker = await read(jobs)
 
-    if jobs.api:
-        with pytest.raises(ConflictError):
-            await taker.write(doc={"worker_id": "C", "write_epoch": 5})
-    else:
-        assert not await taker.write(doc={"worker_id": "C", "write_epoch": 5})
+    lease_runs_out(jobs)
+    assert not await taker.write(doc={"worker_id": "C", "write_epoch": 5})
     assert await taker.take("C") == 7
 
     assert (stored(jobs)["worker_id"], stored(jobs)["write_epoch"]) == ("C", 7)
@@ -209,7 +213,6 @@ async def test_write_merges_stream_entries(jobs):
 
 
 async def test_write_keeps_the_last_events(jobs):
-    bridge_only(jobs, "events")
     job, owner = await claimed(jobs)
 
     for number in range(MAX_EVENTS + 5):
@@ -243,15 +246,89 @@ async def test_claim_waits_until_the_lease_ran_out(jobs):
     assert expires == jobs.now + timedelta(seconds=LEASE)
 
 
-async def test_lease_of_the_bridge_runs_on_the_clock_of_elasticsearch(jobs):
-    bridge_only(jobs, "a lease it checks itself")
+async def test_lease_runs_on_the_clock_of_elasticsearch(jobs):
     await claimed(jobs, "A")
     taker = await read(jobs)
     taker._source["lease_expires_at"] = "2020-01-01T00:00:00+00:00"
+    taker._lease_expired = None
 
     # Elasticsearch compares the lease with its own clock.
     assert taker.lease_expired()
     assert await taker.take("B", lease_timeout=LEASE, claim=True) is None
+    assert stored(jobs)["worker_id"] == "A"
+
+
+@pytest.mark.parametrize("ahead", [timedelta(hours=1), -timedelta(hours=1)])
+async def test_lease_of_the_api_does_not_follow_the_clock_of_the_host(ahead):
+    """Elasticsearch sets the end of the lease, says whether it has passed and refuses a claim before that."""
+    jobs = FakeJobsServer(api=True)
+    jobs.connectors["1"] = {
+        "index_name": INDEX,
+        "service_type": "fake_streaming",
+        "configuration": {},
+    }
+    job = await create(jobs)
+    host_now = datetime.now(timezone.utc)
+    jobs.now = (host_now + ahead).replace(microsecond=0)
+
+    assert await job.take(
+        "A", doc={"status": "in_progress"}, lease_timeout=LEASE, claim=True
+    )
+
+    expires = jobs.now + timedelta(seconds=LEASE)
+    assert parse_time(stored(jobs)["lease_expires_at"]) == expires
+    assert parse_time(job.get("lease_expires_at")) == expires
+    assert "lease_expires_at" not in jobs.requests[-1][2]
+    assert jobs.requests[-1][2]["lease_duration"] == f"{LEASE * 1000}ms"
+
+    taker = await read(jobs)
+    assert not taker.lease_expired()
+    assert await taker.take("B", lease_timeout=LEASE, claim=True) is None
+    assert stored(jobs)["worker_id"] == "A"
+
+    jobs.now += timedelta(seconds=LEASE)
+    taker = await read(jobs)
+    assert taker.lease_expired()
+    assert await taker.take("B", lease_timeout=LEASE, claim=True)
+    assert stored(jobs)["worker_id"] == "B"
+
+
+async def test_claim_that_is_refused_leaves_the_job_as_it_was(jobs):
+    """The claim of a worker also brings the copy of the connector up to date, which must not reach a job another worker runs."""
+    await claimed(jobs, "A")
+    before = copy.deepcopy(stored(jobs))
+    taker = await read(jobs)
+
+    assert (
+        await taker.take(
+            "B",
+            doc={
+                "status": "in_progress",
+                "generation": 2,
+                "connector": {"id": "1", "index_name": "other"},
+            },
+            lease_timeout=LEASE,
+            claim=True,
+        )
+        is None
+    )
+
+    assert stored(jobs) == before
+
+    lease_runs_out(jobs)
+    assert await taker.take(
+        "B",
+        doc={
+            "status": "in_progress",
+            "generation": 2,
+            "connector": connector_snapshot(connector(jobs)),
+        },
+        lease_timeout=LEASE,
+        claim=True,
+    )
+    assert stored(jobs)["worker_id"] == "B"
+    assert stored(jobs)["generation"] == 2
+    assert taker.generation == 2
 
 
 async def test_job_that_is_not_running_is_claimed_while_its_lease_runs(jobs):
@@ -296,7 +373,6 @@ async def test_owner_writes_on_after_another_process_wrote_the_document(jobs):
 
 @pytest.mark.parametrize("status", ["suspended", "error", "canceled", "pending"])
 async def test_owner_does_not_write_a_job_that_another_process_ended(jobs, status):
-    bridge_only(jobs, "a check of the status the worker read")
     job, owner = await claimed(jobs)
     written_by_another_process(jobs, status=status)
 
@@ -337,6 +413,8 @@ async def test_owner_can_raise_its_epoch_for_the_next_claim(jobs):
     job, owner = await claimed(jobs)
 
     await job.owner_write(owner, doc={"status": "error", "write_epoch": 40})
+    # The scheduler starts a job that failed again, a worker only claims one that waits.
+    written_by_another_process(jobs, status="pending")
     taker = await read(jobs)
 
     assert await taker.take("B", doc={"status": "in_progress"}) == 41
@@ -363,11 +441,18 @@ async def test_api_store_uses_the_endpoints_of_the_streaming_job():
     }
     jobs.now = datetime(2026, 12, 16, 10, tzinfo=timezone.utc)
     job = await create(jobs)
+    claim = event(1, "pending", "in_progress", "claimed")
 
     epoch = await job.take(
         "A",
-        doc={"status": "in_progress", "generation": 1, "started_at": "now"},
-        event=event(1, "pending", "in_progress", "claimed"),
+        doc={
+            "status": "in_progress",
+            "generation": 1,
+            "started_at": "2026-12-16T10:00:00+00:00",
+            "worker_hostname": "host",
+            "lease_timeout": LEASE,
+        },
+        event=claim,
         lease_timeout=LEASE,
         claim=True,
     )
@@ -376,13 +461,20 @@ async def test_api_store_uses_the_endpoints_of_the_streaming_job():
         doc={
             "position": {"lsn": 1},
             "indexed_document_count": 2,
+            "indexed_document_volume": 20,
+            "deleted_document_count": 0,
             "rejected_documents": [],
         },
         streams={"t": {"indexed_document_count": 2, "status": "in_progress"}},
     )
     await job.owner_write(
         ("A", epoch),
-        doc={"status": "error", "error": "failed", "restart": {"count": 1}},
+        doc={
+            "status": "error",
+            "error": "failed",
+            "restart": {"count": 1},
+            "completed_at": "2026-12-16T10:00:30+00:00",
+        },
     )
     scheduler = await read(jobs)
     await scheduler.take(
@@ -392,8 +484,6 @@ async def test_api_store_uses_the_endpoints_of_the_streaming_job():
     assert jobs.requests == [
         ("PUT", "/_connector/1/_streaming_job", None),
         ("GET", "/_connector/_sync_job/1-streaming", None),
-        # The claim reads the lease first, Elasticsearch does not check it.
-        ("GET", "/_connector/_sync_job/1-streaming", None),
         (
             "PUT",
             "/_connector/_sync_job/1-streaming/_checkpoint",
@@ -401,7 +491,12 @@ async def test_api_store_uses_the_endpoints_of_the_streaming_job():
                 "worker_id": "A",
                 "write_epoch": 1,
                 "status": "in_progress",
-                "lease_expires_at": "2026-12-16T10:01:00+00:00",
+                "worker_hostname": "host",
+                "started_at": "2026-12-16T10:00:00+00:00",
+                "event": claim,
+                "lease_duration": "60000ms",
+                "if_seq_no": 0,
+                "if_primary_term": 1,
             },
         ),
         (
@@ -411,6 +506,9 @@ async def test_api_store_uses_the_endpoints_of_the_streaming_job():
                 "worker_id": "A",
                 "write_epoch": 1,
                 "position": {"lsn": 1},
+                "indexed_document_count": 2,
+                "deleted_document_count": 0,
+                "indexed_document_volume": 20,
                 "streams": {
                     "t": {"indexed_document_count": 2, "status": "in_progress"}
                 },
@@ -427,6 +525,7 @@ async def test_api_store_uses_the_endpoints_of_the_streaming_job():
                 "status": "error",
                 "error": "failed",
                 "restart": {"count": 1},
+                "completed_at": "2026-12-16T10:00:30+00:00",
                 "if_seq_no": 2,
                 "if_primary_term": 1,
             },
@@ -439,6 +538,7 @@ async def test_api_store_uses_the_endpoints_of_the_streaming_job():
             {
                 "worker_id": "scheduler",
                 "write_epoch": 3,
+                "release_at": None,
                 "if_seq_no": 4,
                 "if_primary_term": 1,
             },
@@ -447,9 +547,13 @@ async def test_api_store_uses_the_endpoints_of_the_streaming_job():
     assert stored(jobs)["status"] == "pending"
     assert stored(jobs)["generation"] == 2
     assert "error" not in stored(jobs)
+    assert stored(jobs)["lease_expires_at"] == "2026-12-16T10:01:00.000Z"
+    assert stored(jobs)["lease_timeout"] == LEASE
+    assert stored(jobs)["events"] == [claim | {"at": "2026-12-16T10:00:00.000Z"}]
+    assert stored(jobs)["indexed_document_volume"] == 20
 
 
-async def test_api_store_leaves_out_what_the_checkpoint_endpoint_refuses_as_null():
+async def test_api_store_sends_a_null_for_the_fields_the_checkpoint_endpoint_clears():
     jobs = FakeJobsServer(api=True)
     jobs.connectors["1"] = {
         "index_name": INDEX,
@@ -458,7 +562,16 @@ async def test_api_store_leaves_out_what_the_checkpoint_endpoint_refuses_as_null
         "scheduling": {"streaming": {"enabled": True}},
     }
     job = await create(jobs)
-    epoch = await job.take("A", doc={"status": "in_progress", "position": {"lsn": 1}})
+    epoch = await job.take(
+        "A",
+        doc={
+            "status": "in_progress",
+            "position": {"lsn": 1},
+            "release_at": "2026-12-17T10:00:00+00:00",
+        },
+    )
+    assert stored(jobs)["release_at"]
+    assert stored(jobs)["checkpointed_at"]
 
     await job.owner_write(
         ("A", epoch),
@@ -469,6 +582,7 @@ async def test_api_store_leaves_out_what_the_checkpoint_endpoint_refuses_as_null
             "error": None,
             "release_at": None,
             "restart": None,
+            "total_document_count": None,
         },
         streams={"t": {"status": "in_progress", "error": None}, "gone": None},
     )
@@ -480,13 +594,95 @@ async def test_api_store_leaves_out_what_the_checkpoint_endpoint_refuses_as_null
             "worker_id": "A",
             "write_epoch": 1,
             "position": None,
+            "checkpointed_at": None,
             "status": "in_progress",
+            "error": None,
+            "release_at": None,
             "streams": {"t": {"status": "in_progress", "error": None}, "gone": None},
             "if_seq_no": 1,
             "if_primary_term": 1,
         },
     )
-    assert stored(jobs)["position"] is None
+    for name in ("position", "checkpointed_at", "error", "release_at"):
+        assert stored(jobs)[name] is None
+
+
+async def test_error_and_release_time_are_removed_while_the_status_stays(jobs):
+    job = await create(jobs)
+    assert await job.manage(
+        "scheduler",
+        doc={"error": "the source can't stream", "release_at": after(60)},
+    )
+    assert stored(jobs)["error"] == "the source can't stream"
+    assert stored(jobs)["release_at"]
+
+    assert await job.manage("scheduler", doc={"error": None})
+    assert stored(jobs).get("error") is None
+    assert stored(jobs)["release_at"]
+    assert stored(jobs)["status"] == "pending"
+
+    assert await job.manage("scheduler", doc={"release_at": None})
+    assert stored(jobs).get("release_at") is None
+    assert (await read(jobs)).release_at is None
+
+
+async def test_api_store_tells_a_refused_worker_from_a_document_that_changed():
+    jobs = FakeJobsServer(api=True)
+    jobs.connectors["1"] = {
+        "index_name": INDEX,
+        "service_type": "fake_streaming",
+        "configuration": {},
+    }
+    job, owner = await claimed(jobs, "A")
+    store = await FakeIndex({}, jobs).streaming_store()
+
+    refused = await store.write(
+        JOB_ID,
+        None,
+        None,
+        {"doc": {"worker_id": "B", "write_epoch": 5, "status": "in_progress"}},
+    )
+    assert refused["applied"] is False
+
+    with pytest.raises(ConflictError):
+        await store.write(
+            JOB_ID, 99, 1, {"owner": {"worker_id": "A", "write_epoch": 1}}
+        )
+
+
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        ({"lease_expires_at": "2026-12-16T10:01:00+00:00"}, "unknown"),
+        ({"lease_duration": "25h"}, "lease_duration"),
+        ({"lease_duration": "86400001ms"}, "lease_duration"),
+        ({"status": None}, "cannot be null"),
+        ({"total_document_count": None}, "cannot be null"),
+        ({"rejected_documents": [{"id": "1"}] * 101}, "at most [100]"),
+        ({"rejected_documents": [{"reason": "x" * 8192}]}, "at most [8192]"),
+        ({"event": {"reason": "x" * 8192}}, "at most [8192]"),
+        ({"status": "completed"}, "Invalid transition"),
+    ],
+)
+async def test_endpoints_refuse_what_elasticsearch_refuses(body, message):
+    jobs = FakeJobsServer(api=True)
+    jobs.connectors["1"] = {
+        "index_name": INDEX,
+        "service_type": "fake_streaming",
+        "configuration": {},
+    }
+    await create(jobs)
+
+    with pytest.raises(ApiError) as refused:
+        await jobs.perform_request(
+            "PUT",
+            f"/_connector/_sync_job/{JOB_ID}/_checkpoint",
+            body={"worker_id": "A", "write_epoch": 1} | body,
+        )
+
+    assert refused.value.status_code == 400
+    assert message in str(refused.value)
+    assert "worker_id" not in jobs.docs[JOB_ID]["_source"]
 
 
 async def test_api_store_keeps_the_copy_of_the_connector_while_streaming_is_off():
@@ -613,10 +809,11 @@ async def test_bridge_store_does_not_write_a_job_when_the_jobs_index_is_refused(
 @pytest.mark.parametrize(
     "use_api, capabilities, expected",
     [
-        (True, [{"supported": True}] * 3, ApiStreamingJobStore),
+        (True, [{"supported": True}] * 4, ApiStreamingJobStore),
         (
             True,
-            [{"supported": True}, {"supported": True}, {"supported": False}],
+            # The checkpoint endpoint is there, without a lease that Elasticsearch enforces.
+            [{"supported": True}] * 3 + [{"supported": False}],
             BridgeStreamingJobStore,
         ),
         (True, [{"supported": None}], BridgeStreamingJobStore),
@@ -649,9 +846,14 @@ async def test_store_follows_what_elasticsearch_offers(use_api, capabilities, ex
                 "capabilities": "streaming_job",
             },
             {
+                "method": "GET",
+                "path": "/_connector/_sync_job/j",
+                "capabilities": "seq_no,lease_expired",
+            },
+            {
                 "method": "PUT",
                 "path": "/_connector/_sync_job/j/_checkpoint",
-                "capabilities": "streaming_job_checkpoint,if_seq_no",
+                "capabilities": "streaming_job_checkpoint,if_seq_no,lease_duration,null_clears,job_fields,event",
             },
         ][: len(capabilities)]
     )
