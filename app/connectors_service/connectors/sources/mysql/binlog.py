@@ -26,7 +26,7 @@ import threading
 import time
 from bisect import bisect_right
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import partial
@@ -251,6 +251,8 @@ class Commit:
     """Everything before it belongs to transactions that ended at or before `position`."""
 
     position: dict
+    # When the server wrote the event that ended the transaction, in seconds since the epoch.
+    timestamp: int | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -916,6 +918,16 @@ class BinlogTranslator:
 
     def handle(self, event, log_file=None, log_pos=None):
         """Returns the `RowChanges` and `Commit`s of an event that ends at `log_pos` of `log_file`."""
+        items = self._handle(event, log_file, log_pos)
+        timestamp = getattr(event, "timestamp", None)
+        if not timestamp:
+            return items
+        return [
+            replace(item, timestamp=timestamp) if isinstance(item, Commit) else item
+            for item in items
+        ]
+
+    def _handle(self, event, log_file, log_pos):
         self._log_file, self._log_pos = log_file, log_pos
         if isinstance(event, RotateEvent):
             # The rotation the server announces when a connection starts has no time, the table maps read so far still hold.

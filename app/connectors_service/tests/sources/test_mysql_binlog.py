@@ -2053,6 +2053,19 @@ def test_server_schema_takes_a_server_for_no_replica_when_it_may_not_ask():
     cursor.execute.assert_called_once()
 
 
+def test_commits_have_the_time_of_their_event():
+    t = translator()
+    other = [gtid(6), query("BEGIN", schema="other"), event(XidEvent)]
+    other[-1].timestamp = 1_700_000_123
+
+    [commit] = read(t, *other)
+
+    assert commit == Commit({"gtid": f"{SERVER}:1-6"})
+    assert commit.timestamp == 1_700_000_123
+    # A position that is not at a commit of the server has no time.
+    assert Commit({"gtid": f"{SERVER}:1-6"}).timestamp is None
+
+
 async def test_reader_connects_again_from_the_last_commit():
     lost = pymysql.OperationalError(2003, "Can't connect")
     opened, streams = fake_streams(

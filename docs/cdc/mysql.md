@@ -76,7 +76,7 @@ The source yields its position after a committed transaction (an XID event, a `C
 - under load after 1,000 changes or 1 second,
 - every 2 seconds when nothing happens.
 
-The position also moves for transactions that change other tables or databases, so a quiet table does not hold the position back.
+The position also moves for transactions that change other tables or databases, so a quiet table does not hold the position back. So does the time the lag is computed from: it is the commit time of the last transaction that was read, whatever it changed. A busy server sends no heartbeats, and without this a stream of quiet tables on a busy server reported a growing lag.
 
 The rows of a transaction are sent to Elasticsearch once the transaction committed. While they are sent the yielded position is the one before the transaction, so the job can be stopped and its position saved at any of them. A job that stops or crashes in between applies that transaction again from its start.
 
