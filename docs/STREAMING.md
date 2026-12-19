@@ -49,8 +49,8 @@ GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming
 | `position` | Where the reader is in the change log of the source. One value for all streams. `null` after a full sync until the first save: the reader then starts from the `start_position` of its streams |
 | `checkpointed_at` | When `position` was last saved |
 | `streams.<name>.definition` | A hash of the stream's name, primary key (from the catalog), cursor field and sync mode |
-| `streams.<name>.snapshot` | `done` once a full sync read the stream, `pending` while it waits for one |
-| `streams.<name>.start_position` | `snapshot` is the id of the full sync that read the stream, `state` the state that full sync completed the stream with, which is where its snapshot was taken, `destination` the index that full sync wrote to, see [Another index](#another-index). A stream that waits has the id of the full sync it does not start from |
+| `streams.<name>.snapshot` | `done` once a full sync read the stream, or the streaming job did. `pending` while it waits for a full sync, or while the streaming job takes its snapshot |
+| `streams.<name>.start_position` | `snapshot` is the id of the full sync that read the stream, `state` the state that full sync completed the stream with, which is where its snapshot was taken, `destination` the index that full sync wrote to, see [Another index](#another-index). A stream that waits has the id of the full sync it does not start from. While the streaming job takes the snapshot of the stream itself, `own_snapshot` has its progress, see [Snapshots the streaming job takes](#snapshots-the-streaming-job-takes) |
 | `generation` | Goes up when the job leaves `error` or `canceled`, when its settings or streams change and when a full sync took new snapshots. Counters count per generation |
 | `worker_id`, `write_epoch`, `lease_expires_at`, `last_seen` | The worker that holds the job, see [Write-path fencing](cdc/operations.md#write-path-fencing) |
 | `restart` | How often the job failed in a row, when the scheduler starts it again and the last error |
@@ -66,7 +66,7 @@ No status is final for a streaming job, and it is never `completed`.
 
 | From | To | When |
 | --- | --- | --- |
-| `pending`, `suspended` | `in_progress` | A service claims the job. It only does while streaming is on, no full or incremental sync is waiting or running and a stream has a snapshot |
+| `pending`, `suspended` | `in_progress` | A service claims the job. It only does while streaming is on, no full or incremental sync is waiting or running, and a stream has a snapshot or the source takes snapshots itself |
 | `in_progress` | `in_progress` | Another service claims a job whose lease ran out: `service.streaming_takeover_timeout` (60 seconds) after its last report |
 | `in_progress` | `suspended` | The service shuts down, a full or incremental sync waits, or the settings or the selection of the connector changed. The next claim continues from `position` |
 | `in_progress` | `error` | The sync failed. `restart.count` goes up and `restart.next_attempt_at` is 15 seconds later, doubled for every failure in a row up to 15 minutes. A job that ran for 15 minutes counts from zero again |
@@ -83,6 +83,8 @@ Streaming is on while `scheduling.streaming.enabled` is `true` on the connector 
 1. Select the streams and set the flag.
 2. Run a full sync. It reads every stream at a position the source chooses. When it completes it leaves the state of every stream in `sync_cursor.checkpoint.streams` on the connector, as every full sync does, with its id in `sync_cursor.checkpoint.completed_snapshot`.
 3. The streaming service claims the job. A claim that finds a full sync the job has not seen takes its snapshots: `snapshot: done` and `start_position` for every stream it read, and no `position`. The reader starts from there.
+
+A source with `streaming_snapshot_enabled` needs no full sync: steps 1 and 3 are enough, and the streaming job reads the streams itself, see [Snapshots the streaming job takes](#snapshots-the-streaming-job-takes). PostgreSQL is such a source.
 
 Only the worker that holds the streaming job and the scheduler write it. A full sync creates the job if it is missing and writes nothing else to it.
 
@@ -121,8 +123,8 @@ A running job checks the connector every 5 seconds.
 | --- | --- |
 | Sync rules, pipeline, or a configuration field the source lists as safe for the position (such as a batch size or a password) | The reader is suspended at its position. The next claim copies the settings to `connector` on the job, starts a new generation and continues from `position` |
 | Any other configuration field (such as host, database, schema or tables) | The same, and the position is no longer valid: `position` is cleared, every stream is `snapshot: pending`, and the source releases what it held with the configuration the position was read with. The next full sync takes new snapshots |
-| A stream is selected for streaming | It gets an entry with `snapshot: pending` and is streamed after the next full sync. The other streams continue, `position` does not move |
-| The definition of a stream changed (primary key, cursor field) | Its entry goes back to `snapshot: pending` and it is not streamed until the next full sync. The other streams continue |
+| A stream is selected for streaming | It gets an entry with `snapshot: pending` and is streamed after the next full sync, or after the streaming job read it if the source takes snapshots itself. The other streams continue, `position` does not move |
+| The definition of a stream changed (primary key, cursor field) | Its entry goes back to `snapshot: pending` and it is not streamed until the next full sync, or until the streaming job read it again. The other streams continue |
 | A selected stream is missing from the catalog, or the connector has no catalog | Its entry and its position stay as they are. A discovery that does not return a stream does not say that its primary key changed |
 | A stream is no longer selected for streaming | Its entry is removed |
 | The index name of the connector | The reader is suspended, the next claim copies the name to the job and fails as described under [Another index](#another-index) |
@@ -130,7 +132,17 @@ A running job checks the connector every 5 seconds.
 
 Sync rules and pipelines are applied to documents as they are written. Documents that were written before a change keep their old form until the row changes or a full sync runs.
 
-Every source takes the snapshot of a stream in a full sync, which reads all selected streams. So a full sync is what brings a pending stream in, and it resets the start positions of all streams and clears `position`.
+A full sync reads all selected streams, resets the start positions of all streams and clears `position`. For most sources it is the only thing that brings a pending stream in.
+
+### Snapshots the streaming job takes
+
+A source that sets `streaming_snapshot_enabled` reads a pending stream in `get_docs_streaming`, next to the changes it applies. The streaming job then starts without a full sync, and a stream that is selected later joins without one. PostgreSQL does this, see [cdc/postgresql-snapshot-while-streaming.md](cdc/postgresql-snapshot-while-streaming.md).
+
+- The source gets a pending stream as `Checkpoint(stream, state, complete=False)` from `self.checkpoint(stream)`: `state` is `None` for a stream it has not started, otherwise the last state it yielded.
+- It yields the rows as index operations in one order with the changes, `Checkpoint(stream, state)` to save how far it read, and `Checkpoint(stream, state, complete=True)` at the end. The source has to make sure that a later operation on a document is never older than an earlier one. The sink keeps the order of operations per id.
+- The framework stores the progress in `start_position.own_snapshot` of the stream with every position it saves, stamps the documents of the stream with the marker of the snapshot, and at the end deletes the documents of the stream that were in the index before and were not written since. Then the entry becomes `snapshot: done` with `state` as its start position.
+- `can_stream_from(state)` lets the source say that a full sync read a stream without preparing it for streaming. Such a stream stays pending and is read by the streaming job.
+- While a full sync is unfinished the streaming job takes no snapshot, and the progress of one is cleared whenever `position` is.
 
 A changed setting that changes document ids is such a configuration field: the job is suspended, its position is cleared, and it streams again after the next full sync, see [cdc/document-ids.md](cdc/document-ids.md#changing-it).
 
@@ -144,7 +156,7 @@ The counters of the streams (`streams.<name>.indexed_document_count` and the oth
 
 ### Lost position
 
-When the stream can't continue from its position, the source raises `StreamingResyncRequired` for one or several streams. The job ends as `error`, the named streams go back to `snapshot: pending`, and `position` is cleared when no stream is left that it is good for. The next completed full sync takes new snapshots.
+When the stream can't continue from its position, the source raises `StreamingResyncRequired` for one or several streams. The job ends as `error`, the named streams go back to `snapshot: pending`, and `position` is cleared when no stream is left that it is good for. The next completed full sync takes new snapshots. With a source that takes snapshots itself, the next attempt of the streaming job reads the named streams again.
 
 ### Another index
 

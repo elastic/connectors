@@ -244,6 +244,14 @@ class FakeElasticsearch:
             if _matches(doc, query):
                 yield doc_id
 
+    async def stream_markers(self, index, stream, limit=1000):
+        markers = {
+            doc[SNAPSHOT_FIELD]
+            for doc in self.docs.values()
+            if doc.get(STREAM_FIELD) == stream and SNAPSHOT_FIELD in doc
+        }
+        return None if len(markers) > limit else sorted(markers)
+
     async def yield_existing_documents_metadata(self, index):
         for doc_id, doc in list(self.docs.items()):
             yield doc_id, doc.get("_timestamp")
