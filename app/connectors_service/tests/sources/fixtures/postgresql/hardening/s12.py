@@ -108,19 +108,24 @@ async def main():
             doc = await connector.wait_job(job, timeout=900)
             state = await slots(rig)
             log(f"round {i}: full sync {doc['status']}, slots: {state}")
-            check(
-                doc["status"] == "completed",
-                f"round {i}: the full sync completes although its slot was invalidated ({str(doc.get('error'))[:200]})",
+            # A full sync that is still reading at its next look at the slot stops there.
+            stopped = doc["status"] == "error" and "was invalidated" in str(
+                doc.get("error")
             )
-            for _ in range(240):
-                if len(await resync_errors(connector)) > before:
-                    break
-                await asyncio.sleep(1)
-            errors = await resync_errors(connector)
             check(
-                len(errors) == before + 1,
-                f"round {i}: the streaming job after it asks for a full sync: {str(errors[0].get('error'))[:300] if errors else None}",
+                doc["status"] == "completed" or stopped,
+                f"round {i}: the full sync completes, or stops because its slot was invalidated ({str(doc.get('error'))[:200]})",
             )
+            if not stopped:
+                for _ in range(240):
+                    if len(await resync_errors(connector)) > before:
+                        break
+                    await asyncio.sleep(1)
+                errors = await resync_errors(connector)
+                check(
+                    len(errors) == before + 1,
+                    f"round {i}: the streaming job after it asks for a full sync: {str(errors[0].get('error'))[:300] if errors else None}",
+                )
             await stop()
             rig.check_monitor(f"round {i}: slot invalidated during a full sync")
             await connector.sync("full")

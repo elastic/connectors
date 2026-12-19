@@ -534,7 +534,7 @@ GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming?_source=sync_hea
 | Field | Meaning |
 | --- | --- |
 | `status` | `healthy`, `degraded` (see `issues`) or `stopped` (the job ended, see `job_status`) |
-| `issues` | `lagging`: lag above the threshold. `stalled`: no position acknowledged for longer than the threshold. `rejected_documents`: documents were rejected in the last `error_window_seconds` |
+| `issues` | `lagging`: lag above the threshold. `stalled`: no position acknowledged for longer than the threshold. `rejected_documents`: documents were rejected in the last `error_window_seconds`. A source can add its own: PostgreSQL names `replication_slot_at_risk` while the slot of a running full sync is about to be invalidated |
 | `lag_seconds` | `null` until a position with a `source_time` was acknowledged, 0 while the stream is caught up |
 | `caught_up` | The source read everything its backend has and all of it is in Elasticsearch |
 | `source_time` | Every change the source committed up to this time is in Elasticsearch. For a stream that is caught up this is when the backend was last heard from |
@@ -597,6 +597,7 @@ A lower `streaming_takeover_timeout` recovers sooner after a crash. The fence ma
 | --- | --- | --- |
 | `sync_health.issues` has `lagging` | Elasticsearch takes writes slower than the source produces them, or the stream is catching up after a pause | Look at `lag_seconds` over time. If it falls, wait. If it grows, look at bulk latency and rejections in Elasticsearch, and at `elasticsearch.bulk.*` |
 | `stalled` | No position for the threshold: the source does not answer, or Elasticsearch does not acknowledge writes | Check the log of the job for the source's retries and for "Holding back writes" |
+| `replication_slot_at_risk` on a full sync of PostgreSQL, or a full sync that fails with "Replication slot ... was invalidated" | The server writes more WAL while the full sync reads than `max_slot_wal_keep_size` lets its slot keep | Raise `max_slot_wal_keep_size` for the time of the first full sync or reduce the other write load, then run the full sync again ([postgresql.md](postgresql.md)) |
 | `rejected_documents`, a growing `rejected_document_count` | Documents are skipped | Read `rejected_documents` on the job. Fix the mapping or the data, then run a full sync to index what was skipped |
 | `dead_letter_error` on a job, a growing `dead_letter_failed_count` | Rejected documents are not kept in the data stream | Do what the message says: grant the privileges, install the template or change the name. The sync is not affected |
 | A streaming job in `error` with "Elasticsearch rejected ... operations" | Most documents were rejected | The same. The scheduler tries again with a growing delay |

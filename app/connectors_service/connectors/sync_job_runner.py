@@ -766,6 +766,8 @@ class SyncJobRunner:
         )
         if recently_rejected:
             issues.append("rejected_documents")
+        if job_status == JobStatus.IN_PROGRESS and self.data_provider is not None:
+            issues.extend(self.data_provider.health_issues())
 
         if job_status != JobStatus.IN_PROGRESS:
             status = "stopped"

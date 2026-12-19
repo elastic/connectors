@@ -31,6 +31,7 @@ from connectors.sources.postgresql.cdc import (
     LogicalReplication,
     Position,
     SlotInUseError,
+    SlotWatch,
     StreamedTable,
     StreamingSetupError,
     StreamNotSelectedError,
@@ -51,6 +52,7 @@ from connectors.sources.postgresql.replication import (
     ReplicationServerError,
     XLogData,
     format_lsn,
+    parse_lsn,
 )
 from connectors.sources.shared.database.generic_database import deconflicted_id
 from connectors.sync_job_runner import SYNC_HEALTH
@@ -226,6 +228,13 @@ class FakeReplicatedDatabase(FakeDatabase):
         self.wal_sender_timeout = 60000
         self.blockers = []
         self.slot_wait = None
+        # Bytes the WAL grows by between two looks at its end.
+        self.wal_growth = 0
+        # max_slot_wal_keep_size in megabytes.
+        self.wal_limit = 1024
+        # reltuples by table, the number of rows where it is not set.
+        self.analyzed = {}
+        self.sizes_error = None
 
     def client(self, **kwargs):
         self.retry_count = kwargs["retry_count"]
@@ -270,7 +279,19 @@ class FakeReplicatedDatabase(FakeDatabase):
                 if query == queries.table_identities(schema=self.schema, oid=row[1])
             ]
         if query == queries.wal_end():
-            return [(self.wal_end,)]
+            end = self.wal_end
+            if self.wal_growth:
+                self.wal_end = format_lsn(parse_lsn(end) + self.wal_growth)
+            return [(end,)]
+        if query == queries.slot_wal_limit():
+            return [(self.wal_limit,)]
+        if query == queries.table_sizes(schema=self.schema):
+            if self.sizes_error is not None:
+                raise self.sizes_error
+            return [
+                (name, self.analyzed.get(name, len(fake.rows)), 8192 * len(fake.rows))
+                for name, fake in self.data.items()
+            ]
         if query == queries.synchronized_standby_slots():
             return [(self.standby_slots,)]
         if query == queries.wal_sender_timeout():
@@ -3748,3 +3769,226 @@ async def test_streaming_keeps_the_position_of_a_table_the_user_may_not_read(
     assert (entry.get("start_position") or {"state": True})["state"] is not None
     assert position(connector_index, "a") == "0/1000"
     assert position(connector_index, "b") == "0/1000"
+
+
+def change_slot_after(database, rows_read, **changes):
+    """Changes the slot of the full sync once it read that many rows."""
+    original = database.rows
+
+    async def rows(query):
+        if len(database.read_ids) >= rows_read and database.slot is not None:
+            database.slot.update(changes)
+        return await original(query)
+
+    database.rows = rows
+
+
+@pytest.fixture
+def frequent_slot_checks():
+    with patch("connectors.sources.postgresql.cdc.SLOT_CHECK_SECONDS", 0):
+        yield
+
+
+async def test_full_sync_stops_as_soon_as_its_slot_is_lost(
+    es, connector_index, database, frequent_slot_checks
+):
+    database.data = {"a": table(*range(1, 21))}
+    database.wal_limit = 64
+    select(connector_index, streaming=["a"])
+    change_slot_after(database, 4, wal_status="lost", invalidation_reason="wal_removed")
+
+    error = await failed_full_sync(connector_index)
+
+    assert f"Replication slot '{NAME}' was invalidated (wal_removed)" in error
+    assert "It stops after" in error and "rows in" in error
+    assert "max_slot_wal_keep_size, which is 64.0 MB" in error
+    assert "Raise max_slot_wal_keep_size for the time of the first full sync" in error
+    assert len(database.read_ids) < 20
+    assert streaming_job(connector_index) is None
+
+
+async def test_full_sync_reads_on_while_its_slot_is_fine(
+    es, connector_index, database, frequent_slot_checks
+):
+    database.data = {"a": table(*range(1, 9))}
+    select(connector_index, streaming=["a"])
+
+    await full_sync(connector_index)
+
+    assert set(es.docs) == ids("a", *range(1, 9))
+
+
+async def test_full_sync_stops_when_its_slot_was_dropped(
+    es, connector_index, database, frequent_slot_checks
+):
+    database.data = {"a": table(*range(1, 21))}
+    select(connector_index, streaming=["a"])
+    original = database.rows
+
+    async def rows(query):
+        if len(database.read_ids) >= 4:
+            database.slots.clear()
+        return await original(query)
+
+    database.rows = rows
+
+    error = await failed_full_sync(connector_index)
+
+    assert f"Replication slot '{NAME}' was dropped while the full sync read" in error
+    assert len(database.read_ids) < 20
+
+
+async def test_full_sync_names_the_standby_setting_when_a_conflict_ended_its_slot(
+    es, connector_index, database, frequent_slot_checks
+):
+    database.data = {"a": table(*range(1, 21))}
+    select(connector_index, streaming=["a"])
+    change_slot_after(database, 4, conflicting=True)
+
+    error = await failed_full_sync(connector_index)
+
+    assert "hot_standby_feedback = on" in error
+    assert "max_slot_wal_keep_size" not in error
+
+
+async def read_with_watch(database, data_source):
+    """Reads a full sync of the source and returns the health issues it named after every row."""
+    issues = []
+    async for _ in data_source.get_docs():
+        issues.append(data_source.health_issues())
+    return issues
+
+
+def logged(mock):
+    return [str(call.args[0]) for call in mock.call_args_list]
+
+
+async def test_full_sync_warns_once_when_its_slot_runs_out_of_wal(
+    database, frequent_slot_checks
+):
+    database.data = {"a": table(*range(1, 13))}
+    database.wal_limit = 64
+    database.wal_growth = 16 * 1024 * 1024
+    data_source = source(database, selected=["a"])
+    data_source.set_logger(Mock())
+    change_slot_after(database, 4, safe_wal_size=1024 * 1024)
+
+    issues = await read_with_watch(database, data_source)
+
+    warnings = [
+        text for text in logged(data_source._logger.warning) if "WAL left" in text
+    ]
+    assert len(warnings) == 1
+    assert "has 1.0 MB of WAL left before PostgreSQL invalidates it" in warnings[0]
+    assert "which is 64.0 MB" in warnings[0]
+    assert issues[0] == [] and issues[-1] == ["replication_slot_at_risk"]
+    assert data_source.health_issues() == []
+
+
+async def test_full_sync_warns_about_an_unreserved_slot_and_says_when_it_recovered(
+    database, frequent_slot_checks
+):
+    database.data = {"a": table(*range(1, 13))}
+    data_source = source(database, selected=["a"])
+    data_source.set_logger(Mock())
+    original = database.rows
+
+    async def rows(query):
+        if database.slot is not None:
+            read = len(database.read_ids)
+            database.slot["wal_status"] = "unreserved" if 4 <= read < 8 else "reserved"
+        return await original(query)
+
+    database.rows = rows
+
+    await read_with_watch(database, data_source)
+
+    warnings = [
+        text
+        for text in logged(data_source._logger.warning)
+        if "invalidates it at its next checkpoint" in text
+    ]
+    assert len(warnings) == 1
+    assert [
+        text for text in logged(data_source._logger.info) if "no longer at risk" in text
+    ] == [f"Replication slot '{NAME}' of this full sync is no longer at risk"]
+
+
+async def estimate(database, tables=("a",)):
+    logger_ = Mock()
+    replication = LogicalReplication(database, "1", CLUSTER_UUID, logger_)
+    await SlotWatch(replication, NAME, logger_).estimate(list(tables))
+    return logger_
+
+
+async def test_full_sync_warns_at_the_start_when_the_server_keeps_less_wal_than_the_read_takes(
+    database,
+):
+    database.data = {"a": table(1)}
+    database.analyzed = {"a": 100_000_000}
+    database.wal_limit = 64
+    database.wal_growth = 1024 * 1024
+
+    logger_ = await estimate(database)
+
+    (warning,) = logged(logger_.warning)
+    assert "The handover of this full sync to streaming is at risk" in warning
+    assert "1 tables with about 100000000 rows" in warning
+    assert "9 hours 15 minutes at the assumed 3000 rows a second" in warning
+    assert "max_slot_wal_keep_size = 64.0 MB" in warning
+
+
+async def test_full_sync_says_at_the_start_that_the_wal_it_keeps_is_enough(database):
+    database.data = {"a": table(1, 2, 3)}
+    database.wal_growth = 1024
+
+    logger_ = await estimate(database)
+
+    logger_.warning.assert_not_called()
+    (info,) = logged(logger_.info)
+    assert "max_slot_wal_keep_size = 1.0 GB" in info and "enough for" in info
+
+
+async def test_full_sync_says_once_that_an_unlimited_slot_fills_the_disk(database):
+    database.data = {"a": table(1)}
+    database.analyzed = {"a": -1}
+    database.wal_limit = -1
+    database.wal_growth = 1024 * 1024
+
+    logger_ = await estimate(database)
+
+    logger_.warning.assert_not_called()
+    (info,) = logged(logger_.info)
+    assert "max_slot_wal_keep_size is not limited" in info
+    assert "which the disk of the server has to hold" in info
+    # A table that was never analyzed is estimated from its size.
+    assert f"about {8192 // 150} rows" in info
+
+
+async def test_full_sync_reads_when_the_estimate_fails(es, connector_index, database):
+    database.data = {"a": table(1, 2)}
+    database.sizes_error = RuntimeError("no statistics")
+    select(connector_index, streaming=["a"])
+
+    await full_sync(connector_index)
+
+    assert set(es.docs) == ids("a", 1, 2)
+
+
+async def test_health_of_a_full_sync_names_a_slot_at_risk(
+    es, connector_index, database
+):
+    database.data = {"a": table(1)}
+    select(connector_index, streaming=["a"])
+    runner, _ = create_job(connector_index)
+    data_source = source(database, selected=["a"])
+    runner.data_provider = data_source
+    assert runner._sync_health()["issues"] == []
+
+    data_source._slot_watch = Mock(
+        issues=Mock(return_value=["replication_slot_at_risk"])
+    )
+
+    health = runner._sync_health()
+    assert health["issues"] == ["replication_slot_at_risk"]
+    assert health["status"] == "degraded"
