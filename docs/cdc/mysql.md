@@ -153,7 +153,7 @@ When the job is suspended, canceled or fails, the reader is closed: the socket o
 
 The checks at the start read global variables. A session can override `binlog_format`, `binlog_row_image`, `binlog_row_value_options` and `binlog_transaction_compression`, which is why they are also checked on what arrives.
 
-The start checks fail the job with one error that lists every problem, for example `Streaming syncs can't read the binary log of this server: binlog_format is MIXED, set it to ROW; binlog_row_image is MINIMAL, set it to FULL.`
+The start checks fail the job with one error that lists every problem, for example `Streaming syncs can't read the binary log of this server: binlog_format is MIXED, set it to ROW; binlog_row_image is MINIMAL, set it to FULL.` They come before anything else, so a server whose full sync could store no position, such as MariaDB or a server without a binary log, fails with its reason and not with "Run a full sync".
 
 Reading from a replica works when the replica writes its own binary log (`log_replica_updates`, on by default) with the settings above. The binary log of a replica only has what the replica applied, so a replica that is behind its source holds the stream back while its heartbeats say that it has nothing more. At every heartbeat the reader therefore runs `SHOW REPLICA STATUS`: while the replica is behind, or does not receive or apply, the stream is not `caught_up`, its lag is at least `Seconds_Behind_Source`, and a warning is logged once a minute. This needs the `REPLICATION CLIENT` privilege. Without it the reader logs once that it can't tell, and a replica that is behind does not show as lag.
 

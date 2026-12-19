@@ -568,6 +568,28 @@ async def test_streaming_says_what_the_server_lacks(
     assert FakeReader.opened == []
 
 
+@pytest.mark.parametrize(
+    "variables, message",
+    [
+        ({"version": "11.4.14-MariaDB"}, "the server runs MariaDB"),
+        ({"log_bin": "OFF"}, "the binary log is off"),
+    ],
+)
+async def test_streaming_says_why_a_server_whose_full_sync_stored_no_position_is_not_streamed(
+    es, mysql, variables, message
+):
+    mysql.database.variables |= variables
+    await mysql.full()
+    job_index, task = start(mysql)
+    await task
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert message in job_index.source["error"]
+    # Another full sync would store no position either.
+    assert "Run a full sync" not in job_index.source["error"]
+    assert FakeReader.opened == []
+
+
 async def test_streaming_does_not_run_advanced_sync_rules(mysql):
     data_source = await source(mysql)
     filtering = Filter({"advanced_snippet": {"value": [{"tables": ["orders"]}]}})
