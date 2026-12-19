@@ -6,6 +6,7 @@ A streaming sync applies the changes of a source to the index as they happen. Th
 - [CHECKPOINTS.md](../CHECKPOINTS.md) describes checkpoints, which full and incremental syncs save and which carry the start position of a stream.
 - [postgresql.md](postgresql.md), [mssql.md](mssql.md), [mysql.md](mysql.md) and [mongodb.md](mongodb.md) describe the implementations.
 - [operations.md](operations.md) describes fencing, rejected documents, lag and health, and the settings.
+- [endpoint-store-test-report.md](endpoint-store-test-report.md) has the runs of a streaming job that is stored through the `_connector` endpoints of the Elasticsearch prototype.
 
 ## The contract in one example
 

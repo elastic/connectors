@@ -334,6 +334,31 @@ STEPS = [
         )
         for n in range(22)
     ],
+    ("streaming is turned off", "STREAMING", False, None),
+    (
+        "paused",
+        "PUT",
+        CHECKPOINT,
+        {
+            "worker_id": "scheduler",
+            "write_epoch": 9,
+            "status": "canceled",
+            "release_at": "2026-12-20T10:00:00.000Z",
+        },
+    ),
+    (
+        "restart while streaming is off",
+        "POST",
+        f"/_connector/{CID}/_streaming_job/_restart",
+        None,
+    ),
+    ("streaming is turned on", "STREAMING", True, None),
+    (
+        "restart of the paused job",
+        "POST",
+        f"/_connector/{CID}/_streaming_job/_restart",
+        None,
+    ),
 ]
 
 
@@ -410,6 +435,16 @@ async def main(url, user=None, password=None):
             await asyncio.sleep(path)
             fake.now += timedelta(seconds=path)
             continue
+        if method == "STREAMING":
+            scheduling = {"streaming": {"enabled": path}}
+            await live.perform_request(
+                "PUT",
+                f"/_connector/{CID}/_scheduling",
+                headers=HEADERS,
+                body={"scheduling": scheduling},
+            )
+            fake.connectors[CID]["scheduling"] = scheduling
+            continue
         real, real_answer = await send(live.perform_request, method, path, body)
         emulated, emulated_answer = await send(fake.perform_request, method, path, body)
         real_job = (await live.perform_request("GET", GET, headers=HEADERS)).body
@@ -420,6 +455,11 @@ async def main(url, user=None, password=None):
         if real_answer is not None and emulated_answer is not None:
             for key in ("created", "result"):
                 same = same and real_answer.get(key) == emulated_answer.get(key)
+            if "_restart" in path:
+                same = same and (
+                    real_answer["sync_job"]["status"]
+                    == emulated_answer["sync_job"]["status"]
+                )
             for key in ("last_seen", "lease_expires_at"):
                 same = same and (key in real_answer) == (key in emulated_answer)
         print(f"{'ok  ' if same else 'DIFF'} {label}: {real[0]} {real[1] or ''}")
@@ -442,7 +482,7 @@ async def main(url, user=None, password=None):
     )
     await live.close()
     print(
-        f"{len([s for s in STEPS if s[1] != 'SLEEP'])} steps, {differences} differences"
+        f"{len([s for s in STEPS if s[1] in ('PUT', 'POST')])} steps, {differences} differences"
     )
     return differences
 
