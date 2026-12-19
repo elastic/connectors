@@ -76,7 +76,7 @@ The source yields its position after a committed transaction (an XID event, a `C
 - under load after 1,000 changes or 1 second,
 - every 2 seconds when nothing happens.
 
-The position also moves for transactions that change other tables or databases, so a quiet table does not hold the position back.
+The position also moves for transactions that change other tables or databases, so a quiet table does not hold the position back. So does the time the lag is computed from: it is the commit time of the last transaction that was read, whatever it changed. A busy server sends no heartbeats, and without this a stream of quiet tables on a busy server reported a growing lag.
 
 The rows of a transaction are sent to Elasticsearch once the transaction committed. While they are sent the yielded position is the one before the transaction, so the job can be stopped and its position saved at any of them. A job that stops or crashes in between applies that transaction again from its start.
 
@@ -98,7 +98,9 @@ The reader holds the changed rows of a transaction in memory and hands them over
 
 An XA transaction that was prepared before the full sync took its position and is committed after the full sync read its table is in neither. Its changes are missing until the next full sync, and the stream can't tell it from an XA transaction of other tables.
 
-**Size.** The reader holds at most 100,000 changed rows (`binlog_max_transaction_rows`) and 256 MB of binlog events, prepared XA transactions included. A transaction that changes more rows of the streamed tables fails the job with "Run a full sync": the stream can't apply part of a transaction that may still roll back. The full sync reads the result of the transaction and the stream continues after it. Changes of tables that are not streamed do not count. Expect a few times the size of the binlog events in memory.
+**Size.** The reader holds at most 100,000 changed rows (`binlog_max_transaction_rows`) and 256 MB of binlog events, prepared XA transactions included. A transaction that changes more rows of the streamed tables fails the job with "Run a full sync": the stream can't apply part of a transaction that may still roll back. The full sync reads the result of the transaction and the stream continues after it. Changes of tables that are not streamed do not count.
+
+With file positions the stream reads the last transactions before the position of a full sync again (see [From full sync to stream](#from-full-sync-to-stream)), and a transaction above the bound can be among them: when few transactions followed it, or when it committed shortly before a full sync. Another full sync does not get past it. The job then fails with its position kept and an error that says so, and continues from the position when `binlog_max_transaction_rows` is raised above the rows of that transaction. `FLUSH BINARY LOGS` on the server followed by a full sync gets past it too: the stream never reads an earlier file again. With GTID positions nothing is read again. Expect a few times the size of the binlog events in memory.
 
 ### Tables and stream selection
 
@@ -151,9 +153,9 @@ When the job is suspended, canceled or fails, the reader is closed: the socket o
 
 The checks at the start read global variables. A session can override `binlog_format`, `binlog_row_image`, `binlog_row_value_options` and `binlog_transaction_compression`, which is why they are also checked on what arrives.
 
-The start checks fail the job with one error that lists every problem, for example `Streaming syncs can't read the binary log of this server: binlog_format is MIXED, set it to ROW; binlog_row_image is MINIMAL, set it to FULL.`
+The start checks fail the job with one error that lists every problem, for example `Streaming syncs can't read the binary log of this server: binlog_format is MIXED, set it to ROW; binlog_row_image is MINIMAL, set it to FULL.` They come before anything else, so a server whose full sync could store no position, such as MariaDB or a server without a binary log, fails with its reason and not with "Run a full sync".
 
-Reading from a replica works when the replica writes its own binary log (`log_replica_updates`, on by default) with the settings above.
+Reading from a replica works when the replica writes its own binary log (`log_replica_updates`, on by default) with the settings above. The binary log of a replica only has what the replica applied, so a replica that is behind its source holds the stream back while its heartbeats say that it has nothing more. At every heartbeat the reader therefore runs `SHOW REPLICA STATUS`: while the replica is behind, or does not receive or apply, the stream is not `caught_up`, its lag is at least `Seconds_Behind_Source`, and a warning is logged once a minute. This needs the `REPLICATION CLIENT` privilege. Without it the reader logs once that it can't tell, and a replica that is behind does not show as lag.
 
 ## Permissions
 
@@ -161,7 +163,7 @@ Reading from a replica works when the replica writes its own binary log (`log_re
 | --- | --- | --- |
 | `SELECT` | the database | full and incremental syncs, and column names with `binlog_row_metadata=MINIMAL` |
 | `REPLICATION SLAVE` | global | reading the binary log |
-| `REPLICATION CLIENT` | global | file positions only: `SHOW BINARY LOG STATUS` and `SHOW BINARY LOGS`. Not needed with `gtid_mode=ON` |
+| `REPLICATION CLIENT` | global | file positions: `SHOW BINARY LOG STATUS` and `SHOW BINARY LOGS`. With `gtid_mode=ON` only for the lag of a server that is a replica (`SHOW REPLICA STATUS`) |
 
 ```sql
 GRANT SELECT ON shop.* TO 'connector'@'%';
@@ -195,11 +197,12 @@ The connector registers with the host name `elastic-connectors`, so `SHOW REPLIC
 | File position and the server is another one than the position came from (failover) | Full sync of every followed table | Run a full sync. Use `gtid_mode=ON` to keep the position across a failover |
 | GTID position has transactions the server never executed (failover to a replica that was behind) | Job fails, position kept | It continues once the server caught up. If the transactions were lost, run a full sync |
 | `TRUNCATE`, `DROP TABLE` or `RENAME TABLE` of a followed table, or the table is gone after a DDL statement | Full sync of that table. A restarted job follows the other tables | Run a full sync |
-| The user loses `SELECT` on a streamed table and has no `SELECT` on the whole database | The job fails with "can't see table" and starts again with its delay. The position of the table is kept, a table the user can't see may still exist | Grant `SELECT` on the table. Streaming continues from the position, no full sync is needed while the server still has the binary logs. If the table was dropped, grant `SELECT` on the database: the job then asks for a full sync of that table |
+| The user loses `SELECT` on a streamed table and has no `SELECT` on the whole database | With `binlog_row_metadata=FULL` the stream keeps following the table: its changes carry their column names and `REPLICATION SLAVE` lets the user read them. Once the reader has to ask `INFORMATION_SCHEMA` about the table, which is after a DDL statement that names it and for every change with `binlog_row_metadata=MINIMAL`, the job fails with "can't see table" and starts again with its delay. The position of the table is kept, a table the user can't see may still exist | Grant `SELECT` on the table. Streaming continues from the position, no full sync is needed while the server still has the binary logs. If the table was dropped, grant `SELECT` on the database: the job then asks for a full sync of that table |
 | The primary key of a followed table changed | Full sync of that table | Run a full sync |
 | "Deconflicted document ids" was changed | Full sync of every followed table, which indexes every row under its new id and deletes the documents with the old ids | Run a full sync, see [document-ids.md](document-ids.md#changing-it) |
 | `DROP DATABASE` of the configured database | Full sync of every followed table | |
 | A transaction changed more rows of the streamed tables than `binlog_max_transaction_rows`, or more than 256 MB of binlog events | Full sync of every followed table | Run a full sync. Raise `binlog_max_transaction_rows` or change fewer rows per transaction, see [Transactions](#transactions) |
+| File positions: such a transaction is among the transactions the stream reads again after a full sync | Job fails, position kept. A full sync does not help | Raise `binlog_max_transaction_rows` above the rows of the transaction, or run `FLUSH BINARY LOGS` and a full sync |
 | A followed table was changed by a statement that is not in row format, by a row without all columns, or by a partial JSON update | Full sync of that table | Fix the session setting, run a full sync |
 | A compressed transaction, or a transaction with a tagged GTID while the position is a GTID set | Full sync of every followed table | Turn compression off. Tagged GTIDs: the full sync then stores a file position |
 | With `binlog_row_metadata=MINIMAL`: the column types of a change don't match the table anymore | Full sync of that table | Set `binlog_row_metadata=FULL`, run a full sync |
@@ -220,7 +223,7 @@ A change of `password`, `fetch_size`, `retry_count`, `binlog_server_id` or `binl
 - **Keep a full sync schedule.** A full sync is the only thing that brings all documents to a new table definition, removes what a lost position left behind and picks up new tables.
 - **Use `gtid_mode=ON` and `binlog_row_metadata=FULL`.** The first keeps the position valid after a failover, needs one privilege less and makes the start after a full sync exact without reading part of the binary log twice. The second makes column changes exact.
 - **See the connector on the server.** `SHOW REPLICAS` lists it as `elastic-connectors`. `SHOW PROCESSLIST` shows its `Binlog Dump` or `Binlog Dump GTID` connection.
-- **Lag.** The position of the connector is `position` on the streaming job (`GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming`), and `sync_health.lag_seconds` next to it. With GTIDs, `SELECT GTID_SUBTRACT(@@global.gtid_executed, '<position>')` is what the connector has not applied yet.
+- **Lag.** A server that is a replica adds what it is behind its source, see [Server requirements](#server-requirements). The position of the connector is `position` on the streaming job (`GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming`), and `sync_health.lag_seconds` next to it. With GTIDs, `SELECT GTID_SUBTRACT(@@global.gtid_executed, '<position>')` is what the connector has not applied yet.
 - **Load on the server.** One binlog dump connection and one idle connection per streaming job. The server sends the events of every database and filters nothing, so a busy server costs network and CPU on the connector even when the followed tables are quiet.
 - **Many tables.** A save writes the one position, whatever the number of followed tables. The entry of a table on the job is only written when its counters changed.
 
@@ -256,6 +259,7 @@ The reader converts the values of a row image to what `aiomysql` returns for a `
 | --- | --- | --- |
 | Integer types, `UNSIGNED`, `DECIMAL`, `DOUBLE`, `DATE`, `DATETIME`, `TIME`, `CHAR`, `VARCHAR`, `TEXT`, `ENUM`, `GEOMETRY` | as a `SELECT` returns them | unchanged |
 | `FLOAT` | 4 byte float | rounded to 6 significant digits, as MySQL prints it |
+| `TIME(n)` with a fraction, negative | seconds and fraction as the client decodes them, which is wrong for negative values (`-12:34:56.789` arrives as `-12:34:56.211`) | the value of the server |
 | `TIMESTAMP` | seconds since 1970 in UTC | date and time in the session time zone of the server. The offsets are asked from the server (`FROM_UNIXTIME`) once per calendar year, so `SYSTEM` and named time zones with daylight saving follow the rules of the server |
 | `BINARY(n)` | without trailing zero bytes | padded to `n` bytes |
 | `BIT(n)` | bits | bytes |

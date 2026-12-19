@@ -557,23 +557,23 @@ class MySqlDataSource(CheckpointedSqlSource):
             msg = "Streaming sync does not support advanced sync rules."
             raise NotImplementedError(msg)
 
-        states = self._streamed_tables()
-        self._streaming_sync_keeps_ids(
-            {self._table_stream(table): state for table, state in states.items()}
-        )
-        positions = []
-        if self.streaming_position() is not None:
-            positions.append(self.streaming_position())
-        else:
-            # Without a saved position the log is read from where the full sync read the tables.
-            for state in states.values():
-                if state[BINLOG_STATE] not in positions:
-                    positions.append(state[BINLOG_STATE])
-
         async with self.mysql_client() as client:
-            await self._check_table_ids(client, (await self._tables(client))[0])
             variables = await client.global_variables(SERVER_VARIABLES)
+            # A full sync of a server that can't be streamed stored no position, and the next one would store none either.
             check_server(variables)
+            states = self._streamed_tables()
+            self._streaming_sync_keeps_ids(
+                {self._table_stream(table): state for table, state in states.items()}
+            )
+            positions = []
+            if self.streaming_position() is not None:
+                positions.append(self.streaming_position())
+            else:
+                # Without a saved position the log is read from where the full sync read the tables.
+                for state in states.values():
+                    if state[BINLOG_STATE] not in positions:
+                        positions.append(state[BINLOG_STATE])
+            await self._check_table_ids(client, (await self._tables(client))[0])
             check_privileges(
                 await client.grants(), self.configuration["user"], positions[0]
             )
@@ -621,6 +621,9 @@ class MySqlDataSource(CheckpointedSqlSource):
                     elif isinstance(item, Commit):
                         moved = moved or item.position != position
                         position = item.position
+                        # A busy server sends no heartbeats, and its transactions need not change a followed table.
+                        if item.timestamp:
+                            source_time = max(source_time or 0, item.timestamp)
 
                     waited = time.monotonic() - last_checkpoint
                     if item is None:

@@ -568,6 +568,28 @@ async def test_streaming_says_what_the_server_lacks(
     assert FakeReader.opened == []
 
 
+@pytest.mark.parametrize(
+    "variables, message",
+    [
+        ({"version": "11.4.14-MariaDB"}, "the server runs MariaDB"),
+        ({"log_bin": "OFF"}, "the binary log is off"),
+    ],
+)
+async def test_streaming_says_why_a_server_whose_full_sync_stored_no_position_is_not_streamed(
+    es, mysql, variables, message
+):
+    mysql.database.variables |= variables
+    await mysql.full()
+    job_index, task = start(mysql)
+    await task
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert message in job_index.source["error"]
+    # Another full sync would store no position either.
+    assert "Run a full sync" not in job_index.source["error"]
+    assert FakeReader.opened == []
+
+
 async def test_streaming_does_not_run_advanced_sync_rules(mysql):
     data_source = await source(mysql)
     filtering = Filter({"advanced_snippet": {"value": [{"tables": ["orders"]}]}})
@@ -960,6 +982,32 @@ async def test_streaming_checkpoints_tell_how_far_the_binary_log_was_read(
 
     assert checkpoints[0].source_time == 1_700_000_000
     assert checkpoints[-1].source_time == 1_700_000_050.0
+
+
+async def test_streaming_checkpoints_follow_the_commits_of_other_tables(mysql):
+    data_source = await source(mysql)
+    data_source.set_checkpoints(
+        {"table:orders": Checkpoint("table:orders", {"pk": ["3"], "binlog": START})}
+    )
+    # A busy server sends no heartbeats, and none of its transactions changes a followed table.
+    FakeReader.script = [
+        Commit(gtid(6), timestamp=1_700_000_010),
+        Commit(gtid(7), timestamp=1_700_000_020),
+        Commit(gtid(8)),
+    ]
+    checkpoints = []
+    docs = data_source.get_docs_streaming()
+    async for item in docs:
+        if isinstance(item, StreamPosition):
+            checkpoints.append(item)
+            if len(checkpoints) == 3:
+                break
+    await docs.aclose()
+
+    # The first checkpoint follows the commits that were read by then, the later ones have no newer time.
+    assert {checkpoint.source_time for checkpoint in checkpoints} == {1_700_000_020}
+    assert checkpoints[0].state == gtid(8)
+    assert not any(checkpoint.caught_up for checkpoint in checkpoints)
 
 
 async def test_streaming_is_caught_up_while_the_server_has_nothing_to_send(

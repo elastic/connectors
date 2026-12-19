@@ -1157,6 +1157,9 @@ async def test_new_full_sync_replaces_the_snapshots_and_the_position(jobs):
 async def test_refresh_resets_only_the_streams_whose_definition_changed(jobs):
     await create(jobs)
     select(jobs, "kept", "rekeyed", "dropped")
+    jobs.connectors["1"]["catalog"] = {
+        "streams": [{"name": "rekeyed", "primary_key": ["id"]}]
+    }
     full_sync(
         jobs, "s1", kept={"p": 1}, rekeyed={"p": 1}, dropped={"p": 1}, new={"p": 1}
     )
@@ -1239,6 +1242,41 @@ async def test_stream_that_is_missing_from_the_catalog_keeps_its_position(
     assert stored(jobs)["streams"]["t"]["definition"] == before["definition"]
     assert stored(jobs)["streams"]["t"]["snapshot"] == SNAPSHOT_DONE
     assert not back.changed
+
+
+@pytest.mark.parametrize("selection", [("t",), ()])
+async def test_stream_the_catalog_lists_for_the_first_time_keeps_its_snapshot(
+    jobs, selection
+):
+    await create(jobs)
+    # The table was created after the last discovery, so the catalog does not have it when the stream gets its entry.
+    select(jobs, *selection)
+    jobs.connectors["1"]["catalog"] = {"streams": []}
+    full_sync(jobs, "s1", t={"lsn": 5})
+    await refreshed(jobs)
+    job = await read(jobs)
+    await job.take("A", doc={"position": {"lsn": 9}})
+
+    jobs.connectors["1"]["catalog"] = {
+        "streams": [{"name": "t", "primary_key": ["id"]}]
+    }
+    listed = await refreshed(jobs)
+
+    assert listed.reasons == []
+    assert stored(jobs)["streams"]["t"]["snapshot"] == SNAPSHOT_DONE
+    assert stored(jobs)["streams"]["t"]["start_position"]["state"] == {"lsn": 5}
+    assert stored(jobs)["position"] == {"lsn": 9}
+
+    # From here on the key the catalog had is what the stream is compared with.
+    job = await read(jobs)
+    assert not plan_refresh(job, connector(jobs), FakeStreamingSource).changed
+    jobs.connectors["1"]["catalog"] = {
+        "streams": [{"name": "t", "primary_key": ["id", "tenant"]}]
+    }
+    job = await read(jobs)
+    rekeyed = plan_refresh(job, connector(jobs), FakeStreamingSource)
+    assert rekeyed.reasons == ["t changed"]
+    assert rekeyed.streams["t"]["snapshot"] == SNAPSHOT_PENDING
 
 
 async def test_stream_that_returns_to_the_catalog_with_another_key_is_reset(jobs):

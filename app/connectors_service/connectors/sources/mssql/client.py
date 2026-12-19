@@ -358,6 +358,17 @@ class MSSQLClient:
         _, [[seconds]] = await self._page(self.queries.seconds_since_capture_scan())
         return seconds
 
+    async def capture_scans(self):
+        """The seconds since the capture job last ended a log scan, and since it last ended one that found nothing to capture.
+
+        Both are `None` when there was none since the server started.
+        """
+        _, [[scanned, found_nothing]] = await self._page(self.queries.capture_scans())
+        return (
+            None if scanned is None else scanned / 1000,
+            None if found_nothing is None else found_nothing / 1000,
+        )
+
     async def cdc_change_pages(
         self, capture_instance, columns, position, to_lsn, limit
     ):
