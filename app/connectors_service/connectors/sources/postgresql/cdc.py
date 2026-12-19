@@ -48,6 +48,18 @@ STATUS_INTERVAL = 10
 SENDER_STALL_SECONDS = 20
 RETRY_INTERVAL = 2
 MAX_RETRY_INTERVAL = 30
+# How often a full sync looks at the replication slot it reads next to.
+SLOT_CHECK_SECONDS = 60
+# How long the WAL of the server is watched to tell how fast it grows.
+WAL_RATE_SAMPLE_SECONDS = 3
+# What a full sync is assumed to read before it has read anything: 100 million rows took 8 hours 16 minutes in the first long run.
+ASSUMED_ROWS_PER_SECOND = 3000
+# The row size assumed for a table that was never analyzed, whose rows are estimated from its bytes.
+ASSUMED_ROW_BYTES = 150
+# A slot with less time left than this is at risk however little is left to read.
+SLOT_RISK_SECONDS = 300
+SLOT_AT_RISK = "replication_slot_at_risk"
+MEGABYTE = 1024 * 1024
 
 # What a publication has to publish, in the order of the columns of `pg_publication`.
 PUBLISHED_OPERATIONS = ("insert", "update", "delete", "truncate")
@@ -164,6 +176,35 @@ def describe_blockers(rows):
             text += f", open for {int(age)} seconds"
         described.append(text)
     return "; ".join(described)
+
+
+def size_text(size):
+    for unit, factor in (("GB", 1024 * MEGABYTE), ("MB", MEGABYTE), ("kB", 1024)):
+        if size >= factor:
+            return f"{size / factor:.1f} {unit}"
+    return f"{int(size)} bytes"
+
+
+def duration_text(seconds):
+    seconds = int(seconds)
+    if seconds < 120:
+        return f"{seconds} seconds"
+    if seconds < 7200:
+        return f"{seconds // 60} minutes"
+    return f"{seconds // 3600} hours {seconds % 3600 // 60} minutes"
+
+
+def invalidation(slot):
+    """Why PostgreSQL invalidated the slot, `None` if it did not."""
+    reason = slot.get("invalidation_reason")
+    if slot.get("wal_status") != "lost" and not reason and not slot.get("conflicting"):
+        return None
+    if reason:
+        return reason
+    # PostgreSQL 16 has no reason, only whether a standby invalidated the slot for a recovery conflict.
+    if slot.get("conflicting"):
+        return "the primary removed rows the slot on the standby needed, set hot_standby_feedback = on"
+    return "its WAL was removed"
 
 
 def table_state(oid, key):
@@ -448,15 +489,8 @@ class LogicalReplication:
         slot = await self.slot(name)
         if slot is None:
             return f"replication slot '{name}' does not exist"
-        reason = slot.get("invalidation_reason")
-        if slot.get("wal_status") == "lost" or reason or slot.get("conflicting"):
-            if not reason:
-                # PostgreSQL 16 has no reason, only whether a standby invalidated the slot for a recovery conflict.
-                reason = (
-                    "the primary removed rows the slot on the standby needed, set hot_standby_feedback = on"
-                    if slot.get("conflicting")
-                    else "its WAL was removed"
-                )
+        reason = invalidation(slot)
+        if reason is not None:
             return (
                 f"replication slot '{name}' was invalidated ({reason}), "
                 "PostgreSQL no longer has the changes it kept for the slot"
@@ -480,6 +514,23 @@ class LogicalReplication:
         """How far the log of the server reaches, `None` if it does not tell."""
         ((wal_end,),) = await self._rows(self._client.queries.wal_end())
         return None if wal_end is None else parse_lsn(wal_end)
+
+    async def slot_wal_limit(self):
+        """max_slot_wal_keep_size in bytes, `None` when a slot keeps WAL without a limit."""
+        ((megabytes,),) = await self._rows(self._client.queries.slot_wal_limit())
+        return None if megabytes is None or megabytes < 0 else megabytes * MEGABYTE
+
+    async def table_sizes(self, tables):
+        """Estimated rows and bytes of `tables` together."""
+        rows = size = 0
+        for table, estimated, table_bytes in await self._rows(
+            self._client.queries.table_sizes(schema=self._client.schema)
+        ):
+            if table not in tables:
+                continue
+            size += table_bytes
+            rows += estimated if estimated >= 0 else table_bytes // ASSUMED_ROW_BYTES
+        return rows, size
 
     async def standby_slots(self):
         """The value of synchronized_standby_slots, empty before PostgreSQL 17."""
@@ -777,6 +828,153 @@ class LogicalReplication:
                     f"Publication '{self.name}' is no longer used and user '{self._client.user}' can't drop it here. "
                     f"Run as its owner, on the primary: DROP PUBLICATION {quote_identifier(self.name)}"
                 )
+
+
+class SlotWatch:
+    """Watches the replication slot of a full sync while the sync reads.
+
+    Nothing reads the slot until the full sync completed, so it keeps every byte of WAL the server
+    writes meanwhile. A slot PostgreSQL invalidates for that can't hand over to streaming.
+    """
+
+    def __init__(self, replication, slot, logger_):
+        self._replication = replication
+        self._slot = slot
+        self._logger = logger_
+        self._started = self._checked = time.monotonic()
+        # Where the WAL of the server ended and when, to tell how fast it grows.
+        self._wal = None
+        self._state = None
+        self._estimated_rows = None
+        self.rows = 0
+
+    def due(self):
+        return time.monotonic() - self._checked >= SLOT_CHECK_SECONDS
+
+    def issues(self):
+        return [] if self._state is None else [SLOT_AT_RISK]
+
+    async def _wal_rate(self):
+        """Bytes of WAL the server wrote per second since the last call, `None` at the first one."""
+        end = await self._replication.wal_end()
+        now = time.monotonic()
+        previous, self._wal = self._wal, (end, now)
+        if end is None or previous is None or previous[0] is None:
+            return None
+        return max(end - previous[0], 0) / max(now - previous[1], 0.001)
+
+    async def estimate(self, tables):
+        """Says at the start whether the slot can outlast the read. The full sync runs whatever the answer."""
+        try:
+            await self._estimate(tables)
+        except Exception as e:
+            self._logger.debug(
+                f"Could not estimate whether replication slot '{self._slot}' outlasts the full sync: {e}"
+            )
+
+    async def _estimate(self, tables):
+        replication = self._replication
+        rows, size = await replication.table_sizes(set(tables))
+        limit = await replication.slot_wal_limit()
+        await self._wal_rate()
+        await asyncio.sleep(WAL_RATE_SAMPLE_SECONDS)
+        rate = await self._wal_rate()
+        if rate is None:
+            return
+        self._estimated_rows = rows
+        read_seconds = rows / ASSUMED_ROWS_PER_SECOND
+        read = (
+            f"{len(tables)} tables with about {rows} rows ({size_text(size)}), about {duration_text(read_seconds)} "
+            f"at the assumed {ASSUMED_ROWS_PER_SECOND} rows a second"
+        )
+        if limit is None:
+            self._logger.info(
+                f"max_slot_wal_keep_size is not limited, so replication slot '{self._slot}' can't be lost while the full sync reads {read}. "
+                f"The slot keeps all WAL the server writes until streaming starts: about {size_text(rate * read_seconds)} "
+                f"at the current {size_text(rate)} a second, which the disk of the server has to hold."
+            )
+            return
+        if rate * read_seconds <= limit:
+            self._logger.info(
+                f"The full sync reads {read}. The server writes {size_text(rate)} of WAL a second and keeps "
+                f"max_slot_wal_keep_size = {size_text(limit)} for replication slot '{self._slot}'"
+                f"{f', enough for about {duration_text(limit / rate)}' if rate else ''}."
+            )
+            return
+        self._logger.warning(
+            f"The handover of this full sync to streaming is at risk. It reads {read}. "
+            f"The server writes {size_text(rate)} of WAL a second and keeps max_slot_wal_keep_size = {size_text(limit)} "
+            f"for replication slot '{self._slot}', which is used up after about {duration_text(limit / rate)}. "
+            "PostgreSQL then invalidates the slot and the full sync stops. "
+            "Raise max_slot_wal_keep_size for the time of this full sync, or reduce the other write load on the server."
+        )
+
+    async def check(self):
+        """Raises `StreamingSetupError` once the slot is lost, and warns when it is about to be."""
+        self._checked = time.monotonic()
+        replication = self._replication
+        slot = await replication.slot(self._slot)
+        elapsed = time.monotonic() - self._started
+        read = f"{self.rows} rows in {duration_text(elapsed)}"
+        if slot is None:
+            msg = (
+                f"Replication slot '{self._slot}' was dropped while the full sync read the tables it starts from, "
+                f"so streaming can't continue from this full sync. It stops after {read}. Run the full sync again."
+            )
+            raise StreamingSetupError(msg)
+        limit = await replication.slot_wal_limit()
+        keeps = "not limited" if limit is None else size_text(limit)
+        reason = invalidation(slot)
+        if reason is not None:
+            fix = (
+                "Fix that and run the full sync again."
+                if slot.get("conflicting")
+                else (
+                    f"The server wrote more WAL since the full sync started than max_slot_wal_keep_size, which is {keeps}, lets a slot keep. "
+                    "Raise max_slot_wal_keep_size for the time of the first full sync "
+                    "(ALTER SYSTEM SET max_slot_wal_keep_size = '<size>'; SELECT pg_reload_conf();) "
+                    "or reduce the other write load on the server, then run the full sync again."
+                )
+            )
+            msg = (
+                f"Replication slot '{self._slot}' was invalidated ({reason}) while the full sync read the tables it starts from: "
+                f"PostgreSQL no longer has the changes made since, so streaming can't continue from this full sync. "
+                f"It stops after {read}. {fix}"
+            )
+            raise StreamingSetupError(msg)
+
+        rate = await self._wal_rate()
+        safe = slot.get("safe_wal_size")
+        state = warning = None
+        if slot.get("wal_status") == "unreserved":
+            state = "unreserved"
+            warning = (
+                f"Replication slot '{self._slot}' of this full sync is more than max_slot_wal_keep_size ({keeps}) behind: "
+                "PostgreSQL invalidates it at its next checkpoint and the full sync then stops. Raise max_slot_wal_keep_size now to keep it."
+            )
+        elif safe is not None and rate:
+            left = max(int(safe), 0) / rate
+            remaining = None
+            if self._estimated_rows and self.rows and elapsed > 0:
+                remaining = max(self._estimated_rows - self.rows, 0) / (
+                    self.rows / elapsed
+                )
+            if left < max(remaining or 0, SLOT_RISK_SECONDS):
+                state = "at risk"
+                warning = (
+                    f"Replication slot '{self._slot}' of this full sync has {size_text(max(int(safe), 0))} of WAL left before PostgreSQL invalidates it. "
+                    f"The server writes {size_text(rate)} a second, so that is about {duration_text(left)}. The full sync read {read}"
+                    f"{'' if remaining is None else f' and needs about {duration_text(remaining)} more'}. "
+                    f"Raise max_slot_wal_keep_size, which is {keeps}, or reduce the other write load on the server: the full sync stops when the slot is lost."
+                )
+        if state != self._state:
+            if warning is not None:
+                self._logger.warning(warning)
+            else:
+                self._logger.info(
+                    f"Replication slot '{self._slot}' of this full sync is no longer at risk"
+                )
+            self._state = state
 
 
 class ChangeStream:

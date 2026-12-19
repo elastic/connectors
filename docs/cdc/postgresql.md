@@ -19,7 +19,7 @@ The framework side is described in [README.md](README.md).
 | Two free replication slots and one free WAL sender (`max_replication_slots`, `max_wal_senders`, 10 each by default) | One slot serves the stream, a full sync creates a second one and the first is dropped after it completed. One connection while a job runs | "Increase max_replication_slots", "Increase max_wal_senders" |
 | A primary, or a standby of PostgreSQL 16 or later with `hot_standby_feedback = on` | Older standbys can't decode. Without feedback the primary removes catalog rows the slot needs, and the standby invalidates the slot: a full sync on every such conflict | "Connect to the primary", and a resync error that names the conflict |
 
-Strongly recommended: `max_slot_wal_keep_size`. Without it a slot that nobody reads keeps WAL until the disk of the server is full. With it PostgreSQL invalidates the slot instead, and the connector asks for a full sync. A full sync logs a warning when it is not set. Size it for the WAL of a full sync plus a comfortable outage of the service, and never below a few minutes of peak WAL, see "How far the slot trails".
+Strongly recommended: `max_slot_wal_keep_size`. Without it a slot that nobody reads keeps WAL until the disk of the server is full. With it PostgreSQL invalidates the slot instead, and the connector asks for a full sync. A full sync logs a warning when it is not set, and a warning when the server writes more WAL during the estimated time of the full sync than the setting keeps. Size it for the WAL of a full sync plus a comfortable outage of the service, and never below a few minutes of peak WAL, see "How far the slot trails".
 
 No change to `pg_hba.conf` is needed: a logical replication connection names the database and matches the same rules as other connections of the user. The replication connection authenticates with a password (`scram-sha-256`, `md5` or `password`) and uses TLS with the configured certificate when "Enable SSL verification" is on.
 
@@ -61,6 +61,18 @@ Every full sync starts a new slot. That keeps the rule simple (the position of a
 The slot of the last completed full sync stays until the new start positions are stored. A full sync that fails, or whose service is killed, therefore leaves the stream as it was: the streaming job continues from its stored position on its slot, and repeats the changes over whatever the failed full sync wrote. It drops the slot the failed full sync created, which would only retain WAL.
 
 The cost: the snapshot holds back vacuum for as long as the full sync reads, and the slot retains the WAL written since it was created until the first streaming job confirms it. Both are the cost of an initial snapshot in any change data capture. Schedule full syncs of large databases rarely when streaming is on.
+
+### A full sync that outlasts the WAL the server keeps
+
+Nothing reads the new slot until the full sync completed, so the slot has to keep every byte of WAL the whole server writes meanwhile, other databases included. When that is more than `max_slot_wal_keep_size`, PostgreSQL invalidates the slot and streaming can't start from the full sync. A first full sync of 100 million rows ran 8 hours 16 minutes this way and was worth nothing at the end.
+
+The full sync says so at the start and stops as soon as it happens:
+
+- At the start it reads the estimated rows and bytes of its tables (`pg_class.reltuples`, `pg_table_size`), `max_slot_wal_keep_size`, and the end of the WAL twice, 3 seconds apart. It assumes a read rate of 3,000 rows a second, which is what the run above measured, and 150 bytes per row for a table that was never analyzed. When the server writes more WAL in the estimated time than it keeps, the log has a warning with the numbers: "The handover of this full sync to streaming is at risk". The full sync runs whatever the estimate says. With `max_slot_wal_keep_size = -1` the slot can't be lost and the log says once how much WAL the disk has to hold.
+- Once a minute while it reads, it looks at the slot in `pg_replication_slots`. A slot that is `lost`, has an `invalidation_reason` (PostgreSQL 17), is `conflicting` or is gone fails the full sync at once. The error says how many rows were read in how much time, the value of `max_slot_wal_keep_size`, and what to do: raise it for the time of the first full sync, or reduce the other write load on the server.
+- A slot that is `unreserved`, or whose `safe_wal_size` lasts less than the rest of the read at the WAL rate of the last minute (and always when it lasts less than 5 minutes), is logged as a warning once, with the time left. While it lasts the `sync_health` of the job is `degraded` with the issue `replication_slot_at_risk`.
+
+The failed full sync keeps its checkpoints, and the next one starts its streamed tables over with a new slot.
 
 ### Open transactions when the slot is created
 
@@ -261,6 +273,7 @@ The values still cross the network once per change, from the slot. A publication
 | Elasticsearch is slow or down | Nothing is acknowledged, the slot does not advance, WAL accumulates. Status updates keep the replication connection alive while nothing is read, and the job continues when Elasticsearch answers again. With several services, another one can try to take the job over after 60 seconds: it fails on the active slot and the job ends in `error` |
 | The slot falls more than `max_slot_wal_keep_size` behind | PostgreSQL invalidates it (`wal_status = lost`). The job fails with `StreamingResyncRequired`, `position` is cleared and every stream waits for a snapshot, the next full sync creates a new slot |
 | The slot is dropped by someone | The same |
+| The slot of a running full sync is invalidated or dropped | The full sync fails within a minute and names `max_slot_wal_keep_size`, see "A full sync that outlasts the WAL the server keeps" |
 | The publication is changed so that it no longer publishes inserts, updates, deletes or truncates (`ALTER PUBLICATION ... SET (publish = ...)`) | Noticed when a job starts and once a minute while it runs: the job fails with `StreamingResyncRequired`, names the missing operations and the statement that publishes them again, and `position` is cleared, because changes of that kind made meanwhile were not streamed. The next full sync runs the statement itself. A change that is reverted between two checks is not noticed |
 | A slot on a standby is invalidated by a recovery conflict | The connection ends with "conflict with recovery", the job connects again, finds the slot invalidated and asks for a full sync. Set `hot_standby_feedback = on` on the standby |
 | Failover to a standby | The slot does not exist on the new primary: the same. If something copied the slot, the job asks for a full sync too, unless it is a synchronized failover slot of PostgreSQL 17 and the primary waits for its standby, see "Failover and restored servers" |

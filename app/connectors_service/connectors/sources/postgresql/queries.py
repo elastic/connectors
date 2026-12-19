@@ -406,6 +406,18 @@ class PostgreSQLQueries(Queries):
             f"FROM pg_prepared_xacts p WHERE p.database = current_database() AND 0 = ANY(pg_blocking_pids({pid}))"
         )
 
+    def table_sizes(self, **kwargs):
+        """Query to get name, estimated rows and bytes without indexes of every table of the schema. The rows are negative for a table that was never analyzed."""
+        return (
+            f"SELECT CAST(c.relname AS text), CAST(c.reltuples AS bigint), pg_table_size(c.oid) "
+            f"FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            f"WHERE n.nspname = {literal(kwargs['schema'])} AND c.relkind = 'r'"
+        )
+
+    def slot_wal_limit(self):
+        """Query to get max_slot_wal_keep_size in megabytes, -1 when a slot keeps WAL without a limit"""
+        return "SELECT CAST(setting AS bigint) FROM pg_settings WHERE name = 'max_slot_wal_keep_size'"
+
     def replication_slot(self, **kwargs):
         """Query to get the row of a replication slot as JSON, its columns differ between versions"""
         return f"SELECT CAST(to_jsonb(s) AS text) FROM pg_replication_slots s WHERE slot_name = {literal(kwargs['name'])}"
