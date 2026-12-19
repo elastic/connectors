@@ -110,6 +110,8 @@ class JobSchedulingService(BaseService):
         )
         # Connectors whose data source was told that streaming is off, so it is told once.
         self._streaming_released = set()
+        # Connectors with a new streaming job whose data source could not release what the lost one held.
+        self._streaming_release_failed = set()
 
     def stop(self):
         super().stop()
@@ -295,9 +297,13 @@ class JobSchedulingService(BaseService):
             job, created = await self.sync_job_index.create_streaming_job(connector)  # pyright: ignore
             if created:
                 connector.log_info("Created the streaming sync job")
-                if not await self._content_sync_waiting_or_running(connector):
-                    # A job that is new has no position, so nothing continues from what the backend holds.
-                    await self._release(connector, source_klass)
+                if not await self._content_sync_waiting_or_running(
+                    connector
+                ) and not await self._release(connector, source_klass):
+                    # The worker of a deleted job can still read from the backend, so the release is tried again.
+                    self._streaming_release_failed.add(connector.id)
+        elif connector.id in self._streaming_release_failed:
+            await self._release_again(connector, source_klass, job)
 
         running = job.status.value in RUNNING_STATUSES
         if running and (wanted or not job.lease_expired()):
@@ -402,6 +408,15 @@ class JobSchedulingService(BaseService):
             and stored != job.restart.get("last_error")
         ):
             await job.manage(SCHEDULER, doc={"error": None})
+
+    async def _release_again(self, connector, source_klass, job):
+        """Releases what a lost streaming job held, unless a full sync prepared the streams since or is about to."""
+        if self._holds_position(job) or await self._content_sync_waiting_or_running(
+            connector
+        ):
+            self._streaming_release_failed.discard(connector.id)
+        elif await self._release(connector, source_klass):
+            self._streaming_release_failed.discard(connector.id)
 
     def _holds_position(self, job):
         return job.position is not None or any(
