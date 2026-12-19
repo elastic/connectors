@@ -36,12 +36,14 @@ from connectors.es.sink import (
     RESULT_SUCCESS,
     UPDATES_QUEUED,
     AsyncBulkRunningError,
+    BulkOperation,
     ElasticsearchOverloadedError,
     Extractor,
     ForceCanceledError,
     IndexFieldLimitExceededError,
     Sink,
     SyncOrchestrator,
+    bulk_operation,
 )
 from connectors.protocol import JobType, Pipeline
 from connectors.protocol.connectors import (
@@ -76,6 +78,29 @@ SYNC_RULES_ENABLED = True
 SYNC_RULES_DISABLED = False
 CONTENT_EXTRACTION_ENABLED = True
 CONTENT_EXTRACTION_DISABLED = False
+
+
+def bulk_operations(lines):
+    """Turns bulk request lines (an action line, followed by a source line
+    unless the action is a delete) into what the sink sends."""
+    operations = []
+    lines = list(lines)
+    while lines:
+        ((op_type, meta),) = lines.pop(0).items()
+        doc = {"_op_type": op_type, "_index": meta["_index"], "_id": meta["_id"]}
+        if op_type != OP_DELETE:
+            doc["doc"] = lines.pop(0)
+        operations.append(bulk_operation(doc))
+    return operations
+
+
+def sent_lines(bulk_insert_call):
+    """The request lines of a `bulk_insert` call, parsed."""
+    return [
+        json.loads(line)
+        for payload in bulk_insert_call.args[0]
+        for line in payload.splitlines()
+    ]
 
 
 def failed_bulk_action(doc_id, action, result, error=BULK_ACTION_ERROR):
@@ -446,8 +471,16 @@ def crashing_lazy_download_fake():
     return lazy_download
 
 
+def queued(operation):
+    """The `queue.put` call the extractor makes for an operation."""
+    if isinstance(operation, str):
+        return call(operation)
+    serialized = bulk_operation(operation)
+    return call(serialized, len(serialized.payload))
+
+
 def queue_called_with_operations(queue, operations):
-    expected_calls = [call(operation) for operation in operations]
+    expected_calls = [queued(operation) for operation in operations]
     actual_calls = queue.put.call_args_list
 
     return actual_calls == expected_calls and queue.put.call_count == len(
@@ -1224,15 +1257,16 @@ async def test_get_access_control_docs_lowercases_ids(
     await extractor.run(AsyncIterator(docs), JobType.ACCESS_CONTROL)
 
     ops = [call.args[0] for call in queue.put.call_args_list]
-    by_op = {(o["_op_type"], o["_id"]) for o in ops if o != END_DOCS}
+    by_op = {(o.op_type, o.doc_id) for o in ops if o != END_DOCS}
     assert by_op == {
         ("update", "user@acme.com"),
         ("index", "new@acme.com"),
         ("delete", "Stale@Acme.com"),
     }
     for o in ops:
-        if o != END_DOCS and o["_op_type"] != "delete":
-            assert o["doc"]["id"] == o["_id"]
+        if o != END_DOCS and o.op_type != "delete":
+            source = json.loads(o.payload.splitlines()[1])
+            assert source.get("doc", source)["id"] == o.doc_id
 
 
 STATS = {
@@ -1768,13 +1802,29 @@ async def test_sync_orchestrator_done_and_cleanup(
 
 @pytest.mark.asyncio
 async def test_extractor_put_doc():
-    doc = {"id": 123}
+    doc = {"_op_type": OP_INDEX, "_index": INDEX, "_id": "123", "doc": {"id": "123"}}
     queue = Mock()
     queue.put = AsyncMock()
     extractor = Extractor(None, queue, INDEX)
 
     await extractor.put_doc(doc)
-    queue.put.assert_awaited_once_with(doc)
+
+    payload = b'{"index":{"_index":"some-index","_id":"123"}}\n' + b'{"id":"123"}\n'
+    queue.put.assert_awaited_once_with(
+        BulkOperation(OP_INDEX, "123", INDEX, payload, len(b'{"id":"123"}'), False),
+        len(payload),
+    )
+
+
+@pytest.mark.asyncio
+async def test_extractor_put_doc_passes_the_end_marker_through():
+    queue = Mock()
+    queue.put = AsyncMock()
+    extractor = Extractor(None, queue, INDEX)
+
+    await extractor.put_doc(END_DOCS)
+
+    queue.put.assert_awaited_once_with(END_DOCS)
 
 
 @pytest.mark.asyncio
@@ -1975,7 +2025,7 @@ async def test_extractor_run_when_mem_full_is_raised():
     queue = await queue_mock()
     queue.clear = Mock()
 
-    def _put_side_effect(value):
+    def _put_side_effect(value, size=None):
         if isinstance(value, str):
             pass
         else:
@@ -1984,7 +2034,7 @@ async def test_extractor_run_when_mem_full_is_raised():
     queue.put = AsyncMock(side_effect=_put_side_effect)
     # deep copying docs is needed as get_access_control_docs mutates the document ids which has side effects on other test
     # instances
-    doc_generator = AsyncIterator([(doc, None, "") for doc in docs_from_source])
+    doc_generator = AsyncIterator([(doc, None, "index") for doc in docs_from_source])
 
     extractor = Extractor(es_client, queue, INDEX)
 
@@ -2211,24 +2261,21 @@ def _doc(doc_id, op=OP_INDEX):
 
 
 def _doc_ids(batch):
-    """Return the doc IDs in a dispatched bulk batch, in original order.
-
-    A bulk batch is a flat list of action/source lines. Each doc contributes
-    exactly one action line (`{"index"|"update"|"delete": {"_id": ...}}`),
-    so we pull `_id` off those and skip the body payload lines."""
-    return [
-        entry[op]["_id"]
-        for entry in batch
-        for op in (OP_INDEX, OP_UPDATE, OP_DELETE)
-        if op in entry
-    ]
+    """Return the doc IDs in a dispatched bulk batch, in original order."""
+    return [operation.doc_id for operation in batch]
 
 
 def _queue_yielding(items):
     """Mock queue whose `get` yields the given `(size, doc)` items in order,
-    then `END_DOCS` so `Sink._run` exits cleanly."""
+    serialized the way the extractor queues them, then `END_DOCS` so
+    `Sink._run` exits cleanly."""
     queue = Mock()
-    queue.get = AsyncMock(side_effect=[*items, (0, END_DOCS)])
+    queue.get = AsyncMock(
+        side_effect=[
+            *((size, bulk_operation(doc)) for size, doc in items),
+            (0, END_DOCS),
+        ]
+    )
     return queue
 
 
@@ -2268,7 +2315,11 @@ async def test_sink_drops_doc_exceeding_max_text_document_size(patch_logger):
     # elastic_transport `JsonSerializer` it uses in production.
     serializer = JsonSerializer()
     expected_serialized = sum(
-        len(serializer.json_dumps(op)) for op in sink._bulk_op(big_doc, OP_INDEX)
+        len(serializer.json_dumps(line))
+        for line in (
+            {OP_INDEX: {"_index": INDEX, "_id": big_doc["_id"]}},
+            big_doc["doc"],
+        )
     )
     assert sink.counters.get(DOCS_DROPPED_TOO_LARGE) == 1
     client.bulk_insert.assert_not_awaited()
@@ -2358,7 +2409,7 @@ async def test_sink_drops_only_oversized_doc_in_mixed_batch():
 
     assert sink.counters.get(DOCS_DROPPED_TOO_LARGE) == 1
     client.bulk_insert.assert_awaited_once()
-    sent_ops = client.bulk_insert.await_args.args[0]
+    sent_ops = sent_lines(client.bulk_insert.await_args)
     sent_ids = {
         op[OP_INDEX]["_id"]
         for op in sent_ops
@@ -2556,12 +2607,14 @@ async def test_sink_flushes_before_overflowing_chunk_mem_size():
     # Original bug: 5 docs at 1/1/1/1/2 MiB with chunk_mem_size=5 used to
     # dispatch a single 6 MiB batch. The pre-flush must ship the first 4
     # docs together (4 MiB) and the trailing flush ships the 2 MiB doc alone.
+    # The size that counts is the serialized one, so the size the queue
+    # reports is left at 0.
     items = [
-        (1 * MIB, _doc("1")),
-        (1 * MIB, _doc("2")),
-        (1 * MIB, _doc("3")),
-        (1 * MIB, _doc("4")),
-        (2 * MIB, _doc("5")),
+        (0, _inflate_body(_doc("1"), 1 * MIB)),
+        (0, _inflate_body(_doc("2"), 1 * MIB)),
+        (0, _inflate_body(_doc("3"), 1 * MIB)),
+        (0, _inflate_body(_doc("4"), 1 * MIB)),
+        (0, _inflate_body(_doc("5"), 2 * MIB)),
     ]
     sink = _make_sink(_queue_yielding(items), chunk_size=1000, chunk_mem_size=5)
 
@@ -2626,7 +2679,7 @@ async def test_sink_dispatches_oversized_single_doc_alone():
     # dispatch) and the post-append flush must still ship the doc, so the
     # loop doesn't stall on a bigger-than-cap document.
     sink = _make_sink(
-        _queue_yielding([(10 * MIB, _doc("big"))]),
+        _queue_yielding([(0, _inflate_body(_doc("big"), 10 * MIB))]),
         chunk_size=1000,
         chunk_mem_size=5,
     )
@@ -2689,7 +2742,7 @@ async def test_bulk_insert_with_transient_item_retries_merges_partial_success():
 
     with mock.patch.object(asyncio, "sleep"):
         merged = await sink._bulk_insert_with_transient_item_retries(
-            operations, "pipeline"
+            bulk_operations(operations), "pipeline"
         )
 
     assert client.bulk_insert.await_count == 2
@@ -2742,7 +2795,7 @@ async def test_bulk_insert_with_transient_item_retries_stops_after_max_retries()
 
     with mock.patch.object(asyncio, "sleep"):
         merged = await sink._bulk_insert_with_transient_item_retries(
-            operations, "pipeline"
+            bulk_operations(operations), "pipeline"
         )
 
     assert client.bulk_insert.await_count == 3
@@ -2784,11 +2837,11 @@ async def test_bulk_insert_transient_retries_handle_duplicate_ids():
 
     with mock.patch.object(asyncio, "sleep"):
         merged = await sink._bulk_insert_with_transient_item_retries(
-            operations, "pipeline"
+            bulk_operations(operations), "pipeline"
         )
 
     # Only the earlier duplicate is re-sent, and its own payload at that.
-    assert client.bulk_insert.await_args_list[1].args[0] == operations[:2]
+    assert sent_lines(client.bulk_insert.await_args_list[1]) == operations[:2]
     assert [i["index"]["result"] for i in merged["items"]] == ["updated", "created"]
     assert merged["errors"] is False
 
@@ -2827,7 +2880,9 @@ async def test_bulk_insert_logs_when_transient_retries_exhausted(patch_logger):
     client.bulk_insert = AsyncMock(return_value=failed_response)
 
     with mock.patch.object(asyncio, "sleep"):
-        await sink._bulk_insert_with_transient_item_retries(operations, "pipeline")
+        await sink._bulk_insert_with_transient_item_retries(
+            bulk_operations(operations), "pipeline"
+        )
 
     patch_logger.assert_present(
         "Dropping 1 document(s) after transient bulk item retries were exhausted: ['1']"
@@ -2883,7 +2938,8 @@ async def test_batch_bulk_retries_transient_items_before_error_monitor():
 
     with mock.patch.object(asyncio, "sleep"):
         await sink._batch_bulk(
-            operations, {OP_INDEX: {"1": 1}, OP_UPDATE: {}, OP_DELETE: {}}
+            bulk_operations(operations),
+            {OP_INDEX: {"1": 1}, OP_UPDATE: {}, OP_DELETE: {}},
         )
 
     assert sink.counters.get(RESULT_SUCCESS) == 1
