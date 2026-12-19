@@ -98,6 +98,16 @@ class GitHubClient:
         )
         await self._sleeps.sleep(retry_after)
 
+    async def _sleep_until_rate_limit_reset(self, exception):
+        # The /rate_limit lookup needs an installation token, which does not exist yet
+        # while listing installations or creating the first token (GitHub App auth),
+        # so use the reset time that came with the rate-limit response itself.
+        reset = exception.rate_limit.reset_datetime.timestamp()
+        # Adding a 5 second delay to account for server delays
+        retry_after = max(reset - time.time(), 0) + 5
+        self._logger.debug(f"Rate limit exceeded. Retry after {retry_after} seconds.")
+        await self._sleeps.sleep(retry_after)
+
     def _access_token(self):
         if self.auth_method == PERSONAL_ACCESS_TOKEN:
             return self._personal_access_token
@@ -128,7 +138,7 @@ class GitHubClient:
             )
             self._installation_access_token = access_token_response["token"]
         except gidgethub.RateLimitExceeded as exception:
-            await self._put_to_sleep("core")
+            await self._sleep_until_rate_limit_reset(exception)
             msg = "Rate limit exceeded."
             raise RateLimitingError(msg) from exception
         except gidgethub.GitHubException:
@@ -358,12 +368,12 @@ class GitHubClient:
             )
         # we don't expect any 401 error as the jwt is freshly generated
         except gidgethub.RateLimitExceeded as exception:
-            await self._put_to_sleep("core")
+            await self._sleep_until_rate_limit_reset(exception)
             msg = "Rate limit exceeded."
             raise RateLimitingError(msg) from exception
 
     async def _github_app_paginated_get(self, url):
-        data, more = await self._github_app_get(url)  # pyright: ignore
+        data, more, _ = await self._github_app_get(url)  # pyright: ignore
         if data:
             for item in data:
                 yield item
