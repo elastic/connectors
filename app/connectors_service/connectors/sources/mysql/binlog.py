@@ -72,6 +72,9 @@ MAX_BUFFERED_BYTES = 32 * 1024 * 1024
 MAX_TRANSACTION_ROWS = 100_000
 MAX_TRANSACTION_BYTES = 256 * 1024 * 1024
 HEARTBEAT_SECONDS = 2
+REPLICA_WARNING_SECONDS = 60
+ER_PARSE_ERROR = 1064
+ER_SPECIFIC_ACCESS_DENIED = 1227
 READ_TIMEOUT_SECONDS = 60
 CONNECT_TIMEOUT_SECONDS = 30
 MAX_RECONNECTS = 5
@@ -720,6 +723,9 @@ class ServerSchema:
         self._settings = connection_settings
         self._database = database
         self._connection = None
+        self._replica_status_statement = "SHOW REPLICA STATUS"
+        # Whether the user lacks the REPLICATION CLIENT privilege that the replica status needs.
+        self.replica_status_denied = False
 
     def _query(self, query, parameters=None):
         if self._connection is None:
@@ -771,6 +777,52 @@ class ServerSchema:
         return bool(
             self._query(MySQLQueries().can_select_every_table(), (self._database,))
         )
+
+    def seconds_behind_source(self):
+        """How many seconds the server is behind the source it replicates from.
+
+        0 for a server that replicates from none, that applied everything it received, or that the user may not ask.
+        `None` for a replica that does not receive or apply.
+        """
+        if self.replica_status_denied:
+            return 0
+        behind = 0
+        for row in self._replica_status():
+            channel = {name.lower(): value for name, value in row.items()}
+            running = [
+                channel.get(f"replica_{thread}_running")
+                or channel.get(f"slave_{thread}_running")
+                for thread in ("io", "sql")
+            ]
+            seconds = channel.get(
+                "seconds_behind_source", channel.get("seconds_behind_master")
+            )
+            if running != ["Yes", "Yes"] or seconds is None:
+                return None
+            behind = max(behind, seconds)
+        return behind
+
+    def _replica_status(self):
+        if self._connection is None:
+            self._connection = pymysql.connect(**self._settings, autocommit=True)
+        else:
+            self._connection.ping(reconnect=True)
+        with self._connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            try:
+                cursor.execute(self._replica_status_statement)
+            except pymysql.MySQLError as error:
+                code = error.args[0] if error.args else None
+                if code == ER_SPECIFIC_ACCESS_DENIED and not self.replica_status_denied:
+                    self.replica_status_denied = True
+                    return []
+                if code != ER_PARSE_ERROR or self._replica_status_statement.startswith(
+                    "SHOW SLAVE"
+                ):
+                    raise
+                # Servers before 8.0.22 only know the old name of the statement.
+                self._replica_status_statement = "SHOW SLAVE STATUS"
+                cursor.execute(self._replica_status_statement)
+            return cursor.fetchall()
 
     def local_time(self, instants):
         placeholders = ", ".join(["FROM_UNIXTIME(%s)"] * len(instants))
@@ -1298,9 +1350,11 @@ class BinlogReader:
         self._max_bytes = max_bytes
         self._max_transaction_rows = max_transaction_rows or MAX_TRANSACTION_ROWS
         self._stopped = threading.Event()
-        # When the server last said it has nothing to send.
+        # Until when the stream has every change: when the server last said it has nothing to send, minus what a replica is behind.
         self.idle_at = None
         self._idle = False
+        self._replica_status_unknown = False
+        self._next_replica_warning = 0.0
         self._stream = None
         self._thread = None
         self._buffer = None
@@ -1542,7 +1596,7 @@ class BinlogReader:
                         self._idle = isinstance(event, HeartbeatLogEvent)
                         if self._idle:
                             failures = 0
-                            self.idle_at = time.time()
+                            self._heartbeat(schema)
                         for item in translator.handle(
                             event, self._stream.log_file, self._stream.log_pos
                         ):
@@ -1592,6 +1646,36 @@ class BinlogReader:
                 self._loop.call_soon_threadsafe(self._done.set)
             except RuntimeError:
                 pass
+
+    def _heartbeat(self, schema):
+        """A heartbeat says that the binary log of the server has nothing more. That is everything only if the server is not a replica that is behind its source."""
+        try:
+            behind = schema.seconds_behind_source()
+        except (pymysql.MySQLError, OSError) as error:
+            self._logger.debug(f"Could not read the replica status: {error}")
+            behind = None
+        if schema.replica_status_denied and not self._replica_status_unknown:
+            self._replica_status_unknown = True
+            self._logger.info(
+                "The user lacks the REPLICATION CLIENT privilege for SHOW REPLICA STATUS, "
+                "so a server that is a replica and behind its source is not reported as lag"
+            )
+        if behind == 0:
+            self.idle_at = time.time()
+            return
+        self._idle = False
+        if behind is not None:
+            self.idle_at = max(self.idle_at or 0, time.time() - behind)
+        if time.monotonic() >= self._next_replica_warning:
+            self._next_replica_warning = time.monotonic() + REPLICA_WARNING_SECONDS
+            state = (
+                "does not receive or apply the changes of its source"
+                if behind is None
+                else f"is {behind} seconds behind its source"
+            )
+            self._logger.warning(
+                f"The server is a replica that {state}, so the stream is behind too"
+            )
 
     def _close_stream(self):
         stream, self._stream = self._stream, None

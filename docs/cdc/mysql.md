@@ -153,7 +153,7 @@ The checks at the start read global variables. A session can override `binlog_fo
 
 The start checks fail the job with one error that lists every problem, for example `Streaming syncs can't read the binary log of this server: binlog_format is MIXED, set it to ROW; binlog_row_image is MINIMAL, set it to FULL.`
 
-Reading from a replica works when the replica writes its own binary log (`log_replica_updates`, on by default) with the settings above.
+Reading from a replica works when the replica writes its own binary log (`log_replica_updates`, on by default) with the settings above. The binary log of a replica only has what the replica applied, so a replica that is behind its source holds the stream back while its heartbeats say that it has nothing more. At every heartbeat the reader therefore runs `SHOW REPLICA STATUS`: while the replica is behind, or does not receive or apply, the stream is not `caught_up`, its lag is at least `Seconds_Behind_Source`, and a warning is logged once a minute. This needs the `REPLICATION CLIENT` privilege. Without it the reader logs once that it can't tell, and a replica that is behind does not show as lag.
 
 ## Permissions
 
@@ -161,7 +161,7 @@ Reading from a replica works when the replica writes its own binary log (`log_re
 | --- | --- | --- |
 | `SELECT` | the database | full and incremental syncs, and column names with `binlog_row_metadata=MINIMAL` |
 | `REPLICATION SLAVE` | global | reading the binary log |
-| `REPLICATION CLIENT` | global | file positions only: `SHOW BINARY LOG STATUS` and `SHOW BINARY LOGS`. Not needed with `gtid_mode=ON` |
+| `REPLICATION CLIENT` | global | file positions: `SHOW BINARY LOG STATUS` and `SHOW BINARY LOGS`. With `gtid_mode=ON` only for the lag of a server that is a replica (`SHOW REPLICA STATUS`) |
 
 ```sql
 GRANT SELECT ON shop.* TO 'connector'@'%';
@@ -220,7 +220,7 @@ A change of `password`, `fetch_size`, `retry_count`, `binlog_server_id` or `binl
 - **Keep a full sync schedule.** A full sync is the only thing that brings all documents to a new table definition, removes what a lost position left behind and picks up new tables.
 - **Use `gtid_mode=ON` and `binlog_row_metadata=FULL`.** The first keeps the position valid after a failover, needs one privilege less and makes the start after a full sync exact without reading part of the binary log twice. The second makes column changes exact.
 - **See the connector on the server.** `SHOW REPLICAS` lists it as `elastic-connectors`. `SHOW PROCESSLIST` shows its `Binlog Dump` or `Binlog Dump GTID` connection.
-- **Lag.** The position of the connector is `position` on the streaming job (`GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming`), and `sync_health.lag_seconds` next to it. With GTIDs, `SELECT GTID_SUBTRACT(@@global.gtid_executed, '<position>')` is what the connector has not applied yet.
+- **Lag.** A server that is a replica adds what it is behind its source, see [Server requirements](#server-requirements). The position of the connector is `position` on the streaming job (`GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming`), and `sync_health.lag_seconds` next to it. With GTIDs, `SELECT GTID_SUBTRACT(@@global.gtid_executed, '<position>')` is what the connector has not applied yet.
 - **Load on the server.** One binlog dump connection and one idle connection per streaming job. The server sends the events of every database and filters nothing, so a busy server costs network and CPU on the connector even when the followed tables are quiet.
 - **Many tables.** A save writes the one position, whatever the number of followed tables. The entry of a table on the job is only written when its counters changed.
 
