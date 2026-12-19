@@ -621,6 +621,9 @@ class MySqlDataSource(CheckpointedSqlSource):
                     elif isinstance(item, Commit):
                         moved = moved or item.position != position
                         position = item.position
+                        # A busy server sends no heartbeats, and its transactions need not change a followed table.
+                        if item.timestamp:
+                            source_time = max(source_time or 0, item.timestamp)
 
                     waited = time.monotonic() - last_checkpoint
                     if item is None:

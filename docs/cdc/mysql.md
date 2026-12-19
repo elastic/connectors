@@ -76,7 +76,7 @@ The source yields its position after a committed transaction (an XID event, a `C
 - under load after 1,000 changes or 1 second,
 - every 2 seconds when nothing happens.
 
-The position also moves for transactions that change other tables or databases, so a quiet table does not hold the position back.
+The position also moves for transactions that change other tables or databases, so a quiet table does not hold the position back. So does the time the lag is computed from: it is the commit time of the last transaction that was read, whatever it changed. A busy server sends no heartbeats, and without this a stream of quiet tables on a busy server reported a growing lag.
 
 The rows of a transaction are sent to Elasticsearch once the transaction committed. While they are sent the yielded position is the one before the transaction, so the job can be stopped and its position saved at any of them. A job that stops or crashes in between applies that transaction again from its start.
 
@@ -153,7 +153,7 @@ The checks at the start read global variables. A session can override `binlog_fo
 
 The start checks fail the job with one error that lists every problem, for example `Streaming syncs can't read the binary log of this server: binlog_format is MIXED, set it to ROW; binlog_row_image is MINIMAL, set it to FULL.`
 
-Reading from a replica works when the replica writes its own binary log (`log_replica_updates`, on by default) with the settings above.
+Reading from a replica works when the replica writes its own binary log (`log_replica_updates`, on by default) with the settings above. The binary log of a replica only has what the replica applied, so a replica that is behind its source holds the stream back while its heartbeats say that it has nothing more. At every heartbeat the reader therefore runs `SHOW REPLICA STATUS`: while the replica is behind, or does not receive or apply, the stream is not `caught_up`, its lag is at least `Seconds_Behind_Source`, and a warning is logged once a minute. This needs the `REPLICATION CLIENT` privilege. Without it the reader logs once that it can't tell, and a replica that is behind does not show as lag.
 
 ## Permissions
 
@@ -161,7 +161,7 @@ Reading from a replica works when the replica writes its own binary log (`log_re
 | --- | --- | --- |
 | `SELECT` | the database | full and incremental syncs, and column names with `binlog_row_metadata=MINIMAL` |
 | `REPLICATION SLAVE` | global | reading the binary log |
-| `REPLICATION CLIENT` | global | file positions only: `SHOW BINARY LOG STATUS` and `SHOW BINARY LOGS`. Not needed with `gtid_mode=ON` |
+| `REPLICATION CLIENT` | global | file positions: `SHOW BINARY LOG STATUS` and `SHOW BINARY LOGS`. With `gtid_mode=ON` only for the lag of a server that is a replica (`SHOW REPLICA STATUS`) |
 
 ```sql
 GRANT SELECT ON shop.* TO 'connector'@'%';
@@ -195,7 +195,7 @@ The connector registers with the host name `elastic-connectors`, so `SHOW REPLIC
 | File position and the server is another one than the position came from (failover) | Full sync of every followed table | Run a full sync. Use `gtid_mode=ON` to keep the position across a failover |
 | GTID position has transactions the server never executed (failover to a replica that was behind) | Job fails, position kept | It continues once the server caught up. If the transactions were lost, run a full sync |
 | `TRUNCATE`, `DROP TABLE` or `RENAME TABLE` of a followed table, or the table is gone after a DDL statement | Full sync of that table. A restarted job follows the other tables | Run a full sync |
-| The user loses `SELECT` on a streamed table and has no `SELECT` on the whole database | The job fails with "can't see table" and starts again with its delay. The position of the table is kept, a table the user can't see may still exist | Grant `SELECT` on the table. Streaming continues from the position, no full sync is needed while the server still has the binary logs. If the table was dropped, grant `SELECT` on the database: the job then asks for a full sync of that table |
+| The user loses `SELECT` on a streamed table and has no `SELECT` on the whole database | With `binlog_row_metadata=FULL` the stream keeps following the table: its changes carry their column names and `REPLICATION SLAVE` lets the user read them. Once the reader has to ask `INFORMATION_SCHEMA` about the table, which is after a DDL statement that names it and for every change with `binlog_row_metadata=MINIMAL`, the job fails with "can't see table" and starts again with its delay. The position of the table is kept, a table the user can't see may still exist | Grant `SELECT` on the table. Streaming continues from the position, no full sync is needed while the server still has the binary logs. If the table was dropped, grant `SELECT` on the database: the job then asks for a full sync of that table |
 | The primary key of a followed table changed | Full sync of that table | Run a full sync |
 | "Deconflicted document ids" was changed | Full sync of every followed table, which indexes every row under its new id and deletes the documents with the old ids | Run a full sync, see [document-ids.md](document-ids.md#changing-it) |
 | `DROP DATABASE` of the configured database | Full sync of every followed table | |
@@ -220,7 +220,7 @@ A change of `password`, `fetch_size`, `retry_count`, `binlog_server_id` or `binl
 - **Keep a full sync schedule.** A full sync is the only thing that brings all documents to a new table definition, removes what a lost position left behind and picks up new tables.
 - **Use `gtid_mode=ON` and `binlog_row_metadata=FULL`.** The first keeps the position valid after a failover, needs one privilege less and makes the start after a full sync exact without reading part of the binary log twice. The second makes column changes exact.
 - **See the connector on the server.** `SHOW REPLICAS` lists it as `elastic-connectors`. `SHOW PROCESSLIST` shows its `Binlog Dump` or `Binlog Dump GTID` connection.
-- **Lag.** The position of the connector is `position` on the streaming job (`GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming`), and `sync_health.lag_seconds` next to it. With GTIDs, `SELECT GTID_SUBTRACT(@@global.gtid_executed, '<position>')` is what the connector has not applied yet.
+- **Lag.** A server that is a replica adds what it is behind its source, see [Server requirements](#server-requirements). The position of the connector is `position` on the streaming job (`GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming`), and `sync_health.lag_seconds` next to it. With GTIDs, `SELECT GTID_SUBTRACT(@@global.gtid_executed, '<position>')` is what the connector has not applied yet.
 - **Load on the server.** One binlog dump connection and one idle connection per streaming job. The server sends the events of every database and filters nothing, so a busy server costs network and CPU on the connector even when the followed tables are quiet.
 - **Many tables.** A save writes the one position, whatever the number of followed tables. The entry of a table on the job is only written when its counters changed.
 

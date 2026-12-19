@@ -5,6 +5,7 @@
 #
 import asyncio
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, Mock, patch
 from zoneinfo import ZoneInfo
@@ -610,6 +611,13 @@ class FakeSchema:
         self.tables = set(tables)
         self.every_table_visible = sees_every_table
         self.transactional = set(tables) if transactional is None else transactional
+        self.behind = 0
+        self.replica_status_denied = False
+
+    def seconds_behind_source(self):
+        if isinstance(self.behind, Exception):
+            raise self.behind
+        return self.behind
 
     def transactional_tables(self):
         return self.transactional
@@ -1857,6 +1865,205 @@ async def test_reader_is_caught_up_while_a_heartbeat_is_the_last_thing_it_read()
             await r.get(5)
             assert await r.get(0.05) is None
             assert not r.caught_up
+
+
+async def test_reader_is_not_caught_up_while_its_server_is_a_replica_that_is_behind():
+    schema = FakeSchema()
+    schema.behind = 30
+    caught_up_now = threading.Event()
+
+    def replica_applies_everything():
+        caught_up_now.wait(5)
+        schema.behind = 0
+
+    _, streams = fake_streams(
+        [
+            *TRANSACTION,
+            event(HeartbeatLogEvent),
+            replica_applies_everything,
+            event(HeartbeatLogEvent),
+        ]
+    )
+    with streams, patch.object(binlog, "ServerSchema", return_value=schema):
+        async with reader() as r:
+            await r.get(5)
+            await r.get(5)
+            while r.idle_at is None:
+                await asyncio.sleep(0.01)
+            # The heartbeat of a replica only says that its own binary log has nothing more.
+            assert not r.caught_up
+            assert time.time() - 31 < r.idle_at <= time.time() - 30
+
+            caught_up_now.set()
+            while not r.caught_up:
+                await asyncio.sleep(0.01)
+            assert r.idle_at > time.time() - 5
+
+
+@pytest.mark.parametrize("behind", [None, pymysql.OperationalError(2013, "Lost")])
+async def test_reader_is_not_caught_up_while_its_server_does_not_say_how_far_it_applied(
+    behind,
+):
+    schema = FakeSchema()
+    schema.behind = behind
+    read = threading.Event()
+    _, streams = fake_streams([*TRANSACTION, event(HeartbeatLogEvent), read.set])
+    with streams, patch.object(binlog, "ServerSchema", return_value=schema):
+        async with reader() as r:
+            await r.get(5)
+            await r.get(5)
+            await asyncio.to_thread(read.wait, 5)
+            assert not r.caught_up
+            assert r.idle_at is None
+
+
+@pytest.mark.parametrize(
+    "rows, expected",
+    [
+        ([], 0),
+        (
+            [
+                {
+                    "Replica_IO_Running": "Yes",
+                    "Replica_SQL_Running": "Yes",
+                    "Seconds_Behind_Source": 0,
+                }
+            ],
+            0,
+        ),
+        (
+            [
+                {
+                    "Replica_IO_Running": "Yes",
+                    "Replica_SQL_Running": "Yes",
+                    "Seconds_Behind_Source": 42,
+                }
+            ],
+            42,
+        ),
+        (
+            [
+                {
+                    "Replica_IO_Running": "Yes",
+                    "Replica_SQL_Running": "No",
+                    "Seconds_Behind_Source": None,
+                }
+            ],
+            None,
+        ),
+        (
+            [
+                {
+                    "Replica_IO_Running": "Connecting",
+                    "Replica_SQL_Running": "Yes",
+                    "Seconds_Behind_Source": None,
+                }
+            ],
+            None,
+        ),
+        (
+            [
+                {
+                    "Slave_IO_Running": "Yes",
+                    "Slave_SQL_Running": "Yes",
+                    "Seconds_Behind_Master": 7,
+                }
+            ],
+            7,
+        ),
+        (
+            [
+                {
+                    "Replica_IO_Running": "Yes",
+                    "Replica_SQL_Running": "Yes",
+                    "Seconds_Behind_Source": 0,
+                },
+                {
+                    "Replica_IO_Running": "Yes",
+                    "Replica_SQL_Running": "Yes",
+                    "Seconds_Behind_Source": 9,
+                },
+            ],
+            9,
+        ),
+        (
+            [
+                {
+                    "Replica_IO_Running": "Yes",
+                    "Replica_SQL_Running": "Yes",
+                    "Seconds_Behind_Source": 3,
+                },
+                {
+                    "Replica_IO_Running": "No",
+                    "Replica_SQL_Running": "Yes",
+                    "Seconds_Behind_Source": None,
+                },
+            ],
+            None,
+        ),
+    ],
+)
+def test_server_schema_reads_how_far_a_replica_is_behind_its_source(rows, expected):
+    cursor = MagicMock()
+    cursor.__enter__.return_value = cursor
+    cursor.fetchall.return_value = rows
+    connection = MagicMock()
+    connection.cursor.return_value = cursor
+
+    with patch.object(binlog.pymysql, "connect", return_value=connection):
+        assert ServerSchema({"host": "h"}, DATABASE).seconds_behind_source() == expected
+
+    connection.cursor.assert_called_once_with(pymysql.cursors.DictCursor)
+    cursor.execute.assert_called_once_with("SHOW REPLICA STATUS")
+
+
+def test_server_schema_asks_a_server_from_before_8_0_22_for_its_replica_status():
+    cursor = MagicMock()
+    cursor.__enter__.return_value = cursor
+    cursor.execute.side_effect = [pymysql.ProgrammingError(1064, "syntax"), None, None]
+    cursor.fetchall.return_value = []
+    connection = MagicMock()
+    connection.cursor.return_value = cursor
+
+    with patch.object(binlog.pymysql, "connect", return_value=connection):
+        schema = ServerSchema({"host": "h"}, DATABASE)
+        assert schema.seconds_behind_source() == 0
+        assert schema.seconds_behind_source() == 0
+
+    assert [call.args[0] for call in cursor.execute.call_args_list] == [
+        "SHOW REPLICA STATUS",
+        "SHOW SLAVE STATUS",
+        "SHOW SLAVE STATUS",
+    ]
+
+
+def test_server_schema_takes_a_server_for_no_replica_when_it_may_not_ask():
+    cursor = MagicMock()
+    cursor.__enter__.return_value = cursor
+    cursor.execute.side_effect = pymysql.OperationalError(1227, "Access denied")
+    connection = MagicMock()
+    connection.cursor.return_value = cursor
+
+    with patch.object(binlog.pymysql, "connect", return_value=connection):
+        schema = ServerSchema({"host": "h"}, DATABASE)
+        assert schema.seconds_behind_source() == 0
+        assert schema.seconds_behind_source() == 0
+
+    assert schema.replica_status_denied
+    cursor.execute.assert_called_once()
+
+
+def test_commits_have_the_time_of_their_event():
+    t = translator()
+    other = [gtid(6), query("BEGIN", schema="other"), event(XidEvent)]
+    other[-1].timestamp = 1_700_000_123
+
+    [commit] = read(t, *other)
+
+    assert commit == Commit({"gtid": f"{SERVER}:1-6"})
+    assert commit.timestamp == 1_700_000_123
+    # A position that is not at a commit of the server has no time.
+    assert Commit({"gtid": f"{SERVER}:1-6"}).timestamp is None
 
 
 async def test_reader_connects_again_from_the_last_commit():
