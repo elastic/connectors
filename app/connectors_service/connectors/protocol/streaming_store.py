@@ -258,7 +258,8 @@ class ApiStreamingJobStore:
       only after the lease has ended. It sets the end of the lease from `lease_duration` by its
       own clock and returns it
     - `POST _connector/{connector_id}/_streaming_job/_restart` copies the connector to the job,
-      starts a new generation and moves a job that ended back to `pending`
+      starts a new generation and moves a job that ended back to `pending`, unless streaming
+      is off for the connector
 
     What the endpoints do not take is left out: the generation, which Elasticsearch counts,
     and a field that is set to `None` other than `CLEARABLE_FIELDS`. Elasticsearch removes
@@ -320,9 +321,10 @@ class ApiStreamingJobStore:
         except ConflictError:
             if to_pending:
                 raise
-            # A job whose streaming is off keeps the copy of the connector it has.
+            # The job changed since it was read, which the checkpoint that follows finds too.
             return seq_no, primary_term
-        if to_pending:
+        if to_pending and restarted.get("sync_job", {}).get("status") == "pending":
+            # Elasticsearch leaves the status of a job whose streaming was turned off meanwhile, then the checkpoint asks for it.
             del doc["status"]
         return restarted["_seq_no"], restarted["_primary_term"]
 
