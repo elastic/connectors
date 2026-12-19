@@ -18,6 +18,7 @@ from connectors_sdk.logger import logger
 from connectors_sdk.source import (
     BaseDataSource,
     Checkpoint,
+    SnapshotRestartRequired,
     StreamingResyncRequired,
     StreamPosition,
     StreamTruncated,
@@ -1513,6 +1514,8 @@ class SyncJobRunner:
                 ):
                     sync_cursor = self.checkpoints.final_cursor(sync_cursor)
                 else:
+                    if isinstance(sync_error, SnapshotRestartRequired):
+                        self.checkpoints.discard_snapshot()
                     sync_cursor = self.checkpoints.cursor()
                     # `sync_done` only writes the cursor of a completed job.
                     try:
@@ -1624,7 +1627,7 @@ class SyncJobRunner:
                 yield item
                 continue
 
-            doc, lazy_download, operation = item
+            doc, lazy_download, operation = item[:3]
             doc_id = str(doc.get("_id", ""))
             doc_id_size = len(doc_id.encode(UTF_8))
 
@@ -1651,7 +1654,7 @@ class SyncJobRunner:
             ]
             doc["_reduce_whitespace"] = self.sync_job.pipeline["reduce_whitespace"]
             doc["_run_ml_inference"] = self.sync_job.pipeline["run_ml_inference"]
-            yield doc, lazy_download, operation
+            yield (doc, lazy_download, operation, *item[3:])
 
     async def _streaming_docs(self):
         docs = self.data_provider.get_docs_streaming(filtering=self.sync_job.filtering)
@@ -1685,8 +1688,13 @@ class SyncJobRunner:
             async for item in self.data_provider.get_docs(
                 filtering=self.sync_job.filtering
             ):
-                item = item if isinstance(item, Checkpoint) else (*item, OP_INDEX)
-                self._job_streams.count(item)
+                if not isinstance(item, Checkpoint):
+                    doc, lazy_download, *operation = item
+                    # An operation the source names is a change it read next to the snapshot.
+                    change = bool(operation)
+                    operation = operation[0] if change else OP_INDEX
+                    self._job_streams.count((doc, lazy_download, operation))
+                    item = (doc, lazy_download, operation, change)
                 yield item
         else:
             async for item in self.data_provider.get_docs_incrementally(

@@ -164,6 +164,7 @@ class SyncCheckpoints:
         # The id of the full sync a job without a cursor runs next to, see `unfinished_snapshot_id`.
         self._unfinished = unfinished
         self.resumed = False
+        self._discarded = False
         self.acknowledged_operations = 0
         self.version = 0
         self.acknowledged_at = None
@@ -289,9 +290,14 @@ class SyncCheckpoints:
             }
         }
 
+    def discard_snapshot(self):
+        """Makes the next full sync start a new snapshot."""
+        self._discarded = True
+
     def cursor(self):
         """The sync cursor of an unfinished job."""
-        return self._cursor(self._source_cursor, self._committed, self._snapshot)
+        snapshot = None if self._discarded else self._snapshot
+        return self._cursor(self._source_cursor, self._committed, snapshot)
 
     def final_cursor(self, source_cursor):
         """The sync cursor of a job that completed, which ends a snapshot."""

@@ -174,7 +174,7 @@ They never write at the same time. The write versions of two jobs order by when 
 
 1. A streaming job stops at its next position when a full or incremental job is waiting, and is not claimed while one is waiting or running. All its writes have an outcome before it is suspended. A source that yields no position within 30 seconds, for example because it waits in a read or is inside a long transaction, is interrupted: the job is suspended at its last acknowledged position and repeats what came after it.
 2. A full or incremental sync does not start while a worker holds the lease of the streaming job.
-3. A full sync that completes leaves its snapshots in the cursor of the connector. The next claim of the streaming job takes them and clears `position`. A source that only notes where it started (the SQL sources, MongoDB when streaming is not in use) leaves that as the state, and streaming repeats every change made during the full sync.
+3. A full sync that completes leaves its snapshots in the cursor of the connector. The next claim of the streaming job takes them and clears `position`. A source that only notes where it started (the SQL sources, MongoDB when streaming is not in use) leaves that as the state, and streaming repeats every change made during the full sync. A source can also read its changes while it reads the snapshot and yield them from `get_docs` with their operation. MongoDB does when streaming is in use, and streaming continues where the full sync stopped reading.
 4. A stream that is selected later, or whose definition changed, waits for the next full sync. It does not start from the last one: the reader is past the point where that full sync read it.
 
 A document can be stale, missing or back in the index while the changes made during a full sync are repeated. It is correct once the stream caught up.
@@ -207,6 +207,7 @@ class MyDataSource(BaseDataSource):
 
 - Read the position before the first row of a full sync.
 - `self.checkpoint(stream)` is the checkpoint the full sync completed the stream with, for every stream whose snapshot is done. `self.streaming_position()` is the last saved position, `None` when the reader starts from the snapshots.
+- A full sync may yield changes it read next to the snapshot as `(doc, None, operation)`, like a streaming sync. Yield a change only when every row that was read before the change happened is already yielded, and store the position after the last change you yielded. A document that such a change makes stop matching the basic rules is deleted.
 - Use the same `_id` as the full sync.
 - Yield a position every few seconds, also when nothing changed. Operations are sent to Elasticsearch when a position follows them, and a job that makes way for a content sync stops at a position.
 - A position must be a point every stream was read through. A source that reads one change table per stream keeps the place in each of them in its position, as SQL Server does.
@@ -219,13 +220,13 @@ class MyDataSource(BaseDataSource):
 ## MongoDB
 
 - Needs a replica set or sharded cluster. On a standalone server full syncs work as before and store no position.
-- The stream is `<database>.<collection>`. A full sync stores `{"cluster_time": [seconds, increment]}`, a streaming sync `{"resume_token": {...}}`.
-- A full sync takes the position and reads the collection in one causally consistent session. With a read preference that allows secondaries, a secondary that is behind waits until it has the position.
+- The stream is `<database>.<collection>`. The position of the job is `{"resume_token": {...}}`. A full sync leaves the same as start position when streaming is in use: it reads the change stream between the chunks of its read. Otherwise it leaves `{"cluster_time": [seconds, increment]}`, the time it started at.
+- A full sync is read in `_id` order and resumable. One that reads the change stream needs an oplog that covers the time between two saved positions. One that does not keeps the position of its first attempt and stores none when that position leaves the oplog before it ends.
 - A full sync reads with majority read concern, whatever the connection string says and also on a secondary, so it does not index a write that a failover rolls back. A standalone server accepts majority read concern (checked on 6.0, 7.0 and 8.0). A server that refuses it fails the sync with a message that says so; there is no fallback to a weaker read concern.
 - Inserts, updates and replaces index the current document (`updateLookup`), deletes delete it.
 - Dropping or renaming the collection, and a resume token that is no longer in the oplog, need a full sync.
-- Advanced sync rules are not supported by streaming syncs.
-- Views, time series collections, `system.` collections and the collections of the `admin`, `config` and `local` databases can't be streamed. A full sync stores no position for them and discovery offers `full` only. A streaming sync on one fails and says so.
+- Advanced sync rules are not supported by streaming syncs. A full sync with advanced rules stores no position.
+- Design, server requirements, failure modes and limits: [cdc/mongodb.md](cdc/mongodb.md).
 
 ## How the job is stored
 

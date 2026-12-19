@@ -8,16 +8,24 @@
 import asyncio
 import time
 from contextlib import asynccontextmanager
+from unittest import mock
 
 import pymongo
 import pytest
 from bson import Timestamp
+from bson.binary import UuidRepresentation
 from connectors_sdk.filtering.validation import Filter
 from connectors_sdk.source import Checkpoint, StreamingResyncRequired
-from pymongo.errors import NetworkTimeout, OperationFailure
+from pymongo.errors import ConfigurationError, NetworkTimeout, OperationFailure
 
 from connectors.sources.mongo import MongoDataSource
-from connectors.sources.mongo.datasource import MajorityReadConcernUnavailable
+from connectors.sources.mongo.datasource import (
+    CHANGE_STREAM_PIPELINE,
+    READ_TIMEOUT_SECONDS,
+    MajorityReadConcernUnavailable,
+    SessionRead,
+)
+from connectors.sources.mongo.ids import encode_position
 from tests.sources.mongo_wire import (
     CURSOR_ID,
     NO_ANSWER,
@@ -32,6 +40,7 @@ STREAM = f"{DATABASE}.{COLLECTION}"
 TOKEN = {"_data": "8269000000000000012B"}
 NEXT_TOKEN = {"_data": "8269000001000000012B"}
 OPERATION_TIME = Timestamp(1700000000, 7)
+DATASOURCE = "connectors.sources.mongo.datasource"
 
 
 @asynccontextmanager
@@ -83,14 +92,15 @@ async def test_watch_opens_the_change_stream_and_try_next_reads_it():
                 items.append(item)
 
         assert items[0] == (
-            {"_id": 1, "title": "new", "_sync_stream": STREAM},
+            {"_id": "int:1", "title": "new", "_sync_stream": STREAM},
             None,
             "index",
         )
         (aggregate,) = server.sent("aggregate")
-        assert aggregate["pipeline"][0] == {
-            "$changeStream": {"fullDocument": "updateLookup", "resumeAfter": TOKEN}
-        }
+        assert aggregate["pipeline"] == [
+            {"$changeStream": {"fullDocument": "updateLookup", "resumeAfter": TOKEN}},
+            *CHANGE_STREAM_PIPELINE,
+        ]
         get_more = server.sent("getMore")
         assert [command["maxTimeMS"] for command in get_more] == [500, 500]
         assert checked_out_connections(source.get_client()) == 0
@@ -197,13 +207,31 @@ async def test_time_limit_of_one_read_does_not_apply_to_the_next():
         assert "maxTimeMS" not in unlimited
 
 
+def finds(docs, first_chunk=None):
+    """Answers the reads of the oplog and of the collection. `first_chunk` replaces the first answer for the collection."""
+    chunks = [] if first_chunk is None else [first_chunk]
+
+    def answer(command):
+        if command["find"] == "oplog.rs":
+            return cursor_reply([{"ts": OPERATION_TIME}], cursor_id=0, first=True)
+        if chunks:
+            return chunks.pop()
+        return cursor_reply(docs, cursor_id=0, first=True)
+
+    return answer
+
+
+def collection_finds(server):
+    return [command for command in server.sent("find") if command["find"] == COLLECTION]
+
+
 @pytest.mark.asyncio
 async def test_full_sync_reads_a_secondary_in_the_session_of_its_position():
     async with (
-        WireServer(ping={"ok": 1, "operationTime": OPERATION_TIME}) as primary,
         WireServer(
-            find=cursor_reply([{"_id": 1}], cursor_id=0, first=True)
-        ) as secondary,
+            ping={"ok": 1, "operationTime": OPERATION_TIME}, count={"n": 1, "ok": 1}
+        ) as primary,
+        WireServer(find=finds([{"_id": 1}]), count={"n": 1, "ok": 1}) as secondary,
     ):
         members = [primary, secondary]
         primary.join("rs", members, primary=True)
@@ -213,17 +241,14 @@ async def test_full_sync_reads_a_secondary_in_the_session_of_its_position():
         ) as source:
             items = [item async for item in source.get_docs()]
 
-            assert items == [
-                ({"_id": 1, "_sync_stream": STREAM}, None),
-                Checkpoint(
-                    STREAM,
-                    {"cluster_time": [OPERATION_TIME.time, OPERATION_TIME.inc]},
-                    complete=True,
-                ),
-            ]
+            position = [OPERATION_TIME.time, OPERATION_TIME.inc]
+            assert items[0] == ({"_id": "int:1", "_sync_stream": STREAM}, None)
+            assert items[-1] == Checkpoint(
+                STREAM, {"cluster_time": position}, complete=True
+            )
             (ping,) = primary.sent("ping")
-            (find,) = secondary.sent("find")
-            assert primary.sent("find") == []
+            (find,) = collection_finds(secondary)
+            assert collection_finds(primary) == []
             assert find["lsid"] == ping["lsid"]
             # The secondary waits until it has the writes up to the position before it answers,
             # and leaves out writes that a failover can still roll back.
@@ -232,6 +257,8 @@ async def test_full_sync_reads_a_secondary_in_the_session_of_its_position():
                 "afterClusterTime": OPERATION_TIME,
             }
             assert find["$readPreference"] == {"mode": "secondary"}
+            assert find["hint"] == {"_id": 1}
+            assert 0 < find["maxTimeMS"] <= READ_TIMEOUT_SECONDS * 1000
 
             await source.close()
             (end,) = primary.sent("endSessions") + secondary.sent("endSessions")
@@ -252,6 +279,32 @@ async def test_full_sync_reads_with_majority_read_concern(options):
         (find,) = server.sent("find")
         assert find["find"] == COLLECTION
         assert find["readConcern"] == {"level": "majority"}
+
+
+@pytest.mark.asyncio
+async def test_continued_full_sync_reads_every_chunk_with_majority_read_concern():
+    async with (
+        WireServer(
+            ping={"ok": 1, "operationTime": OPERATION_TIME},
+            count={"n": 4, "ok": 1},
+            find=finds([{"_id": 3}, {"_id": 4}]),
+        ) as server,
+        wire_source(server) as source,
+    ):
+        after = encode_position(2, UuidRepresentation.UNSPECIFIED)
+        position = [OPERATION_TIME.time, OPERATION_TIME.inc]
+        source.set_checkpoints(
+            {
+                STREAM: Checkpoint(
+                    STREAM, {"cluster_time": position, "after": after, "read": 2}
+                )
+            }
+        )
+        [item async for item in source.get_docs()]
+
+        chunks = collection_finds(server)
+        assert chunks[0]["min"] == {"_id": 2}
+        assert all(find["readConcern"]["level"] == "majority" for find in chunks)
 
 
 @pytest.mark.asyncio
@@ -312,3 +365,146 @@ async def test_failed_read_is_retried_once_by_the_driver():
         with pytest.raises(OperationFailure):
             await collection.find_one()
         assert len(server.sent("find")) == 1
+
+
+@pytest.fixture
+def short_time_limit():
+    """A time limit and retry intervals that let a test wait for them."""
+    with (
+        mock.patch(f"{DATASOURCE}.READ_TIMEOUT_SECONDS", 0.2),
+        mock.patch(f"{DATASOURCE}.CHANGE_STREAM_MAX_AWAIT_MS", 50),
+        mock.patch(f"{DATASOURCE}.FULL_SYNC_RETRY_MAX_INTERVAL_SECONDS", 0.01),
+        mock.patch(f"{DATASOURCE}.CHANGE_STREAM_RETRY_MAX_INTERVAL_SECONDS", 0.01),
+    ):
+        yield
+
+
+@pytest.mark.asyncio
+async def test_chunk_whose_answer_never_arrives_is_read_again_after_the_time_limit(
+    short_time_limit,
+):
+    async with (
+        WireServer(
+            ping={"ok": 1, "operationTime": OPERATION_TIME},
+            count={"n": 2, "ok": 1},
+            find=finds([{"_id": 1}, {"_id": 2}], first_chunk=NO_ANSWER),
+        ) as server,
+        wire_source(server) as source,
+    ):
+        started = time.monotonic()
+        items = [item async for item in source.get_docs()]
+
+        assert 0.15 <= time.monotonic() - started < 0.9
+        assert [item[0]["_id"] for item in items if isinstance(item, tuple)] == [
+            "int:1",
+            "int:2",
+        ]
+        assert items[-1].complete
+        unanswered, answered = collection_finds(server)
+        assert 0 < unanswered["maxTimeMS"] <= 200
+        assert answered["lsid"] == unanswered["lsid"]
+        connection = next(
+            connection
+            for connection in server.connections
+            if ("find", unanswered) in connection.commands
+        )
+        await server.wait_for(lambda: connection.closed_by_client)
+        assert checked_out_connections(source.get_client()) == 0
+
+
+@pytest.mark.asyncio
+async def test_change_stream_whose_answer_never_arrives_is_opened_again_after_the_time_limit(
+    short_time_limit,
+):
+    async with (
+        WireServer(
+            aggregate=cursor_reply([], first=True, token=TOKEN),
+            getMore=[NO_ANSWER, cursor_reply([], cursor_id=0)],
+        ) as server,
+        wire_source(server) as source,
+    ):
+        streaming_checkpoint(source, {"resume_token": TOKEN})
+        started = time.monotonic()
+        with pytest.raises(StreamingResyncRequired, match="was closed"):
+            async for _ in source.get_docs_streaming():
+                pass
+
+        assert 0.15 <= time.monotonic() - started < 0.9
+        opened = server.sent("aggregate")
+        assert len(opened) >= 2
+        assert all(
+            command["pipeline"][0]["$changeStream"]["resumeAfter"] == TOKEN
+            for command in opened
+        )
+        unanswered = server.connection_of("getMore")
+        await server.wait_for(lambda: unanswered.closed_by_client)
+        assert checked_out_connections(source.get_client()) == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_chunk_read_closes_its_connection_and_ends_the_session():
+    async with (
+        WireServer(
+            ping={"ok": 1, "operationTime": OPERATION_TIME},
+            count={"n": 2, "ok": 1},
+            find=finds([], first_chunk=NO_ANSWER),
+        ) as server,
+        wire_source(server) as source,
+    ):
+
+        async def sync():
+            async for _ in source.get_docs():
+                pass
+
+        job = asyncio.create_task(sync())
+        await server.wait_for(lambda: collection_finds(server))
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+
+        (unanswered,) = collection_finds(server)
+        connection = next(
+            connection
+            for connection in server.connections
+            if ("find", unanswered) in connection.commands
+        )
+        await server.wait_for(lambda: connection.closed_by_client)
+        client = source.get_client()
+        assert checked_out_connections(client) == 0
+
+        await source.close()
+        (end,) = server.sent("endSessions")
+        assert unanswered["lsid"] in end["endSessions"]
+
+
+@pytest.mark.asyncio
+async def test_session_continues_on_a_new_client_after_a_connection_without_sessions():
+    # A server that is still starting reports no session timeout, and the driver keeps that connection.
+    starting = {"logicalSessionTimeoutMinutes": None}
+    async with (
+        WireServer(
+            hello=starting, find=cursor_reply([{"_id": 1}], cursor_id=0, first=True)
+        ) as server,
+        wire_source(server) as source,
+    ):
+        read = SessionRead(source)
+        await read.open()
+        first_client = source.get_client()
+        read.session.advance_operation_time(OPERATION_TIME)
+        with pytest.raises(ConfigurationError, match="Sessions are not supported"):
+            await read.collection.find_one(session=read.session)
+        assert server.sent("find") == []
+
+        server.hello["logicalSessionTimeoutMinutes"] = 30
+        await read.reopen()
+
+        assert source.get_client() is not first_client
+        assert await read.collection.find_one(session=read.session) == {"_id": 1}
+        (find,) = server.sent("find")
+        assert "lsid" in find
+        # The new session waits for what the old one had read.
+        assert find["readConcern"] == {
+            "level": "majority",
+            "afterClusterTime": OPERATION_TIME,
+        }
+        await read.session.end_session()
