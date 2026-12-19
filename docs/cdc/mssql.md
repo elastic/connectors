@@ -2,7 +2,7 @@
 
 A [streaming sync](../STREAMING.md) of the Microsoft SQL Server connector applies inserts, updates and deletes to the index a few seconds after they are committed. It reads them from the change tables that SQL Server change data capture (CDC) fills from the transaction log. It needs no driver or dependency beyond the SQL connection the connector already has.
 
-Tested against SQL Server 2022 Developer Edition on Linux. See [Known limits](#known-limits) for what was not tested.
+Tested against SQL Server 2019 and 2022 Developer Edition on Linux. See [Known limits](#known-limits) for what was not tested, and [mssql-test-report.md](mssql-test-report.md) for the hardening campaign through the service.
 
 ## Design
 
@@ -310,12 +310,12 @@ A smoke run, not a hardening campaign: SQL Server 2022 (amd64 image under emulat
 
 6 of 6 checks. `f3_sql_lag.py mssql` of the same harness, which reads `sync_health` while the table is idle, written to and with the server frozen, passed 4 of 4.
 
-Not run: everything a campaign would add, such as kills at chosen points, failover, schema changes while streaming, large transactions, other versions.
+The campaign that followed on 19 December, with kills at chosen points, schema changes, large transactions and SQL Server 2019, is in [mssql-test-report.md](mssql-test-report.md).
 
 ## Known limits
 
 - At-least-once. After a crash the changes since the last saved position are applied again, in order.
-- Tested with SQL Server 2022 Developer Edition on Linux only. Not tested: earlier versions, Azure SQL Database and Managed Instance (where a scheduler runs the capture instead of the Agent), availability groups and failover, case-sensitive database collations.
+- Tested with SQL Server 2019 and 2022 Developer Edition on Linux only. Not tested: versions before 2019, Azure SQL Database and Managed Instance (where a scheduler runs the capture instead of the Agent), availability groups and failover, case-sensitive database collations.
 - One schema per connector, as for full syncs.
 - Computed columns are `null` in documents written by the stream and have their value in documents written by a full sync.
 - A capture instance created with a column list makes the stream write `null` for the other columns, which a full sync then fills in again. Capture all columns.

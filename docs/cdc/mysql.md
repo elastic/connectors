@@ -2,7 +2,7 @@
 
 A streaming sync of the MySQL connector reads the row-based binary log of the server as a replica does and applies every committed row change to the index within about a second. It runs on the [streaming job type](../STREAMING.md) and the [checkpoint contract](../CHECKPOINTS.md). Full and incremental syncs keep working as before, and a full sync is what gives a streaming sync its start position.
 
-Verified against MySQL 8.3.0 and 8.4.13. MySQL 8.0 to 8.2 are accepted and were not tested. MariaDB (checked with 11.4.14) and MySQL before 8.0 are rejected with an error.
+Verified against MySQL 8.0.46, 8.3.0 and 8.4.13. MySQL 8.1 and 8.2 are accepted and were not tested. MariaDB (checked with 11.4.14) and MySQL before 8.0 are rejected with an error. The hardening campaign through the service, on 8.0.46 and 8.4.13, is in [mysql-test-report.md](mysql-test-report.md).
 
 ## Design
 
@@ -286,7 +286,7 @@ A smoke run, not a hardening campaign: MySQL 8.4 in Docker, the connector servic
 
 6 of 6 checks, in two runs. `f3_sql_lag.py mysql` of the same harness, which reads `sync_health` while the table is idle, written to and with the server frozen, passed 4 of 4. [`transactions.py`](../../app/connectors_service/tests/sources/fixtures/mysql/transactions.py) ran in process against MySQL 8.4 with and without GTID positions: the changes the reader handed over equalled the tables after transactions that were rolled back, rolled back to a savepoint, and prepared with XA and then committed or rolled back.
 
-Not run: everything a campaign would add, such as kills at chosen points, failover, schema changes while streaming, large transactions, other versions.
+The campaign that followed on 19 December, with kills at chosen points, schema changes, large transactions and MySQL 8.0, is in [mysql-test-report.md](mysql-test-report.md).
 
 ## Known limits
 
