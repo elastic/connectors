@@ -21,8 +21,12 @@ from connectors.sources.mssql import (
     MSSQLDataSource,
     MSSQLQueries,
 )
-from connectors.sources.shared.database.generic_database import QueryIdColumnsError
+from connectors.sources.shared.database.generic_database import (
+    DocumentIdCollisionError,
+    QueryIdColumnsError,
+)
 from connectors.sources.shared.database.sql_source import NUMERIC, OTHER, Column
+from tests.commons import AsyncIterator
 from tests.sources.support import create_source as create_source_with_defaults
 from tests.sources.test_generic_database import ConnectionSync, mock_sync_db_engine
 
@@ -861,3 +865,47 @@ async def test_page_runs_and_fetches_a_statement_in_a_thread():
     assert connection.executed == ("SELECT :key_0", {"key_0": "1"})
     assert len(threads) == 2
     assert threading.current_thread() not in threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key, id_columns, collide",
+    [
+        (["year", "month", "number"], ["year", "number"], True),
+        (["id"], ["id"], False),
+    ],
+)
+async def test_get_docs_counts_the_key_columns_of_a_query_without_id_columns(
+    key, id_columns, collide
+):
+    async with create_source(
+        MSSQLDataSource, database="xe", tables="*", schema="dbo"
+    ) as source:
+        source.mssql_client.get_table_primary_key = AsyncMock(return_value=key)
+        source.fetch_documents_from_query = Mock(
+            side_effect=lambda **_: AsyncIterator([])
+        )
+        filtering = Filter(
+            {
+                ADVANCED_SNIPPET: {
+                    "value": [
+                        {"tables": ["orders"], "query": "SELECT * FROM orders"},
+                        {
+                            "tables": ["orders", "shipments"],
+                            "query": "SELECT * FROM orders, shipments",
+                            "id_columns": id_columns,
+                        },
+                    ]
+                }
+            }
+        )
+
+        if collide:
+            with pytest.raises(DocumentIdCollisionError):
+                async for _ in source.get_docs(filtering):
+                    pass
+            source.fetch_documents_from_query.assert_not_called()
+        else:
+            items = [item async for item in source.get_docs(filtering)]
+            assert all(isinstance(item, Checkpoint) for item in items)
+            assert source.fetch_documents_from_query.call_count == 2
