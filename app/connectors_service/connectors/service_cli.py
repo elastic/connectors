@@ -208,6 +208,7 @@ def run(action, config_file, log_level, filebeat, service_type, uvloop):
             "schedule",
             "sync_content",
             "sync_access_control",
+            "sync_streaming",
             "list",
             "config",
             "cleanup",
@@ -215,7 +216,13 @@ def run(action, config_file, log_level, filebeat, service_type, uvloop):
         case_sensitive=False,
     ),
     multiple=True,
-    default=["schedule", "sync_content", "sync_access_control", "cleanup"],
+    default=[
+        "schedule",
+        "sync_content",
+        "sync_access_control",
+        "sync_streaming",
+        "cleanup",
+    ],
     help="What elastic-ingest should do.",
 )
 @click.option(

@@ -13,3 +13,6 @@ from connectors.services.content_sync_job_execution import (
 )
 from connectors.services.job_cleanup import JobCleanUpService  # NOQA
 from connectors.services.job_scheduling import JobSchedulingService  # NOQA
+from connectors.services.streaming_sync_job_execution import (
+    StreamingSyncJobExecutionService,  # NOQA
+)

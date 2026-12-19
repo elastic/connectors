@@ -11,7 +11,12 @@ import time
 import elasticsearch
 from connectors_sdk.config import DataSourceFrameworkConfig
 from connectors_sdk.logger import logger
-from connectors_sdk.source import BaseDataSource, Checkpoint
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    BaseDataSource,
+    Checkpoint,
+    StreamingResyncRequired,
+)
 from elastic_transport import ConnectionError as ElasticTransportConnectionError
 from elasticsearch import (
     ApiError,
@@ -21,7 +26,7 @@ from elasticsearch import (
 )
 
 from connectors.catalog import selection_fingerprint
-from connectors.checkpoints import SyncCheckpoints
+from connectors.checkpoints import CHECKPOINT_KEY, SyncCheckpoints
 from connectors.config import (
     DEFAULT_CHECKPOINT_INTERVAL,
     DEFAULT_CHECKPOINT_MAX_DOCS,
@@ -31,9 +36,12 @@ from connectors.es.index import DocumentNotFoundError
 from connectors.es.license import requires_platinum_license
 from connectors.es.management_client import ESManagementClient
 from connectors.es.sink import (
+    BULK_RESPONSES,
     CREATES_QUEUED,
     DELETES_QUEUED,
+    OP_DELETE,
     OP_INDEX,
+    RESULT_ERROR,
     UPDATES_QUEUED,
     SyncOrchestrator,
     UnsupportedJobType,
@@ -51,6 +59,12 @@ from connectors.utils import truncate_id
 UTF_8 = "utf-8"
 
 JOB_REPORTING_INTERVAL = 10
+REJECTED_DOCUMENT_COUNT = "rejected_document_count"
+STREAM_COUNTS = (
+    INDEXED_DOCUMENT_COUNT,
+    DELETED_DOCUMENT_COUNT,
+    REJECTED_DOCUMENT_COUNT,
+)
 JOB_CHECK_INTERVAL = 5
 ES_ID_SIZE_LIMIT = 512
 
@@ -87,6 +101,10 @@ class ConnectorJobNotFoundError(Exception):
 
 
 class ConnectorJobCanceledError(Exception):
+    pass
+
+
+class StreamPositionMovedError(Exception):
     pass
 
 
@@ -132,6 +150,11 @@ class SyncJobRunner:
         self._persisted_checkpoints = (0, 0, time.monotonic())
         self._job_streams = JobStreamReporter(sync_job)
         self._start_time = None
+        # The stream positions of a streaming job as they are stored on the connector.
+        self._saved_streams = []
+        self._stream_counts = {}
+        self._stopping = False
+        self._job_checkpoints_supported = True
         self.running = False
         self._enable_bulk_operations_logging = self.bulk_options.get(
             "enable_operations_logging"
@@ -161,6 +184,17 @@ class SyncJobRunner:
 
             self.sync_job.log_debug("Successfully claimed the sync job.")
 
+            # The job is in progress by now, so a content sync that starts later waits for it.
+            if (
+                job_type == JobType.STREAMING
+                and await self._content_sync_waiting_or_running()
+            ):
+                self.sync_job.log_info(
+                    "A content sync is waiting or running, suspending the streaming sync until it is done"
+                )
+                await self._sync_done(sync_status=JobStatus.SUSPENDED)
+                return
+
             self.data_provider = self.source_klass(
                 configuration=self.sync_job.configuration
             )
@@ -188,6 +222,14 @@ class SyncJobRunner:
                     dict(self.checkpoints.streams),
                     synced_streams=self.checkpoints.synced_streams,
                 )
+                self._saved_streams = self._stored_streams()
+                # A resumed streaming job keeps counting where its last report ended.
+                self._stream_counts = {
+                    stream: {key: reported.get(key, 0) for key in STREAM_COUNTS}
+                    for stream, reported in self.sync_job.get(
+                        "streams", default={}
+                    ).items()
+                }
 
             if not await self.data_provider.changed():
                 self.sync_job.log_info("No change in remote source, skipping sync")
@@ -213,7 +255,7 @@ class SyncJobRunner:
                 self.es_config, self.sync_job.logger
             )
 
-            if job_type in [JobType.INCREMENTAL, JobType.FULL]:
+            if job_type in [JobType.INCREMENTAL, JobType.FULL, JobType.STREAMING]:
                 self.sync_job.log_info(f"Executing {job_type.value} sync")
                 await self._execute_content_sync_job(job_type, bulk_options)
             elif job_type == JobType.ACCESS_CONTROL:
@@ -241,11 +283,21 @@ class SyncJobRunner:
                         f"Failed to check job status; will retry. Error: {e}",
                         exc_info=True,
                     )
-                await self._persist_checkpoints()
+                if job_type == JobType.STREAMING:
+                    await self._streaming_tick()
+                else:
+                    await self._persist_checkpoints()
                 await asyncio.sleep(JOB_CHECK_INTERVAL)
             sync_error = self.sync_orchestrator.get_error()
             sync_status = JobStatus.COMPLETED if sync_error is None else JobStatus.ERROR
+            if job_type == JobType.STREAMING and sync_error is None:
+                sync_status = JobStatus.SUSPENDED
             await self._sync_done(sync_status=sync_status, sync_error=sync_error)
+        except StreamPositionMovedError:
+            self.sync_job.log_warning(
+                "Another job moved the stream positions, suspending to continue from there."
+            )
+            await self._sync_done(sync_status=JobStatus.SUSPENDED)
         except asyncio.CancelledError:
             self.sync_job.log_warning("Caught signal to suspend the job.")
             self.sync_job.log_debug("with stack:", exc_info=True)
@@ -344,6 +396,125 @@ class SyncJobRunner:
                 f"Failed to save checkpoints; will retry. Error: {e}", exc_info=True
             )
 
+    def _stored_streams(self):
+        cursor = self.connector.sync_cursor or {}
+        return (cursor.get(CHECKPOINT_KEY) or {}).get("streams") or []
+
+    async def _content_sync_waiting_or_running(self):
+        return await self.sync_job.index.content_sync_waiting_or_running(
+            self.connector.id
+        )
+
+    async def _streaming_tick(self):
+        """Saves the acknowledged positions and makes way for a content sync."""
+        if self._stored_streams() != self._saved_streams:
+            raise StreamPositionMovedError
+
+        try:
+            await self._save_streaming_checkpoints()
+            if not self._stopping and await self._content_sync_waiting_or_running():
+                self.sync_job.log_info(
+                    "A content sync is waiting, stopping at the next checkpoint"
+                )
+                self._stopping = True
+        except _RETRIABLE_INGESTION_STATS_ERRORS as e:
+            self.sync_job.log_warning(
+                f"Failed to save stream positions; will retry. Error: {e}",
+                exc_info=True,
+            )
+
+    async def _save_streaming_checkpoints(self, force=False, status=None, error=None):
+        streams = self.checkpoints.cursor()[CHECKPOINT_KEY]["streams"]
+        _, operations, persisted_at = self._persisted_checkpoints
+        options = self.bulk_options.get("checkpoint", {})
+        if streams != self._saved_streams and (
+            force
+            or time.monotonic() - persisted_at
+            >= options.get("interval", DEFAULT_CHECKPOINT_INTERVAL)
+            or self.checkpoints.acknowledged_operations - operations
+            >= options.get("max_docs", DEFAULT_CHECKPOINT_MAX_DOCS)
+        ):
+            await self.connector.update_sync_cursor(self.checkpoints.cursor())
+            self._saved_streams = streams
+            self._persisted_checkpoints = (
+                self.checkpoints.version,
+                self.checkpoints.acknowledged_operations,
+                time.monotonic(),
+            )
+        elif not force:
+            return
+
+        await self._report_streams(status or JobStatus.IN_PROGRESS, error)
+
+    async def _report_streams(self, status, error=None):
+        """Mirrors the saved position, status and counters of every stream to the job document."""
+        if not self._job_checkpoints_supported:
+            return
+
+        rejected = (
+            self.sync_orchestrator.ingestion_stats().get(
+                f"{BULK_RESPONSES}.{RESULT_ERROR}", 0
+            )
+            if self.sync_orchestrator is not None
+            else 0
+        )
+        for stream in self._saved_streams:
+            counts = self._stream_counts.get(stream["stream"], {})
+            fields = {
+                "status": status.value,
+                INDEXED_DOCUMENT_COUNT: counts.get(INDEXED_DOCUMENT_COUNT, 0),
+                DELETED_DOCUMENT_COUNT: counts.get(DELETED_DOCUMENT_COUNT, 0),
+            }
+            if isinstance(stream["state"], dict):
+                fields["cursor"] = stream["state"]
+            if error is not None:
+                fields["error"] = str(error)
+            # Rejections are not tracked per stream.
+            if len(self._saved_streams) == 1:
+                fields[REJECTED_DOCUMENT_COUNT] = (
+                    counts.get(REJECTED_DOCUMENT_COUNT, 0) + rejected
+                )
+            try:
+                if not await self.sync_job.update_stream_checkpoint(
+                    stream["stream"], **fields
+                ):
+                    self.sync_job.log_info(
+                        "Elasticsearch has no sync job checkpoint endpoint, stream state is only stored on the connector"
+                    )
+                    self._job_checkpoints_supported = False
+                    return
+            except ProtocolError as e:
+                self.sync_job.log_warning(f"Failed to report stream state: {e}")
+
+    async def _streaming_sync_done(self, sync_status, sync_error):
+        if self.checkpoints is None:
+            return
+
+        if isinstance(sync_error, StreamingResyncRequired):
+            # Without a position the job is not started again before a full sync stored a new one.
+            self.checkpoints.acknowledge(
+                Checkpoint(sync_error.stream, None),
+                self.checkpoints.acknowledged_operations,
+            )
+
+        if not await self.reload_connector():
+            return
+        moved = self._stored_streams() != self._saved_streams
+        if moved:
+            self.sync_job.log_warning(
+                "Not saving stream positions: another job changed them"
+            )
+            self._saved_streams = self._stored_streams()
+        try:
+            if moved:
+                await self._report_streams(sync_status, sync_error)
+            else:
+                await self._save_streaming_checkpoints(
+                    force=True, status=sync_status, error=sync_error
+                )
+        except _RETRIABLE_INGESTION_STATS_ERRORS as e:
+            self.sync_job.log_warning(f"Failed to save stream positions: {e}")
+
     def _data_source_framework_config(self):
         return DataSourceFrameworkConfig(
             self.service_config.get("max_file_download_size")
@@ -428,6 +599,13 @@ class SyncJobRunner:
             msg = f"Connector {self.connector.id} does not support incremental sync."
             raise UnsupportedJobType(msg)
 
+        if job_type == JobType.STREAMING and (
+            self.checkpoints is None
+            or getattr(self.source_klass, "streaming_sync_enabled", False) is not True
+        ):
+            msg = f"Connector {self.connector.id} does not support streaming sync."
+            raise UnsupportedJobType(msg)
+
         sync_rules_enabled = self.connector.features.sync_rules_enabled()
         if sync_rules_enabled:
             await self.sync_job.validate_filtering(validator=self.data_provider)
@@ -491,8 +669,13 @@ class SyncJobRunner:
             DELETED_DOCUMENT_COUNT: ingestion_stats.get(DELETED_DOCUMENT_COUNT, 0),
         }
 
+        if self.sync_job.job_type == JobType.STREAMING:
+            # Stream state can only be reported on a job that is still in progress.
+            await self._streaming_sync_done(sync_status, sync_error)
+
         if (
             self.checkpoints is not None
+            and self.sync_job.job_type != JobType.STREAMING
             and sync_status == JobStatus.COMPLETED
             and self.sync_orchestrator is not None
             and self.data_provider
@@ -517,7 +700,10 @@ class SyncJobRunner:
             else:
                 await self.sync_job.done(ingestion_stats=persisted_stats)
 
-        if await self.reload_connector():
+        if (
+            self.sync_job.job_type != JobType.STREAMING
+            and await self.reload_connector()
+        ):
             sync_cursor = (
                 None
                 if not self.data_provider  # If we failed before initializing the data provider, we don't need to change the cursor
@@ -576,6 +762,18 @@ class SyncJobRunner:
             raise SyncJobStartError(msg)
 
         job_type = self.sync_job.job_type
+
+        if job_type == JobType.STREAMING:
+            # A streaming job leaves the connector's last sync status to the content syncs.
+            return
+
+        if (
+            job_type in [JobType.FULL, JobType.INCREMENTAL]
+            and getattr(self.source_klass, "streaming_sync_enabled", False) is True
+            and await self.sync_job.index.streaming_sync_running(self.connector.id)
+        ):
+            msg = f"The streaming sync of connector {self.connector.id} has to stop before a {job_type.value} sync can start"
+            raise SyncJobStartError(msg)
 
         if job_type in [JobType.FULL, JobType.INCREMENTAL]:
             if self.connector.last_sync_status == JobStatus.IN_PROGRESS:
@@ -640,8 +838,34 @@ class SyncJobRunner:
             doc["_run_ml_inference"] = self.sync_job.pipeline["run_ml_inference"]
             yield doc, lazy_download, operation
 
+    async def _streaming_docs(self):
+        docs = self.data_provider.get_docs_streaming(filtering=self.sync_job.filtering)
+        try:
+            async for item in docs:
+                if isinstance(item, Checkpoint):
+                    yield item
+                    # Everything yielded so far is covered by this checkpoint, so the job can end here.
+                    if self._stopping:
+                        return
+                    continue
+
+                doc, _, operation = item
+                counts = self._stream_counts.setdefault(doc.get(STREAM_FIELD), {})
+                key = (
+                    DELETED_DOCUMENT_COUNT
+                    if operation == OP_DELETE
+                    else INDEXED_DOCUMENT_COUNT
+                )
+                counts[key] = counts.get(key, 0) + 1
+                yield item
+        finally:
+            await docs.aclose()
+
     async def _checkpointed_docs(self):
-        if self.sync_job.job_type == JobType.FULL:
+        if self.sync_job.job_type == JobType.STREAMING:
+            async for item in self._streaming_docs():
+                yield item
+        elif self.sync_job.job_type == JobType.FULL:
             async for item in self.data_provider.get_docs(
                 filtering=self.sync_job.filtering
             ):

@@ -5,6 +5,7 @@
 #
 import base64
 import os
+import time
 import urllib.parse
 from copy import deepcopy
 from datetime import datetime
@@ -21,9 +22,16 @@ from bson import (
     Timestamp,
 )
 from bson.binary import UUID_SUBTYPE
-from connectors_sdk.source import BaseDataSource, ConfigurableFieldValueError
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    BaseDataSource,
+    Checkpoint,
+    ConfigurableFieldValueError,
+    StreamingResyncRequired,
+)
 from pymongo import AsyncMongoClient
 from pymongo.errors import OperationFailure
+from pymongo.read_concern import ReadConcern
 
 from connectors.sources.mongo.validator import (
     MongoAdvancedRulesValidator,
@@ -35,6 +43,54 @@ from connectors.utils import get_pem_format
 DATETIME_CONVERSION_OPTIONS = dict(DatetimeConversion.__members__)
 DEFAULT_DATETIME_CONVERSION = DatetimeConversion.DATETIME.name
 
+CHANGE_STREAM_MAX_AWAIT_MS = 500
+# A checkpoint follows this many changes at the latest, and an idle stream yields one this often.
+CHANGE_STREAM_CHECKPOINT_CHANGES = 500
+CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS = 2
+# ChangeStreamFatalError and ChangeStreamHistoryLost
+CHANGE_STREAM_UNRESUMABLE_CODES = (280, 286)
+READ_CONCERN_MAJORITY_NOT_ENABLED = 148
+CHANGE_STREAM_WRITES = ("insert", "update", "replace")
+CHANGE_STREAM_INVALIDATIONS = ("drop", "rename", "dropDatabase", "invalidate")
+
+BINARY_KEY = "$binary"
+
+
+def _stored_token(token):
+    """A resume token as JSON, for the position that is saved.
+
+    The token of a change to a document whose `_id` is a number has the type of that number as binary `_typeBits`.
+    """
+    if not isinstance(token, dict):
+        return token
+    return {
+        key: {BINARY_KEY: base64.b64encode(value).decode("ascii")}
+        if isinstance(value, bytes)
+        else value
+        for key, value in token.items()
+    }
+
+
+def _resume_token(stored):
+    """The token as the server gave it, from what `_stored_token` made of it."""
+    if not isinstance(stored, dict):
+        return stored
+    return {
+        key: base64.b64decode(value[BINARY_KEY])
+        if isinstance(value, dict) and set(value) == {BINARY_KEY}
+        else value
+        for key, value in stored.items()
+    }
+
+
+class MajorityReadConcernUnavailable(Exception):
+    def __init__(self):
+        super().__init__(
+            "The MongoDB server does not support majority read concern, which a full sync reads with "
+            "so that it does not index writes a failover rolls back. "
+            "Use a server with the WiredTiger storage engine and without 'enableMajorityReadConcern: false'."
+        )
+
 
 class MongoDataSource(BaseDataSource):
     """MongoDB"""
@@ -42,6 +98,8 @@ class MongoDataSource(BaseDataSource):
     name = "MongoDB"
     service_type = "mongodb"
     advanced_rules_enabled = True
+    checkpointing_enabled = True
+    streaming_sync_enabled = True
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
@@ -260,35 +318,159 @@ class MongoDataSource(BaseDataSource):
 
         return doc
 
+    def _stream_name(self):
+        return f"{self.configuration['database']}.{self.configuration['collection']}"
+
+    def _stream_doc(self, doc):
+        doc = self.serialize(doc)
+        doc[STREAM_FIELD] = self._stream_name()
+        return doc
+
+    async def _change_stream_start(self, session=None):
+        """The position a change stream has to start from to see every write that a read started now can miss."""
+        response = await self.get_client().admin.command("ping", session=session)
+        operation_time = response.get("operationTime")
+        # Only replica set members report an operation time.
+        if operation_time is None:
+            return None
+        return {"cluster_time": [operation_time.time, operation_time.inc]}
+
     async def get_docs(self, filtering=None):  # type: ignore
         client = self.get_client()
         db = client[self.configuration["database"]]
+        # A write read with a weaker read concern can be rolled back by a failover, and no change event takes it out of the index.
+        collection = db.get_collection(
+            self.configuration["collection"], read_concern=ReadConcern("majority")
+        )
+
+        # In a causally consistent session a secondary that is behind waits until it has caught up with the start position.
+        session = client.start_session(causal_consistency=True)
+        try:
+            change_stream_start = await self._change_stream_start(session)
+
+            if filtering and filtering.has_advanced_rules():
+                advanced_rules = filtering.get_advanced_rules()
+
+                if "find" in advanced_rules:
+                    find_kwargs = advanced_rules.get("find", {})
+                    check_find_options(find_kwargs)
+
+                    async with collection.find(
+                        **find_kwargs, session=session
+                    ) as cursor:
+                        async for doc in cursor:
+                            yield self._stream_doc(doc), None  # noqa: ASYNC119
+
+                elif "aggregate" in advanced_rules:
+                    aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
+                    pipeline = aggregate_kwargs.pop("pipeline", [])
+
+                    async with await collection.aggregate(
+                        pipeline=pipeline, **aggregate_kwargs, session=session
+                    ) as cursor:
+                        async for doc in cursor:
+                            yield self._stream_doc(doc), None  # noqa: ASYNC119
+            else:
+                async with collection.find(session=session) as cursor:
+                    async for doc in cursor:
+                        yield self._stream_doc(doc), None  # noqa: ASYNC119
+        except OperationFailure as e:
+            if e.code == READ_CONCERN_MAJORITY_NOT_ENABLED:
+                raise MajorityReadConcernUnavailable from e
+            raise
+        finally:
+            await session.end_session()
+
+        yield Checkpoint(self._stream_name(), change_stream_start, complete=True)
+
+    def _change_operation(self, change):
+        """Maps a change event to the operation on its document, `None` if there is nothing to do."""
+        stream = self._stream_name()
+        operation_type = change["operationType"]
+
+        if operation_type in CHANGE_STREAM_WRITES:
+            doc = change.get("fullDocument")
+            # The document was deleted after this change, its delete event follows.
+            if doc is None:
+                return None
+            return self._stream_doc(doc), None, "index"
+
+        if operation_type == "delete":
+            return (
+                self._stream_doc({"_id": change["documentKey"]["_id"]}),
+                None,
+                "delete",
+            )
+
+        if operation_type in CHANGE_STREAM_INVALIDATIONS:
+            raise StreamingResyncRequired(
+                stream, f"the collection was changed by '{operation_type}'"
+            )
+
+        return None
+
+    async def get_docs_streaming(self, filtering=None):
+        if filtering is not None and filtering.has_advanced_rules():
+            msg = "Streaming sync does not support advanced sync rules."
+            raise NotImplementedError(msg)
+
+        stream = self._stream_name()
+        checkpoint = self.checkpoint(stream)
+        state = checkpoint.state if checkpoint is not None else None
+        if not state:
+            raise StreamingResyncRequired(
+                stream,
+                "no full sync stored a change stream position, which needs a replica set",
+            )
+        cluster_time = state.get("cluster_time")
+        db = self.get_client()[self.configuration["database"]]
         collection = db[self.configuration["collection"]]
+        changes = None
+        unsaved_changes = 0
+        last_checkpoint = time.monotonic()
+        try:
+            changes = await collection.watch(
+                full_document="updateLookup",
+                max_await_time_ms=CHANGE_STREAM_MAX_AWAIT_MS,
+                resume_after=_resume_token(state.get("resume_token")),
+                start_at_operation_time=Timestamp(*cluster_time)
+                if cluster_time
+                else None,
+            )
+            while changes.alive:
+                change = await changes.try_next()
+                if change is not None:
+                    operation = self._change_operation(change)
+                    if operation is not None:
+                        yield operation
+                    unsaved_changes += 1
 
-        if filtering and filtering.has_advanced_rules():
-            advanced_rules = filtering.get_advanced_rules()
+                # Without changes this is the token of the server's last batch, so the position also advances on an idle collection.
+                token = changes.resume_token
+                if token is None:
+                    continue
+                idle = change is None and (
+                    unsaved_changes > 0
+                    or time.monotonic() - last_checkpoint
+                    >= CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS
+                )
+                if idle or unsaved_changes >= CHANGE_STREAM_CHECKPOINT_CHANGES:
+                    yield Checkpoint(
+                        stream, {"resume_token": _stored_token(token)}, complete=True
+                    )
+                    unsaved_changes = 0
+                    last_checkpoint = time.monotonic()
+        except OperationFailure as e:
+            if e.code in CHANGE_STREAM_UNRESUMABLE_CODES:
+                raise StreamingResyncRequired(
+                    stream, f"the change stream can't be resumed ({e})"
+                ) from e
+            raise
+        finally:
+            if changes is not None:
+                await changes.close()
 
-            if "find" in advanced_rules:
-                find_kwargs = advanced_rules.get("find", {})
-                check_find_options(find_kwargs)
-
-                async with collection.find(**find_kwargs) as cursor:
-                    async for doc in cursor:
-                        yield self.serialize(doc), None  # noqa: ASYNC119
-
-            elif "aggregate" in advanced_rules:
-                aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
-                pipeline = aggregate_kwargs.pop("pipeline", [])
-
-                async with await collection.aggregate(
-                    pipeline=pipeline, **aggregate_kwargs
-                ) as cursor:
-                    async for doc in cursor:
-                        yield self.serialize(doc), None  # noqa: ASYNC119
-        else:
-            async with collection.find() as cursor:
-                async for doc in cursor:
-                    yield self.serialize(doc), None  # noqa: ASYNC119
+        raise StreamingResyncRequired(stream, "the change stream was closed")
 
     def check_conflicting_values(self, value):
         if value == "true":
