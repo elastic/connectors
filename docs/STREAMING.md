@@ -37,6 +37,7 @@ GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming
     },
     "table:public.invoices": { "definition": "<hash>", "snapshot": "pending", "status": "pending" }
   },
+  "sync_health": { "status": "healthy", "lag_seconds": 3 },
   "restart": { "count": 2, "next_attempt_at": null, "last_error": "...", "last_error_at": "..." },
   "release_at": null,
   "events": [ { "at": "...", "generation": 7, "from": "error", "to": "pending", "reason": "..." } ]
@@ -55,6 +56,7 @@ GET .elastic-connectors-sync-jobs/_doc/<connector id>-streaming
 | `restart` | How often the job failed in a row, when the scheduler starts it again and the last error |
 | `release_at` | Until when a job that was turned off keeps its position, see [Turning streaming off](#turning-streaming-off) |
 | `events` | The last 20 status changes with their reason |
+| `sync_health`, `rejected_document_count`, `rejected_documents` | See [operations.md](cdc/operations.md) |
 
 The job does not change `last_sync_status`, `sync_cursor` or any other field of the connector document. Full and incremental syncs keep their position in `sync_cursor` on the connector.
 
@@ -135,7 +137,7 @@ A changed setting that changes document ids is such a configuration field: the j
 
 ## Positions
 
-The reader has one position, because one reader follows one change log. It is saved to `position` on the job at most every `elasticsearch.bulk.checkpoint.interval` seconds and when the job stops. Only a position whose operations all have a final outcome in Elasticsearch is saved, so a restarted job repeats operations and never skips one. Repeating is harmless: operations on one id are applied in order and deleting a missing document is not an error.
+The reader has one position, because one reader follows one change log. It is saved to `position` on the job at most every `elasticsearch.bulk.checkpoint.interval` seconds and when the job stops. Only a position whose operations all have a final outcome in Elasticsearch is saved, so a restarted job repeats operations and never skips one. Repeating is harmless: operations on one id are applied in order and deleting a missing document is not an error. A position past a rejected document is saved in the same write as the record of that document.
 
 Every write of the job, a save of the position included, is sent with the sequence number the document was read with, and with the id of the worker and the write epoch of its claim. Elasticsearch only applies it to a document that still has all three. A worker that gets a conflict reads the document again. If it no longer names the claim of the worker, or the job is no longer running, the worker stops and saves nothing.
 
@@ -208,6 +210,7 @@ class MyDataSource(BaseDataSource):
 - Use the same `_id` as the full sync.
 - Yield a position every few seconds, also when nothing changed. Operations are sent to Elasticsearch when a position follows them, and a job that makes way for a content sync stops at a position.
 - A position must be a point every stream was read through. A source that reads one change table per stream keeps the place in each of them in its position, as SQL Server does.
+- Set `source_time` on the positions: the commit time of the last change before it, or the time of the backend when nothing is left to read. The lag of the job is computed from it, see [the contract](cdc/operations.md#the-contract-for-a-source).
 - List in `position_safe_fields` the configuration fields that can change without making the position invalid. A change of any other field asks for new snapshots.
 - Expect to be cancelled anywhere: the generator is closed when the job is suspended, canceled or its settings changed, and after 30 seconds without a position when a content sync waits. Do not block the event loop in a read.
 - Yield `StreamTruncated(stream)` when the source emptied a stream. Every document of the stream is deleted, in order with the operations around it.
@@ -238,8 +241,9 @@ The framework reads and writes the streaming job through one interface with two 
 | Lease | The worker sends `lease_duration`. Elasticsearch sets `last_seen` and `lease_expires_at` from its own clock, returns them, and refuses another worker with a 409 while the job runs and the lease has not ended, whether or not the write is a claim. A worker that waits to take a job over reads `_lease_expired`, so the clock of its host is not used | `last_seen` and `lease_expires_at` are set by the script from the clock of Elasticsearch, and the script refuses a claim while the lease runs |
 | Back to `pending`, new copy of the connector | `POST _connector/{connector_id}/_streaming_job/_restart`, which also starts the new generation. A claim calls it after Elasticsearch accepted the worker. While streaming is off it refreshes the copy and leaves the status | The same scripted update |
 | Clearing a field | A `null` removes `position`, `checkpointed_at`, `error` and `release_at`. A `null` in another field is left out of the request, the endpoint answers 400 to it |
-| Not stored | `generation` as the framework counts it: Elasticsearch counts it at a restart. The rejected documents of the job | Everything is stored |
+| Rejected documents | `rejected_document_count` and `rejected_documents` are part of the checkpoint that saves the position, so Elasticsearch stores both or neither. It takes at most 100 entries of at most 8192 bytes each and answers 400 to more |
+| Not stored | `generation` as the framework counts it: Elasticsearch counts it at a restart | Everything is stored |
 
 Every writer of the job has a `worker_id` and takes a higher `write_epoch` than the one before: a worker at its claim, the scheduler (`scheduler`) when it moves a job no worker holds.
 
-The service asks once per connection which one applies and uses it for every job: `GET _capabilities` for `PUT /_connector/c/_streaming_job` (`streaming_job`), `POST /_connector/c/_streaming_job/_restart` (`streaming_job`), `GET /_connector/_sync_job/j` (`seq_no,lease_expired`) and `PUT /_connector/_sync_job/j/_checkpoint` (`streaming_job_checkpoint,if_seq_no,lease_duration,null_clears,job_fields,event`). An answer of 400, 403, 404, 405 or 410, which is what Serverless gives, means the endpoints are not there. The unit tests of the job run against both. The endpoints the unit tests use are an emulation in `tests/test_checkpointing.py` that follows the Elasticsearch prototype: the fields it takes, the nulls, the lease, both kinds of 409, the size bounds and the status changes it allows.
+The service asks once per connection which one applies and uses it for every job: `GET _capabilities` for `PUT /_connector/c/_streaming_job` (`streaming_job`), `POST /_connector/c/_streaming_job/_restart` (`streaming_job`), `GET /_connector/_sync_job/j` (`seq_no,lease_expired`) and `PUT /_connector/_sync_job/j/_checkpoint` (`streaming_job_checkpoint,if_seq_no,lease_duration,null_clears,job_fields,event,rejected_documents`). An answer of 400, 403, 404, 405 or 410, which is what Serverless gives, means the endpoints are not there. The unit tests of the job run against both. The endpoints the unit tests use are an emulation in `tests/test_checkpointing.py` that follows the Elasticsearch prototype: the fields it takes, the nulls, the lease, both kinds of 409, the size bounds and the status changes it allows.

@@ -843,6 +843,76 @@ class TooManyErrors(Exception):
     pass
 
 
+class SlidingCounter:
+    """Counts events over the last `window` seconds, in `buckets` steps."""
+
+    def __init__(self, window, buckets=30):
+        self._width = max(window / buckets, 0.001)
+        self._buckets = buckets
+        self._counts = {}
+
+    def _bucket(self):
+        current = int(time.monotonic() / self._width)
+        oldest = current - self._buckets
+        for bucket in [b for b in self._counts if b <= oldest]:
+            del self._counts[bucket]
+        return current
+
+    def add(self, count=1):
+        bucket = self._bucket()
+        self._counts[bucket] = self._counts.get(bucket, 0) + count
+
+    def total(self):
+        self._bucket()
+        return sum(self._counts.values())
+
+
+class WindowedErrorMonitor:
+    """Error monitor for syncs that skip and record rejected documents, some of which never end.
+
+    It raises `TooManyErrors` when more than `max_total_errors` operations failed within
+    `error_window_seconds` and they are more than `max_error_rate` of the operations in
+    that time. Failures further back do not count.
+    """
+
+    def __init__(
+        self,
+        enabled=True,
+        max_total_errors=1000,
+        max_error_rate=0.15,
+        error_window_seconds=300,
+        **_,
+    ):
+        self.enabled = enabled
+        self.max_total_errors = max_total_errors
+        self.max_error_rate = max_error_rate
+        self.error_window_seconds = error_window_seconds
+        self._errors = SlidingCounter(error_window_seconds)
+        self._operations = SlidingCounter(error_window_seconds)
+        self.total_success_count = 0
+        self.total_error_count = 0
+
+    def track_success(self):
+        self.total_success_count += 1
+        self._operations.add()
+
+    def track_error(self, error):
+        self.total_error_count += 1
+        self._operations.add()
+        self._errors.add()
+        if not self.enabled:
+            return
+
+        errors = self._errors.total()
+        operations = self._operations.total()
+        if errors > self.max_total_errors and errors > self.max_error_rate * operations:
+            msg = (
+                f"Elasticsearch rejected {errors} of {operations} operations in the last {self.error_window_seconds} seconds, "
+                f"more than {self.max_total_errors} and more than {self.max_error_rate:.0%}. Last error: {error}"
+            )
+            raise TooManyErrors(msg) from error
+
+
 class ErrorMonitor:
     def __init__(
         self,

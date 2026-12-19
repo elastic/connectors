@@ -46,6 +46,8 @@ from connectors.sources.mongo import MongoAdvancedRulesValidator, MongoDataSourc
 from connectors.sources.mongo.datasource import (
     DISCOVER_SAMPLE_DOCUMENTS,
     StreamNotSelectedError,
+    _token_time,
+    _token_timestamp,
     bson_type_name,
 )
 from tests.commons import AsyncIterator
@@ -1283,6 +1285,41 @@ async def test_change_stream_continues_from_the_position_of_the_streaming_job():
     assert collection.watch.call_args.kwargs["start_at_operation_time"] is None
 
 
+def test_resume_token_tells_the_cluster_time():
+    token = {"_data": "826B21E962000000012B022C0100296E5A1004"}
+    assert _token_time(token) == 0x6B21E962
+    assert _token_timestamp(token) == Timestamp(0x6B21E962, 1)
+    assert _token_time({"_data": "idle-0"}) is None
+    assert _token_time({"_data": "82zzzzzzzz"}) is None
+    assert _token_time({"_data": b"\x82"}) is None
+    assert _token_time(None) is None
+
+
+@pytest.mark.asyncio
+async def test_streaming_checkpoints_carry_the_time_of_the_resume_token():
+    polls = [change("insert", 1, {"title": "new"}), None]
+    async with streaming_source(polls, {"resume_token": {"_data": "start"}}) as (
+        source,
+        collection,
+        changes,
+    ):
+        poll = changes.try_next
+
+        async def try_next():
+            polled = await poll()
+            changes.resume_token = {"_data": "8269000000000000012B"}
+            return polled
+
+        changes.try_next = try_next
+        docs = source.get_docs_streaming()
+        async for item in docs:
+            if isinstance(item, StreamPosition):
+                break
+        await docs.aclose()
+
+    assert item.source_time == 0x69000000
+
+
 TYPE_BITS_TOKEN = {"_data": "8269000000000000012B", "_typeBits": b"\x82\x80\x00"}
 
 
@@ -1310,6 +1347,7 @@ async def test_streaming_position_of_a_token_with_type_bits_is_json():
 
     stored = json.loads(json.dumps(item.state))
     assert stored["resume_token"]["_data"] == TYPE_BITS_TOKEN["_data"]
+    assert item.source_time == 0x69000000
 
     async with streaming_source([None], stored) as (source, collection, _):
         with pytest.raises(StreamingResyncRequired, match="was closed"):

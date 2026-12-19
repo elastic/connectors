@@ -636,37 +636,40 @@ class SyncJob(ESDocument):
             self._wrap_errors("update stream checkpoint", e)
         return True
 
-    async def done(self, ingestion_stats=None, connector_metadata=None):
+    async def done(self, ingestion_stats=None, connector_metadata=None, fields=None):
         try:
             await self._terminate(
-                JobStatus.COMPLETED, None, ingestion_stats, connector_metadata
+                JobStatus.COMPLETED, None, ingestion_stats, connector_metadata, fields
             )
         except Exception as e:
             self._wrap_errors("terminate as completed", e)
 
-    async def fail(self, error, ingestion_stats=None, connector_metadata=None):
+    async def fail(
+        self, error, ingestion_stats=None, connector_metadata=None, fields=None
+    ):
         try:
             await self._terminate(
                 JobStatus.ERROR,
                 error_message(error),
                 ingestion_stats,
                 connector_metadata,
+                fields,
             )
         except Exception as e:
             self._wrap_errors("terminate as failed", e)
 
-    async def cancel(self, ingestion_stats=None, connector_metadata=None):
+    async def cancel(self, ingestion_stats=None, connector_metadata=None, fields=None):
         try:
             await self._terminate(
-                JobStatus.CANCELED, None, ingestion_stats, connector_metadata
+                JobStatus.CANCELED, None, ingestion_stats, connector_metadata, fields
             )
         except Exception as e:
             self._wrap_errors("terminate as canceled", e)
 
-    async def suspend(self, ingestion_stats=None, connector_metadata=None):
+    async def suspend(self, ingestion_stats=None, connector_metadata=None, fields=None):
         try:
             await self._terminate(
-                JobStatus.SUSPENDED, None, ingestion_stats, connector_metadata
+                JobStatus.SUSPENDED, None, ingestion_stats, connector_metadata, fields
             )
         except Exception as e:
             self._wrap_errors("terminate as suspended", e)
@@ -677,6 +680,7 @@ class SyncJob(ESDocument):
         error=None,
         ingestion_stats=None,
         connector_metadata=None,
+        fields=None,
     ):
         ingestion_stats = filter_ingestion_stats(ingestion_stats)
         if connector_metadata is None:
@@ -692,6 +696,7 @@ class SyncJob(ESDocument):
         if status == JobStatus.CANCELED:
             doc["canceled_at"] = iso_utc()
         doc.update(ingestion_stats)
+        doc.update(fields or {})
         if len(connector_metadata) > 0:
             doc["metadata"] = connector_metadata
         await self.index.update(doc_id=self.id, doc=doc)

@@ -55,10 +55,12 @@ INDEXED_DOCUMENT_COUNT = "indexed_document_count"
 INDEXED_DOCUMENT_VOLUME = "indexed_document_volume"
 DELETED_DOCUMENT_COUNT = "deleted_document_count"
 REJECTED_DOCUMENT_COUNT = "rejected_document_count"
+REJECTED_DOCUMENTS = "rejected_documents"
 JOB_COUNTERS = (
     INDEXED_DOCUMENT_COUNT,
     INDEXED_DOCUMENT_VOLUME,
     DELETED_DOCUMENT_COUNT,
+    REJECTED_DOCUMENT_COUNT,
 )
 STREAM_COUNTERS = (
     INDEXED_DOCUMENT_COUNT,
@@ -271,7 +273,11 @@ class Refresh:
 
     def new_generation(self, generation):
         """A new generation counts from zero."""
-        self.doc.update({"generation": generation} | empty_counters(JOB_COUNTERS))
+        self.doc.update(
+            {"generation": generation}
+            | empty_counters(JOB_COUNTERS)
+            | {REJECTED_DOCUMENTS: []}
+        )
         for name in self.result:
             self.streams[name] = self.streams.get(name, {}) | empty_counters(
                 STREAM_COUNTERS

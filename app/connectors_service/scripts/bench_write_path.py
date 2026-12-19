@@ -30,6 +30,7 @@ from connectors.checkpoints import SyncCheckpoints
 from connectors.es.sink import OP_DELETE, OP_INDEX, SyncOrchestrator
 from connectors.fencing import WriteFence
 from connectors.protocol import JobType
+from connectors.rejections import RejectedDocuments
 
 INDEX = "bench-write-path"
 STREAM = "bench"
@@ -149,6 +150,7 @@ async def run(name, config, fenced, write_epoch):
             options=config.get("bulk", {}),
             checkpoints=checkpoints,
             fence=fence,
+            rejected=RejectedDocuments(None),
         )
         while not orchestrator.done():  # noqa: ASYNC110
             await asyncio.sleep(0.01)

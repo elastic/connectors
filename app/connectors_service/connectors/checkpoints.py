@@ -32,8 +32,10 @@ A full sync that completes on such an index adds `destination_documents`, the
 number of documents it left there.
 """
 
+import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
+from datetime import datetime
 
 from connectors_sdk.source import STREAM_FIELD, Checkpoint
 
@@ -111,7 +113,20 @@ def _load_streams(raw):
 
 
 def _dump_streams(streams):
-    return [asdict(checkpoint) for checkpoint in streams.values()]
+    return [
+        {
+            "stream": checkpoint.stream,
+            "state": checkpoint.state,
+            "complete": checkpoint.complete,
+        }
+        for checkpoint in streams.values()
+    ]
+
+
+def _epoch_seconds(source_time):
+    if isinstance(source_time, datetime):
+        return source_time.timestamp()
+    return float(source_time)
 
 
 class SyncCheckpoints:
@@ -151,6 +166,9 @@ class SyncCheckpoints:
         self.resumed = False
         self.acknowledged_operations = 0
         self.version = 0
+        self.acknowledged_at = None
+        # How far the source was read at the last acknowledged checkpoint of every stream that reports it.
+        self._source_times = {}
 
         snapshot = stored.get("snapshot")
         if snapshot is not None:
@@ -210,6 +228,17 @@ class SyncCheckpoints:
         self.streams[checkpoint.stream] = checkpoint
         self.acknowledged_operations = operations
         self.version += 1
+        self.acknowledged_at = time.time()
+        if checkpoint.source_time is not None:
+            self._source_times[checkpoint.stream] = _epoch_seconds(
+                checkpoint.source_time
+            )
+        elif checkpoint.state is None:
+            self._source_times.pop(checkpoint.stream, None)
+
+    def applied_source_time(self):
+        """Every change the source committed up to this time is applied, `None` if no stream reports it."""
+        return min(self._source_times.values(), default=None)
 
     def written(self):
         if self._snapshot is not None:
@@ -224,6 +253,15 @@ class SyncCheckpoints:
             snapshot.unwritten_ids.add(doc_id)
         else:
             snapshot.sweepable = False
+
+    def wrote_nothing(self):
+        """A full sync that tried to write documents and has none in the index says nothing about what is stale."""
+        snapshot = self._snapshot
+        return (
+            snapshot is not None
+            and not snapshot.written
+            and (bool(snapshot.unwritten_ids) or not snapshot.sweepable)
+        )
 
     def expects_snapshot_documents(self):
         return self._snapshot is not None and self._snapshot.written
