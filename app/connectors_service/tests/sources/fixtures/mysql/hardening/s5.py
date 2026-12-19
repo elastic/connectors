@@ -55,23 +55,20 @@ async def mariadb():
         await connector.expect_clean(db, items, "full sync of MariaDB")
         await connector.set_streaming(True)
         await db.execute("UPDATE items SET v = 'changed' WHERE k < 10")
+        error = await connector.wait_streaming_error("MariaDB", 180)
         job = await connector.streaming_job()
-        error = await connector.wait_streaming_error("MariaDB", 120)
-        pending = await connector.pending_streams()
         log(
-            f"streaming job: {job and job['status']}, error: {error}, streams that wait for a snapshot: {pending}"
+            f"streaming job: {job and job['status']}, error: {error or await connector.streaming_error()}"
         )
-        state = (await connector.doc()).get("sync_cursor")
         check(
-            error is not None or bool(pending),
-            f"streaming does not start on MariaDB (error: {str(error)[:300]}, waiting: {pending})",
+            error is not None and "full sync" not in error.lower(),
+            f"the streaming job fails with an error that names MariaDB and does not ask for a full sync ({str(error or await connector.streaming_error())[:300]})",
         )
-        logged = service.grep("MariaDB")
+        logged = service.grep("streaming syncs do not support MariaDB")
         check(
             bool(logged),
-            f"the service log names MariaDB as the reason ({(logged or [''])[0][-200:]})",
+            "the full sync logged that it stores no position for a MariaDB server",
         )
-        log(f"sync cursor after the full sync: {str(state)[:300]}")
         clean, diffs = await connector.oracle(db, items, allow=("stale",), quiet=True)
         check(
             clean and len(diffs[0].stale) == 9,
@@ -120,7 +117,9 @@ async def main():
             f"{label}: the job fails with '{text}' in its error ({str(error or await connector.streaming_error())[:400]})",
         )
         check(
-            job.get("position") is not None and not await connector.pending_streams(),
+            # A job that has not passed the position of its full sync has no position of its own yet.
+            (before is None or job.get("position") is not None)
+            and not await connector.pending_streams(),
             f"{label}: the position is kept and no stream waits for a full sync (position before {str(before)[:60]}, now {str(job.get('position'))[:60]})",
         )
         await repair()

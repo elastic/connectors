@@ -339,6 +339,19 @@ class MSSQL:
             await admin.execute(
                 f"IF DB_ID('{name}') IS NOT NULL BEGIN ALTER DATABASE {self.q(name)} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {self.q(name)}; END"
             )
+            # DROP DATABASE leaves the capture and cleanup jobs of the database with SQL Server Agent. A capture job that is left
+            # goes on scanning a new database of the same name, next to the job of that database, and can't be stopped through it.
+            for row in await admin.fetch(
+                f"SELECT name FROM msdb.dbo.sysjobs WHERE name LIKE N'cdc.{name}[_]c%'"
+            ):
+                job = row["name"].replace("'", "''")
+                try:
+                    await admin.execute(
+                        f"EXEC msdb.dbo.sp_stop_job @job_name = N'{job}'"
+                    )
+                except Exception:
+                    pass
+                await admin.execute(f"EXEC msdb.dbo.sp_delete_job @job_name = N'{job}'")
             await admin.execute(f"CREATE DATABASE {self.q(name)}")
             await admin.execute(
                 f"IF SUSER_ID('{USER}') IS NULL CREATE LOGIN {USER} WITH PASSWORD = '{USER_PASSWORD}', CHECK_POLICY = OFF"
@@ -390,7 +403,7 @@ class MSSQL:
         return bool(
             await db.fetchval(
                 "SELECT COUNT(*) FROM msdb.dbo.sysjobactivity a JOIN msdb.dbo.sysjobs j ON j.job_id = a.job_id "
-                f"WHERE j.name = N'cdc.{db.database}_capture' AND a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL "
+                f"WHERE j.name LIKE N'cdc.{db.database}[_]capture%' AND a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL "
                 "AND a.session_id = (SELECT MAX(session_id) FROM msdb.dbo.syssessions)"
             )
         )

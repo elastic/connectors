@@ -63,36 +63,35 @@ async def main():
             )
             await rig.clean("large transaction", timeout=420)
             rig.service.stop()
-            # Late enough for a position inside the transaction to be saved.
-            rig.service.env = {"PGH_KILL": "full_page:8"}
             await db.script(
                 [
                     "BEGIN TRANSACTION",
-                    f"INSERT INTO items (v) SELECT TOP (9000) CONCAT('second bulk ', n) {NUMBERS}",
+                    f"INSERT INTO items (v) SELECT TOP (120000) CONCAT('second bulk ', n) {NUMBERS}",
                     "UPDATE items SET v = N'second large update' WHERE k BETWEEN 1 AND 1500",
                     "COMMIT",
                 ]
             )
             rig.service.start()
-            try:
-                await sqlh.wait_for(
-                    "the service to die inside the transaction",
-                    lambda: asyncio.sleep(0, not rig.service.alive()),
-                    300,
-                )
-                sqlh.counts["kills"] += 1
-                job = await connector.streaming_job()
+
+            async def _inside():
+                job = await connector.streaming_job() or {}
                 position = (job.get("position") or {}).get(be.stream("items")) or {}
+                return position if "command_id" in position else None
+
+            try:
+                position = await sqlh.wait_for(
+                    "a saved position inside the transaction", _inside, 900, 0.05
+                )
+                rig.service.kill()
                 log(f"position of items at the kill: {position}")
                 check(
-                    "command_id" in position,
-                    "the saved position is inside the transaction",
+                    True,
+                    "the service was killed with a saved position inside the transaction",
                 )
             except TimeoutError:
-                check(False, "the service was killed after the third page")
-            rig.service.stop()
-            rig.service.env = None
-            rig.service.start()
+                check(False, "a position inside the transaction was saved")
+            if not rig.service.alive():
+                rig.service.start()
             await rig.streaming_recovers("kill inside a transaction")
             await rig.clean("after a kill inside a large transaction", timeout=420)
             check(

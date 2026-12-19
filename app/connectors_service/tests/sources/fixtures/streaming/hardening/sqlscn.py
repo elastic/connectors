@@ -205,7 +205,7 @@ FULL_POINTS = (
     "position_read",
     "table_read:3",
     "tables_read",
-    "before_save_full:2",
+    "before_save_full",
     "full_done",
 )
 STREAM_POINTS = {

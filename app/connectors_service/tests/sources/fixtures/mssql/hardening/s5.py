@@ -7,6 +7,8 @@
 SQL Server Agent stopped.
 
 python s5.py [step ...]     steps: restart freeze cut select cdc agent
+python s5.py agent_off      restarts SQL Server with its agent turned off and on again (`mssql-conf set sqlagent.enabled`). On its own, and against
+                            a container that was started without MSSQL_AGENT_ENABLED: the variable overrides the setting
 """
 
 import asyncio
@@ -40,7 +42,9 @@ async def main():
             f"{label}: the job fails with '{text}' in its error ({str(error or await connector.streaming_error())[:400]})",
         )
         check(
-            job.get("position") is not None and not await connector.pending_streams(),
+            # A job that has not passed the position of its full sync has no position of its own yet.
+            (before is None or job.get("position") is not None)
+            and not await connector.pending_streams(),
             f"{label}: the position is kept and no stream waits for a full sync (before {str(before)[:80]}, now {str(job.get('position'))[:80]})",
         )
         await repair()
@@ -136,39 +140,9 @@ async def main():
                 await allow_cdc()
 
         if not ONLY or "agent" in ONLY:
-            section("SQL Server Agent is stopped for 80 seconds while rows are written")
+            section("Nothing is captured for 80 seconds while rows are written")
             await asyncio.sleep(15)
-            sqlh.docker(
-                "exec",
-                be.container,
-                "/opt/mssql/bin/mssql-conf",
-                "set",
-                "sqlagent.enabled",
-                "false",
-                check_=False,
-            )
-            sqlh.docker(
-                "exec",
-                "-u",
-                "root",
-                be.container,
-                "pkill",
-                "-f",
-                "sqlagent",
-                check_=False,
-            )
-            running = await admin.fetch(
-                "SELECT status_desc FROM sys.dm_server_services WHERE servicename LIKE 'SQL Server Agent%'"
-            )
-            agent = await admin.fetchval(
-                "SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE program_name LIKE 'SQLAgent%'"
-            )
-            log(f"agent service: {running}, agent sessions: {agent}")
-            if agent:
-                log(
-                    "the agent could not be stopped inside the running container, its jobs are stopped instead"
-                )
-                await be.stop_capture(db)
+            await be.stop_capture(db)
             stop = rig.writers()
             stopped = await sqlscn.sample_health(connector, 80, 2)
             await stop()
@@ -185,6 +159,77 @@ async def main():
             await rig.clean(
                 "the changes arrive once the capture job runs again", timeout=600
             )
+            await no_resync("capture job")
+
+        if "agent_off" in ONLY:
+            section(
+                "SQL Server is restarted with SQL Server Agent turned off, and rows are written for 90 seconds"
+            )
+
+            async def agent_sessions():
+                return await admin.fetchval(
+                    "SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE program_name LIKE 'SQLAgent%'"
+                )
+
+            def agent(enabled):
+                sqlh.docker(
+                    "exec",
+                    "-u",
+                    "root",
+                    be.container,
+                    "/opt/mssql/bin/mssql-conf",
+                    "set",
+                    "sqlagent.enabled",
+                    "true" if enabled else "false",
+                    check_=False,
+                )
+
+            await asyncio.sleep(15)
+            agent(False)
+            await be.restart(db)
+            admin.close()
+            await asyncio.sleep(20)
+            sessions = await agent_sessions()
+            check(
+                sessions == 0,
+                f"SQL Server runs without its agent after the restart ({sessions} agent sessions)",
+            )
+            if sessions == 0:
+                await rig.streaming_recovers("restart without the agent", timeout=1000)
+                stop = rig.writers()
+                stopped = await sqlscn.sample_health(connector, 90, 2)
+                await stop()
+                job = await connector.streaming_job()
+                check(
+                    job["status"] == "in_progress",
+                    "the streaming job does not fail while the agent does not run",
+                )
+                # A server whose agent never ran has captured nothing, so the stream has no time to measure a lag from.
+                check(
+                    not stopped["caught_up_last"]
+                    and (stopped["lag_max"] is None or stopped["lag_max"] > 30),
+                    f"agent not running: the stream is not caught up, and its lag grows or is unknown ({stopped})",
+                )
+                clean, diffs = await connector.oracle(
+                    db, sqlh.tables(be, list(sqlh.STREAMED)), quiet=True
+                )
+                behind = sum(
+                    len(d.missing) + len(d.stale) + len(d.resurrected) for d in diffs
+                )
+                check(behind > 0, f"the index is behind ({behind} rows differ)")
+                check(
+                    bool(
+                        rig.service.grep(
+                            "has not scanned the transaction log since the server started"
+                        )
+                    ),
+                    "the service warns that the capture job has not scanned since the server started",
+                )
+            agent(True)
+            await be.restart(db)
+            admin.close()
+            await rig.streaming_recovers("restart with the agent", timeout=1000)
+            await rig.clean("the changes arrive once the agent runs again", timeout=900)
             await no_resync("agent")
 
         rig.check_monitor("server failures")

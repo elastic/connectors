@@ -277,6 +277,7 @@ async def main():
             section(
                 f"One transaction of 30,000 rows, above binlog_max_transaction_rows = {BOUND}"
             )
+            position = await connector.position()
             await db.script(
                 [
                     "SET SESSION cte_max_recursion_depth = 1000000",
@@ -303,7 +304,18 @@ async def main():
             await rig.write(rounds=3)
             full_syncs += 1
             await connector.sync("full", timeout=1800)
-            await rig.streaming_recovers("after the full sync")
+            if "gtid" not in (position or {}):
+                # The stream reads the last transactions before the position of the full sync again, this one among them.
+                error = await connector.wait_streaming_error("FLUSH BINARY LOGS", 180)
+                job = await connector.streaming_job()
+                check(
+                    error is not None
+                    and not await connector.pending_streams()
+                    and job["streams"][be.stream("items")]["snapshot"] == "done",
+                    f"file positions: the job fails on the transaction again without asking for another full sync ({str(error or await connector.streaming_error())[:300]})",
+                )
+                await connector.reconfigure(binlog_max_transaction_rows=50000)
+            await rig.streaming_recovers("after the full sync", timeout=1000)
             await rig.write(rounds=3)
             await clean("after the transaction above the bound and a full sync", 300)
 

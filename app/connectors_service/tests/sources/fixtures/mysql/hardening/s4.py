@@ -111,6 +111,14 @@ async def main():
 
     try:
         await rig.first_sync()
+        # With file positions the stream first reads the last transactions before the full sync again. A column change in that time is one that is read late.
+        await rig.write(rounds=3)
+        await clean("before the schema changes")
+        await sqlh.wait_for(
+            "the stream to pass the position of the full sync",
+            connector.position,
+            120,
+        )
 
         if not ONLY or "columns" in ONLY:
             section(
@@ -204,9 +212,28 @@ async def main():
             )
             await rig.write(rounds=5)
             rig.service.start()
-            await rig.streaming_recovers(
-                "column changes read late", full_sync_allowed=metadata != "FULL"
-            )
+            if metadata == "FULL":
+                await rig.streaming_recovers("column changes read late")
+            else:
+                # Without column names in the changes the types of the table as it is now do not line up with the older changes.
+                try:
+                    await sqlh.wait_for(
+                        "the stream of 'wide' to wait for a full sync",
+                        lambda: _pending(connector, be.stream("wide")),
+                        180,
+                    )
+                except TimeoutError:
+                    pass
+                pending = await connector.pending_streams()
+                check(
+                    pending == [be.stream("wide")],
+                    f"binlog_row_metadata={metadata}: the table whose columns changed asks for a full sync, the others are followed (waiting: {pending}, error: {str(await connector.streaming_error())[:300]})",
+                )
+                full_syncs += 1
+                await connector.sync("full", timeout=1800)
+                await rig.streaming_recovers(
+                    "after the full sync of the late column changes"
+                )
             await clean("column changes read late")
             await fields(
                 "read late",
