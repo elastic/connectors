@@ -140,3 +140,5 @@ PostgreSQL 13 to 18. `pg_current_snapshot`, `pg_snapshot_xmin` and `pg_snapshot_
 - Documents of a new table appear in key order while the snapshot runs. Until it is done the index has part of the table.
 - A snapshot after a primary key change leaves the documents with the old ids in the index until the sweep at its end.
 - The wait for open transactions counts transactions of every database of the server, like the slot does.
+- A slot trails the WAL by 20 to 40 seconds also while it is read ([postgresql.md](postgresql.md), "How far the slot trails"). A server that writes more WAL in that time than `max_slot_wal_keep_size` loses the slot during the snapshot. The job then fails, and its next attempt starts the snapshot over with a new slot, again and again with a growing delay, until the setting is raised.
+- The error of a stream that needs a new snapshot still ends with "Run a full sync". The next attempt of the streaming job reads the stream again without one.
