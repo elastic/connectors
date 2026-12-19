@@ -61,6 +61,7 @@ from connectors.sources.postgresql.cdc import (
     KeyBatch,
     LogicalReplication,
     SlotInUseError,
+    SlotWatch,
     StreamedTable,
     StreamingSetupError,
     StreamNotSelectedError,
@@ -302,6 +303,7 @@ class PostgreSQLDataSource(SqlDocumentIds):
             logger_=self._logger,
         )
         self._change_stream = None
+        self._slot_watch = None
 
     def _set_internal_logger(self):
         self.postgresql_client.set_logger(self._logger)
@@ -1057,12 +1059,25 @@ class PostgreSQLDataSource(SqlDocumentIds):
             )
             tables = await self._synced_tables()
             streaming = await self._streaming_snapshot()
+            watch = None
             try:
+                if streaming is not None:
+                    watch = self._slot_watch = SlotWatch(
+                        self._replication, streaming.slot, self._logger
+                    )
+                    await watch.estimate(tables)
                 for table in tables:
                     read_streams.add(self._table_stream(table))
                     async for item in self._snapshot_table(table, streaming):
                         yield item
+                        if watch is None:
+                            continue
+                        if not isinstance(item, Checkpoint):
+                            watch.rows += 1
+                        if watch.due():
+                            await watch.check()
             finally:
+                self._slot_watch = None
                 if streaming is not None:
                     streaming.close()
 
@@ -1075,6 +1090,9 @@ class PostgreSQLDataSource(SqlDocumentIds):
             read_streams, tables_can_be_hidden
         ):
             yield checkpoint
+
+    def health_issues(self):
+        return [] if self._slot_watch is None else self._slot_watch.issues()
 
     async def can_continue_full_sync(self):
         """An interrupted full sync continues only while the replication slot it created can still deliver every change since.
