@@ -66,6 +66,8 @@ CDC_IDLE_CHECKPOINT_SECONDS = 2
 CAPTURE_JOB_CHECK_SECONDS = 60
 # The capture job scans the log every 5 seconds by default.
 CAPTURE_JOB_STALE_SECONDS = 300
+# A capture job that found nothing to capture longer ago than this may have changes it did not capture yet.
+CAPTURE_SCAN_FRESH_SECONDS = 20
 CDC_SUMMARY_SECONDS = 60
 
 
@@ -667,10 +669,10 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 since_poll = 0
                 lsn, committed_at, seconds_ago = await client.cdc_max_lsn()
                 if lsn is not None and committed_at and seconds_ago is not None:
-                    server_time = committed_at.replace(tzinfo=timezone.utc) + timedelta(
-                        seconds=seconds_ago
+                    complete_at, drained = await self._captured_until(
+                        committed_at.replace(tzinfo=timezone.utc), seconds_ago
                     )
-                    captured = (lsn, server_time)
+                    captured = (lsn, complete_at, drained)
                 if lsn is not None and any(
                     table.position.next_lsn <= lsn for table in tables
                 ):
@@ -712,12 +714,32 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 ):
                     table.caught_up_at = captured[1]
             if captured is not None:
-                self._caught_up = all(
+                self._caught_up = captured[2] and all(
                     table.caught_up_at == captured[1] for table in tables
                 )
             yield self._cdc_position()
             await asyncio.sleep(pause)
             since_poll += pause
+
+    async def _captured_until(self, committed_at, seconds_ago):
+        """Until when every committed change is in the change tables, and whether that is now.
+
+        Args:
+            committed_at: The commit time of the last captured transaction.
+            seconds_ago: How long ago that was on the clock of the server.
+        """
+        server_time = committed_at + timedelta(seconds=seconds_ago)
+        if not self._sees_capture_job:
+            return server_time, True
+        scanned, found_nothing = await self.mssql_client.capture_scans()
+        if found_nothing is None:
+            return committed_at, False
+        complete_at = max(server_time - timedelta(seconds=found_nothing), committed_at)
+        # A scan that captured transactions does not say that the log has no more of them.
+        drained = (
+            found_nothing <= scanned and found_nothing <= CAPTURE_SCAN_FRESH_SECONDS
+        )
+        return complete_at, drained
 
     async def _streamed_tables(self):
         """The tables a streaming sync reads, which all need a capture instance and a position."""
