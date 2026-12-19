@@ -832,6 +832,10 @@ class BaseDataSource:
     def streaming_position(self):
         return self._streaming_position
 
+    def health_issues(self):
+        """Names what puts the running sync at risk on the backend, for the health of the job. Asked whenever the job reports."""
+        return []
+
     async def position_saved(self, position):
         """Called during a streaming sync whenever its position was saved.
 
