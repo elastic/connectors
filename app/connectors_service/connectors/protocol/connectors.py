@@ -70,6 +70,9 @@ __all__ = [
     "Sort",
     "SyncJob",
     "CONNECTORS_ACCESS_CONTROL_INDEX_PREFIX",
+    "is_supported_connector",
+    "job_execution_wake_up",
+    "scheduling_wake_up",
 ]
 
 
@@ -150,6 +153,39 @@ class InvalidConnectorSetupError(Exception):
 
 class ProtocolError(Exception):
     pass
+
+
+def is_supported_connector(connector, native_service_types=None, connector_ids=None):
+    """Tells whether a connector, as `_connector/_wait` returns it, is one `supported_connectors` lists."""
+    if connector.get("deleted"):
+        return False
+    if connector.get("id") in (connector_ids or []):
+        return True
+    return (
+        connector.get("service_type") in (native_service_types or [])
+        and connector.get("is_native") is False
+    )
+
+
+def scheduling_wake_up(connector):
+    """Tells whether the scheduler has something to do for a connector right away.
+
+    That is a new connector, a changed configuration or edited sync rules.
+    Handling the connector moves it out of that state.
+    """
+    return (
+        connector.get("status") in (Status.CREATED.value, Status.CONFIGURED.value)
+        or connector.get("filtering_draft_state")
+        == FilteringValidationState.EDITED.value
+    )
+
+
+def job_execution_wake_up(job, job_types):
+    """Tells whether a job can be started or has ended, which frees its connector and a slot."""
+    return job.get("job_type") in job_types and job.get("status") not in (
+        JobStatus.IN_PROGRESS.value,
+        JobStatus.CANCELING.value,
+    )
 
 
 class ConnectorIndex(ESIndex):

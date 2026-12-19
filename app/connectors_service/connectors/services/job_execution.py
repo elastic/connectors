@@ -3,15 +3,19 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+import functools
 from functools import cached_property
 
 from connectors.es.client import License
 from connectors.es.index import DocumentNotFoundError
+from connectors.es.index_watcher import IndexWatcher, Watch
 from connectors.es.license import requires_platinum_license
 from connectors.protocol import (
     ConnectorIndex,
     DataSourceError,
     SyncJobIndex,
+    is_supported_connector,
+    job_execution_wake_up,
 )
 from connectors.services.base import BaseService, RecentFailures
 from connectors.sync_job_runner import SyncJobRunner
@@ -29,6 +33,10 @@ class JobExecutionService(BaseService):
         )
         self.source_list = config["sources"]
         self.sync_job_pool = ConcurrentTasks(max_concurrency=self.max_concurrency)
+        self._supported_connector_ids = set(self.connectors.keys())
+        self._other_connector_ids = set()
+        self._unseen_connector_ids = set()
+        self._job_of_supported_connector = False
         self._failed_jobs = RecentFailures()
 
     def stop(self):
@@ -53,6 +61,66 @@ class JobExecutionService(BaseService):
 
     def should_execute(self, connector, sync_job):
         raise NotImplementedError()
+
+    @property
+    def _watched_job_types(self):
+        job_types = self.job_types
+        return job_types if isinstance(job_types, list) else [str(job_types)]
+
+    def _wake_up(self, native_service_types, connector_ids, connectors, sync_jobs):
+        # A job only names its connector, so we keep the ids of the connectors we handle and of the ones we don't.
+        for connector in connectors:
+            self._remember(
+                connector["id"],
+                is_supported_connector(connector, native_service_types, connector_ids),
+            )
+        connector_ids_of_jobs = {
+            job.get("connector_id")
+            for job in sync_jobs
+            if job_execution_wake_up(job, self._watched_job_types)
+        }
+        # A poll without a pending job reads no connectors, so we find out about the connector of a job when we first see it.
+        self._unseen_connector_ids = (
+            connector_ids_of_jobs
+            - self._supported_connector_ids
+            - self._other_connector_ids
+        )
+        self._job_of_supported_connector = bool(
+            connector_ids_of_jobs & self._supported_connector_ids
+        )
+        return self._job_of_supported_connector or bool(self._unseen_connector_ids)
+
+    async def _woken_for_other_connectors(self, native_service_types, connector_ids):
+        """Tells whether the jobs that ended the wait all belong to connectors we don't handle."""
+        unseen, self._unseen_connector_ids = self._unseen_connector_ids, set()
+        if not unseen:
+            return False
+        supported = await self._read_supported_connector_ids(
+            native_service_types, connector_ids
+        )
+        for connector_id in unseen:
+            self._remember(connector_id, connector_id in supported)
+        return not self._job_of_supported_connector and not unseen.intersection(
+            supported
+        )
+
+    async def _read_supported_connector_ids(self, native_service_types, connector_ids):
+        supported = [
+            connector.id
+            async for connector in self.connector_index.supported_connectors(
+                native_service_types=native_service_types,
+                connector_ids=connector_ids,
+            )
+        ]
+        self._supported_connector_ids.update(supported)
+        return supported
+
+    def _remember(self, connector_id, supported):
+        known, other = self._supported_connector_ids, self._other_connector_ids
+        if not supported:
+            known, other = other, known
+        known.add(connector_id)
+        other.discard(connector_id)
 
     async def _sync(self, sync_job):
         if sync_job.service_type not in self.source_list:
@@ -108,6 +176,29 @@ class JobExecutionService(BaseService):
         else:
             self._failed_jobs.watch(sync_job.id, task)
 
+    async def _poll(self, native_service_types, connector_ids):
+        self.logger.debug(
+            f"Polling every {self.idling} seconds for {self.display_name}"
+        )
+        # We read the connectors once a job shows up so a poll without work is a single search.
+        if not (
+            native_service_types or connector_ids
+        ) or not await self.sync_job_index.has_pending_jobs(self.job_types):
+            return
+        supported_connector_ids = await self._read_supported_connector_ids(
+            native_service_types, connector_ids
+        )
+        if len(supported_connector_ids) == 0:
+            self.logger.debug(
+                f"There's no supported connectors found with native service types [{', '.join(native_service_types)}] or connector ids [{', '.join(connector_ids)}]"
+            )
+            return
+        async for sync_job in self.sync_job_index.pending_jobs(
+            connector_ids=supported_connector_ids,
+            job_types=self.job_types,
+        ):
+            await self._sync(sync_job)
+
     async def _run(self):
         self.connector_index = ConnectorIndex(self.es_config)
         self.sync_job_index = SyncJobIndex(self.es_config)
@@ -124,49 +215,49 @@ class JobExecutionService(BaseService):
 
         connector_ids = list(self.connectors.keys())
 
+        self.index_watcher = IndexWatcher(
+            self.es_config,
+            self.service_config,
+            Watch(
+                relevant=functools.partial(
+                    self._wake_up, native_service_types, connector_ids
+                ),
+                connector_ids=tuple(connector_ids),
+                service_types=tuple(native_service_types),
+                job_types=tuple(self._watched_job_types),
+            ),
+            self.logger,
+            sleep=lambda seconds: self._sleeps.sleep(seconds),
+        )
+
         self.logger.info(
             f"{self.display_name.capitalize()} service started, listening to events from {self.es_config['host']}"
         )
 
         try:
             while self.running:
-                idling = self.idling
+                failed = False
                 try:
-                    self.logger.debug(
-                        f"Polling every {self.idling} seconds for {self.display_name}"
-                    )
-                    # We read the connectors once a job shows up so a poll without work is a single search.
-                    if (
-                        native_service_types or connector_ids
-                    ) and await self.sync_job_index.has_pending_jobs(self.job_types):
-                        supported_connector_ids = [
-                            connector.id
-                            async for connector in self.connector_index.supported_connectors(
-                                native_service_types=native_service_types,
-                                connector_ids=connector_ids,
-                            )
-                        ]
-                        if len(supported_connector_ids) == 0:
-                            self.logger.debug(
-                                f"There's no supported connectors found with native service types [{', '.join(native_service_types)}] or connector ids [{', '.join(connector_ids)}]"
-                            )
-                        else:
-                            async for sync_job in self.sync_job_index.pending_jobs(
-                                connector_ids=supported_connector_ids,
-                                job_types=self.job_types,
-                            ):
-                                await self._sync(sync_job)
+                    if not await self._woken_for_other_connectors(
+                        native_service_types, connector_ids
+                    ):
+                        await self._poll(native_service_types, connector_ids)
                 except Exception as e:
                     self.logger.error(e, exc_info=True)
                     self.raise_if_spurious(e)
-                    idling = self.idling_after_error
+                    failed = True
 
                 # Immediately break instead of sleeping
                 if not self.running:
                     break
-                await self._sleeps.sleep(idling)
+                if failed:
+                    await self._sleeps.sleep(self.idling_after_error)
+                else:
+                    self._unseen_connector_ids = set()
+                    await self.index_watcher.wait(self.idling)
         finally:
             await self.sync_job_pool.join()
+            await self.index_watcher.close()
             if self.connector_index is not None:
                 self.connector_index.stop_waiting()
                 await self.connector_index.close()

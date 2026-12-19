@@ -111,6 +111,8 @@ def _default_config():
             "idling": 3,
             "idling_after_error": 30,
             "data_source_check_interval": 30,
+            "wait_for_changes": True,
+            "wait_for_changes_min_interval": 1,
             "heartbeat": 300,
             "preflight_max_attempts": 10,
             "preflight_idle": 30,

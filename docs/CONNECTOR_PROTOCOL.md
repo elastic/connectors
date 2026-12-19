@@ -516,6 +516,19 @@ The connector should also sync data for connectors:
 - Sync with the data source and index resulting documents into the correct index.
 - Log jobs to `.elastic-connectors-sync-jobs`.
 
+**How the connector service learns about work**
+
+The connector service reads `.elastic-connectors` and `.elastic-connectors-sync-jobs` every `service.idling` seconds (30 by default). Between two reads it holds a `POST _connector/_wait` request open, when Elasticsearch has that endpoint. The request returns the connectors and sync jobs written since the last one, and the service reads again as soon as one of them is a document it has to act on:
+
+| Service | Wakes up for |
+|---|---|
+| Job scheduling | a new connector, a changed configuration, edited sync rules |
+| Job execution (content, access control) | a new or suspended job, a job that ended |
+
+The request needs the `monitor_connector` cluster privilege. Without the endpoint or the privilege, or with `service.wait_for_changes: false`, the service only polls every `service.idling` seconds. Scheduled syncs, heartbeats and everything else that depends on time are found by the regular poll. See [Waiting for changes in the connector indices](./WAIT_FOR_CHANGES.md).
+
+A connector that does not use this framework can do the same, or poll on an interval.
+
 **Sequence diagram (content syncs)**:
 ```mermaid
 sequenceDiagram

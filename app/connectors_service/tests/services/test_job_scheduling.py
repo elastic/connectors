@@ -16,6 +16,7 @@ from elasticsearch import ConflictError
 from connectors.config import load_config
 from connectors.es.client import License
 from connectors.es.index import DocumentNotFoundError
+from connectors.es.index_watcher import IndexWatcher
 from connectors.protocol import (
     DataSourceError,
     JobTriggerMethod,
@@ -36,6 +37,24 @@ from tests.services.test_base import (
 )
 
 JOB_TYPES = [JobType.FULL, JobType.ACCESS_CONTROL]
+
+
+def end(service):
+    # `stop()` in a wait cancels the service the way a signal does, these tests look at a run that ends by itself.
+    service.running = False
+
+
+@pytest.fixture(autouse=True)
+def sleep_between_polls():
+    """The tests here are about the polls. `test_index_watching.py` has the waiting in between."""
+
+    def _watcher(es_config, service_config, *args, **kwargs):
+        return IndexWatcher(
+            es_config, service_config | {"wait_for_changes": False}, *args, **kwargs
+        )
+
+    with patch("connectors.services.job_scheduling.IndexWatcher", _watcher):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -783,7 +802,7 @@ async def test_successful_poll_waits_for_idling(connector_index_mock, set_env):
     service = create_service(JobSchedulingService, config_file=CONFIG_FILE)
     service.idling = 3
     service.idling_after_error = 30
-    service._sleeps.sleep = AsyncMock(side_effect=lambda _: service.stop())
+    service._sleeps.sleep = AsyncMock(side_effect=lambda _: end(service))
 
     await service.run()
 
@@ -872,7 +891,7 @@ async def test_close_failure_does_not_fail_a_check_that_passed(
 def stop_after_polls(service, polls):
     def _sleep(_):
         if service._sleeps.sleep.await_count >= polls:
-            service.stop()
+            end(service)
 
     service._sleeps.sleep = AsyncMock(side_effect=_sleep)
 

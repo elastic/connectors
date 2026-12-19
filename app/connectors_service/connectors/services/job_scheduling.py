@@ -19,6 +19,7 @@ from connectors_sdk.filtering.validation import FilteringValidationState
 
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
+from connectors.es.index_watcher import IndexWatcher, Watch
 from connectors.protocol import (
     ConnectorIndex,
     DataSourceError,
@@ -28,6 +29,8 @@ from connectors.protocol import (
     ServiceTypeNotSupportedError,
     Status,
     SyncJobIndex,
+    is_supported_connector,
+    scheduling_wake_up,
 )
 from connectors.services.base import BaseService, RecentFailures
 from connectors.utils import ConcurrentTasks, get_source_klass
@@ -239,13 +242,32 @@ class JobSchedulingService(BaseService):
             self.logger.debug("No service types configured")
         connector_ids = list(self.connectors.keys())
 
+        def _wake_up(connectors, _sync_jobs):
+            return any(
+                is_supported_connector(connector, native_service_types, connector_ids)
+                and scheduling_wake_up(connector)
+                for connector in connectors
+            )
+
+        self.index_watcher = IndexWatcher(
+            self.es_config,
+            self.service_config,
+            Watch(
+                relevant=_wake_up,
+                connector_ids=tuple(connector_ids),
+                service_types=tuple(native_service_types),
+            ),
+            self.logger,
+            sleep=lambda seconds: self._sleeps.sleep(seconds),
+        )
+
         self.logger.info(
             f"Job Scheduling Service started, listening to events from {self.es_config['host']}"
         )
 
         try:
             while self.running:
-                idling = self.idling
+                failed = False
                 try:
                     self.logger.debug(
                         f"Polling every {self.idling} seconds for Job Scheduling"
@@ -284,15 +306,19 @@ class JobSchedulingService(BaseService):
                 except Exception as e:
                     self.logger.error(e, exc_info=True)
                     self.raise_if_spurious(e)
-                    idling = self.idling_after_error
+                    failed = True
 
                 # Immediately break instead of sleeping
                 await self.schedule_tasks_pool.join()
                 if not self.running:
                     break
                 self.last_wake_up_time = datetime.now(timezone.utc)
-                await self._sleeps.sleep(idling)
+                if failed:
+                    await self._sleeps.sleep(self.idling_after_error)
+                else:
+                    await self.index_watcher.wait(self.idling)
         finally:
+            await self.index_watcher.close()
             if self.connector_index is not None:
                 self.connector_index.stop_waiting()
                 await self.connector_index.close()
