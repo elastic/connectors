@@ -125,12 +125,16 @@ def stream_definition(name, key=None, cursor_field=None, sync_mode=SYNC_MODE_STR
     ).hexdigest()
 
 
-def wanted_definitions(connector):
-    """The definition of every stream the connector selects for streaming, `None` for a connector without a selection, which streams the streams a full sync prepared."""
+def wanted_definitions(connector, keys=None):
+    """The definition of every stream the connector selects for streaming, `None` for a connector without a selection, which streams the streams a full sync prepared.
+
+    `keys` are the primary keys by stream, those of the catalog unless given.
+    """
     selected = connector.selected_streams
     if selected is None:
         return None
-    keys = _catalog_keys(connector)
+    if keys is None:
+        keys = _catalog_keys(connector)
     return {
         stream["name"]: stream_definition(
             stream["name"],
@@ -332,6 +336,10 @@ def plan_refresh(job, connector, source_klass, forget=False):
         # A cursor without a completed full sync does not say which streams there are.
         names = job.streams if snapshot_id is None else states
         wanted = {name: stream_definition(name, keys.get(name)) for name in names}
+        undiscovered = {name: stream_definition(name) for name in names}
+    else:
+        # What the streams are for a catalog that lists none of them.
+        undiscovered = wanted_definitions(connector, keys={}) or {}
     # A stream joins with the snapshot of a full sync the job has not seen. One that is selected later waits for the next.
     unseen = not forget and snapshot_id not in {
         snapshot_of(stream) for stream in job.streams.values()
@@ -352,6 +360,14 @@ def plan_refresh(job, connector, source_klass, forget=False):
         if stream is None and not (unseen and name in states):
             added.append(name)
             entry = pending_stream(definition, snapshot_id)
+        elif (
+            stream is not None
+            and stream.get("definition") == undiscovered[name]
+            and definition != undiscovered[name]
+            and not forget
+        ):
+            # The stream got its entry before the catalog listed it, which is no change of its key.
+            entry = stream | {"definition": definition}
         elif stream is not None and stream.get("definition") != definition:
             redefined.append(name)
             entry = pending_stream(definition, snapshot_id)

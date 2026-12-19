@@ -796,7 +796,11 @@ async def test_stream_whose_definition_changed_waits_for_a_new_snapshot(
         *STREAMING,
         {"name": "u", "sync_mode": "streaming"},
     ]
-    stored_position(connector_index, 0, streams=(STREAM, "u"), position={"offset": 3})
+    job = stored_position(
+        connector_index, 0, streams=(STREAM, "u"), position={"offset": 3}
+    )
+    # The catalog listed the stream with the key `id` when it got its snapshot.
+    job["streams"]["u"]["definition"] = stream_definition("u", ["id"])
     connector_index.source["catalog"] = {
         "streams": [{"name": "u", "primary_key": ["id", "tenant"]}]
     }
