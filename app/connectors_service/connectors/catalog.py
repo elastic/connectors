@@ -37,8 +37,11 @@ from connectors_sdk.source import BaseDataSource
 from connectors_sdk.utils import iso_utc
 from elasticsearch import ApiError
 
-DEFAULT_DISCOVERY_INTERVAL = 300
-DEFAULT_MISSING_STREAM_DISCOVERIES = 3
+from connectors.config import (
+    DEFAULT_CATALOG_DISCOVERY_INTERVAL,
+    DEFAULT_CATALOG_MISSING_STREAM_DISCOVERIES,
+)
+
 UNREADABLE = "unreadable"
 NOT_DISCOVERED = (
     "The data source did not report the stream, it was removed or cannot be read"
@@ -101,8 +104,8 @@ class CatalogPublisher:
 
     def __init__(
         self,
-        interval=DEFAULT_DISCOVERY_INTERVAL,
-        missing_stream_discoveries=DEFAULT_MISSING_STREAM_DISCOVERIES,
+        interval=DEFAULT_CATALOG_DISCOVERY_INTERVAL,
+        missing_stream_discoveries=DEFAULT_CATALOG_MISSING_STREAM_DISCOVERIES,
     ):
         self.interval = interval
         self.missing_stream_discoveries = missing_stream_discoveries

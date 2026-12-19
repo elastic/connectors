@@ -15,12 +15,13 @@ import functools
 import time
 from datetime import datetime, timezone
 
+from connectors_sdk.catalog import SYNC_MODE_STREAMING
 from connectors_sdk.filtering.validation import FilteringValidationState
 
-from connectors.catalog import (
-    DEFAULT_DISCOVERY_INTERVAL,
-    DEFAULT_MISSING_STREAM_DISCOVERIES,
-    CatalogPublisher,
+from connectors.catalog import CatalogPublisher
+from connectors.config import (
+    DEFAULT_CATALOG_DISCOVERY_INTERVAL,
+    DEFAULT_CATALOG_MISSING_STREAM_DISCOVERIES,
 )
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
@@ -42,9 +43,16 @@ from connectors.services.base import BaseService, RecentFailures
 from connectors.utils import ConcurrentTasks, get_source_klass
 
 
-def streaming_settings(streaming_scheduling):
+def streaming_settings(streaming_scheduling, selected_streams):
     """What a user changes about streaming and expects the scheduler to act on at once."""
-    return (streaming_scheduling.get("enabled", False) is True,)
+    selected = None
+    if isinstance(selected_streams, list):
+        selected = sorted(
+            (str(stream.get("name")), str(stream.get("cursor_field") or ""))
+            for stream in selected_streams
+            if stream.get("sync_mode") == SYNC_MODE_STREAMING
+        )
+    return (streaming_scheduling.get("enabled", False) is True, selected)
 
 
 class JobSchedulingService(BaseService):
@@ -75,11 +83,11 @@ class JobSchedulingService(BaseService):
         self.schedule_tasks_pool = ConcurrentTasks(max_concurrency=self.max_concurrency)
         self.catalog_publisher = CatalogPublisher(
             self.service_config.get(
-                "catalog_discovery_interval", DEFAULT_DISCOVERY_INTERVAL
+                "catalog_discovery_interval", DEFAULT_CATALOG_DISCOVERY_INTERVAL
             ),
             self.service_config.get(
                 "catalog_missing_stream_discoveries",
-                DEFAULT_MISSING_STREAM_DISCOVERIES,
+                DEFAULT_CATALOG_MISSING_STREAM_DISCOVERIES,
             ),
         )
 
@@ -90,16 +98,16 @@ class JobSchedulingService(BaseService):
     def _streaming_settings_changed(self, connector):
         """`connector` is a connector as `_connector/_wait` returns it."""
         streaming = (connector.get("scheduling") or {}).get("streaming") or {}
-        return streaming_settings(streaming) != self._streaming_settings.get(
-            connector["id"], streaming_settings({})
-        )
+        return streaming_settings(
+            streaming, connector.get("selected_streams")
+        ) != self._streaming_settings.get(connector["id"], streaming_settings({}, None))
 
     async def _schedule(self, connector):
         # To do some first-time stuff
         just_started = self.first_run
         self.first_run = False
         self._streaming_settings[connector.id] = streaming_settings(
-            connector.streaming_sync_scheduling
+            connector.streaming_sync_scheduling, connector.selected_streams
         )
 
         if self.running is False:
@@ -207,6 +215,15 @@ class JobSchedulingService(BaseService):
         ]
         if connector.last_sync_status != JobStatus.COMPLETED or not positions:
             connector.log_debug("Streaming sync waits for a completed full sync")
+            return
+
+        selected = connector.selected_streams
+        if selected is not None and not any(
+            stream.get("sync_mode") == SYNC_MODE_STREAMING for stream in selected
+        ):
+            connector.log_debug(
+                "Streaming sync waits for a stream that is selected with the sync mode 'streaming'"
+            )
             return
 
         if await self.sync_job_index.streaming_sync_exists(  # pyright: ignore

@@ -3,6 +3,8 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+from dataclasses import replace
+
 from connectors.sources.shared.database.sql_source import (
     DATETIME,
     NUMERIC,
@@ -53,6 +55,12 @@ class MySQLQueries(SqlQueries):
         )
 
     def column(self, name, data_type, column_type, precision, scale, key_position):
+        column = self._column(
+            name, data_type, column_type, precision, scale, key_position
+        )
+        return replace(column, source_type=column_type)
+
+    def _column(self, name, data_type, column_type, precision, scale, key_position):
         data_type = data_type.lower()
         if data_type in INTEGER_TYPES:
             signed = "UNSIGNED" if "unsigned" in column_type.lower() else "SIGNED"

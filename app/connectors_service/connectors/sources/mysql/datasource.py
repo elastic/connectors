@@ -21,6 +21,7 @@ from connectors.sources.shared.database.generic_database import (
     is_wildcard,
 )
 from connectors.sources.shared.database.sql_source import (
+    TABLE_STREAM_PREFIX,
     CheckpointedSqlSource,
     cursor_configuration,
 )
@@ -225,11 +226,7 @@ class MySqlDataSource(CheckpointedSqlSource):
 
                     await self._sleeps.sleep(0)
             else:
-                tables = configured_tables(self.tables)
-                # INFORMATION_SCHEMA only lists the tables the user has a privilege on.
-                tables_can_be_hidden = is_wildcard(tables)
-                if tables_can_be_hidden:
-                    tables = await client.get_all_table_names()
+                tables, tables_can_be_hidden = await self._tables(client)
                 await self._check_table_ids(client, tables)
                 for table in tables:
                     read_streams.add(self._table_stream(table))
@@ -255,13 +252,47 @@ class MySqlDataSource(CheckpointedSqlSource):
             return
 
         async with self.mysql_client() as client:
-            tables = configured_tables(self.tables)
-            if is_wildcard(tables):
-                tables = await client.get_all_table_names()
+            tables, _ = await self._tables(client)
             await self._check_table_ids(client, tables)
             for table in tables:
                 async for item in self._incremental_table(client, table):
                     yield item  # noqa: ASYNC119
+
+    def _selected_tables(self):
+        selected = self.selected_streams()
+        if selected is None:
+            return None
+        return {
+            name.removeprefix(TABLE_STREAM_PREFIX): stream
+            for name, stream in selected.items()
+            if name.startswith(TABLE_STREAM_PREFIX)
+        }
+
+    async def _tables(self, client):
+        """The tables to read, and whether a table that is missing from them can still exist."""
+        selected = self._selected_tables()
+        if selected is None:
+            tables = configured_tables(self.tables)
+            if not is_wildcard(tables):
+                return tables, False
+            # INFORMATION_SCHEMA only lists the tables the user has a privilege on.
+            return await client.get_all_table_names(), True
+
+        if not selected:
+            self._logger.warning(
+                f"None of the selected streams is a table of database '{self.database}'"
+            )
+        readable = set(await client.get_all_table_names())
+        for table in selected.keys() - readable:
+            self._logger.warning(
+                f"Skipping the selected table '{table}', it does not exist or user '{self.configuration['user']}' may not read it"
+            )
+        return [table for table in selected if table in readable], True
+
+    async def discover(self):
+        """Every table of the database the user may read and that has a primary key is a stream."""
+        async with self.mysql_client() as client:
+            return await self._table_streams(client, await client.get_all_table_names())
 
     def _id_prefix(self, tables):
         return "_".join(sorted(tables))

@@ -27,7 +27,7 @@ The service applies its own rule to the returned documents. If one matches, it r
 
 | Service | Asks for | Wakes up for |
 |---|---|---|
-| Job scheduling | its connectors | a connector with status `created` or `configured`, with edited sync rules, or whose `scheduling.streaming.enabled` changed |
+| Job scheduling | its connectors | a connector with status `created` or `configured`, with edited sync rules, or whose `scheduling.streaming.enabled` or streams selected for streaming changed |
 | Content sync job execution | its connectors and their `full`, `incremental` and `streaming` jobs | a `full` or `incremental` job that is not `in_progress` or `canceling`, and a `streaming` job that stopped |
 | Access control sync job execution | its connectors and their `access_control` jobs | a job that is not `in_progress` or `canceling` |
 | Streaming sync job execution | its connectors and their `streaming`, `full` and `incremental` jobs | a `streaming` job that is `pending` or `suspended`, and a `full` or `incremental` job that ended |
@@ -48,7 +48,7 @@ A streaming job and the content syncs of its connector take turns, see [STREAMIN
 - The content service wakes up for a streaming job that is `suspended`, `canceled` or `error`, because a content sync does not start while the streaming job runs.
 - A running streaming job reports every few seconds. These writes keep the status `in_progress` and wake no service up. Each one costs the services that ask for the job one request, at most once per `service.wait_for_changes_min_interval`.
 
-The scheduler wakes up when `scheduling.streaming.enabled` of a connector is turned on or off. It remembers the value it last acted on per connector, and the answer holds `scheduling` of the connectors that were written to. It wakes up when one differs. Its own writes, heartbeats and sync bookkeeping leave the value as it is.
+The scheduler wakes up when `scheduling.streaming.enabled` of a connector is turned on or off, and when the streams in `selected_streams` with the sync mode `streaming` change. It remembers the values it last acted on per connector, and the answer holds `scheduling` and `selected_streams` of the connectors that were written to. It wakes up when one differs. Its own writes, heartbeats and sync bookkeeping leave the values as they are.
 
 The regular poll finds what depends on time passing: a streaming job whose worker stopped reporting is taken over at the first poll after 60 seconds without a report. The scheduler creates the streaming job of a connector at the first poll after its full sync completed.
 

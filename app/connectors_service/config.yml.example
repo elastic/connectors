@@ -286,6 +286,16 @@
 #service.heartbeat: 300
 #
 #
+##  The interval (in seconds) to discover the streams of a connected connector again.
+##    The streams are also discovered when the connector has no catalog and when its configuration changes.
+#service.catalog_discovery_interval: 300
+#
+#
+##  The number of discoveries in a row a stream can be missing from before it leaves the catalog.
+##    Until then its entry stays, marked as unreadable.
+#service.catalog_missing_stream_discoveries: 3
+#
+#
 ##  The maximum number of retries for pre-flight check.
 #service.preflight_max_attempts: 10
 #

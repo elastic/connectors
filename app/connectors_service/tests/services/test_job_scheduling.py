@@ -1104,9 +1104,12 @@ async def test_state_is_kept_when_the_poll_fails(
     assert set(service._data_source_checks) == {"1"}
 
 
-def streaming_connector(position=None, last_sync_status=JobStatus.COMPLETED):
+def streaming_connector(
+    position=None, last_sync_status=JobStatus.COMPLETED, selected_streams=None
+):
     connector = mock_connector(service_type="fake_streaming")
     connector.id = "1"
+    connector.selected_streams = selected_streams
     connector.streaming_sync_scheduling = {"enabled": True}
     connector.last_sync_status = last_sync_status
     connector.sync_cursor = {
@@ -1143,6 +1146,27 @@ async def test_streaming_sync_is_created_after_a_full_sync_stored_a_position(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "selected_streams, created",
+    [
+        (None, True),
+        ([], False),
+        ([{"name": "t", "sync_mode": "streaming"}], True),
+        ([{"name": "t", "sync_mode": "full"}], False),
+    ],
+)
+async def test_streaming_sync_is_only_created_for_a_selection_with_a_streaming_stream(
+    sync_job_index_mock, selected_streams, created, set_env
+):
+    connector = streaming_connector(
+        position={"offset": 1}, selected_streams=selected_streams
+    )
+    await keep_streaming_alive(connector, sync_job_index_mock, False)
+
+    assert sync_job_index_mock.create.await_count == int(created)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "position, last_sync_status, streaming_job_exists",
     [
         (None, JobStatus.COMPLETED, False),
@@ -1162,10 +1186,14 @@ async def test_streaming_sync_is_not_created(
 @pytest.mark.asyncio
 async def test_scheduling_a_connector_remembers_its_streaming_settings(set_env):
     connector = streaming_connector()
+    connector.selected_streams = [
+        {"name": "orders", "sync_mode": "streaming", "cursor_field": "updated_at"},
+        {"name": "users", "sync_mode": "full"},
+    ]
     connector.prepare = AsyncMock(side_effect=DocumentNotFoundError())
     service = JobSchedulingService(load_config(CONFIG_FILE))
     service.running = True
 
     await service._schedule(connector)
 
-    assert service._streaming_settings == {"1": (True,)}
+    assert service._streaming_settings == {"1": (True, [("orders", "updated_at")])}
