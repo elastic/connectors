@@ -44,6 +44,8 @@ FLUSH_DELAY = 0.2
 BUSY_POSITION_SECONDS = 1
 IDLE_POSITION_SECONDS = 2
 STATUS_INTERVAL = 10
+# A WAL sender that stays behind the WAL of its server for this long is waiting for something.
+SENDER_STALL_SECONDS = 20
 RETRY_INTERVAL = 2
 MAX_RETRY_INTERVAL = 30
 
@@ -474,6 +476,18 @@ class LogicalReplication:
             )
         return None
 
+    async def wal_end(self):
+        """How far the log of the server reaches, `None` if it does not tell."""
+        ((wal_end,),) = await self._rows(self._client.queries.wal_end())
+        return None if wal_end is None else parse_lsn(wal_end)
+
+    async def standby_slots(self):
+        """The value of synchronized_standby_slots, empty before PostgreSQL 17."""
+        ((standby_slots,),) = await self._rows(
+            self._client.queries.synchronized_standby_slots()
+        )
+        return standby_slots or ""
+
     async def wal_sender_timeout(self):
         """Seconds after which the server ends a replication connection that does not report, 0 if it never does."""
         ((milliseconds,),) = await self._rows(self._client.queries.wal_sender_timeout())
@@ -803,6 +817,8 @@ class ChangeStream:
         self._silence_limit = network_timeout
         self._opened = False
         self._backend_pid = None
+        # Where the WAL sender was when the server had more WAL: (lsn, monotonic time, clock of the server, warned).
+        self._behind = None
         state = tables[0].state
         self._system = state.get("system")
         # The timeline the positions are on. It changes when the server was promoted after them.
@@ -921,6 +937,47 @@ class ChangeStream:
         finally:
             self.close()
 
+    async def _sender_waits(self, keepalive):
+        """Whether the WAL sender stays where it is although the server has WAL after it.
+
+        A sender that waits, for example for the standbys of synchronized_standby_slots, answers with
+        keepalives like one that sent everything.
+        """
+        try:
+            wal_end = await self._replication.wal_end()
+        except (DBAPIError, OSError) as e:
+            self._logger.debug(f"Could not read the end of the WAL: {e}")
+            return False
+        if wal_end is None or wal_end <= keepalive.wal_end:
+            self._behind = None
+            return False
+        if self._behind is None or self._behind[0] != keepalive.wal_end:
+            self._behind = (
+                keepalive.wal_end,
+                time.monotonic(),
+                keepalive.server_time,
+                False,
+            )
+            return False
+        lsn, since, _, warned = self._behind
+        waited = time.monotonic() - since
+        if waited < SENDER_STALL_SECONDS:
+            return False
+        if not warned:
+            self._behind = (*self._behind[:3], True)
+            standby_slots = await self._replication.standby_slots()
+            reason = (
+                f" synchronized_standby_slots is '{standby_slots}': a failover slot gets no change before these slots have it. "
+                "Check that each of them exists on this server and that its standby is connected."
+                if standby_slots
+                else ""
+            )
+            self._logger.warning(
+                f"PostgreSQL has sent nothing after {format_lsn(lsn)} for {int(waited)} seconds although its WAL reaches {format_lsn(wal_end)}: "
+                f"the stream is behind and waits for the server.{reason}"
+            )
+        return True
+
     def _drain(self, pending):
         batches = [
             KeyBatch(self._tables[oid], list(keys)) for oid, keys in pending.items()
@@ -968,8 +1025,17 @@ class ChangeStream:
                 # Nothing that commits before the end of the WAL the server has read is still to come.
                 if not in_transaction:
                     received = max(received, message.wal_end)
-                    source_time = message.server_time
-                    caught_up = True
+                    if await self._sender_waits(message):
+                        # The lag counts from when the sender was first seen behind.
+                        seen = self._behind[2]  # pyright: ignore[reportOptionalSubscript]
+                        if seen is not None and (
+                            source_time is None or source_time > seen
+                        ):
+                            source_time = seen
+                        caught_up = False
+                    else:
+                        source_time = message.server_time
+                        caught_up = True
                 if message.reply_requested:
                     self._send_status()
                 continue

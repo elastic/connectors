@@ -127,7 +127,7 @@ A position is only taken at the end of a transaction: the `end_lsn` of its `Comm
 
 When no streamed table changes, PostgreSQL sends keepalive messages with the end of the WAL it has read. Outside a transaction that is a valid position too, and the connector yields it. Without this an idle stream would pin the WAL that other tables and databases write.
 
-While the last message of the server is such a keepalive, the stream is caught up and `sync_health.lag_seconds` is 0. `sync_health.source_time` is the clock of that keepalive, so it shows when PostgreSQL was last heard from.
+While the last message of the server is such a keepalive, the stream is caught up and `sync_health.lag_seconds` is 0. `sync_health.source_time` is the clock of that keepalive, so it shows when PostgreSQL was last heard from. A keepalive names the WAL the sender has read, which is not the end of the WAL while the sender waits: with `synchronized_standby_slots` it sends nothing to a failover slot before the listed slots have it, also when one of them does not exist on a promoted server. The stream compares each keepalive with the end of the WAL. A sender that stays behind it for 20 seconds is not caught up, the lag counts from when it was first seen behind, and one warning names the position and the setting.
 
 The slot only advances when the connector sends a standby status update, and the connector only reports positions that the framework saved: `position_saved` passes the saved LSN on as the flushed position. A status update is sent on every save, every 10 seconds, and when the server asks for one, always with the last saved LSN. `confirmed_flush_lsn` of the slot is therefore never ahead of `position` on the streaming job, and a job that dies loses nothing.
 
@@ -155,7 +155,7 @@ A synchronized failover slot is decided on the server the job reached after the 
 
 1. `pg_replication_slots.failover` is true for the slot. The column exists from PostgreSQL 17.
 2. `pg_replication_slots.synced` is true for the slot: this server received the slot from the old primary while it was a standby (`sync_replication_slots`). The flag stays set after the promotion.
-3. `synchronized_standby_slots` is not empty. With it a primary does not send a change to a failover slot before the listed standbys have it. The connector can only read the setting of the promoted server and takes it as the configuration of both, so set it on every server that can become primary.
+3. `synchronized_standby_slots` is not empty. With it a primary does not send a change to a failover slot before the listed standbys have it. The connector can only read the setting of the promoted server and takes it as the configuration of both, so set it on every server that can become primary. A promoted server then waits for those slots too: until each of them exists there and its standby is connected, the stream gets no change and reports a growing lag.
 
 On PostgreSQL 13 to 16 there is no failover slot, so every timeline change needs a full sync, also where an extension or a managed service copied the slot.
 
