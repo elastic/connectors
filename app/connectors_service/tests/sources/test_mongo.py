@@ -3,7 +3,6 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
-import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
 from unittest import mock
@@ -26,6 +25,9 @@ from bson.errors import InvalidBSON
 from connectors_sdk.filtering.validation import Filter, InvalidFilteringError
 from connectors_sdk.source import ConfigurableFieldValueError
 from elastic_transport import JsonSerializer
+from pymongo import AsyncMongoClient
+from pymongo.asynchronous.collection import AsyncCollection
+from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import OperationFailure
 
 from connectors.sources.mongo import MongoAdvancedRulesValidator, MongoDataSource
@@ -34,6 +36,18 @@ from tests.sources.support import create_source
 
 DEFAULT_DATABASE = "db"
 DEFAULT_COLLECTION = "col"
+
+
+class AsyncCursorMock(AsyncIterator):
+    def __init__(self, items, reusable=False):
+        super().__init__(items=items, reusable=reusable)
+        self.closed = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        self.closed = True
 
 
 @asynccontextmanager
@@ -255,7 +269,7 @@ def build_resp():
     class Docs(dict):
         def __init__(self):
             self["cursor"] = self
-            self["id"] = "1234"
+            self["id"] = 0
             self["firstBatch"] = [doc1, doc2]
             self["nextBatch"] = []
 
@@ -266,12 +280,14 @@ def build_resp():
 
 @pytest.mark.asyncio
 @mock.patch(
-    "pymongo.synchronous.topology.Topology._select_servers_loop",
-    lambda *x: [mock.MagicMock()],
+    "pymongo.asynchronous.topology.Topology._select_servers_loop",
+    new_callable=AsyncMock,
+    return_value=[mock.MagicMock()],
 )
 @mock.patch(
-    "pymongo.synchronous.mongo_client.MongoClient._run_operation",
-    lambda *xi, **kw: build_resp(),
+    "pymongo.asynchronous.mongo_client.AsyncMongoClient._run_operation",
+    new_callable=AsyncMock,
+    side_effect=lambda *args, **kwargs: build_resp(),
 )
 async def test_get_docs(*args):
     async with create_mongo_source() as source:
@@ -284,15 +300,7 @@ async def test_get_docs(*args):
 
 
 @pytest.mark.asyncio
-@mock.patch(
-    "pymongo.synchronous.topology.Topology._select_servers_loop",
-    lambda *x: [mock.MagicMock()],
-)
-@mock.patch(
-    "pymongo.synchronous.mongo_client.MongoClient._run_operation",
-    lambda *xi, **kw: build_resp(),
-)
-async def test_ping_when_called_then_does_not_raise(*args):
+async def test_ping_when_called_then_does_not_raise():
     admin_mock = Mock()
     command_mock = AsyncMock()
     admin_mock.command = command_mock
@@ -305,6 +313,8 @@ async def test_ping_when_called_then_does_not_raise(*args):
     async with create_mongo_source() as source:
         with mock.patch.object(source, "get_client", return_value=MockedClient()):
             await source.ping()
+
+        command_mock.assert_awaited_once_with("ping")
 
 
 @pytest.mark.asyncio
@@ -333,19 +343,18 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_find_present():
         )
 
         with mock.patch.object(source, "get_client") as mock_client:
-            client_mock = mock_client.return_value
-            database_mock = MagicMock()
-            client_mock.__getitem__.return_value = database_mock
+            client_mock = mock_client.return_value = mongo_client()
+            database_mock = client_mock.__getitem__.return_value
 
-            collection_mock = MagicMock()
-            collection_mock.find = AsyncIterator(items=[{"_id": 1}])
-            database_mock.__getitem__.return_value = collection_mock
+            collection_mock = database_mock.__getitem__.return_value
+            collection_mock.find = AsyncCursorMock(items=[{"_id": 1}])
 
             async for _ in source.get_docs(filtering):
                 pass
 
             find_call_kwargs = collection_mock.find.call_kwargs
             assert find_call_kwargs[0] == filtering.get_advanced_rules().get("find")
+            assert collection_mock.find.closed
 
 
 @pytest.mark.asyncio
@@ -386,33 +395,44 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_aggregate_present(
         )
 
         with mock.patch.object(source, "get_client") as mock_client:
-            client_mock = mock_client.return_value
-            database_mock = MagicMock()
-            client_mock.__getitem__.return_value = database_mock
+            client_mock = mock_client.return_value = mongo_client()
+            database_mock = client_mock.__getitem__.return_value
 
-            collection_mock = MagicMock()
-            collection_mock.aggregate = AsyncIterator(items=[{"_id": 1}])
-            database_mock.__getitem__.return_value = collection_mock
+            cursor_mock = AsyncCursorMock(items=[{"_id": 1}])
+            collection_mock = database_mock.__getitem__.return_value
+            collection_mock.aggregate.return_value = cursor_mock
 
             async for _ in source.get_docs(filtering):
                 pass
 
-            aggregate_call_kwargs = collection_mock.aggregate.call_kwargs
-            assert aggregate_call_kwargs[0] == filtering.get_advanced_rules().get(
-                "aggregate"
+            collection_mock.aggregate.assert_awaited_once_with(
+                **filtering.get_advanced_rules().get("aggregate")
             )
+            assert cursor_mock.closed
 
 
-def future_with_result(result):
-    future = asyncio.Future()
-    future.set_result(result)
+def mongo_client(ping_response=None):
+    """A client with the methods of `AsyncMongoClient`, so awaiting one that is no coroutine fails and so does a missing `await`."""
+    client = MagicMock(spec=AsyncMongoClient)
+    client.admin = MagicMock(spec=AsyncDatabase)
+    client.admin.command.return_value = ping_response or {}
+    database = client.__getitem__.return_value = MagicMock(spec=AsyncDatabase)
+    database.__getitem__.return_value = MagicMock(spec=AsyncCollection)
+    return client
 
-    return future
+
+def patch_async(target, **kwargs):
+    return mock.patch(target, new_callable=AsyncMock, **kwargs)
 
 
-LIST_DATABASE_NAMES = "motor.motor_asyncio.AsyncIOMotorClient.list_database_names"
-LIST_COLLECTION_NAMES = "motor.motor_asyncio.AsyncIOMotorDatabase.list_collection_names"
-VALIDATE_COLLECTION = "motor.motor_asyncio.AsyncIOMotorDatabase.validate_collection"
+LIST_DATABASE_NAMES = (
+    "pymongo.asynchronous.mongo_client.AsyncMongoClient.list_database_names"
+)
+LIST_COLLECTION_NAMES = (
+    "pymongo.asynchronous.database.AsyncDatabase.list_collection_names"
+)
+VALIDATE_COLLECTION = "pymongo.asynchronous.database.AsyncDatabase.validate_collection"
+CLIENT_CLASS = "connectors.sources.mongo.datasource.AsyncMongoClient"
 
 
 @pytest.mark.asyncio
@@ -421,10 +441,8 @@ async def test_validate_config_when_database_name_invalid_then_raises_exception(
     configured_database_name = "something"
 
     with (
-        mock.patch(LIST_COLLECTION_NAMES, return_value=future_with_result([])),
-        mock.patch(
-            LIST_DATABASE_NAMES, return_value=future_with_result(server_database_names)
-        ),
+        patch_async(LIST_COLLECTION_NAMES, return_value=[]),
+        patch_async(LIST_DATABASE_NAMES, return_value=server_database_names),
     ):
         async with create_mongo_source(
             database=configured_database_name,
@@ -447,14 +465,12 @@ async def test_validate_config_when_collection_name_invalid_then_raises_exceptio
     configured_collection_name = "third"
 
     with (
-        mock.patch(
-            LIST_DATABASE_NAMES, return_value=future_with_result(server_database_names)
-        ),
-        mock.patch(
+        patch_async(LIST_DATABASE_NAMES, return_value=server_database_names),
+        patch_async(
             LIST_COLLECTION_NAMES,
             side_effect=[
-                future_with_result([]),
-                future_with_result(server_collection_names),
+                [],
+                server_collection_names,
             ],
         ),
     ):
@@ -474,14 +490,14 @@ async def test_validate_config_when_collection_name_invalid_then_raises_exceptio
 @pytest.mark.asyncio
 async def test_validate_config_when_collection_lookup_unauthorized_and_collection_not_listed():
     with (
-        mock.patch(
+        patch_async(
             LIST_COLLECTION_NAMES,
             side_effect=[
                 OperationFailure("Unauthorized"),
-                future_with_result(["first"]),
+                ["first"],
             ],
         ),
-        mock.patch(LIST_DATABASE_NAMES, return_value=future_with_result(["hello"])),
+        patch_async(LIST_DATABASE_NAMES, return_value=["hello"]),
     ):
         async with create_mongo_source(database="hello", collection="second") as source:
             with pytest.raises(ConfigurableFieldValueError) as e:
@@ -493,14 +509,14 @@ async def test_validate_config_when_collection_lookup_unauthorized_and_collectio
 @pytest.mark.asyncio
 async def test_validate_config_when_collection_lookup_unauthorized_and_collection_listed():
     with (
-        mock.patch(
+        patch_async(
             LIST_COLLECTION_NAMES,
             side_effect=[
                 OperationFailure("Unauthorized"),
-                future_with_result(["first", "second"]),
+                ["first", "second"],
             ],
         ),
-        mock.patch(LIST_DATABASE_NAMES, return_value=future_with_result(["hello"])),
+        patch_async(LIST_DATABASE_NAMES, return_value=["hello"]),
     ):
         async with create_mongo_source(database="hello", collection="second") as source:
             await source.validate_config()
@@ -516,7 +532,7 @@ async def test_validate_config_when_collection_lookup_unauthorized_and_collectio
             id="databases-not-listable",
         ),
         pytest.param(
-            [future_with_result(["hello"])],
+            [["hello"]],
             [OperationFailure("Unauthorized"), OperationFailure("Unauthorized")],
             id="collections-not-listable",
         ),
@@ -526,8 +542,8 @@ async def test_validate_config_when_collection_access_unauthorized(
     list_database_names, list_collection_names
 ):
     with (
-        mock.patch(LIST_COLLECTION_NAMES, side_effect=list_collection_names),
-        mock.patch(LIST_DATABASE_NAMES, side_effect=list_database_names),
+        patch_async(LIST_COLLECTION_NAMES, side_effect=list_collection_names),
+        patch_async(LIST_DATABASE_NAMES, side_effect=list_database_names),
     ):
         async with create_mongo_source(database="hello", collection="second") as source:
             with pytest.raises(ConfigurableFieldValueError) as e:
@@ -542,12 +558,12 @@ async def test_validate_config_when_configuration_valid_then_does_not_raise():
     configured_collection_name = "second"
 
     with (
-        mock.patch(
+        patch_async(
             LIST_COLLECTION_NAMES,
-            return_value=future_with_result([configured_collection_name]),
+            return_value=[configured_collection_name],
         ) as list_collection_names,
-        mock.patch(LIST_DATABASE_NAMES) as list_database_names,
-        mock.patch(VALIDATE_COLLECTION) as validate_collection,
+        patch_async(LIST_DATABASE_NAMES) as list_database_names,
+        patch_async(VALIDATE_COLLECTION) as validate_collection,
     ):
         async with create_mongo_source(
             database=configured_database_name,
@@ -755,14 +771,8 @@ async def test_ssl_successful_connection(mock_ssl, certificate_value, tls_insecu
         ssl_enabled=True, ssl_ca=certificate_value, tls_insecure=tls_insecure
     ) as source:
         with (
-            mock.patch(
-                "motor.motor_asyncio.AsyncIOMotorClient.list_database_names",
-                return_value=future_with_result(["db"]),
-            ),
-            mock.patch(
-                "motor.motor_asyncio.AsyncIOMotorDatabase.list_collection_names",
-                return_value=future_with_result(["col"]),
-            ),
+            patch_async(LIST_DATABASE_NAMES, return_value=["db"]),
+            patch_async(LIST_COLLECTION_NAMES, return_value=["col"]),
         ):
             await source.validate_config()
 
@@ -783,15 +793,12 @@ async def test_get_client_when_pass_conflicting_values(host_value, ssl_value):
 
 @pytest.mark.asyncio
 async def test_one_client_serves_ping_validate_config_and_get_docs():
-    client = MagicMock()
-    client.admin.command = AsyncMock()
+    client = mongo_client()
     database = client.__getitem__.return_value
-    database.list_collection_names = AsyncMock(return_value=[DEFAULT_COLLECTION])
-    database.__getitem__.return_value.find = AsyncIterator(items=[{"_id": 1}])
+    database.list_collection_names.return_value = [DEFAULT_COLLECTION]
+    database.__getitem__.return_value.find = AsyncCursorMock(items=[{"_id": 1}])
 
-    with mock.patch(
-        "connectors.sources.mongo.datasource.AsyncIOMotorClient", return_value=client
-    ) as client_class:
+    with mock.patch(CLIENT_CLASS, return_value=client) as client_class:
         async with create_mongo_source() as source:
             await source.ping()
             await source.validate_config()
@@ -801,30 +808,25 @@ async def test_one_client_serves_ping_validate_config_and_get_docs():
             client.close.assert_not_called()
 
     assert docs == [{"_id": 1}]
-    client.close.assert_called_once()
+    client.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_close_closes_the_client_once():
-    client = MagicMock()
-    client.admin.command = AsyncMock()
+    client = mongo_client()
 
-    with mock.patch(
-        "connectors.sources.mongo.datasource.AsyncIOMotorClient", return_value=client
-    ):
+    with mock.patch(CLIENT_CLASS, return_value=client):
         async with create_mongo_source() as source:
             await source.ping()
             await source.close()
             await source.close()
 
-    client.close.assert_called_once()
+    client.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_close_creates_no_client():
-    with mock.patch(
-        "connectors.sources.mongo.datasource.AsyncIOMotorClient"
-    ) as client_class:
+    with mock.patch(CLIENT_CLASS) as client_class:
         async with create_mongo_source() as source:
             await source.close()
 

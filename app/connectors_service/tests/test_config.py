@@ -169,3 +169,17 @@ def test_service_lifecycle_intervals_are_consistent():
     assert service["preflight_idle"] >= 1
     assert service["max_concurrent_content_syncs"] >= 1
     assert 0 < service["max_file_download_size"] <= 1024**3
+
+
+def test_service_polls_every_few_seconds_by_default():
+    service = add_defaults({})["service"]
+
+    assert service["idling"] == 3
+    assert service["idling_after_error"] == 30
+    assert service["data_source_check_interval"] == 30
+
+
+def test_explicit_idling_is_kept():
+    service = add_defaults({"service": {"idling": 30}})["service"]
+
+    assert service["idling"] == 30

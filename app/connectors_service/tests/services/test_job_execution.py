@@ -4,6 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import itertools
+import time
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -17,10 +18,14 @@ from connectors.services.access_control_sync_job_execution import (
 from connectors.services.content_sync_job_execution import (
     ContentSyncJobExecutionService,
 )
+from connectors.utils import ConcurrentTasks
 from tests.commons import AsyncIterator
 from tests.services.test_base import (
+    CONFIG_FILE,
     SERVICE_TEST_STOP_AFTER_SECONDS,
     create_and_run_service,
+    create_service,
+    run_service_with_stop_after,
 )
 
 
@@ -46,6 +51,8 @@ def sync_job_index_mock():
         "connectors.services.job_execution.SyncJobIndex"
     ) as sync_job_index_klass_mock:
         sync_job_index_mock = Mock()
+        sync_job_index_mock.pending_jobs.return_value = AsyncIterator([])
+        sync_job_index_mock.has_pending_jobs = AsyncMock(return_value=True)
         sync_job_index_mock.stop_waiting = Mock()
         sync_job_index_mock.close = AsyncMock()
         sync_job_index_klass_mock.return_value = sync_job_index_mock
@@ -359,10 +366,10 @@ async def test_job_execution_new_sync_job_not_blocked(
 
     first_sync_job = mock_sync_job(job_type=job_type)
     second_sync_job = mock_sync_job(job_type=job_type)
-    sync_job_index_mock.pending_jobs.side_effect = [
-        AsyncIterator([first_sync_job]),
-        AsyncIterator([second_sync_job]),
-    ]
+    sync_job_index_mock.pending_jobs.side_effect = itertools.chain(
+        [AsyncIterator([first_sync_job]), AsyncIterator([second_sync_job])],
+        itertools.repeat(AsyncIterator([])),
+    )
 
     await create_and_run_service(
         service_klass, stop_after=SERVICE_TEST_STOP_AFTER_SECONDS
@@ -370,3 +377,211 @@ async def test_job_execution_new_sync_job_not_blocked(
 
     sync_job_pool_mock.try_put.assert_called_with(sync_job_runner_mock.execute)
     assert sync_job_pool_mock.try_put.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_klass",
+    [ContentSyncJobExecutionService, AccessControlSyncJobExecutionService],
+)
+async def test_failed_poll_waits_longer(service_klass, sync_job_index_mock, set_env):
+    sync_job_index_mock.has_pending_jobs.side_effect = Exception("no index")
+    service = create_service(service_klass, config_file=CONFIG_FILE)
+    service.idling = 3
+    service.idling_after_error = 30
+    service._sleeps.sleep = AsyncMock(side_effect=lambda _: service.stop())
+
+    await service.run()
+
+    service._sleeps.sleep.assert_awaited_once_with(30)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_klass",
+    [ContentSyncJobExecutionService, AccessControlSyncJobExecutionService],
+)
+async def test_successful_poll_waits_for_idling(
+    service_klass, connector_index_mock, set_env
+):
+    connector_index_mock.supported_connectors.return_value = AsyncIterator([])
+    service = create_service(service_klass, config_file=CONFIG_FILE)
+    service.idling = 3
+    service.idling_after_error = 30
+    service._sleeps.sleep = AsyncMock(side_effect=lambda _: service.stop())
+
+    await service.run()
+
+    service._sleeps.sleep.assert_awaited_once_with(3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_klass, job_type",
+    [
+        (ContentSyncJobExecutionService, JobType.FULL),
+        (AccessControlSyncJobExecutionService, JobType.ACCESS_CONTROL),
+    ],
+)
+async def test_job_that_failed_to_start_waits_for_idling_after_error(
+    service_klass, job_type, connector_index_mock, sync_job_runner_mock, set_env
+):
+    connector_index_mock.fetch_by_id = AsyncMock(return_value=mock_connector())
+    service = create_service(service_klass, config_file=CONFIG_FILE)
+    service.idling = 3
+    service.idling_after_error = 30
+    service.connector_index = connector_index_mock
+    service.sync_job_pool = ConcurrentTasks(max_concurrency=2)
+    sync_job_runner_mock.execute.side_effect = Exception("write refused")
+    failing, other = mock_sync_job(job_type=job_type), mock_sync_job(job_type=job_type)
+
+    for _ in range(3):
+        await service._sync(failing)
+        await service.sync_job_pool.join()
+
+    assert sync_job_runner_mock.execute.await_count == 1
+
+    sync_job_runner_mock.execute.side_effect = None
+    await service._sync(other)
+    await service.sync_job_pool.join()
+
+    assert sync_job_runner_mock.execute.await_count == 2
+
+    with patch(
+        "connectors.services.base.time.monotonic",
+        return_value=time.monotonic() + service.idling_after_error,
+    ):
+        await service._sync(failing)
+        await service.sync_job_pool.join()
+
+    assert sync_job_runner_mock.execute.await_count == 3
+
+
+SERVICES_AND_JOB_TYPES = [
+    (ContentSyncJobExecutionService, JobType.FULL),
+    (AccessControlSyncJobExecutionService, JobType.ACCESS_CONTROL),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service_klass, job_type", SERVICES_AND_JOB_TYPES)
+async def test_poll_without_pending_jobs_only_searches_for_jobs(
+    service_klass,
+    job_type,
+    connector_index_mock,
+    sync_job_index_mock,
+    concurrent_tasks_mocks,
+    set_env,
+):
+    connector_index_mock.supported_connectors.return_value = AsyncIterator(
+        [mock_connector()]
+    )
+    connector_index_mock.fetch_by_id = AsyncMock()
+    sync_job_index_mock.has_pending_jobs.return_value = False
+    service = create_service(service_klass, config_file=CONFIG_FILE)
+
+    await run_service_with_stop_after(service)
+
+    sync_job_index_mock.has_pending_jobs.assert_awaited_once_with(service.job_types)
+    sync_job_index_mock.pending_jobs.assert_not_called()
+    connector_index_mock.supported_connectors.assert_not_called()
+    connector_index_mock.fetch_by_id.assert_not_awaited()
+    concurrent_tasks_mocks.try_put.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service_klass, job_type", SERVICES_AND_JOB_TYPES)
+async def test_pending_job_reads_the_connectors_once_and_starts(
+    service_klass,
+    job_type,
+    connector_index_mock,
+    sync_job_index_mock,
+    concurrent_tasks_mocks,
+    sync_job_runner_mock,
+    set_env,
+):
+    connector = mock_connector()
+    connector_index_mock.supported_connectors.return_value = AsyncIterator([connector])
+    connector_index_mock.fetch_by_id = AsyncMock(return_value=connector)
+    first, second = mock_sync_job(job_type=job_type), mock_sync_job(job_type=job_type)
+    sync_job_index_mock.pending_jobs.return_value = AsyncIterator([first, second])
+    service = create_service(service_klass, config_file=CONFIG_FILE)
+
+    await run_service_with_stop_after(service)
+
+    connector_index_mock.supported_connectors.assert_called_once_with(
+        native_service_types=[], connector_ids=["1"]
+    )
+    sync_job_index_mock.pending_jobs.assert_called_once_with(
+        connector_ids=["1"], job_types=service.job_types
+    )
+    assert connector_index_mock.fetch_by_id.await_count == 2
+    assert concurrent_tasks_mocks.try_put.call_count == 2
+    concurrent_tasks_mocks.try_put.assert_called_with(sync_job_runner_mock.execute)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service_klass, job_type", SERVICES_AND_JOB_TYPES)
+async def test_jobs_are_searched_for_the_connectors_of_this_service_only(
+    service_klass,
+    job_type,
+    connector_index_mock,
+    sync_job_index_mock,
+    concurrent_tasks_mocks,
+    sync_job_runner_mock,
+    set_env,
+):
+    first, second = mock_connector(), mock_connector()
+    second.id = "2"
+    connector_index_mock.supported_connectors.return_value = AsyncIterator(
+        [first, second]
+    )
+    connector_index_mock.fetch_by_id = AsyncMock(return_value=first)
+    sync_job_index_mock.pending_jobs.return_value = AsyncIterator(
+        [mock_sync_job(job_type=job_type)]
+    )
+    service = create_service(service_klass, config_file=CONFIG_FILE)
+
+    await run_service_with_stop_after(service)
+
+    sync_job_index_mock.pending_jobs.assert_called_once_with(
+        connector_ids=["1", "2"], job_types=service.job_types
+    )
+    concurrent_tasks_mocks.try_put.assert_called_once_with(sync_job_runner_mock.execute)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service_klass, job_type", SERVICES_AND_JOB_TYPES)
+async def test_job_is_skipped_when_no_connector_is_supported(
+    service_klass,
+    job_type,
+    connector_index_mock,
+    sync_job_index_mock,
+    concurrent_tasks_mocks,
+    set_env,
+):
+    connector_index_mock.supported_connectors.return_value = AsyncIterator([])
+    connector_index_mock.fetch_by_id = AsyncMock()
+    service = create_service(service_klass, config_file=CONFIG_FILE)
+
+    await run_service_with_stop_after(service)
+
+    sync_job_index_mock.pending_jobs.assert_not_called()
+    connector_index_mock.fetch_by_id.assert_not_awaited()
+    concurrent_tasks_mocks.try_put.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service_klass, job_type", SERVICES_AND_JOB_TYPES)
+async def test_service_without_connectors_to_handle_does_not_search(
+    service_klass, job_type, connector_index_mock, sync_job_index_mock, set_env
+):
+    service = create_service(service_klass, config_file=CONFIG_FILE)
+    service.connectors = {}
+    service.service_config["service_types"] = []
+
+    await run_service_with_stop_after(service)
+
+    sync_job_index_mock.has_pending_jobs.assert_not_awaited()
+    sync_job_index_mock.pending_jobs.assert_not_called()
+    connector_index_mock.supported_connectors.assert_not_called()

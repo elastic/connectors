@@ -22,7 +22,7 @@ from bson import (
 )
 from bson.binary import UUID_SUBTYPE
 from connectors_sdk.source import BaseDataSource, ConfigurableFieldValueError
-from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import AsyncMongoClient
 from pymongo.errors import OperationFailure
 
 from connectors.sources.mongo.validator import (
@@ -55,6 +55,7 @@ class MongoDataSource(BaseDataSource):
         self.datetime_conversion = self.configuration["datetime_conversion"]
         self.tls_insecure = self.configuration["tls_insecure"]
         self.collection = None
+        self._certfile = None
 
     @classmethod
     def get_default_configuration(cls):
@@ -151,7 +152,6 @@ class MongoDataSource(BaseDataSource):
         return self.client
 
     def _create_client(self):
-        certfile = ""
         try:
             client_params = {}
 
@@ -175,22 +175,21 @@ class MongoDataSource(BaseDataSource):
                         mode="w", suffix=".pem", delete=False
                     ) as cert:
                         cert.write(pem_certificates)
-                        certfile = cert.name
-                    client_params["tlsCAFile"] = certfile
+                        self._certfile = cert.name
+                    client_params["tlsCAFile"] = self._certfile
                 client_params["tlsInsecure"] = self.tls_insecure
             else:
                 client_params["tls"] = False
 
-            return AsyncIOMotorClient(self.host, **client_params)
-        finally:
-            if os.path.exists(certfile):
-                try:
-                    os.remove(certfile)
-                except Exception as exception:
-                    self._logger.warning(
-                        f"Something went wrong while removing temporary certificate file. Exception: {exception}",
-                        exc_info=True,
-                    )
+            return AsyncMongoClient(self.host, **client_params)
+        except Exception:
+            self._remove_certfile()
+            raise
+
+    def _remove_certfile(self):
+        certfile, self._certfile = self._certfile, None
+        if certfile:
+            self.remove_temp_file(certfile)
 
     def advanced_rules_validators(self):
         return [MongoAdvancedRulesValidator()]
@@ -200,8 +199,12 @@ class MongoDataSource(BaseDataSource):
 
     async def close(self):
         if self.client is not None:
-            self.client.close()
-            self.client = None
+            client, self.client = self.client, None
+            try:
+                await client.close()
+            finally:
+                # With a `mongodb+srv` host the client reads the file again when it first connects.
+                self._remove_certfile()
 
     def remove_temp_file(self, temp_file):  # pyright: ignore[reportIncompatibleMethodOverride]
         if os.path.exists(temp_file):
@@ -269,20 +272,23 @@ class MongoDataSource(BaseDataSource):
                 find_kwargs = advanced_rules.get("find", {})
                 check_find_options(find_kwargs)
 
-                async for doc in collection.find(**find_kwargs):
-                    yield self.serialize(doc), None
+                async with collection.find(**find_kwargs) as cursor:
+                    async for doc in cursor:
+                        yield self.serialize(doc), None  # noqa: ASYNC119
 
             elif "aggregate" in advanced_rules:
                 aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
                 pipeline = aggregate_kwargs.pop("pipeline", [])
 
-                async for doc in collection.aggregate(
+                async with await collection.aggregate(
                     pipeline=pipeline, **aggregate_kwargs
-                ):
-                    yield self.serialize(doc), None
+                ) as cursor:
+                    async for doc in cursor:
+                        yield self.serialize(doc), None  # noqa: ASYNC119
         else:
-            async for doc in collection.find():
-                yield self.serialize(doc), None
+            async with collection.find() as cursor:
+                async for doc in cursor:
+                    yield self.serialize(doc), None  # noqa: ASYNC119
 
     def check_conflicting_values(self, value):
         if value == "true":
