@@ -13,6 +13,7 @@ real client runs too.
 """
 
 import asyncio
+import copy
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ from connectors_sdk.source import STREAM_FIELD
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.catalog import NOT_DISCOVERED, CatalogPublisher
+from connectors.checkpoints import CHECKPOINT_KEY
 from connectors.protocol import JobStatus, JobType
 from connectors.sources.mssql import MSSQLClient, MSSQLDataSource, MSSQLQueries
 from connectors.sources.mssql.cdc import (
@@ -48,6 +50,7 @@ from connectors.streaming_state import (
     start_position,
     stream_definition,
 )
+from connectors.sync_job_runner import SyncJobRunner
 from tests.sources.support import create_source
 from tests.sources.test_sql_checkpointing import (
     MSSQL,
@@ -516,7 +519,8 @@ async def test_full_sync_stores_the_last_captured_lsn_with_every_captured_table(
         "cursor": {"column": "updated_at", "value": "1", "pk": None},
         "cdc": position(captured),
     }
-    assert "cdc" not in sync.state("plain")
+    # A sync that continues this one after an interruption finds the position with whatever table was saved.
+    assert sync.state("plain")["cdc"] == position(captured)
 
 
 async def test_full_sync_takes_the_position_before_it_reads_the_table(
@@ -618,6 +622,96 @@ async def test_interrupted_full_sync_keeps_the_position_it_started_with(
     _, task = sync.start()
     await until(lambda: indexed(es) == sync.expected())
     await stop(task)
+
+
+async def crash_before_the_checkpoint_of(sync, es, table_name):
+    """Runs a full sync until the documents of the first rows of a table are written, and kills it with the checkpoints of the tables before it saved."""
+    save = SyncJobRunner._save_cursor
+    reached = asyncio.Event()
+
+    async def save_until_the_table(self, cursor):
+        if reached.is_set():
+            msg = "Elasticsearch is gone"
+            raise ConnectionError(msg)
+        snapshot = (cursor or {}).get(CHECKPOINT_KEY, {}).get("snapshot") or {}
+        streams = snapshot.get("streams", [])
+        if any(stream["stream"] == sync.stream(table_name) for stream in streams):
+            # The state of the save before this one, which the checkpoint interval skipped.
+            earlier = copy.deepcopy(cursor)
+            earlier[CHECKPOINT_KEY]["snapshot"]["streams"] = [
+                stream
+                for stream in streams
+                if stream["stream"] != sync.stream(table_name)
+            ]
+            await save(self, earlier)
+            reached.set()
+            await asyncio.Event().wait()
+        await save(self, cursor)
+
+    with patch.object(SyncJobRunner, "_save_cursor", save_until_the_table):
+        runner, _ = sync.create_job()
+        job = asyncio.create_task(runner.execute())
+        await until(reached.is_set)
+        await crash(job, sync.connector_index, es)
+    assert sync.stream(table_name) not in snapshot_streams(sync.connector_index)
+    assert sync.id(table_name, 1) in es.docs
+
+
+async def test_continued_full_sync_keeps_the_position_for_a_table_without_a_checkpoint(
+    es, sync, database, orders
+):
+    database.data["parcels"] = table(1, 2)
+    database.enable_cdc("parcels")
+    started_at = database.log_lsn
+    await crash_before_the_checkpoint_of(sync, es, "parcels")
+    assert snapshot_streams(sync.connector_index)[sync.stream("orders")]["complete"]
+
+    # The row is gone when the next sync reads the table, and its document has the id of the snapshot that sync continues.
+    database.delete("parcels", 1)
+    await sync.full()
+
+    assert sync.position("parcels") == position(started_at)
+    _, task = sync.start()
+    await until(lambda: indexed(es) == sync.expected())
+    await stop(task)
+    assert sync.id("parcels", 1) not in es.docs
+
+
+async def test_continued_full_sync_keeps_the_position_of_a_table_without_a_capture_instance(
+    es, sync, database
+):
+    database.data["plain"] = table(1, 2)
+    database.data["parcels"] = table(1, 2)
+    database.enable_cdc("parcels")
+    started_at = database.log_lsn
+    await crash_before_the_checkpoint_of(sync, es, "parcels")
+    assert snapshot_streams(sync.connector_index)[sync.stream("plain")]["complete"]
+
+    database.delete("parcels", 1)
+    await sync.full()
+
+    assert sync.position("plain") == position(started_at)
+    assert sync.position("parcels") == position(started_at)
+    _, task = sync.start(tables=["parcels"])
+    await until(lambda: sync.id("parcels", 1) not in es.docs)
+    await stop(task)
+
+
+async def test_continued_full_sync_takes_no_position_when_the_first_attempt_stored_none(
+    es, sync, database, orders
+):
+    database.data["parcels"] = table(1, 2)
+    database.enable_cdc("parcels")
+    database.cdc_readable = False
+    await crash_before_the_checkpoint_of(sync, es, "parcels")
+
+    database.cdc_readable = True
+    database.delete("parcels", 1)
+    await sync.full()
+
+    # Nothing covers the rows the first attempt read, so the stream needs a full sync that starts anew.
+    assert sync.position("parcels") is None
+    assert "Run a full sync" in await sync.failed()
 
 
 async def test_streaming_applies_inserts_updates_and_deletes(
