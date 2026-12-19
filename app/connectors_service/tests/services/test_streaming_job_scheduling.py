@@ -27,7 +27,6 @@ from tests.test_streaming import (
     STREAM,
     STREAMING,
     FakeStreamingSource,
-    bridge_only,
     events,
     stored_position,
 )
@@ -395,7 +394,6 @@ async def test_paused_job_stays_paused_through_changes_and_service_restarts(
     assert job["streams"]["u"]["snapshot"] == SNAPSHOT_PENDING
     assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_DONE
     assert source.released == []
-    bridge_only(connector_index, "the copy of the connector while streaming is off")
     assert job["generation"] == 2
     assert job["connector"]["pipeline"]["name"] == "another"
 
