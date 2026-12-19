@@ -175,26 +175,54 @@ class MySQLClient:
         )
         return rows[0][0] if rows else None
 
+    async def _start_table_snapshot(self, table):
+        try:
+            # The isolation level can only be set outside a transaction, and the metadata queries opened one.
+            await self.connection.commit()
+            async with self.connection.cursor() as cursor:
+                await cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                await cursor.execute(
+                    "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"
+                )
+        except aiomysql.Error as error:
+            self._logger.warning(
+                f"Could not open a consistent snapshot for table '{table}', rows whose primary key changes during the sync can be skipped or read twice: {error}"
+            )
+
+    async def _end_table_snapshot(self, table):
+        if self.connection.closed:
+            return
+        try:
+            await self.connection.rollback()
+        except (aiomysql.Error, OSError) as error:
+            self._logger.warning(
+                f"Could not end the transaction that read table '{table}': {error}"
+            )
+
     async def table_pages(self, table, order_by, where=None, parameters=None):
         record_count = 0
-        async for column_names, rows in keyset_pages(
-            queries=self.queries,
-            run=self._page,
-            select=partial(
-                self.queries.table_data,
-                database=self.database,
-                table=table,
+        await self._start_table_snapshot(table)
+        try:
+            async for column_names, rows in keyset_pages(
+                queries=self.queries,
+                run=self._page,
+                select=partial(
+                    self.queries.table_data,
+                    database=self.database,
+                    table=table,
+                    order_by=order_by,
+                    limit=self.fetch_size,
+                ),
                 order_by=order_by,
-                limit=self.fetch_size,
-            ),
-            order_by=order_by,
-            fetch_size=self.fetch_size,
-            where=where,
-            parameters=parameters,
-        ):
-            record_count += len(rows)
-            yield column_names, rows
-            await self._sleeps.sleep(0)
+                fetch_size=self.fetch_size,
+                where=where,
+                parameters=parameters,
+            ):
+                record_count += len(rows)
+                yield column_names, rows
+                await self._sleeps.sleep(0)
+        finally:
+            await self._end_table_snapshot(table)
         self._logger.info(f"Found {record_count} records from table '{table}'")
 
     @retryable(
