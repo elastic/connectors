@@ -124,6 +124,7 @@ A running job checks the connector every 5 seconds.
 | A stream is selected for streaming | It gets an entry with `snapshot: pending` and is streamed after the next full sync. The other streams continue, `position` does not move |
 | The definition of a stream changed (primary key, cursor field) | Its entry goes back to `snapshot: pending` and it is not streamed until the next full sync. The other streams continue |
 | A selected stream is missing from the catalog, or the connector has no catalog | Its entry and its position stay as they are. A discovery that does not return a stream does not say that its primary key changed |
+| The catalog lists a stream for the first time that already has an entry, because its table was selected or read by a full sync before a discovery found it | The entry takes the primary key of the catalog and keeps its snapshot and its position |
 | A stream is no longer selected for streaming | Its entry is removed |
 | The index name of the connector | The reader is suspended, the next claim copies the name to the job and fails as described under [Another index](#another-index) |
 | Connector deleted | The job ends as `error` and releases what streaming left on the backend |
