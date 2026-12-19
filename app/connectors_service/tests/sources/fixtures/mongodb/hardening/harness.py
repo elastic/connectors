@@ -15,6 +15,7 @@ Containers and connectors are named `<MDBH_PREFIX>-*`, ports are `MDBH_PORT_BASE
 import base64
 import datetime as dt
 import decimal
+import itertools
 import json
 import os
 import random
@@ -40,6 +41,12 @@ sys.path.insert(0, SERVICE_DIR)
 PREFIX = os.environ.get("MDBH_PREFIX", "mdbh")
 PORT_BASE = int(os.environ.get("MDBH_PORT_BASE", "19750"))
 ES_URL = os.environ.get("MDBH_ES_URL", f"http://localhost:{PORT_BASE}")
+# For a secured Elasticsearch: the key of the harness's own requests and the key the services get.
+ES_API_KEY = os.environ.get("MDBH_ES_API_KEY")
+SERVICE_API_KEY = os.environ.get("MDBH_SERVICE_API_KEY")
+# The services of a run take these URLs in turn, so two services of a scenario talk to two nodes.
+SERVICE_ES = itertools.cycle(os.environ.get("MDBH_SERVICE_ES", ES_URL).split(","))
+INDEX_PREFIX = os.environ.get("MDBH_INDEX_PREFIX", "search-")
 IMAGE = os.environ.get("MDBH_MONGO_IMAGE", "mongo:7")
 STOCK = bool(os.environ.get("MDBH_STOCK"))
 BASE = bool(os.environ.get("MDBH_BASE"))
@@ -54,7 +61,13 @@ if BASE and not BASE_DIR:
     msg = "MDBH_BASE needs MDBH_BASE_DIR, the app/connectors_service directory of the other checkout"
     raise SystemExit(msg)
 
-es = Elasticsearch(ES_URL, request_timeout=120, retry_on_timeout=True, max_retries=5)
+es = Elasticsearch(
+    ES_URL.split(","),
+    api_key=ES_API_KEY,
+    request_timeout=120,
+    retry_on_timeout=True,
+    max_retries=5,
+)
 _started = time.monotonic()
 
 
@@ -338,8 +351,11 @@ class Service:
         if IDLE_SECONDS:
             # The idle job cleanup fails the job of a killed worker after 5 minutes, a ladder of kills can't wait that long.
             service_options["idle_job_timeout"] = int(IDLE_SECONDS)
+        elasticsearch = {"host": es_url or next(SERVICE_ES), "bulk": bulk_options}
+        if SERVICE_API_KEY:
+            elasticsearch["api_key"] = SERVICE_API_KEY
         config = {
-            "elasticsearch": {"host": es_url or ES_URL, "bulk": bulk_options},
+            "elasticsearch": elasticsearch,
             "service": service_options,
             "connectors": [
                 {"connector_id": c, "service_type": "mongodb"} for c in connector_ids
@@ -469,7 +485,7 @@ def api(method, path, body=None, ignore=()):
 class Conn:
     def __init__(self, connector_id, topology, database, collection):
         self.id = connector_id
-        self.index = f"search-{connector_id}"
+        self.index = f"{INDEX_PREFIX}{connector_id}"
         self.topology = topology
         self.database = database
         self.collection_name = collection
@@ -1013,7 +1029,9 @@ def cleanup_es(prefix=PREFIX):
         if c["id"].startswith(prefix):
             api("DELETE", f"/_connector/{c['id']}?delete_sync_jobs=true", ignore=(404,))
     # Elasticsearch refuses a wildcard in a delete by default.
-    for index in es.indices.get(index=f"search-{prefix}*", expand_wildcards="all"):
+    for index in es.indices.get(
+        index=f"{INDEX_PREFIX}{prefix}*", expand_wildcards="all"
+    ):
         es.options(ignore_status=404).indices.delete(index=index)
 
 

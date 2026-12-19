@@ -34,7 +34,10 @@ Environment:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `MDBH_PORT_BASE` | `19750` | Every port is this plus an offset below 100 |
-| `MDBH_ES_URL` | `http://localhost:<MDBH_PORT_BASE>` | Elasticsearch |
+| `MDBH_ES_URL` | `http://localhost:<MDBH_PORT_BASE>` | Elasticsearch. Several URLs separated by commas are the nodes of one cluster |
+| `MDBH_ES_API_KEY`, `MDBH_SERVICE_API_KEY` | unset | For a secured Elasticsearch: the API key of the harness's own requests and the key the services get |
+| `MDBH_SERVICE_ES` | `MDBH_ES_URL` | The URLs the services of a run take in turn |
+| `MDBH_INDEX_PREFIX` | `search-` | Prefix of the content indices, `content-` for a key with the privileges of the agentless connector key |
 | `MDBH_PREFIX` | `mdbh` | Prefix of container names, connector ids and indices |
 | `MDBH_MONGO_IMAGE` | `mongo:7` | MongoDB image |
 | `MDBH_STOCK` | unset | Set for an Elasticsearch without the streaming job type: jobs are listed, read and deleted in the index. Without it the harness uses the sync job API for all three |

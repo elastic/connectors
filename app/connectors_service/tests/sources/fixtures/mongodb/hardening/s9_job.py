@@ -1238,7 +1238,7 @@ def destination_variant(rig, variant):
         before = job_is(conn, "suspended")
 
     if change == "name":
-        conn.index = f"search-{conn.id}-new"
+        conn.index = f"{h.INDEX_PREFIX}{conn.id}-new"
         h.api("PUT", f"/_connector/{conn.id}/_index_name", {"index_name": conn.index})  # fmt: skip
     else:
         h.es.indices.delete(index=conn.index)

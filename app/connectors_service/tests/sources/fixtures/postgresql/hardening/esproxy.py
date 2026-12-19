@@ -7,18 +7,24 @@
 
     python esproxy.py <listen port> <elasticsearch url>
 
+Several URLs separated by commas are the nodes of one cluster: every request goes to the next node, and to the
+one after it when a node does not accept the connection.
+
 Control: POST /_pgh/faults {"bulk_429": 0.3, "item_429": 0.2, "delay": 1.5, "status": 503, "status_rate": 1.0}
 `item_status` and `item_error` change the status and the error type of the operations `item_429` rejects.
 """
 
 import asyncio
+import itertools
 import json
 import random
 import sys
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientConnectorError, ClientSession, ClientTimeout, web
 
-PORT, UPSTREAM = int(sys.argv[1]), sys.argv[2].rstrip("/")
+PORT = int(sys.argv[1])
+UPSTREAMS = [url.rstrip("/") for url in sys.argv[2].split(",")]
+turn = itertools.count()
 faults = {}
 stats = {"bulk": 0, "bulk_429": 0, "item_429": 0, "status": 0, "delayed": 0}
 rng = random.Random(1)
@@ -77,11 +83,11 @@ async def proxy(request):
         for k, v in request.headers.items()
         if k.lower() not in ("host", "content-length", "accept-encoding")
     }
-    rejected = None
+    rejected, operations = None, []
     if is_bulk and faults.get("item_429"):
         # These operations never reach Elasticsearch.
         lines = body.split(b"\n")
-        operations, index = [], 0
+        index = 0
         while index < len(lines):
             if not lines[index].strip():
                 index += 1
@@ -118,13 +124,24 @@ async def proxy(request):
             return web.json_response(
                 {"took": 0, "errors": True, "items": items}, headers=PRODUCT
             )
+    for attempt in range(len(UPSTREAMS)):
+        upstream = UPSTREAMS[next(turn) % len(UPSTREAMS)]
+        stats[upstream] = stats.get(upstream, 0) + 1
+        try:
+            return await forward(request, upstream, body, headers, operations, rejected)
+        except ClientConnectorError:
+            if attempt == len(UPSTREAMS) - 1:
+                raise
+
+
+async def forward(request, upstream, body, headers, operations, rejected):
     async with request.app["session"].request(
-        request.method, UPSTREAM + request.path_qs, data=body, headers=headers
+        request.method, upstream + request.path_qs, data=body, headers=headers
     ) as response:
         data = await response.read()
         if rejected is not None and response.status == 200:
             payload = json.loads(data)
-            upstream = iter(payload.get("items", []))
+            accepted = iter(payload.get("items", []))
             items = []
             for (op, meta, _), skip in zip(operations, rejected):
                 if skip:
@@ -145,7 +162,7 @@ async def proxy(request):
                         }
                     )
                 else:
-                    items.append(next(upstream))
+                    items.append(next(accepted))
             payload["items"] = items
             payload["errors"] = payload.get("errors", False) or any(rejected)
             data = json.dumps(payload).encode()
@@ -168,7 +185,7 @@ async def main():
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", PORT).start()
-    print(f"proxy on {PORT} -> {UPSTREAM}", flush=True)
+    print(f"proxy on {PORT} -> {UPSTREAMS}", flush=True)
     await asyncio.Event().wait()
 
 
