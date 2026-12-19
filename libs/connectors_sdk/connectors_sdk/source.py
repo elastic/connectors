@@ -838,7 +838,7 @@ class BaseDataSource:
         self.cluster_uuid = cluster_uuid
 
     @classmethod
-    def can_stream_from(cls, state):
+    def can_stream_from(cls, state) -> bool:
         """Whether a streaming sync can start a stream from the state a full sync completed it with.
 
         A source with `streaming_snapshot_enabled` says no for a stream the full sync read without preparing
