@@ -8,7 +8,7 @@ Full, checkpointed and streaming syncs of the MongoDB connector were run against
 - After the fixes every scenario below ends with an index that equals the collection, except where a documented limit applies.
 - Streaming is not production ready yet. The blockers are listed in [Verdict](#verdict).
 
-- **Changed after these runs, on 18 December 2026, and not rerun:** every full sync read uses majority read concern, so the rollback rows below describe the default of before. A full sync no longer deletes documents without `_sync_snapshot`, which changes the upgrade scenarios (`upgrade/u1.py`, `upgrade/u3.py`, the upgrade part of `t1_typed_ids.py`): old ids a released version wrote stay until they are deleted by hand. See [mongodb.md](mongodb.md) and [CHECKPOINTS.md](../CHECKPOINTS.md).
+- **Changed after these runs, on 18 December 2026, and rerun in the [sixth round](#sixth-round-after-the-fixes-of-18-december-2026-12-18-and-2026-12-19):** every full sync read uses majority read concern, so the rollback rows below describe the default of before. A full sync no longer deletes documents without `_sync_snapshot`, which changes the upgrade scenarios (`upgrade/u1.py`, `upgrade/u3.py`, the upgrade part of `t1_typed_ids.py`): old ids a released version wrote stay until they are deleted by hand. See [mongodb.md](mongodb.md) and [CHECKPOINTS.md](../CHECKPOINTS.md).
 
 ## Setup
 
@@ -996,3 +996,125 @@ cd app/connectors_service/tests/sources/fixtures/mongodb/hardening
 DLQ_ES_URL=<Elasticsearch 9.6.0 with security> ./final_pass.sh deadletter
 MDBH_IDLE=60 ../../../../../.venv/bin/python soak3.py --hours 4
 ```
+
+## Sixth round: after the fixes of 18 December (2026-12-18 and 2026-12-19)
+
+Every scenario of the harness once more, on the code with the fixes of 18 December: majority read concern on every full sync read, the sweep that only deletes marked documents after a completed stream, bulk item errors, lag 0 when caught up, the jobs index created before the first direct job write.
+
+In short: no defect in the MongoDB source. One framework defect came out of the PostgreSQL scenarios that ran next to this round and was fixed (the release for a deleted streaming job, see below). One scenario asserted behaviour that was changed on purpose and was changed. The upgrade scenarios fail as expected and are left failing.
+
+### Setup
+
+| | |
+| --- | --- |
+| Code | `poc/hardening-harnesses` at `56f64263` for the scenarios. `9e5d17aa` for the soak and for the scheduler scenarios again: it adds a fix in the scheduler (`05d0bff2`) and one in the PostgreSQL source, and changes no MongoDB code |
+| Elasticsearch | 9.6.0 in Docker, one node per lane, 1 GB heap, security off, jobs written directly (`MDBH_STOCK=1`, `ALLOW_ES_VERSION_MISMATCH=true`). A second 9.6.0 node with security on for the dead letter scenarios |
+| MongoDB | 6.0, 7.0 and 8.0 in Docker |
+| Released code for the upgrade and typed id scenarios | `main` at `5d613473` with its own virtual environment |
+| Lanes | Three at a time, each with its own prefix, ports and Elasticsearch, next to the PostgreSQL campaign. Load average 6 to 15 on 14 cores |
+
+### Scenarios
+
+A cell is passed checks of all checks, "-" means the scenario runs on 7.0 only.
+
+| Scenarios | Script | 6.0 | 7.0 | 8.0 |
+| --- | --- | --- | --- | --- |
+| Data shapes | `s1_shapes.py` | - | 32/32 | - |
+| Change stream semantics | `s2_semantics.py` | 19/19 | 19/19 | 19/19 |
+| Service killed while streaming, twice, clean stop, at the handoff, during a full sync | `s3_kill.py` | 10/10 | 10/10 | 10/10 |
+| The same without long polling | `s3_kill.py`, `MDBH_LONG_POLL=0` | - | 10/10 | - |
+| Two service instances | `s3_compete.py` | - | 10/10 | - |
+| Replica set failover | `s4_rs3.py failover` | 12/12 | 12/12 | 12/12 |
+| Full sync from a secondary that is behind | `s4_rs3.py secondary_lag` | 1/1 | 1/1 | 1/1 |
+| Sharded cluster | `s5_sharded.py` | 13/13 | 13/13 | 13/13 |
+| Elasticsearch faults | `s6_es_faults.py` | - | 10/10 | - |
+| Scale | `s7_scale.py load` | - | 6/6 | - |
+| Rules, configuration change, incremental job, standalone server, failed read, lost oplog history | `s8_misc.py` | - | 10/10 | - |
+| The streaming job, 13 runs | `s9_job.py` | - | 92/92 | - |
+| Resumable full sync of 1,000,000 documents, without and with the change stream | `r1_resume.py --action mix` | 1/1 | 2/2 | 1/1 |
+| The same with ids of every type | `r1_resume.py --zoo` | - | 2/2 | - |
+| `mongod` restarted under a full sync, both modes | `r1_resume.py --action mongo` | 2/2 | 2/2 | 2/2 |
+| Resume at every position | `r2_brackets.py` | 5/5 | 5/5 | 5/5 |
+| The same through `mongos` | `r2_brackets.py --sharded` | - | 1/1 | - |
+| Oplog shorter than a full sync | `r3_oplog.py` | - | 3/3 | - |
+| Users with exactly the needed actions | `r4_security.py auth` | - | 13/13 | - |
+| TLS with a private CA | `r4_security.py tls` | 5/5 | 5/5 | 5/5 |
+| `mongodb+srv://` | `r5_srv.py` | - | 1/1 | - |
+| Advanced rules and resuming | `r6_rules.py` | - | 3/3 | - |
+| Full sync that reads the change stream while the oplog rolls | `r7_tail.py` | 3/3 | 4/4, second run | 3/3 |
+| Reads from a secondary that is 4 seconds behind | `r8_secondary.py` | - | 1/1 | - |
+| Larger than memory | `r10_natural.py` | - | 3/3 | - |
+| A full sync next to streaming is killed twice and continued | `r11_resume_twice.py`, without and with `--select` | 12/12 | 12/12 | 12/12 |
+| Paused reads, `killAllSessions`, `killCursors` | `misc6/m6_idle.py` | - | 6/6 | - |
+| Rollback | `misc6/m6_rollback.py` | 4/4 | 4/4, after the change below | 4/4 |
+| x.509 client certificates, certificate rotation | `misc6/m6_tls.py` | - | 5/5 | - |
+| Held connections to MongoDB, 3 runs | `misc6/m6_blackhole.py` | - | 13/13 | - |
+| Held connection to Elasticsearch | `misc6/m6_esblackhole.py` | - | 4/4 | - |
+| Fencing | `f1_fence.py`, `f4_idle.py` | - | 30/30 | - |
+| Rejected documents, error thresholds, write block, lag | `f2_health.py` | - | 8/8 | - |
+| Dead letter data stream with MongoDB | `dead_letter/hardening/m1` to `m4` | - | 51/51 | - |
+| Typed ids as a setting | `t1_typed_ids.py` | - | 23/27 | - |
+| Upgrade from the released code | `upgrade/u1.py`, `u2.py`, `u3.py`, 4 runs | - | 17/25, one run stopped | - |
+
+Outside the typed id and upgrade scenarios: 90 scenario runs, 577 checks, all passed, and one more run that stopped on a check that had to change (the rollback scenario). `s3_kill.py` and `s4_rs3.py failover` ran with the same arguments as in the fifth round, the full version stage ran on all of 6.0, 7.0 and 8.0.
+
+On `9e5d17aa`: `s9_job.py deleted`, `deleted --select`, `ladder 6` and `changes` again, 25 of 25.
+
+### Rollback with majority read concern
+
+`m6_rollback.py` kills both secondaries, writes 50 inserts, 50 updates and 50 deletes to the primary alone, lets the connector sync, and then lets the other members elect a primary so that the writes are rolled back. Up to the fifth round a full sync with the default read concern read those writes, and the index had 50 documents too many, 50 stale and 50 missing until the next full sync.
+
+With majority read concern the full sync on the primary without a majority waits. The first run of this round stopped there: the steps `legacy` and `tail` waited 170 seconds for that full sync to complete. The scenario now starts the full sync, fails over and expects it to complete afterwards, in every step.
+
+| MongoDB | Steps | Read before the rollback | After the rollback, before another full sync |
+| --- | --- | --- | --- |
+| 6.0, 7.0, 8.0 | full sync without and with the change stream, with `readConcernLevel=majority` in the connection string, stream only | 0 inserted, 0 updated, 0 deleted of the writes that were rolled back, in all 12 steps | Index equal to the collection in all 12: 0 missing, 0 stale, 0 extra |
+
+The full sync completed after the failover every time. The replica set failover scenarios (`s4_rs3.py`, 12 of 12 on each version) and the full sync from a lagging secondary passed with majority reads.
+
+### Soak
+
+`soak3.py --hours 2` on `9e5d17aa`: three connectors on a three-member replica set (7.0), Elasticsearch 9.6.0 through the fault proxy.
+
+| | |
+| --- | --- |
+| Duration | 2.01 hours, 58 rounds |
+| Faults | 6 `SIGKILL` and 4 `SIGINT` of the service, 9 `SIGKILL` during a full sync, 1 step-down and 5 during a full sync, 2 primaries killed, 3 frozen, Elasticsearch hanging 2 times and 3 times during a full sync, down 4 times, answering 429 4 times, slow 5 times, 6 full syncs next to streaming, 4 rounds without a fault |
+| Oracle | 58 of 58 rounds equal |
+| Clean stops | 4 of 4, in 2.1 to 2.3 s |
+| Memory of the service | 106 to 122 MB in the first five rounds, 110 to 148 MB in the last five, 200 MB at most |
+
+### Upgrade scenarios
+
+They assume that the first full sync of the new code deletes the documents the released code wrote, which carry no `_sync_snapshot`. Since 18 December a full sync keeps documents without the marker. Whether the old behaviour comes back is undecided, so nothing was changed for it, in the product or in the scenarios. What fails:
+
+| Check | What it saw |
+| --- | --- |
+| `t1.sw.full_sync`, `t1.sw.streaming`, `t1.swk.full_sync`, `t1.swk.streaming` (the setting turned on for a connector of the released code, without and with kills) | The full syncs completed and wrote the 21,000 typed ids. The 21,000 documents under released ids stayed: index 43,334 for 22,334 documents |
+| `up.zoo.full_sync_keeps_released_ids`, `up.zoo.first_full_sync`, `up.zoo.streaming_after_full_sync` | One document of a deleted source document stayed, under its released id |
+| `up.window`, `up.kill` | 42,000 documents under released ids stayed next to the 45,000 new ones |
+| `up.block` | 7,000 documents under released ids stayed |
+| `up.foreign` | The document another writer put into the index was not deleted by the full sync: 5,502 documents for 5,500 |
+| `up.mstop` | 60,000 documents under released ids stayed next to 60,000 new ones |
+| `u3.py sweepkill` | Stopped after 600 seconds of waiting for the sweep to delete the old ids. `collide` did not run |
+
+In every one of them nothing was missing and nothing was stale: the differences are documents that stay. The other 23 checks of `t1_typed_ids.py` and 17 of the upgrade scenarios passed, among them `u2.py`.
+
+### Framework defect found next to this round
+
+| # | Severity | Where | Defect | Found by | Fix |
+| --- | --- | --- | --- | --- | --- |
+| 34 | Low | Scheduler | After the document of a streaming job was deleted, the scheduler created it again and asked the source once to release what the lost position held. A release that failed at that moment was not tried again. With PostgreSQL it fails whenever the worker of the deleted job still reads the slot, since a slot that is read is no longer dropped, and the slot stayed until the next full sync. The MongoDB source holds nothing on the server, so its scenarios did not show it | `s16.py deleted` of the PostgreSQL harness | `05d0bff2`: the scheduler asks again on its next passes until the release worked or a full sync is waiting, running or has prepared the streams. Rerun: the PostgreSQL scenario 19 of 19, `s9_job.py deleted` 4 of 4 with and without `--select` |
+
+### Harness changes
+
+- `misc6/m6_rollback.py`: see above. A check that asserted the behaviour from before 18 December.
+- `r7_tail.py` on 7.0 counts from a second run. The first was void: the Elasticsearch container of its lane was killed for memory while five Elasticsearch nodes ran on the machine, `final_pass.sh` stopped as it is meant to, and the scenario ran again after a restart of the node.
+- `streaming/hardening/f5_sql_smoke.py` is new, see [mysql.md](mysql.md#smoke-run-through-the-service) and [mssql.md](mssql.md#smoke-run-through-the-service).
+
+### Not run
+
+- The prototype Elasticsearch with the streaming job endpoints, `bench_live.py`, `bench_backlog.py`, `bigcoll/`.
+- The whole pass again on `9e5d17aa`. The scheduler scenarios and the soak ran there, the rest ran on `56f64263`, which has the same MongoDB code.
+- The soak ran for 2 hours where the fifth round ran 4.
+- The cases of "Not tested" of the earlier rounds.

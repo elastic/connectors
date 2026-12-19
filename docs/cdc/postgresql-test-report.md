@@ -4,7 +4,7 @@ What was run against the PostgreSQL connector to find defects before production 
 
 The verdict is at the end. In short: 25 defects were found and fixed, the scenarios below pass on the merged code, and four things still stand between this connector and production.
 
-**Changed after these runs, on 18 December 2026, and not rerun:** a timeline change now asks for a full sync unless the slot is a synchronized failover slot and `synchronized_standby_slots` is set, so the rows below where streaming continued after a failover on a copied or altered slot no longer hold as written. Slots and publications have the cluster in their names, and a slot that is read is not dropped. A continued full sync reads unfinished tables outside the slot from their start. A full sync no longer deletes documents without `_sync_snapshot`, which a connector version from before checkpoints wrote. See [postgresql.md](postgresql.md) and [CHECKPOINTS.md](../CHECKPOINTS.md).
+**Changed after these runs, on 18 December 2026:** a timeline change now asks for a full sync unless the slot is a synchronized failover slot and `synchronized_standby_slots` is set, so the rows below where streaming continued after a failover on a copied or altered slot no longer hold as written. Slots and publications have the cluster in their names, and a slot that is read is not dropped. A continued full sync reads unfinished tables outside the slot from their start. A full sync no longer deletes documents without `_sync_snapshot`, which a connector version from before checkpoints wrote. [Round three](#round-three-after-the-fixes-of-18-december) ran the scenarios on that code. See [postgresql.md](postgresql.md) and [CHECKPOINTS.md](../CHECKPOINTS.md).
 
 ## Setup
 
@@ -476,3 +476,108 @@ What `switch` saw, the same in both directions:
 - A new streaming job started by itself and the index equalled PostgreSQL after each of 3 rounds of changes. The incremental sync completed.
 
 Not run against a database: a full sync that is interrupted after the setting changed, which unit tests cover. Not tested at all: the setting changed back after such a full sync, a table that a full sync keeps while the setting changes, larger tables, the other major versions, and the setting in Kibana.
+
+# Round three: after the fixes of 18 December
+
+The scenarios of rounds one and two on the code with the fixes of 18 December, which had not run since. Run on 18 and 19 December 2026.
+
+In short: two defects, both fixed, and four harness defects. Every scenario passes on the final head. The run that found each defect is listed with the run that shows the fix.
+
+## Setup of round three
+
+| | |
+| --- | --- |
+| Code | `poc/hardening-harnesses` at `56f64263` for the campaign. `9e5d17aa`, which adds the two fixes below, for the scenarios the fixes touch and for the soak |
+| Elasticsearch | 9.6.0 in Docker, stock, security off, 1 GB heap. Jobs are written directly: the service is 9.7.0 and needs `ALLOW_ES_VERSION_MISMATCH=true`. The dead letter scenarios use a 9.6.0 node with security on |
+| PostgreSQL | 13.23, 15.20, 17.12 and 18.7 for the scenarios, pairs of primary and standby of 16, 17 and 18 |
+| Service | macOS, one process per scenario |
+| Load | Three or four PostgreSQL lanes next to three MongoDB lanes, load average 6 to 15 on 14 cores |
+
+Every scenario ran on PostgreSQL 17. The scenarios that depend on the version (replication protocol, slot names, failover) ran on 13, 15 and 18 as well: the report's matrix on all of 13 to 18 does not fit the time, so 14 did not run.
+
+## Results of round three
+
+"Checks" are assertions of the harness over all iterations. Unless marked, the code is `56f64263`.
+
+| Scenarios | PostgreSQL | Runs | Checks | Failed | Result |
+| --- | --- | --- | --- | --- | --- |
+| Column values, key types, names, id collision, schema objects, change semantics, incremental, sync rules (`probe_types.py`, `s1.py`, `s2.py`, `s3.py`, `s4.py`, `s6.py`) | 17 | 8 | 444 | 0 | pass |
+| The same without column values | 13, 15, 18 | 7 each | 356 each | 0 | pass |
+| SIGKILL at random times, failed full sync, PostgreSQL failures and interference, two services and configuration changes (`s5a.py 3`, `s7.py 3`, `s5b.py 2`, `s5d.py`) | 13, 15, 17, 18 | 4 each | 150 to 151 each | 0 | pass. 15 kills per version in `s5a.py`. `s5d.py` ran twice on every version, see "Mistakes of this run" |
+| Revoked SELECT around a discovery (`s17.py`) | 13, 15, 17, 18 | 1 each | 23 each | 0 | pass: the position is kept and the changes arrive without a full sync |
+| One streaming job under random kills (`s16.py ladder`) | 17: 30 kills. 13, 15, 18: 10 kills each | 4 | 42 | 0 | pass |
+| SIGKILL at the nine named points (`s10.py 10`) | 17 | 1 | 532 | 0 | pass, 90 kills |
+| Frozen worker, takeover 60 s, 10 s and with `wal_sender_timeout = 0` (`s11.py zombie`) | 17 | 3 | 46 | 0 | pass |
+| Two services, changes, pause, deleted job document, full sync next to streamed updates, dead worker (`s16.py`) | 17 | 6 | 135 and one run that stopped | 0 | 5 pass. `deleted` stopped at "the slots to be released": defect 43 |
+| Rejected documents, lag, epochs (`s11.py`) | 17 | 3 | 30 | 0 | pass |
+| Elasticsearch 429, 503, slow, rejected documents, frozen, killed (`s5c.py`) | 17 | 2 | 53 | 0 | pass |
+| Open transactions at slot creation, full syncs under writes with `cursor_overlap` 0, silent connections, slot invalidated at 64 MB (`s9.py`, `s14.py 3`, `s8.py 2`, `s12.py 2`) | 17 | 4 | 107 | 0 | pass |
+| Document ids: default, collide, schemas, switch, released (`s15.py`) | 17 | 1 | 101 | 0 | pass. The released service is `main` at `5d613473` |
+| Failover without a slot on the standby | 16, 17, 18 | 1 each | 27 | 0 | pass: one resync error, full sync and streaming converge on the new primary |
+| Failover with a slot on the standby that had everything: failover slot on 17 and 18, slot created by hand on 16 | 16, 17, 18 | 1 each | 32 | 0 | pass: resync error. Round two saw the stream continue here, which the timeline rule of 18 December ends |
+| The same with a standby that lagged, and with a new primary that wrote past the position | 16, 17, 18 | 4 each | 140 | 0 | pass: resync error every time |
+| Failover slot with `synchronized_standby_slots`: the stream has to continue (`held-back`) | 17, 18 | 3 each | 30 | 0 | pass with the corrected scenario: continued on the new timeline without a full sync, index equal. The 10 runs before the correction failed for the harness, see below |
+| The same, and the promoted server has no reader of the slot it waits for (`held-back no-standby`) | 17 | 1 | 7 | 2 | **fail**: defect 42 |
+| Port of the connector changed to the new primary (`repoint`) | 17 | 1 | 9 | 0 | pass |
+| Standby: full sync, streaming, vacuum on the primary. Slot invalidated by a recovery conflict (`t2_standby.py`, `t7_conflict.py`) | 16, 17 | 2 each | 50 | 0 | pass |
+| PgBouncer 1.26.1 with and without prepared statements, `--uvloop`, stock Elasticsearch 9.6.0 with kills (`t3_pgbouncer.py`, `t6_uvloop.py`, `t4_stock.py`) | 17 | 4 | 67 | 0 | pass |
+| Authentication and TLS, 40 cases (`t5_auth.py`) | 17 | 3 | 119 | 1 | The first run failed one case for the harness, see below. Two runs after the correction: 40 of 40 |
+| 600 streamed tables, 3 of 600 streamed, wide rows, keys that move under a full sync (`x3.py`, `x3b.py`, `x4.py wide`, `x6.py`) | 17 | 4 | 46 | 0 | pass |
+| Dead letter data stream with PostgreSQL (`dead_letter/hardening/s1` to `s9`) | 17 | 9 | 166 | 0 | pass |
+| Lag of a PostgreSQL stream: idle, writing, probe, frozen (`streaming/hardening/f3_sql_lag.py postgresql`) | 17 | 1 | 4 | 0 | pass. `mysql` and `mssql`: 4 of 4 each |
+
+On `9e5d17aa`, with both fixes, on PostgreSQL 17 unless marked:
+
+| Scenarios | Runs | Checks | Failed |
+| --- | --- | --- | --- |
+| `s16.py deleted`, `ladder 10`, `pause`, `changes`, `dead 3` | 5 | 119 | 0 |
+| `s11.py lag`, `s17.py`, `s3.py`, `s5a.py 2`, `s5b.py 1`, `s5d.py` | 6 | 204 | 0 |
+| Failover `held-back`, `held-back no-standby` and `failover-slot lagging-standby`, on 17 and 18 | 6 | 48 | 0 |
+| `t2_standby.py` | 1 | 15 | 0 |
+| `held-back no-standby` on the PostgreSQL fix alone (`d848e1fe`) | 2 | 14 | 0 |
+
+Kills of the service in round three: 60 at random times in `s5a.py`, 70 in the job ladders, 90 at named points, 3 in the soak, and those of the stock Elasticsearch, dead letter and two-service scenarios.
+
+## Soak of round three
+
+`s13.py 125 7` on `9e5d17aa`, PostgreSQL 17, through the fault proxy, with restarts of the Elasticsearch container among the faults.
+
+| | |
+| --- | --- |
+| Duration | 125 minutes |
+| Writes | 119,205 transactions, 31 schema changes |
+| Faults | 18: Elasticsearch restarted 3 times, PostgreSQL restarted 2 and paused 3 times, the WAL sender terminated 3 times, all backends once, the replication connection stalled twice, every connection once, the service killed 3 times |
+| Syncs | 4 full and 24 incremental syncs completed next to the stream |
+| Checks | 71 of 71: 25 oracle checks of the streamed tables every 5 minutes, the incremental tables every 10 minutes, no document of an unchanged table ever deleted |
+| End | Streamed tables equal at 2,426,492 rows, all 7 tables equal at 2,675,910 rows after a last full sync, one streaming job, one replication slot |
+
+## Defects found in round three
+
+| # | Severity | Defect | Found by | Root cause | Fix |
+| --- | --- | --- | --- | --- | --- |
+| 42 | medium | A stream whose WAL sender waits reported `caught_up` and lag 0 while the server held changes back. After a failover onto a server that has `synchronized_standby_slots` and not the slot it names, which is the setup the failover rule asks for, the index stayed behind (240 to 435 rows missing and as many stale in the runs) with a healthy job, until a standby attached | `t1_failover.py ... held-back`, first as a scenario that never converged, then as `held-back no-standby` | A keepalive names the WAL the sender has read, and since 18 December a keepalive means caught up. A sender that waits answers with keepalives too. Before that change the lag stayed near 0 for the same reason, which round one listed as "no lag signal" | `d848e1fe` on `poc/postgresql-cdc`: each keepalive is compared with the end of the WAL. A sender that stays behind it for 20 seconds is not caught up, the lag counts from when it was first seen behind, one warning names the position and the setting. Unit tests `test_change_stream_is_not_caught_up_while_the_server_holds_back_wal` and `..._when_the_sender_moves_on`. Live: lag 30 s and then 70 s with the warning, 0 again and index equal once the slot had a reader |
+| 43 | low | After the document of a streaming job was deleted while its worker streamed, the replication slot of the lost position stayed, and retained WAL until the next full sync | `s16.py deleted`: the slots were not released within 120 seconds | The scheduler creates the job again and asks the source to release once. The worker of the deleted job still read the slot at that moment, and since 18 December a slot that is read is not dropped. Nothing asked again. Any release that fails at that moment had the same end before | `05d0bff2` on `poc/streaming-framework`: the scheduler asks again on its next passes until the release worked or a full sync is waiting, running or has prepared the streams. Unit tests in `tests/services/test_streaming_job_scheduling.py`. Live: `s16.py deleted` 19 of 19 |
+
+Neither lost or corrupted a document. Both follow from the fixes of 18 December meeting something the unit tests had as a fake: a keepalive that is taken for the end of the WAL, and a release that now can refuse.
+
+## Harness changes in round three
+
+| Scenario | What was wrong | Change |
+| --- | --- | --- |
+| `t1_failover.py ... held-back` | Updated on 18 December without a run. It cleared `synchronized_standby_slots` on the promoted server, where the connector reads it, so every run ended in a resync error. With the setting kept the WAL sender waits for a slot the promoted server lacks. 10 runs failed for this: 4 as written, 6 with a first correction that set the option with `ALTER SYSTEM` and still cleared it | The promoted server keeps the setting and gets the slot with `pg_receivewal` reading it. New variant `no-standby`, which starts that reader only after the stream reported that the server holds changes back |
+| `t5_auth.py` | Released the slot right after it closed its own stream. A slot that is read is no longer dropped, and the server ends the backend a moment later: 1 of 40 cases failed with `SlotInUseError` | The release is repeated for up to 10 seconds. A check that asserted the behaviour from before 18 December |
+| The harness as a whole | Followed the new slot names and the failover rule without a run | Nothing else needed a change: the slot names with the cluster hash, the resync errors after a failover and the unfinished table that starts over passed as updated |
+
+## Mistakes of this run
+
+- The runner script of the campaign was edited while scenarios ran. The shell read it again at another place and started `s5d.py` (4 versions), `t4_stock.py` and `s10.py` a second time. The second runs of `s5d.py` and `t4_stock.py` replaced the output of the first, so their first runs are not counted. The first run of `s10.py` is the one in the table, its second run was stopped.
+- An Elasticsearch container was killed for memory once during the PostgreSQL scenarios, between two lanes. No PostgreSQL scenario was running against it. The scenarios queued behind it failed to connect and ran again on another node.
+
+## Not run in round three
+
+- PostgreSQL 14, and on 13, 15 and 18 everything outside the rows above.
+- `s8b.py` (packets dropped on Linux): it needs a Linux container with the service and `iptables`.
+- `x1.py`, `x2.py`, `x5.py`, `x7.py`, `x8.py`: 12 million rows and the write ramp, left out for disk and time. `x4.py jkeys`.
+- Stock Elasticsearch 8.19, and the prototype Elasticsearch with the streaming job type. Every job of this round was written directly.
+- The first-head campaign again on `9e5d17aa`: only the scenarios the two fixes touch and the soak ran there. The fixes change the keepalive handling of the stream and one branch of the scheduler.
+- What "Not tested in round two" lists.
