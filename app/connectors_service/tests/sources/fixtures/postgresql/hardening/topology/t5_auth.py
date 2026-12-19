@@ -18,6 +18,7 @@ from connectors_sdk.source import Checkpoint, DataSourceConfiguration
 from h import check, failures, object_name, q, section
 
 from connectors.sources.postgresql import PostgreSQLDataSource
+from connectors.sources.postgresql.cdc import SlotInUseError
 
 PORT = int(os.environ.get("T5_PORT", "19530"))
 C = os.environ.get("T5_CONTAINER", "pgh-t-auth")
@@ -160,7 +161,15 @@ async def attempt(label, user, password, expect=(True, True), **kwargs):
             await asyncio.wait_for(_stream(), 20)
             await generator.aclose()
             both = docs == 10 and seen == 1
-            await s.release_streaming_resources()
+            # The server ends the backend of the closed stream a moment later, and a slot that is read is not dropped.
+            for _ in range(20):
+                try:
+                    await s.release_streaming_resources()
+                    break
+                except SlotInUseError:
+                    await asyncio.sleep(0.5)
+            else:
+                await s.release_streaming_resources()
         except Exception as e:
             both = short(e)
     try:
