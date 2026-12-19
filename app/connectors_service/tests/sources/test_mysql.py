@@ -12,7 +12,11 @@ import aiomysql
 import pytest
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
 from connectors_sdk.logger import logger
-from connectors_sdk.source import ConfigurableFieldValueError
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    Checkpoint,
+    ConfigurableFieldValueError,
+)
 from freezegun import freeze_time
 
 from connectors.sources.mysql import (
@@ -22,9 +26,15 @@ from connectors.sources.mysql import (
     generate_id,
     row2doc,
 )
+from connectors.sources.mysql.queries import MySQLQueries
 from connectors.sources.shared.database.generic_database import (
-    DocumentIdCollisionError,
     QueryIdColumnsError,
+)
+from connectors.sources.shared.database.sql_source import (
+    DATETIME,
+    NUMERIC,
+    OTHER,
+    Column,
 )
 from connectors.utils import iso_utc
 from tests.commons import AsyncIterator
@@ -466,24 +476,64 @@ async def test_client_get_last_update_time(patch_connection_pool):
 
 
 @pytest.mark.asyncio
-async def test_client_yield_rows_for_table(patch_connection_pool):
-    expected_rows = [
-        (1, "some text 1"),  # Expected row data as tuples
-        (2, "some text 2"),
-    ]
-    mock_cursor = mock_cursor_async_iter()
-    patch_connection_pool.acquire.return_value = await mock_connection(mock_cursor)
-
+async def test_client_table_pages_reads_a_table_in_key_order():
     client = await setup_mysql_client()
-    client.fetch_size = 3
+    client.database = "db"
+    client.fetch_size = 2
+    client._sleeps = Mock(sleep=AsyncMock())
+    key = [Column("tenant", None, OTHER, 1), Column("id", "SIGNED", NUMERIC, 2)]
+    names = ["tenant", "id", "text", "_sync_position_0", "_sync_position_1"]
+    client._page = AsyncMock(
+        side_effect=[
+            (names, [("a", 1, "one", "a", "1"), ("a", 2, "two", "a", "2")]),
+            (names, [("b", 1, "three", "b", "1")]),
+        ]
+    )
 
-    async with client:
-        yielded_docs = []
+    pages = [page async for page in client.table_pages("table", key)]
 
-        async for doc in client.yield_rows_for_table("table", primary_keys=["id"]):
-            yielded_docs.append(doc)
+    assert pages == [
+        (
+            ["tenant", "id", "text"],
+            [("a", 1, "one", ["a", "1"]), ("a", 2, "two", ["a", "2"])],
+        ),
+        (["tenant", "id", "text"], [("b", 1, "three", ["b", "1"])]),
+    ]
+    select = (
+        "SELECT t.*, CAST(`tenant` AS CHAR) AS `_sync_position_0`, CAST(`id` AS CHAR) AS `_sync_position_1` "
+        "FROM `db`.`table` t"
+    )
+    order = " ORDER BY `tenant`, `id` LIMIT 2"
+    after = (
+        " WHERE `tenant` >= %(key_0)s AND (`tenant` > %(key_0)s OR "
+        "(`tenant` = %(key_0)s AND (`id` > CAST(%(key_1)s AS SIGNED))))"
+    )
+    assert [call.args for call in client._page.await_args_list] == [
+        (select + order, None),
+        (select + after + order, {"key_0": "a", "key_1": "2"}),
+    ]
 
-        assert len(yielded_docs) == len(expected_rows)
+
+@pytest.mark.parametrize(
+    "row, expected",
+    [
+        (("c", "bigint", "bigint unsigned", 20, 0, 1), ("UNSIGNED", NUMERIC, 1)),
+        (("c", "int", "int", 10, 0, None), ("SIGNED", NUMERIC, None)),
+        (
+            ("c", "decimal", "decimal(12,4)", 12, 4, None),
+            ("DECIMAL(12,4)", NUMERIC, None),
+        ),
+        (
+            ("c", "timestamp", "timestamp(3)", None, None, None),
+            ("DATETIME(6)", DATETIME, None),
+        ),
+        (("c", "date", "date", None, None, None), ("DATE", DATETIME, None)),
+        (("c", "varbinary", "varbinary(16)", None, None, 1), ("BINARY", OTHER, 1)),
+        (("c", "varchar", "varchar(20)", None, None, 1), (None, OTHER, 1)),
+    ],
+)
+def test_queries_column_knows_how_to_read_a_position_back(row, expected):
+    assert MySQLQueries().column(*row) == Column("c", *expected)
 
 
 TIED_ROWS = [(1, "a"), (2, "a"), (3, "a"), (4, "a")]
@@ -751,31 +801,6 @@ async def test_client_ping_negative(patch_logger):
             await client.ping()
 
 
-@freeze_time(TIME)
-@pytest.mark.asyncio
-async def test_fetch_documents(patch_connection_pool):
-    primary_key_col = "pk"
-    column = "column"
-    document = ["table1"]
-
-    async with create_source(MySqlDataSource) as source:
-        await setup_mysql_source(source, DATABASE)
-        source.mysql_client = as_async_context_manager_mock(
-            mocked_mysql_client(
-                pk_cols=[[primary_key_col]],
-                table_cols=[column],
-                last_update_times=[TIME],
-                documents=[document],
-            )
-        )
-
-        document_list = []
-        async for document in source.fetch_documents(tables=[TABLE_ONE]):
-            document_list.append(document)
-
-        assert document in document_list
-
-
 async def custom_query_documents(last_update_time):
     async with create_source(MySqlDataSource) as source:
         await setup_mysql_source(source, DATABASE)
@@ -878,8 +903,9 @@ async def test_get_docs_fails_when_an_advanced_rule_query_has_no_id_columns():
 
         ids = []
         with pytest.raises(QueryIdColumnsError, match="SELECT name FROM table2"):
-            async for doc, _ in source.get_docs(filtering=filtering):
-                ids.append(doc["_id"])
+            async for item in source.get_docs(filtering=filtering):
+                if not isinstance(item, Checkpoint):
+                    ids.append(item[0]["_id"])
 
     assert ids == [f"{TABLE_ONE}_1", f"{TABLE_ONE}_2"]
 
@@ -907,19 +933,6 @@ async def test_fetch_documents_fails_on_duplicate_column_names_before_reading_ro
                 pass
 
         client.yield_rows_for_query.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_get_docs(patch_connection_pool):
-    async with create_source(MySqlDataSource) as source:
-        await setup_mysql_source(source, DATABASE)
-        source.mysql_client = MagicMock()
-
-        source.get_tables_to_fetch = AsyncMock(return_value=["table"])
-        source.fetch_documents = AsyncIterator([{"a": 1, "b": 2}])
-
-        async for doc, _ in source.get_docs():
-            assert doc == {"a": 1, "b": 2}
 
 
 async def setup_mysql_client():
@@ -1008,11 +1021,13 @@ async def test_get_docs_with_advanced_rules(filtering, expected_docs):
     async with create_source(MySqlDataSource) as source:
         await setup_mysql_source(source)
         docs_in_db = setup_available_docs(filtering.get_advanced_rules())
-        source.fetch_documents = AsyncIterator(docs_in_db)
+        source.fetch_documents = AsyncIterator([dict(doc) for doc in docs_in_db])
 
         yielded_docs = set()
-        async for doc, _ in source.get_docs(filtering):
-            yielded_docs.add(doc)
+        async for item in source.get_docs(filtering):
+            if not isinstance(item, Checkpoint):
+                assert item[0].pop(STREAM_FIELD).startswith("query:")
+                yielded_docs.add(immutable_doc(**item[0]))
 
         assert yielded_docs == expected_docs
 
@@ -1612,104 +1627,3 @@ async def test_get_primary_key_column_names(patch_connection_pool):
     async with client:
         primary_keys = await client.get_primary_key_column_names("table")
         assert primary_keys == ["id1", "id2"]
-
-
-def mocked_mysql_client_with_keys(keys):
-    """`keys` maps a table to the name and type of its key columns."""
-    client = MagicMock()
-    client.get_primary_key_column_names = AsyncMock(
-        side_effect=lambda table: list(keys[table])
-    )
-    client.get_primary_key_column_types = AsyncMock(
-        side_effect=lambda table: dict(keys[table])
-    )
-    client.get_last_update_time = AsyncMock(return_value=None)
-    client.get_column_names_for_table = AsyncMock(return_value=["id"])
-    client.yield_rows_for_table = Mock(side_effect=lambda *_: AsyncIterator([(1,)]))
-    return client
-
-
-@pytest.mark.asyncio
-async def test_fetch_documents_refuses_tables_whose_rows_can_get_the_same_id():
-    client = mocked_mysql_client_with_keys(
-        {
-            "orders": {"year": "year", "number": "int"},
-            "orders_2024": {"id": "bigint"},
-        }
-    )
-    async with create_source(MySqlDataSource) as source:
-        source.mysql_client = as_async_context_manager_mock(client)
-
-        with pytest.raises(DocumentIdCollisionError) as error:
-            async for _ in source.fetch_documents(["orders", "orders_2024", "users"]):
-                pass
-
-    assert "table 'orders' and table 'orders_2024'" in str(error.value)
-    assert "'orders_2024_1'" in str(error.value)
-    client.yield_rows_for_table.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "keys, collide",
-    [
-        (
-            {"orders": {"year": "int", "number": "int"}, "orders_old": {"id": "int"}},
-            False,
-        ),
-        (
-            {
-                "orders": {"code": "varchar", "number": "int"},
-                "orders_old": {"id": "int"},
-            },
-            True,
-        ),
-        ({"orders": {}, "orders_2024": {"id": "int"}}, False),
-    ],
-)
-async def test_fetch_documents_compares_table_names_with_key_column_types(
-    keys, collide
-):
-    client = mocked_mysql_client_with_keys(keys)
-    async with create_source(MySqlDataSource) as source:
-        source.mysql_client = as_async_context_manager_mock(client)
-
-        if collide:
-            with pytest.raises(DocumentIdCollisionError):
-                async for _ in source.fetch_documents(list(keys)):
-                    pass
-        else:
-            docs = [doc async for doc in source.fetch_documents(list(keys))]
-            assert [doc["Table"] for doc in docs] == [
-                table for table in keys if keys[table]
-            ]
-
-
-@pytest.mark.asyncio
-async def test_get_docs_refuses_queries_whose_rows_can_get_the_same_id():
-    client = mocked_mysql_client_with_keys({"orders": {"year": "int", "number": "int"}})
-    filtering = Filter(
-        {
-            ADVANCED_SNIPPET: {
-                "value": [
-                    {"tables": ["orders"], "query": "SELECT * FROM orders"},
-                    {
-                        "tables": ["orders", "shipments"],
-                        "query": "SELECT * FROM orders, shipments",
-                        "id_columns": ["id"],
-                    },
-                ]
-            }
-        }
-    )
-    async with create_source(MySqlDataSource) as source:
-        source.mysql_client = as_async_context_manager_mock(client)
-        source.fetch_documents = Mock()
-
-        with pytest.raises(DocumentIdCollisionError) as error:
-            async for _ in source.get_docs(filtering):
-                pass
-
-    assert "the query on orders and the query on orders, shipments" in str(error.value)
-    assert "'orders_shipments_1'" in str(error.value)
-    source.fetch_documents.assert_not_called()

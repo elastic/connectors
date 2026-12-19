@@ -4,24 +4,22 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 
-from asyncpg.exceptions._base import InternalClientError
 from connectors_sdk.utils import iso_utc
-from sqlalchemy.exc import ProgrammingError
 
 from connectors.sources.oracle.client import OracleClient
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
-    ID_ANY,
-    ID_NUMBER,
     Row,
-    SqlDocumentIds,
     check_fetch_size,
     document_id_configuration,
     map_column_names,
 )
-
-NUMERIC_TYPES = ("NUMBER", "FLOAT", "BINARY_FLOAT", "BINARY_DOUBLE")
+from connectors.sources.shared.database.sql_source import (
+    CheckpointedSqlSource,
+    cursor_configuration,
+    primary_key,
+)
 
 DEFAULT_PROTOCOL = "TCP"
 DEFAULT_ORACLE_HOME = ""
@@ -29,13 +27,14 @@ SID = "sid"
 SERVICE_NAME = "service_name"
 
 
-class OracleDataSource(SqlDocumentIds):
+class OracleDataSource(CheckpointedSqlSource):
     """Oracle Database"""
-
-    _id_suffix = "_"
 
     name = "Oracle Database"
     service_type = "oracle"
+    incremental_sync_enabled = True
+    checkpointing_enabled = True
+    _id_suffix = "_"
 
     def __init__(self, configuration):
         """Setup connection to the Oracle database-server configured by user
@@ -175,12 +174,14 @@ class OracleDataSource(SqlDocumentIds):
                 "type": "str",
                 "ui_restrictions": ["advanced"],
             },
-            **document_id_configuration(order=14),
+            **cursor_configuration(order=14),
+            **document_id_configuration(order=17),
         }
 
     async def validate_config(self):
         await super().validate_config()
         check_fetch_size(self.configuration["fetch_size"])
+        self._table_cursor_columns()
 
     async def close(self):
         self.oracle_client.close()
@@ -195,68 +196,8 @@ class OracleDataSource(SqlDocumentIds):
             msg = f"Can't connect to Oracle on {self.oracle_client.host}"
             raise Exception(msg) from e
 
-    async def fetch_documents(self, table):
-        """Fetches all the table entries and format them in Elasticsearch documents
-
-        Args:
-            table (str): Name of table
-
-        Yields:
-            Dict: Document to be indexed
-        """
-        try:
-            self._logger.info(f"Fetching records for table '{table}'")
-            row_count = await self.oracle_client.get_table_row_count(table=table)
-            if row_count > 0:
-                # Query to get the table's primary key
-                self._logger.debug(f"Total {row_count} rows found in table '{table}'")
-                key_columns = await self.oracle_client.get_table_primary_key(
-                    table=table
-                )
-                keys = map_column_names(column_names=key_columns, tables=[table])
-                if keys:
-                    try:
-                        last_update_time = (
-                            await self.oracle_client.get_table_last_update_time(
-                                table=table
-                            )
-                        )
-                    except Exception as e:
-                        self._logger.warning(
-                            f"Unable to fetch last updated time for table '{table}'; error: {e}"
-                        )
-                        last_update_time = None
-                    if len(keys) > 1:
-                        await self._warn_ambiguous_key(
-                            table, self._key_id_values, key_columns
-                        )
-                    streamer = self.oracle_client.data_streamer(table=table)
-                    columns = await anext(streamer)
-                    column_names = map_column_names(
-                        column_names=columns, tables=[table]
-                    )
-                    async for row in streamer:
-                        row = Row(column_names, columns, row)
-                        row.update(
-                            {
-                                "_id": self._doc_id(table, row, keys, key_columns),
-                                "_timestamp": last_update_time or iso_utc(),
-                                "Database": self.database,
-                                "Table": table,
-                            }
-                        )
-                        yield self.serialize(doc=row)
-                else:
-                    self._logger.warning(
-                        f"Skipping '{table}' table from database '{self.database}' since no primary key is associated with it. Assign a primary key to the table to index it in the next sync interval."
-                    )
-            else:
-                self._logger.warning(f"No records found for table '{table}'")
-        except (InternalClientError, ProgrammingError) as exception:
-            self._logger.warning(
-                f"Something went wrong while fetching records from table '{table}'; error: {exception}"
-            )
-            raise
+    def _id_prefix(self, tables):
+        return f"{self.database}_{'_'.join(sorted(tables))}"
 
     def _id_names(self):
         return [self.database]
@@ -269,26 +210,64 @@ class OracleDataSource(SqlDocumentIds):
         )
         return f"{self.database}_{table}_{keys_value}"
 
-    async def _key_id_values(self, table):
-        types = await self.oracle_client.get_table_primary_key_types(table)
-        return [
-            ID_NUMBER if types.get(column) in NUMERIC_TYPES else ID_ANY
-            for column in await self.oracle_client.get_table_primary_key(table)
-        ]
+    async def _tables(self):
+        tables = [table async for table in self.oracle_client.get_tables_to_fetch()]
+        await self._check_table_ids(self.oracle_client, tables)
+        return tables
+
+    async def _doc_factory(self, client, table, columns):
+        key_columns = [column.name for column in primary_key(columns)]
+        keys = map_column_names(column_names=key_columns, tables=[table])
+        try:
+            last_update_time = await client.get_table_last_update_time(table=table)
+        except Exception as e:
+            self._logger.warning(
+                f"Unable to fetch last updated time for table '{table}'; error: {e}"
+            )
+            last_update_time = None
+
+        def make_doc(column_names, values):
+            names = map_column_names(column_names=column_names, tables=[table])
+            row = Row(names, column_names, values)
+            row.update(
+                {
+                    "_id": self._doc_id(table, row, keys, key_columns),
+                    "_timestamp": last_update_time or iso_utc(),
+                    "Database": self.database,
+                    "Table": table,
+                }
+            )
+            return row
+
+        return make_doc
 
     async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
-        """Executes the logic to fetch databases, tables and rows in async manner.
+        """Reads every table as one stream.
 
         Yields:
-            dictionary: Row dictionary containing meta-data of the row.
+            The document of every row, and checkpoints from which an interrupted sync continues.
         """
-        tables = [table async for table in self.oracle_client.get_tables_to_fetch()]
-        await self._check_table_ids(
-            {table: f"{self.database}_{table}" for table in tables},
-            self._key_id_values,
-        )
-        for table in tables:
-            async for row in self.fetch_documents(table=table):
-                yield row, None
-        if not tables:
+        self._full_sync_writes_ids()
+        read_streams = set()
+        for table in await self._tables():
+            read_streams.add(self._table_stream(table))
+            async for item in self._snapshot_table(self.oracle_client, table):
+                yield item
+        if not read_streams:
             self._logger.warning(f"Fetched 0 tables for the database '{self.database}'")
+
+        async for checkpoint in self._streams_not_read(
+            self.oracle_client, read_streams, tables_can_be_hidden=False
+        ):
+            yield checkpoint
+
+    async def get_docs_incrementally(self, sync_cursor, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
+        """Reads the rows of every table whose cursor column is above the last synced value.
+
+        Yields:
+            The document of every such row, and checkpoints from which the next incremental sync continues.
+        """
+        self._incremental_sync_keeps_ids(sync_cursor)
+        for table in await self._tables():
+            async for item in self._incremental_table(self.oracle_client, table):
+                yield item

@@ -6,12 +6,14 @@
 """Tests the microsoft sql database source class methods"""
 
 import os
+import threading
 from contextlib import contextmanager
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import pytest
 from asyncpg.exceptions._base import InternalClientError
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
+from connectors_sdk.source import STREAM_FIELD, Checkpoint
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.sources.mssql import (
@@ -19,11 +21,8 @@ from connectors.sources.mssql import (
     MSSQLDataSource,
     MSSQLQueries,
 )
-from connectors.sources.shared.database.generic_database import (
-    DocumentIdCollisionError,
-    QueryIdColumnsError,
-)
-from tests.commons import AsyncIterator
+from connectors.sources.shared.database.generic_database import QueryIdColumnsError
+from connectors.sources.shared.database.sql_source import NUMERIC, OTHER, Column
 from tests.sources.support import create_source as create_source_with_defaults
 from tests.sources.test_generic_database import ConnectionSync, mock_sync_db_engine
 
@@ -39,6 +38,23 @@ ADVANCED_SNIPPET = "advanced_snippet"
 ID_ONE = "id1"
 ID_TWO = "id2"
 ID_THREE = "id3"
+
+
+def table_columns():
+    return [
+        Column("ids", "int", NUMERIC, 1),
+        Column("names", "nvarchar(50)", OTHER, None),
+    ]
+
+
+async def read_docs(generator):
+    """The documents a sync yields, without its checkpoints and the stream it gives every document."""
+    docs = []
+    async for item in generator:
+        if not isinstance(item, Checkpoint):
+            docs.append(item[0])
+            item[0].pop(STREAM_FIELD, None)
+    return docs
 
 
 class MockEngine:
@@ -131,20 +147,6 @@ async def test_close_is_resilient_when_connection_close_fails():
 
 @pytest.mark.asyncio
 @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
-async def test_fetch_documents_from_table_negative():
-    async with create_source(MSSQLDataSource) as source:
-        with patch.object(
-            source.mssql_client,
-            "get_table_row_count",
-            side_effect=ProgrammingError(statement=None, params=None, orig=None),
-        ):
-            with pytest.raises(ProgrammingError):
-                async for _ in source.fetch_documents_from_table("table"):
-                    pass
-
-
-@pytest.mark.asyncio
-@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
 async def test_fetch_documents_from_query_negative():
     async with create_source(MSSQLDataSource) as source:
         with patch.object(
@@ -165,8 +167,8 @@ async def test_get_docs():
     async with create_source(
         MSSQLDataSource, database="xe", tables="*", schema="dbo"
     ) as source:
-        with mock_sync_db_engine(MSSQL_CREATE_ENGINE, MSSQLQueries()):
-            actual_response = []
+        tables = {"emp_table": [(1, "abcd"), (2, "xyz")]}
+        with mock_tables(source, tables, "2023-02-21T08:37:15+00:00"):
             expected_response = [
                 {
                     "dbo_emp_table_ids": 1,
@@ -188,12 +190,7 @@ async def test_get_docs():
                 },
             ]
 
-            # Execute
-            async for doc in source.get_docs():
-                actual_response.append(doc[0])
-
-            # Assert
-            assert actual_response == expected_response
+            assert await read_docs(source.get_docs()) == expected_response
 
 
 @pytest.mark.parametrize(
@@ -569,10 +566,7 @@ async def test_get_docs_with_advanced_rules(filtering, expected_response):
         MSSQLDataSource, database="xe", tables="*", schema="dbo"
     ) as source:
         with mock_sync_db_engine(MSSQL_CREATE_ENGINE, MSSQLQueries()):
-            actual_response = []
-
-            async for doc in source.get_docs(filtering=filtering):
-                actual_response.append(doc[0])
+            actual_response = await read_docs(source.get_docs(filtering=filtering))
 
             assert actual_response == expected_response
 
@@ -611,7 +605,7 @@ async def test_yield_docs_custom_query():
 
 
 def mock_data_streamer(column_names, rows):
-    async def data_streamer(table=None, query=None):
+    async def data_streamer(query):
         yield column_names
         for row in rows:
             yield row
@@ -713,22 +707,30 @@ PERMISSION_DENIED = ProgrammingError(
 
 
 @contextmanager
-def mock_tables(source, tables):
+def mock_tables(source, tables, last_update_time=None):
     """Serve `tables` ({name: rows}) from the client. An exception in place of the
-    rows fails the row count; an exception among the rows fails the read there."""
+    rows fails reading the columns; an exception among the rows fails the read there."""
 
-    async def get_tables_to_fetch():
+    async def get_tables_to_fetch(is_filtering=False):
         for table in tables:
             yield table
 
-    async def get_table_row_count(table):
+    async def columns(table):
         if isinstance(tables[table], Exception):
             raise tables[table]
-        return len([row for row in tables[table] if not isinstance(row, Exception)])
+        return table_columns()
 
-    async def data_streamer(table=None, query=None):
-        if table is None:
-            table = next(name for name in tables if name in query)
+    async def table_pages(table, order_by, where=None, parameters=None):
+        page = []
+        for row in tables[table]:
+            if isinstance(row, Exception):
+                yield ["ids", "names"], page
+                raise row
+            page.append((*row, [str(row[0])]))
+        yield ["ids", "names"], page
+
+    async def data_streamer(query):
+        table = next(name for name in tables if name in query)
         yield ["ids", "names"]
         for row in tables[table]:
             if isinstance(row, Exception):
@@ -738,12 +740,15 @@ def mock_tables(source, tables):
     client = source.mssql_client
     with (
         patch.object(client, "get_tables_to_fetch", get_tables_to_fetch),
-        patch.object(client, "get_table_row_count", get_table_row_count),
+        patch.object(client, "table_columns", columns),
+        patch.object(client, "table_pages", table_pages),
         patch.object(client, "get_table_primary_key", AsyncMock(return_value=["ids"])),
         patch.object(
-            client, "get_table_last_update_time", AsyncMock(return_value=None)
+            client,
+            "get_table_last_update_time",
+            AsyncMock(return_value=last_update_time),
         ),
-        patch.object(client, "data_streamer", data_streamer),
+        patch.object(client, "data_streamer", data_streamer, create=True),
     ):
         yield
 
@@ -754,7 +759,7 @@ def mock_tables(source, tables):
         pytest.param(
             PERMISSION_DENIED,
             ["xe_dbo_emp_table_1", "xe_dbo_emp_table_2"],
-            id="row-count-fails",
+            id="columns-fail",
         ),
         pytest.param(
             [(1, "customer_1"), PERMISSION_DENIED, (2, "customer_2")],
@@ -777,8 +782,9 @@ async def test_get_docs_raises_when_a_table_read_fails(unreadable_table, expecte
         with mock_tables(source, tables):
             ids = []
             with pytest.raises((ProgrammingError, InternalClientError)):
-                async for doc, _ in source.get_docs():
-                    ids.append(doc["_id"])
+                async for item in source.get_docs():
+                    if not isinstance(item, Checkpoint):
+                        ids.append(item[0]["_id"])
 
     assert ids == expected_ids
 
@@ -790,7 +796,7 @@ async def test_get_docs_reads_an_empty_table_without_error():
         MSSQLDataSource, database="xe", tables="*", schema="dbo"
     ) as source:
         with mock_tables(source, tables):
-            ids = [doc["_id"] async for doc, _ in source.get_docs()]
+            ids = [doc["_id"] for doc in await read_docs(source.get_docs())]
 
     assert ids == ["xe_dbo_emp_table_1", "xe_dbo_emp_table_2"]
 
@@ -817,122 +823,41 @@ async def test_get_docs_with_advanced_rules_raises_when_a_query_fails():
         with mock_tables(source, tables):
             ids = []
             with pytest.raises(ProgrammingError):
-                async for doc, _ in source.get_docs(filtering=filtering):
-                    ids.append(doc["_id"])
+                async for item in source.get_docs(filtering=filtering):
+                    if not isinstance(item, Checkpoint):
+                        ids.append(item[0]["_id"])
 
     assert ids == ["xe_dbo_emp_table_1", "xe_dbo_emp_table_2", "xe_dbo_customer_1"]
 
 
-def mock_keys(client, keys):
-    """`keys` maps a table to the name and type of its key columns."""
-    client.get_table_primary_key = AsyncMock(
-        side_effect=lambda table: list(keys[table])
-    )
-    client.get_table_primary_key_types = AsyncMock(
-        side_effect=lambda table: dict(keys[table])
-    )
-
-
 @pytest.mark.asyncio
-async def test_get_docs_refuses_tables_whose_rows_can_get_the_same_id():
+async def test_page_runs_and_fetches_a_statement_in_a_thread():
+    threads = []
+
+    class Cursor:
+        def keys(self):
+            return ["ids"]
+
+        def fetchall(self):
+            threads.append(threading.current_thread())
+            return [(1,)]
+
+    class Connection:
+        def execute(self, statement, parameters=None):
+            threads.append(threading.current_thread())
+            self.executed = str(statement), parameters
+            return Cursor()
+
     async with create_source(
         MSSQLDataSource, database="xe", tables="*", schema="dbo"
     ) as source:
         client = source.mssql_client
-        client.get_tables_to_fetch = Mock(
-            return_value=AsyncIterator(["orders", "orders_2024", "users"])
-        )
-        mock_keys(
-            client,
-            {
-                "orders": {"year": "int", "number": "int"},
-                "orders_2024": {"id": "bigint"},
-            },
-        )
-        source.fetch_documents_from_table = Mock()
+        client.connection = connection = Connection()
 
-        with pytest.raises(DocumentIdCollisionError) as error:
-            async for _ in source.get_docs():
-                pass
+        page = await client._page("SELECT :key_0", {"key_0": "1"})
+        client.connection = None
 
-    assert "table 'orders' and table 'orders_2024'" in str(error.value)
-    assert "'xe_dbo_orders_2024_1'" in str(error.value)
-    source.fetch_documents_from_table.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "keys, collide",
-    [
-        (
-            {"orders": {"year": "int", "number": "int"}, "orders_old": {"id": "int"}},
-            False,
-        ),
-        (
-            {
-                "orders": {"code": "varchar", "number": "int"},
-                "orders_old": {"id": "int"},
-            },
-            True,
-        ),
-        ({"orders": {}, "orders_2024": {"id": "int"}}, False),
-    ],
-)
-async def test_get_docs_compares_table_names_with_key_column_types(keys, collide):
-    async with create_source(
-        MSSQLDataSource, database="xe", tables="*", schema="dbo"
-    ) as source:
-        source.mssql_client.get_tables_to_fetch = Mock(
-            return_value=AsyncIterator(list(keys))
-        )
-        mock_keys(source.mssql_client, keys)
-        source.fetch_documents_from_table = Mock(
-            side_effect=lambda table: AsyncIterator([{"_id": table}])
-        )
-
-        if collide:
-            with pytest.raises(DocumentIdCollisionError):
-                async for _ in source.get_docs():
-                    pass
-        else:
-            docs = [doc async for doc, _ in source.get_docs()]
-            assert docs == [{"_id": table} for table in keys]
-
-
-@pytest.mark.asyncio
-async def test_get_docs_refuses_queries_whose_rows_can_get_the_same_id():
-    async with create_source(
-        MSSQLDataSource, database="xe", tables="*", schema="dbo"
-    ) as source:
-        mock_keys(source.mssql_client, {"orders": {"year": "int", "number": "int"}})
-        source.fetch_documents_from_query = Mock()
-        filtering = Filter(
-            {
-                ADVANCED_SNIPPET: {
-                    "value": [
-                        {"tables": ["orders"], "query": "SELECT * FROM orders"},
-                        {
-                            "tables": ["orders", "shipments"],
-                            "query": "SELECT * FROM orders, shipments",
-                            "id_columns": ["id"],
-                        },
-                    ]
-                }
-            }
-        )
-
-        with pytest.raises(DocumentIdCollisionError) as error:
-            async for _ in source.get_docs(filtering):
-                pass
-
-    assert "the query on orders and the query on orders, shipments" in str(error.value)
-    assert "'xe_dbo_orders_shipments_1'" in str(error.value)
-    source.fetch_documents_from_query.assert_not_called()
-
-
-def test_primary_key_types_query_reads_the_key_columns_of_one_table():
-    query = MSSQLQueries().table_primary_key_types(schema="dbo", table="orders")
-
-    assert query.startswith("SELECT C.COLUMN_NAME, COL.DATA_TYPE FROM ")
-    assert "C.TABLE_NAME='orders' and C.TABLE_SCHEMA='dbo'" in query
-    assert "T.CONSTRAINT_TYPE='PRIMARY KEY'" in query
+    assert page == (["ids"], [(1,)])
+    assert connection.executed == ("SELECT :key_0", {"key_0": "1"})
+    assert len(threads) == 2
+    assert threading.current_thread() not in threads
