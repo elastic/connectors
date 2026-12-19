@@ -1296,6 +1296,32 @@ def test_translator_needs_a_resync_for_a_transaction_it_can_not_hold(limit):
     assert e.value.table is None
 
 
+def test_translator_keeps_the_position_for_a_transaction_it_can_not_hold_before_the_full_sync():
+    t = window_translator()
+    t._max_rows = 2
+    t.handle(query("BEGIN"), "binlog.000002", 150)
+    t.handle(table_map(), "binlog.000002", 200)
+    t.handle(write({"id": 1, "note": "a"}), "binlog.000002", 250)
+    t.handle(write({"id": 2, "note": "b"}), "binlog.000002", 300)
+
+    # The next full sync would take a position after this transaction too, and the stream would read it again.
+    with pytest.raises(BinlogError, match="FLUSH BINARY LOGS") as e:
+        t.handle(write({"id": 3, "note": "c"}), "binlog.000002", 350)
+    assert "Rows of a transaction held by streaming syncs" in str(e.value)
+    assert "2 rows" in str(e.value)
+
+    # After the position of the full sync a transaction that can't be held is what a full sync reads.
+    t = window_translator()
+    t._max_rows = 2
+    t.handle(event(XidEvent), "binlog.000002", 500)
+    t.handle(query("BEGIN"), "binlog.000002", 550)
+    t.handle(table_map(), "binlog.000002", 600)
+    t.handle(write({"id": 1, "note": "a"}), "binlog.000002", 650)
+    t.handle(write({"id": 2, "note": "b"}), "binlog.000002", 700)
+    with pytest.raises(BinlogResyncRequired, match="holds in memory"):
+        t.handle(write({"id": 3, "note": "c"}), "binlog.000002", 750)
+
+
 def test_translator_counts_prepared_xa_transactions_as_held_rows():
     t = translator(max_rows=2)
     read(

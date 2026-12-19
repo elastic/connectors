@@ -98,7 +98,9 @@ The reader holds the changed rows of a transaction in memory and hands them over
 
 An XA transaction that was prepared before the full sync took its position and is committed after the full sync read its table is in neither. Its changes are missing until the next full sync, and the stream can't tell it from an XA transaction of other tables.
 
-**Size.** The reader holds at most 100,000 changed rows (`binlog_max_transaction_rows`) and 256 MB of binlog events, prepared XA transactions included. A transaction that changes more rows of the streamed tables fails the job with "Run a full sync": the stream can't apply part of a transaction that may still roll back. The full sync reads the result of the transaction and the stream continues after it. Changes of tables that are not streamed do not count. Expect a few times the size of the binlog events in memory.
+**Size.** The reader holds at most 100,000 changed rows (`binlog_max_transaction_rows`) and 256 MB of binlog events, prepared XA transactions included. A transaction that changes more rows of the streamed tables fails the job with "Run a full sync": the stream can't apply part of a transaction that may still roll back. The full sync reads the result of the transaction and the stream continues after it. Changes of tables that are not streamed do not count.
+
+With file positions the stream reads the last transactions before the position of a full sync again (see [From full sync to stream](#from-full-sync-to-stream)), and a transaction above the bound can be among them: when few transactions followed it, or when it committed shortly before a full sync. Another full sync does not get past it. The job then fails with its position kept and an error that says so, and continues from the position when `binlog_max_transaction_rows` is raised above the rows of that transaction. `FLUSH BINARY LOGS` on the server followed by a full sync gets past it too: the stream never reads an earlier file again. With GTID positions nothing is read again. Expect a few times the size of the binlog events in memory.
 
 ### Tables and stream selection
 
@@ -200,6 +202,7 @@ The connector registers with the host name `elastic-connectors`, so `SHOW REPLIC
 | "Deconflicted document ids" was changed | Full sync of every followed table, which indexes every row under its new id and deletes the documents with the old ids | Run a full sync, see [document-ids.md](document-ids.md#changing-it) |
 | `DROP DATABASE` of the configured database | Full sync of every followed table | |
 | A transaction changed more rows of the streamed tables than `binlog_max_transaction_rows`, or more than 256 MB of binlog events | Full sync of every followed table | Run a full sync. Raise `binlog_max_transaction_rows` or change fewer rows per transaction, see [Transactions](#transactions) |
+| File positions: such a transaction is among the transactions the stream reads again after a full sync | Job fails, position kept. A full sync does not help | Raise `binlog_max_transaction_rows` above the rows of the transaction, or run `FLUSH BINARY LOGS` and a full sync |
 | A followed table was changed by a statement that is not in row format, by a row without all columns, or by a partial JSON update | Full sync of that table | Fix the session setting, run a full sync |
 | A compressed transaction, or a transaction with a tagged GTID while the position is a GTID set | Full sync of every followed table | Turn compression off. Tagged GTIDs: the full sync then stores a file position |
 | With `binlog_row_metadata=MINIMAL`: the column types of a change don't match the table anymore | Full sync of that table | Set `binlog_row_metadata=FULL`, run a full sync |
