@@ -306,7 +306,10 @@ class Refresh:
         return ", ".join(self.reasons)
 
     def read(self, stream):
-        return stream.get("snapshot") == SNAPSHOT_DONE or self.takes_snapshots
+        # After a change that points at other data the scheduler first releases what the job held, once the new source answers.
+        return stream.get("snapshot") == SNAPSHOT_DONE or (
+            self.takes_snapshots and not self.invalidated
+        )
 
     def startable(self):
         return any(self.read(stream) for stream in self.result.values())

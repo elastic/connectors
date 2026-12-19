@@ -19,7 +19,7 @@ from connectors_sdk.source import (
 )
 
 from connectors.checkpoints import NO_SNAPSHOT, SNAPSHOT_FIELD
-from connectors.protocol import JobStatus, JobType
+from connectors.protocol import Connector, JobStatus, JobType
 from connectors.sources.postgresql import PostgreSQLDataSource
 from connectors.sources.postgresql.cdc import Idle, Position
 from connectors.sources.postgresql.queries import PostgreSQLQueries
@@ -653,6 +653,27 @@ def test_only_a_source_that_snapshots_starts_a_job_without_a_snapshot(connector_
         "checkpoint": {"snapshot": {"id": "unfinished"}, "streams": []}
     }
     assert not plan_refresh(job, connector, PostgreSQLDataSource).startable()
+
+
+def test_job_whose_configuration_points_elsewhere_is_not_started_for_a_snapshot(
+    connector_index,
+):
+    """A host that is wrong for a while must not cost the position: the scheduler applies the change once the new host answers."""
+    select(connector_index, streaming=["a"])
+    create_job(connector_index, job_type=JobType.STREAMING)
+    streaming_job(connector_index)["position"] = {"lsn": "0/1000", "slot": NAME}
+    runner, _ = create_job(connector_index, job_type=JobType.STREAMING)
+    job, connector = runner.sync_job, runner.connector
+    assert plan_refresh(job, connector, PostgreSQLDataSource).startable()
+
+    connector_index.source["configuration"]["host"]["value"] = "192.0.2.1"
+    connector = Connector(
+        connector_index, {"_id": "1", "_source": connector_index.source}
+    )
+    refresh = plan_refresh(job, connector, PostgreSQLDataSource)
+
+    assert refresh.invalidated
+    assert not refresh.startable()
 
 
 async def test_a_full_sync_that_completes_replaces_a_snapshot_in_progress(

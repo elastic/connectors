@@ -226,14 +226,16 @@ async def main():
         )
         rig.check_monitor("deselected table")
 
-        # Selected for streaming again: streamed after the next full sync.
+        # Selected for streaming again: the streaming job reads the table itself, next to the other two.
         await connector.select(selection())
         await rig.owner.execute(
             "UPDATE orders SET v = 'selected again' WHERE seq % 10 = 0"
         )
-        await asyncio.sleep(15)
-        waits = service.grep("Not streaming table:public.orders yet")
-        check(bool(waits), "the streaming job says that orders waits for a full sync")
+        await rig.clean("orders read by the streaming job", timeout=180)
+        check(
+            not service.grep("Not streaming table:public.orders yet"),
+            "the streaming job does not wait for a full sync with orders",
+        )
         await connector.sync("full")
         await rig.streaming_recovers("after full")
         await rig.owner.execute(

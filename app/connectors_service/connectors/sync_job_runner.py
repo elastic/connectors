@@ -246,6 +246,8 @@ class SyncJobRunner:
         self._lag_warned_at = None
         # The last position the source yielded, `None` once it yielded something after it.
         self._newest_position = None
+        # The claim found a configuration that points at other data, so this run takes no snapshot.
+        self._invalidated = False
         # The snapshots this streaming job takes itself, by stream, and the checkpoint of each that is saved.
         self._own_snapshots = {}
         self._saved_own_snapshots = {}
@@ -420,8 +422,10 @@ class SyncJobRunner:
 
     def _streams_to_snapshot(self):
         """The pending streams whose snapshot this streaming job takes itself, by name."""
-        if not snapshots_while_streaming(self.source_klass) or full_sync_unfinished(
-            self.connector
+        if (
+            self._invalidated
+            or not snapshots_while_streaming(self.source_klass)
+            or full_sync_unfinished(self.connector)
         ):
             return {}
         return {
@@ -1097,6 +1101,7 @@ class SyncJobRunner:
             return False
 
         refresh = plan_refresh(job, self.connector, self.source_klass)
+        self._invalidated = refresh.invalidated
         if refresh.invalidated:
             await self._release_outdated_resources()
         previous = job.status.value
