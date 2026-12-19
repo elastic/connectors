@@ -727,6 +727,7 @@ class StreamingJob(SyncJob):
     def __init__(self, elastic_index, doc_source):
         super().__init__(elastic_index, doc_source)
         self._lock = asyncio.Lock()
+        self._lease_expired = (doc_source or {}).get("_lease_expired")
 
     @property
     def position(self):
@@ -770,7 +771,9 @@ class StreamingJob(SyncJob):
         )
 
     def lease_expired(self):
-        """By the clock of this host, which is only a hint: the store decides whether a claim applies."""
+        """A hint, the store decides whether a claim applies. It is the answer of Elasticsearch where the read brought one, and the clock of this host otherwise."""
+        if self._lease_expired is not None:
+            return self._lease_expired
         expires = self.get("lease_expires_at")
         return expires is None or passed(expires)
 
@@ -784,6 +787,7 @@ class StreamingJob(SyncJob):
             self._seq_no = doc_source.get("_seq_no")
             self._primary_term = doc_source.get("_primary_term")
             self._source = doc_source.get("_source", {})
+            self._lease_expired = doc_source.get("_lease_expired")
 
     async def write(
         self,
@@ -836,6 +840,7 @@ class StreamingJob(SyncJob):
             for key in ("last_seen", "lease_expires_at"):
                 if result[key] is not None:
                     self._source[key] = result[key]
+            self._lease_expired = None
             self._seq_no = result["_seq_no"]
             self._primary_term = result["_primary_term"]
         return True

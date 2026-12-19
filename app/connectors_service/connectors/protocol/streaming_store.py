@@ -20,7 +20,7 @@ read. Its parameters:
 - `doc` -- top level fields to set
 - `streams` -- stream entries to merge by name, `None` removes an entry
 - `event` -- appended to `events`, which keeps the last `max_events`
-- `lease` -- milliseconds until another worker may claim the job
+- `lease` -- milliseconds until another worker may claim the job, counted by the clock of Elasticsearch
 - `claim` -- refuse the write while the lease of the job runs
 - `owner` -- the `worker_id` and `write_epoch` of the worker that sends the write,
   which is refused unless the document has both
@@ -32,7 +32,6 @@ It returns `applied`, the new `_seq_no` and `_primary_term`, and the `last_seen`
 `lease_expires_at` that were set.
 """
 
-from datetime import datetime, timedelta, timezone
 from functools import partial
 
 from connectors_sdk.logger import logger
@@ -41,10 +40,8 @@ from elasticsearch import ApiError, BadRequestError, ConflictError
 from elasticsearch import NotFoundError as ElasticNotFoundError
 
 from connectors.streaming_state import (
-    RUNNING,
     STREAMING_JOB_SUFFIX,
     connector_snapshot,
-    parse_time,
     streaming_job_id,
 )
 
@@ -52,18 +49,19 @@ from connectors.streaming_state import (
 CONCRETE_INDEX_SUFFIX = "-v1"
 STREAMING_JOB_PATH = "/_connector/{connector_id}/_streaming_job"
 JSON_HEADERS = {"accept": "application/json", "content-type": "application/json"}
-# What an Elasticsearch has to offer for the API store: the fixed-id job and the job level checkpoint with its lease.
+# What an Elasticsearch has to offer for the API store: the fixed-id job, a read that says whether the lease
+# has ended, and the job level checkpoint with a lease that Elasticsearch enforces.
 CAPABILITIES = (
     ("PUT", "/_connector/c/_streaming_job", "streaming_job"),
     ("POST", "/_connector/c/_streaming_job/_restart", "streaming_job"),
+    ("GET", "/_connector/_sync_job/j", "seq_no,lease_expired"),
     (
         "PUT",
         "/_connector/_sync_job/j/_checkpoint",
-        "streaming_job_checkpoint,if_seq_no",
+        "streaming_job_checkpoint,if_seq_no,lease_duration,null_clears,job_fields,event,rejected_documents",
     ),
 )
 # The fields the job level checkpoint of the connector API takes, the others are only stored by the bridge.
-# The endpoint answers 400 to a null in any of them except `position`.
 CHECKPOINT_FIELDS = (
     "worker_id",
     "write_epoch",
@@ -74,7 +72,20 @@ CHECKPOINT_FIELDS = (
     "release_at",
     "sync_health",
     "restart",
+    "indexed_document_count",
+    "deleted_document_count",
+    "indexed_document_volume",
+    "total_document_count",
+    # Sent with the position, so Elasticsearch stores the position past a rejected document and its record or neither.
+    "rejected_document_count",
+    "rejected_documents",
+    "worker_hostname",
+    "started_at",
+    "completed_at",
+    "canceled_at",
 )
+# The endpoint removes these when they are null and answers 400 to a null in any other field.
+CLEARABLE_FIELDS = ("position", "checkpointed_at", "error", "release_at")
 CHECKPOINT_STREAM_FIELDS = (
     "definition",
     "snapshot",
@@ -218,40 +229,51 @@ class BridgeStreamingJobStore:
         )
 
 
+def _refused(error):
+    """Whether Elasticsearch refused the worker: another one holds the job, or its lease still runs. A document that changed is a version conflict."""
+    cause = error.body.get("error") if isinstance(error.body, dict) else None
+    return isinstance(cause, dict) and cause.get("type") == "status_exception"
+
+
 class ApiStreamingJobStore:
     """Uses the streaming job endpoints of the `_connector` API.
 
     - `PUT _connector/{connector_id}/_streaming_job` creates the job unless it exists
-    - `GET _connector/_sync_job/{id}` returns it
+    - `GET _connector/_sync_job/{id}` returns it with its sequence number and `_lease_expired`,
+      which is the answer of Elasticsearch to whether the lease has ended
     - `PUT _connector/_sync_job/{id}/_checkpoint` with the job level body takes every write
       of a worker. Elasticsearch compares `worker_id` and `write_epoch` with the stored ones:
-      the same worker may write, another one only with a higher epoch
+      the same worker may write, another one only with a higher epoch and, while the job runs,
+      only after the lease has ended. It sets the end of the lease from `lease_duration` by its
+      own clock and returns it
     - `POST _connector/{connector_id}/_streaming_job/_restart` copies the connector to the job,
-      starts a new generation and moves a job that ended back to `pending`
+      starts a new generation and moves a job that ended back to `pending`, unless streaming
+      is off for the connector
 
-    What the endpoints do not take is left out: `events`, the counters and the rejected
-    documents of the job, the copy of the connector at a claim, and a field that is set to
-    `None` other than `position`. Elasticsearch removes `error` when the status changes and
-    `release_at` when a job leaves `error` or `canceled`. Elasticsearch does not
-    look at `lease_expires_at`, so a claim is refused here, by the clock of this host.
+    What the endpoints do not take is left out: the generation, which Elasticsearch counts,
+    and a field that is set to `None` other than `CLEARABLE_FIELDS`. Elasticsearch removes
+    `error` when the status changes and `release_at` when a job leaves `error` or `canceled`.
     """
 
     name = "api"
 
     def __init__(self, index):
         self._index = index
-        self.now = lambda: datetime.now(timezone.utc)
 
     async def _request(self, method, path, body=None):
-        return await self._index._retrier.execute_with_retry(
-            partial(
-                self._index.client.perform_request,
-                method,
-                path,
-                headers=JSON_HEADERS,
-                body=body,
-            )
-        )
+        async def perform_request():
+            try:
+                return await self._index.client.perform_request(
+                    method, path, headers=JSON_HEADERS, body=body
+                )
+            except (ElasticNotFoundError, ConflictError) as e:
+                # A job that is missing and a write that is refused are answers the store handles, the retries would log a warning for each.
+                return e
+
+        response = await self._index._retrier.execute_with_retry(perform_request)
+        if isinstance(response, ApiError):
+            raise response
+        return response
 
     async def fetch(self, job_id):
         try:
@@ -263,6 +285,7 @@ class ApiStreamingJobStore:
             "_id": job_id,
             "_seq_no": job.pop("_seq_no", None),
             "_primary_term": job.pop("_primary_term", None),
+            "_lease_expired": job.pop("_lease_expired", None),
             "_source": job,
         }
 
@@ -276,17 +299,6 @@ class ApiStreamingJobStore:
         )
         return response.get("created") is True
 
-    async def _lease_runs(self, job_id):
-        job = await self.fetch(job_id)
-        if job is None:
-            raise StreamingJobMissingError(job_id)
-        expires = parse_time(job["_source"].get("lease_expires_at"))
-        return (
-            job["_source"].get("status") in RUNNING
-            and expires is not None
-            and expires > self.now()
-        )
-
     async def _restart(self, job_id, doc, seq_no, primary_term):
         """The copy of the connector and the generation of a job are only written by the restart endpoint."""
         connector_id = job_id.removesuffix(STREAMING_JOB_SUFFIX)
@@ -298,18 +310,20 @@ class ApiStreamingJobStore:
         except ConflictError:
             if to_pending:
                 raise
-            # A job whose streaming is off keeps the copy of the connector it has.
+            # The job changed since it was read, which the checkpoint that follows finds too.
             return seq_no, primary_term
-        if to_pending:
+        if to_pending and restarted.get("sync_job", {}).get("status") == "pending":
+            # Elasticsearch leaves the status of a job whose streaming was turned off meanwhile, then the checkpoint asks for it.
             del doc["status"]
         return restarted["_seq_no"], restarted["_primary_term"]
 
     async def write(self, job_id, seq_no, primary_term, params):
         doc = dict(params.get("doc") or {})
-        if params.get("claim") and await self._lease_runs(job_id):
-            return _result(False, {}, {})
+        restart = "connector" in doc or doc.get("status") == "pending"
+        # The restart endpoint does not ask who calls, so a claim only reaches it once Elasticsearch accepted the worker.
+        restart_first = restart and not params.get("claim")
         try:
-            if "connector" in doc or doc.get("status") == "pending":
+            if restart_first:
                 seq_no, primary_term = await self._restart(
                     job_id, doc, seq_no, primary_term
                 )
@@ -317,7 +331,7 @@ class ApiStreamingJobStore:
             body = {
                 key: doc[key]
                 for key in CHECKPOINT_FIELDS
-                if key in doc and (doc[key] is not None or key == "position")
+                if key in doc and (doc[key] is not None or key in CLEARABLE_FIELDS)
             }
             body |= params.get("owner") or {}
             if "write_epoch" in doc:
@@ -336,18 +350,29 @@ class ApiStreamingJobStore:
                     }
                     for name, stream in params["streams"].items()
                 }
-            expires = None
+            if params.get("event") is not None:
+                body["event"] = params["event"]
             if params.get("lease") is not None:
-                expires = iso_utc(self.now() + timedelta(milliseconds=params["lease"]))
-                body["lease_expires_at"] = expires
+                body["lease_duration"] = f"{int(params['lease'])}ms"
             if seq_no is not None:
                 body |= {"if_seq_no": seq_no, "if_primary_term": primary_term}
-            response = await self._request(
-                "PUT", f"/_connector/_sync_job/{job_id}/_checkpoint", body=body
-            )
+            try:
+                response = dict(
+                    await self._request(
+                        "PUT", f"/_connector/_sync_job/{job_id}/_checkpoint", body=body
+                    )
+                )
+            except ConflictError as e:
+                if _refused(e):
+                    return _result(False, {}, {})
+                raise
+            if restart and not restart_first:
+                response["_seq_no"], response["_primary_term"] = await self._restart(
+                    job_id, doc, response["_seq_no"], response["_primary_term"]
+                )
         except ElasticNotFoundError as e:
             raise StreamingJobMissingError(job_id) from e
-        return _result(True, response, {"lease_expires_at": expires})
+        return _result(True, response, response)
 
 
 async def _supported(index, method, path, capabilities):

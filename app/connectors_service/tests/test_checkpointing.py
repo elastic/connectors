@@ -8,8 +8,10 @@ orchestrator, extractor and sink against an in-memory Elasticsearch."""
 
 import asyncio
 import copy
+import json
+import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -274,6 +276,69 @@ class FakeElasticsearch:
         pass
 
 
+# What the streaming job endpoints of the Elasticsearch prototype accept, see `UpdateConnectorSyncJobCheckpointAction`.
+API_CHECKPOINT_FIELDS = {
+    "worker_id",
+    "write_epoch",
+    "position",
+    "checkpointed_at",
+    "status",
+    "error",
+    "lease_duration",
+    "release_at",
+    "sync_health",
+    "restart",
+    "streams",
+    "if_seq_no",
+    "if_primary_term",
+    "rejected_document_count",
+    "rejected_documents",
+    "event",
+    "indexed_document_count",
+    "deleted_document_count",
+    "indexed_document_volume",
+    "total_document_count",
+    "dead_letter_document_count",
+    "dead_letter_failed_count",
+    "dead_letter_withheld_count",
+    "dead_letter_data_stream",
+    "dead_letter_error",
+    "worker_hostname",
+    "started_at",
+    "completed_at",
+    "canceled_at",
+}
+API_STREAM_FIELDS = {
+    "definition",
+    "snapshot",
+    "start_position",
+    "status",
+    "error",
+    "indexed_document_count",
+    "deleted_document_count",
+    "rejected_document_count",
+}
+API_CLEARABLE_FIELDS = {
+    "position",
+    "checkpointed_at",
+    "error",
+    "release_at",
+    "dead_letter_error",
+}
+API_MAX_REJECTED_DOCUMENTS = 100
+API_MAX_ENTRY_BYTES = 8192
+API_MAX_LEASE_MILLIS = 24 * 60 * 60 * 1000
+API_MAX_EVENTS = 20
+API_STREAMING_TRANSITIONS = {
+    "pending": ("in_progress", "canceled"),
+    "in_progress": ("canceling", "suspended", "error", "canceled"),
+    "suspended": ("in_progress", "canceled"),
+    "canceling": ("canceled", "error"),
+    "canceled": ("pending",),
+    "error": ("pending", "canceled"),
+}
+
+
 class FakeJobsServer:
     """The streaming job documents of an Elasticsearch, as the direct writes and the connector API see them.
 
@@ -333,8 +398,7 @@ class FakeJobsServer:
             raise self._missing()
         doc = self.docs[job_id]
         if (seq_no, primary_term) != (doc["_seq_no"], doc["_primary_term"]):
-            msg = "version conflict"
-            raise ConflictError(msg, Mock(status=409), {})
+            raise self._version_conflict()
         source = doc["_source"]
         expires = parse_time(source.get("lease_expires_at"))
         applied = not (
@@ -382,7 +446,7 @@ class FakeJobsServer:
         if parts[-2:] == ["_streaming_job", "_restart"] and method == "POST":
             return self._api_restart(parts[1])
         if method == "GET" and parts[:2] == ["_connector", "_sync_job"]:
-            return (await self.get("jobs", parts[2]))["_source"]
+            return self._api_get(await self.get("jobs", parts[2]))
         if method == "PUT" and parts[-1] == "_checkpoint":
             return await self._api_checkpoint(parts[2], dict(body))
         raise NotImplementedError(path)
@@ -391,8 +455,36 @@ class FakeJobsServer:
         doc = self.docs[job_id]
         return {"_seq_no": doc["_seq_no"], "_primary_term": doc["_primary_term"]}
 
-    def _conflict(self, message):
-        return ConflictError(message, Mock(status=409), {})
+    def _conflict(self, message, error_type="status_exception"):
+        return ConflictError(
+            message,
+            Mock(status=409),
+            {"error": {"type": error_type, "reason": message}, "status": 409},
+        )
+
+    def _version_conflict(self):
+        return self._conflict("version conflict", "version_conflict_engine_exception")
+
+    def _bad_request(self, message):
+        return ApiError(message, Mock(status=400), {})
+
+    def _api_time(self, moment):
+        return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def _api_now(self):
+        """Elasticsearch stores the times of a checkpoint in milliseconds."""
+        now = self.clock()
+        return now.replace(microsecond=now.microsecond // 1000 * 1000)
+
+    def _api_get(self, doc):
+        job = doc["_source"] | {
+            "_seq_no": doc["_seq_no"],
+            "_primary_term": doc["_primary_term"],
+        }
+        expires = parse_time(job.get("lease_expires_at"))
+        if expires is not None and job.get("job_type") == "streaming":
+            job["_lease_expired"] = expires <= self._api_now()
+        return job
 
     def _api_restart(self, connector_id):
         job_id = streaming_job_id(connector_id)
@@ -400,107 +492,166 @@ class FakeJobsServer:
             raise self._missing()
         connector = self.connectors[connector_id]
         streaming = (connector.get("scheduling") or {}).get("streaming") or {}
-        if streaming.get("enabled") is False:
-            msg = "streaming is off"
-            raise self._conflict(msg)
         doc = self.docs[job_id]
         source = doc["_source"]
         source["connector"] = self.new_job(connector_id)["connector"]
         source["generation"] = (source.get("generation") or 0) + 1
-        if source.get("status") in ("error", "canceled"):
+        # A job whose streaming is off keeps its status, the flag alone says whether the stream runs.
+        if (
+            source.get("status") in ("error", "canceled")
+            and streaming.get("enabled") is not False
+        ):
             source["status"] = "pending"
             for name in ("error", "canceled_at", "completed_at", "release_at"):
                 source.pop(name, None)
         doc["_seq_no"] += 1
         self.writes.append({"restart": True})
-        return self._seq(job_id)
+        return self._seq(job_id) | {"sync_job": {"status": source["status"]}}
 
     async def _api_checkpoint(self, job_id, body):
         if self.before_write is not None:
             await self.before_write(job_id, body)
         if job_id not in self.docs:
             raise self._missing()
-        unknown = set(body) - {
-            "worker_id",
-            "write_epoch",
-            "position",
-            "checkpointed_at",
-            "status",
-            "error",
-            "lease_expires_at",
-            "release_at",
-            "sync_health",
-            "restart",
-            "streams",
-            "if_seq_no",
-            "if_primary_term",
-        }
-        stream_fields = {
-            "definition",
-            "snapshot",
-            "start_position",
-            "status",
-            "error",
-            "indexed_document_count",
-            "deleted_document_count",
-            "rejected_document_count",
-        }
+        unknown = set(body) - API_CHECKPOINT_FIELDS
         for stream in (body.get("streams") or {}).values():
-            unknown |= set(stream or {}) - stream_fields
+            unknown |= set(stream or {}) - API_STREAM_FIELDS
         if unknown or "worker_id" not in body or "write_epoch" not in body:
             msg = f"unknown or missing fields: {sorted(unknown)}"
-            raise ApiError(msg, Mock(status=400), {})
-        for name, value in body.items():
-            if value is None and name != "position":
-                msg = f"{name} doesn't support values of type: VALUE_NULL"
-                raise ApiError(msg, Mock(status=400), {})
+            raise self._bad_request(msg)
+        cleared = {name for name, value in body.items() if value is None}
+        if cleared - API_CLEARABLE_FIELDS:
+            msg = f"{sorted(cleared - API_CLEARABLE_FIELDS)} cannot be null"
+            raise self._bad_request(msg)
+        rejected = body.get("rejected_documents")
+        if rejected is not None and len(rejected) > API_MAX_REJECTED_DOCUMENTS:
+            msg = f"[rejected_documents] has [{len(rejected)}] entries, at most [{API_MAX_REJECTED_DOCUMENTS}] are accepted."
+            raise self._bad_request(msg)
+        entries = list(rejected or [])
+        if body.get("event") is not None:
+            entries.append(body["event"])
+        for entry in entries:
+            size = len(
+                json.dumps(entry, separators=(",", ":"), ensure_ascii=False).encode()
+            )
+            if not isinstance(entry, dict) or size > API_MAX_ENTRY_BYTES:
+                msg = f"an entry takes [{size}] bytes as JSON, at most [{API_MAX_ENTRY_BYTES}] are accepted."
+                raise self._bad_request(msg)
+        lease = None
+        if "lease_duration" in body:
+            match = re.fullmatch(r"(\d+)ms", str(body["lease_duration"]))
+            if match is None or int(match[1]) > API_MAX_LEASE_MILLIS:
+                msg = "[lease_duration] must be between 0 and 1d."
+                raise self._bad_request(msg)
+            lease = int(match[1])
         doc = self.docs[job_id]
         source = doc["_source"]
-        if "if_seq_no" in body and (
-            body.pop("if_seq_no"),
-            body.pop("if_primary_term"),
-        ) != (
+        now = self._api_now()
+        if "if_seq_no" in body and (body["if_seq_no"], body["if_primary_term"]) != (
             doc["_seq_no"],
             doc["_primary_term"],
         ):
-            msg_0 = "version conflict"
-            raise self._conflict(msg_0)
+            raise self._version_conflict()
         stored_worker = source.get("worker_id")
-        stored_epoch = source.get("write_epoch") or 0
-        if stored_worker is not None and (
+        stored_epoch = source.get("write_epoch")
+        same_worker = stored_worker is None or stored_worker == body["worker_id"]
+        if stored_epoch is not None and (
             body["write_epoch"] < stored_epoch
-            if body["worker_id"] == stored_worker
+            if same_worker
             else body["write_epoch"] <= stored_epoch
         ):
-            msg_0 = f"the lease is held by worker {stored_worker}"
-            raise self._conflict(msg_0)
-        if source.get("status") in ("error", "canceled") and body.get("status") not in (
-            None,
-            "error",
-            "canceled",
+            msg = f"The lease is held by worker [{stored_worker}] with write epoch [{stored_epoch}]."
+            raise self._conflict(msg)
+        expires = parse_time(source.get("lease_expires_at"))
+        if (
+            not same_worker
+            and expires is not None
+            and expires > now
+            and source.get("status") in ("in_progress", "canceling")
         ):
-            source["generation"] = (source.get("generation") or 0) + 1
-            source.pop("release_at", None)
+            msg = f"The lease is held by worker [{stored_worker}] until [{expires}]."
+            raise self._conflict(msg)
+        status = body.get("status")
+        previous = source.get("status")
+        if status not in (None, previous, *API_STREAMING_TRANSITIONS.get(previous, ())):
+            msg = f"Invalid transition attempt from [{previous}] to [{status}]."
+            raise self._bad_request(msg)
+        if status is not None:
+            if status != "error":
+                source["error"] = None
+            if status != previous:
+                if previous in ("error", "canceled") and status == "pending":
+                    source["generation"] = (source.get("generation") or 0) + 1
+                    source["release_at"] = None
+        event = body.get("event")
+        for name in ("if_seq_no", "if_primary_term", "lease_duration", "event"):
+            body.pop(name, None)
         streams = body.pop("streams", None)
-        apply_write(
-            source,
-            {"doc": body, "streams": streams},
-            self.clock(),
-        )
-        source["last_seen"] = self.clock().isoformat()
+        for name in cleared:
+            # The endpoint removes the field, which reads like the null the bridge stores.
+            source[name] = None
+            del body[name]
+        if "position" in cleared and "checkpointed_at" not in cleared:
+            source["checkpointed_at"] = self._api_time(now)
+        elif "position" in body and "checkpointed_at" not in body:
+            source["checkpointed_at"] = self._api_time(now)
+        source.update(copy.deepcopy(body))
+        for name, changes in (streams or {}).items():
+            if changes is None:
+                source.setdefault("streams", {}).pop(name, None)
+                continue
+            stream = source.setdefault("streams", {}).setdefault(name, {})
+            if changes.get("status") not in (None, "error"):
+                stream.pop("error", None)
+            for key, value in changes.items():
+                if value is None:
+                    stream.pop(key, None)
+                else:
+                    stream[key] = copy.deepcopy(value)
+        if lease is not None:
+            source["lease_expires_at"] = self._api_time(
+                now + timedelta(milliseconds=lease)
+            )
+            source["lease_timeout"] = (
+                lease // 1000 if lease % 1000 == 0 else lease / 1000
+            )
+        if event is not None:
+            events = source.get("events")
+            events = list(events) if isinstance(events, list) else []
+            events.append(copy.deepcopy(event) | {"at": self._api_time(now)})
+            source["events"] = events[-API_MAX_EVENTS:]
+        source["last_seen"] = self._api_time(now)
         doc["_seq_no"] += 1
         self.writes.append({"doc": copy.deepcopy(body), "streams": streams})
-        return {"result": "updated"} | self._seq(job_id)
+        return (
+            {"result": "updated"}
+            | self._seq(job_id)
+            | {
+                key: source[key]
+                for key in ("last_seen", "lease_expires_at")
+                if source.get(key) is not None
+            }
+        )
 
     def new_job(self, connector_id):
         connector = Connector(
             Mock(), {"_id": connector_id, "_source": self.connectors[connector_id]}
         )
+        now = self._api_time(self._api_now())
         return {
             "connector": connector_snapshot(connector),
             "job_type": "streaming",
             "status": "pending",
+            "trigger_method": "on_demand",
             "generation": 1,
+            "created_at": now,
+            "last_seen": now,
+            "metadata": {},
+            "total_document_count": 0,
+            "indexed_document_count": 0,
+            "indexed_document_volume": 0,
+            "deleted_document_count": 0,
+            # The endpoint creates the job without these, which reads the same.
             "position": None,
             "streams": {},
             "events": [],
