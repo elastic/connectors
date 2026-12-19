@@ -8,9 +8,10 @@
     python m6_rollback.py [legacy] [tail] [majority] [stream]
 
 Three-member replica set with an election timeout of 3 minutes. Both secondaries are killed, the primary accepts w:1 writes
-that never replicate (50 inserts, 50 updates, 50 deletes). The connector reads them (full sync) or must not see them (stream,
-readConcernLevel=majority). Then the primary is frozen, the others elect a primary and take writes, the old primary rejoins and
-rolls its writes back.
+that never replicate (50 inserts, 50 updates, 50 deletes). The connector must not see them: a full sync reads with majority
+read concern in both modes (`majority` also has it in the connection string), and a stream only gets majority-committed
+changes. Then the primary is frozen, the others elect a primary and take writes, the old primary rejoins and rolls its
+writes back. The index has to equal the collection without another full sync.
 """
 
 import sys
@@ -189,19 +190,13 @@ def main():
             job_id = None
             if step == "stream":
                 time.sleep(10)
-            elif step == "majority":
+            else:
                 # A majority read waits for the writes before it to be replicated, which they never are.
                 job_id = conn.create_job("full")
                 time.sleep(25)
                 job = conn.job(job_id)
                 h.log(
-                    f"majority: full sync on the partitioned primary is {job['status']} after 25 s"
-                )
-            else:
-                started = time.monotonic()
-                job = conn.full_sync(timeout=170, expect=("completed", "error"))
-                h.log(
-                    f"{step}: full sync on the partitioned primary {job['status']} in {time.monotonic() - started:.0f}s {(job.get('error') or '')[:200]}"
+                    f"{step}: full sync on the partitioned primary is {job['status']} after 25 s"
                 )
             read = in_index(conn, groups)
             h.log(
@@ -213,10 +208,10 @@ def main():
             if job_id is not None:
                 job = conn.wait_job(job_id, ("completed", "error", "canceled"), 600)
                 h.log(
-                    f"majority: full sync {job['status']} after the failover {(job.get('error') or '')[:200]}"
+                    f"{step}: full sync {job['status']} after the failover {(job.get('error') or '')[:200]}"
                 )
             after = in_index(conn, groups)
-            if step == "majority":
+            if step != "stream":
                 # what counts is what the sync read: after the rollback the deleted documents are back and belong in the index
                 read = dict(
                     after,
@@ -255,7 +250,7 @@ def main():
             diff2 = h.wait_converged(
                 conn, 120, label=f"{step} after the next full sync"
             )
-            expect_read = step in ("legacy", "tail")
+            expect_read = False
             got_read = (
                 read["inserted_present"] > 0
                 or read["updated_with_rolled_back_value"] > 0
