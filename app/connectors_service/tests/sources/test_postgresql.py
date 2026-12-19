@@ -60,7 +60,7 @@ from connectors.sources.postgresql import (
     PostgreSQLDataSource,
     PostgreSQLQueries,
 )
-from connectors.sources.postgresql.client import Column
+from connectors.sources.postgresql.client import Column, ExportedSnapshot
 from connectors.sources.postgresql.datasource import primary_key
 from connectors.sources.postgresql.queries import OVERSIZED_COLUMN, POSITION_COLUMN
 from connectors.sources.shared.database.generic_database import QueryIdColumnsError
@@ -1302,6 +1302,11 @@ def test_queries_quote_names_and_escape_colons():
     assert queries.after(key) == (
         '("k""1") > (CAST(CAST(:key_0 AS text) AS my"ty\\:pe))'
     )
+    assert queries.rows_by_key(schema="s", table="t", key=key) == (
+        'SELECT k.*, t.* FROM (SELECT CAST(text_0 AS my"ty\\:pe) AS "_sync_key_0" '
+        "FROM unnest(CAST(:key_0 AS text[])) AS u(text_0)) AS k "
+        'LEFT JOIN ONLY "s"."t" AS t ON t."k""1" = k."_sync_key_0"'
+    )
     assert "nspname = 'o''b\\:c'" in queries.schema_columns(schema="o'b:c")
     assert "table_schema = 'o''b'" in queries.all_tables(database="d", schema="o'b")
 
@@ -2177,11 +2182,6 @@ def server():
         yield server
 
 
-async def rows(client, query):
-    _, rows = await client._page(query)
-    return rows
-
-
 def backend_gone():
     return InternalClientError(
         "cannot switch to state 12; another operation (2) is in progress"
@@ -2210,11 +2210,11 @@ async def test_page_is_retried_on_a_new_connection_when_its_connection_is_dead(
     server, error
 ):
     client = create_client(retry_count=2)
-    await rows(client, "SELECT 1")
+    await client.rows("SELECT 1")
     [dead] = server.connections
     dead.error = error()
 
-    assert await rows(client, "SELECT 2") == [("1",)]
+    assert await client.rows("SELECT 2") == [("1",)]
 
     assert dead.closed
     assert server.connections[1].statements[-1] == "SELECT 2"
@@ -2227,15 +2227,15 @@ async def test_dead_connection_is_not_used_again_after_the_retries_ran_out(
     server, error
 ):
     client = create_client(retry_count=1)
-    await rows(client, "SELECT 1")
+    await client.rows("SELECT 1")
     [dead] = server.connections
     dead.error = error()
 
     with pytest.raises(DBAPIError) as failure:
-        await rows(client, "SELECT 2")
+        await client.rows("SELECT 2")
 
     assert failure.value.connection_invalidated
-    assert await rows(client, "SELECT 3") == [("1",)]
+    assert await client.rows("SELECT 3") == [("1",)]
     assert dead.closed
     assert len(server.connections) == 2
     await client.close()
@@ -2244,12 +2244,12 @@ async def test_dead_connection_is_not_used_again_after_the_retries_ran_out(
 @pytest.mark.asyncio
 async def test_dead_connection_takes_the_idle_connections_of_the_pool_with_it(server):
     client = create_client(retry_count=2)
-    await asyncio.gather(rows(client, "SELECT 1"), rows(client, "SELECT 1"))
+    await asyncio.gather(client.rows("SELECT 1"), client.rows("SELECT 1"))
     assert len(server.connections) == 2
     for connection in server.connections:
         connection.error = backend_gone()
 
-    assert await rows(client, "SELECT 2") == [("1",)]
+    assert await client.rows("SELECT 2") == [("1",)]
 
     assert len(server.connections) == 3
     assert server.open_connections == [server.connections[2]]
@@ -2263,7 +2263,7 @@ async def test_page_is_retried_when_the_backend_ends_while_its_connection_is_set
     client = create_client(retry_count=2)
     server.setup_errors = [backend_gone()]
 
-    assert await rows(client, "SELECT 1") == [("1",)]
+    assert await client.rows("SELECT 1") == [("1",)]
 
     assert len(server.connections) == 2
     await client.close()
@@ -2276,7 +2276,7 @@ async def test_connection_that_cannot_be_set_up_fails_as_before(server):
     server.setup_errors = [error]
 
     with pytest.raises(InternalClientError) as failure:
-        await rows(client, "SELECT 1")
+        await client.rows("SELECT 1")
 
     assert failure.value is error
     assert len(server.connections) == 1
@@ -2308,14 +2308,14 @@ async def test_get_cursor_does_not_reuse_a_dead_connection(server):
 @pytest.mark.asyncio
 async def test_connection_is_kept_after_an_error_that_leaves_it_usable(server, error):
     client = create_client(retry_count=1)
-    await rows(client, "SELECT 1")
+    await client.rows("SELECT 1")
     [connection] = server.connections
     connection.error = error
 
     with pytest.raises(Exception) as failure:
-        await rows(client, "SELECT 2")
+        await client.rows("SELECT 2")
     connection.error = None
-    await rows(client, "SELECT 3")
+    await client.rows("SELECT 3")
 
     assert getattr(failure.value, "orig", failure.value) is error or (
         failure.value.orig.__cause__ is error
@@ -2348,14 +2348,35 @@ async def test_table_snapshot_whose_connection_is_dead_is_given_up(server):
 async def test_table_snapshot_outlives_a_dead_connection_of_the_pool(server):
     client = create_client(retry_count=2)
     snapshot = await client.table_snapshot()
-    await rows(client, "SELECT 1")
+    await client.rows("SELECT 1")
     held, pooled = server.connections
     pooled.error = backend_gone()
 
-    await rows(client, "SELECT 2")
+    await client.rows("SELECT 2")
     await client._snapshot_page("SELECT 3", None, snapshot)
 
     assert pooled.closed
     assert snapshot.connection is not None
     assert held.statements[-1] == "SELECT 3"
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_exported_snapshot_is_kept_when_the_connection_that_enters_it_is_dead(
+    server,
+):
+    client = create_client(retry_count=2)
+    await client.rows("SELECT 1")
+    [dead] = server.connections
+    dead.error = backend_gone()
+    snapshot = ExportedSnapshot("00000003-1")
+
+    _, rows = await client._snapshot_page("SELECT 2", None, snapshot)
+
+    assert rows == [("1",)]
+    assert snapshot.name == "00000003-1"
+    assert server.connections[1].statements[-2:] == [
+        "SET TRANSACTION SNAPSHOT '00000003-1'",
+        "SELECT 2",
+    ]
     await client.close()

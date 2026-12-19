@@ -92,7 +92,7 @@ A document that Elasticsearch rejects does not hold the position back: it is ski
 async def position_saved(self, position):
 ```
 
-Sources whose backend keeps history for the connector need to know which history is no longer needed.
+Sources whose backend keeps history for the connector need to know which history is no longer needed. A PostgreSQL replication slot retains WAL until the consumer confirms a position, and confirming a position that is not stored yet loses changes when the job dies.
 
 The framework calls `position_saved` during a streaming job, each time after it saved the position to the job document. `position` is the saved state. When it is called:
 
@@ -122,7 +122,7 @@ A source raises it for lost history and for changes that make the index wrong in
 async def release_streaming_resources(self):
 ```
 
-Removes what streaming syncs of this connector left on the backend, such as a replication slot. The method can be called several times and when nothing exists, and it uses `self.connector_id` to find what belongs to the connector.
+Removes what streaming syncs of this connector left on the backend, such as a replication slot. The method can be called several times and when nothing exists, and it uses `self.connector_id` and `self.cluster_uuid` to find what belongs to the connector. It must not remove something a job is still reading: raise instead, the scheduler calls again.
 
 The framework calls it in these situations.
 
@@ -143,16 +143,16 @@ What the framework cannot detect, and what therefore leaves resources behind:
 
 | Situation | Why | What to do |
 | --- | --- | --- |
-| The connector is deleted while none of its jobs runs: the streaming job is canceled, failed or suspended, or the service never runs again | The scheduler does not visit deleted connectors, and no job is left to notice | Remove the resources by hand. Sources name them after the connector id, see the page of the source |
+| The connector is deleted while none of its jobs runs: the streaming job is canceled, failed or suspended, or the service never runs again | The scheduler does not visit deleted connectors, and no job is left to notice | Remove the resources by hand. Sources name them after the connector id and the cluster, see the page of the source |
 | The configuration is changed to another server while that server can't be reached | The release with the old configuration fails, it is logged and not tried again | Remove the resources on the old server by hand |
 | The service is shut down for good, or no service serves the connector anymore | No process is left to call the method | Turn streaming off and wait for the release first, or remove the resources by hand |
 | The release itself fails, for example because the backend is down | A paused job keeps `release_at` and the scheduler tries again on its next pass, but only while the service runs and the connector exists | Check the log |
 
 A backend should be protected against abandoned resources independently of the connector, for example with `max_slot_wal_keep_size` on PostgreSQL.
 
-## Connector id: `set_connector_id`
+## Connector id and cluster: `set_connector_id`, `set_cluster_uuid`
 
-The framework hands the id of the connector to the source before it validates, discovers, syncs or releases. A source derives the names of what it creates on the backend from `self.connector_id`, so that two connectors on one backend do not share state and an operator can tell which connector a leftover belongs to.
+The framework hands the id of the connector to the source before it validates, discovers, syncs or releases. Before a content sync and before a release it also hands over the `cluster_uuid` that `GET /` of Elasticsearch reports, `None` when Elasticsearch reports none or refuses the request. A source derives the names of what it creates on the backend from `self.connector_id` and `self.cluster_uuid`: two connectors on one backend do not share state, neither do two deployments that have a connector with the same id, such as a restored or a staging cluster that points at the same database, and an operator can tell which connector a leftover belongs to. Without a cluster UUID a source refuses to set up streaming.
 
 ## What the framework guarantees
 
@@ -175,6 +175,6 @@ What it does not guarantee:
 4. A position that every stream was read through. Start from `self.streaming_position()`, and from the start positions of the streams without one.
 5. `StreamingResyncRequired` when the history is gone, with a reason an operator can act on.
 6. `position_saved` if the backend keeps history per consumer.
-7. `release_streaming_resources` if streaming creates anything on the backend, with names derived from the connector id.
+7. `release_streaming_resources` if streaming creates anything on the backend, with names derived from the connector id and the cluster UUID. It leaves alone what is still being read.
 8. `position_safe_fields` with the configuration fields that do not decide which data the position belongs to.
 9. Clear errors when the backend is not set up for streaming, before anything is created on it.

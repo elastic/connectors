@@ -93,6 +93,7 @@ Every table of the configured schema that the user may `SELECT` from and that ha
 
 - `incremental` is offered when the table has a date, timestamp or numeric column.
 - `default_cursor_field` is the column from `cursor_column` or `table_cursor_columns` if the table has it, otherwise a date or timestamp column named like `updated_at` or `modified_at`, otherwise none.
+- `streaming` is offered when the server has `wal_level = logical`, the user may use replication and the replica identity of the table contains its primary key, see [cdc/postgresql.md](cdc/postgresql.md).
 
 With a selection:
 
@@ -100,6 +101,7 @@ With a selection:
 | --- | --- | --- |
 | Stream selected as `full` | Read | Skipped, a full sync picks up its changes |
 | Stream selected as `incremental` | Read, and the highest value of `cursor_field` is saved | Rows above the saved value of `cursor_field` are read |
+| Stream selected as `streaming` | Read in the snapshot of a new replication slot, whose start is saved as the position of the stream | Skipped, a streaming sync applies its changes |
 | Table that is not selected | Not read. If it was synced before, its documents are deleted and its checkpoint becomes `{"retired": true}` | Not read, its documents stay until the next full sync |
 | Selected table that was dropped | Its documents are deleted | Skipped with a warning |
 | Selected table the user may not read anymore | Its documents are kept, with a warning | Skipped with a warning |
