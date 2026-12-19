@@ -3,17 +3,46 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
-from datetime import timedelta
+import time
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 import aiomysql
-from connectors_sdk.source import ConfigurableFieldValueError
+from connectors_sdk.catalog import SYNC_MODE_STREAMING, Catalog
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    Checkpoint,
+    ConfigurableFieldValueError,
+    StreamingResyncRequired,
+    StreamPosition,
+)
+from connectors_sdk.utils import iso_utc
 
+from connectors.es.sink import OP_DELETE, OP_INDEX
+from connectors.sources.mysql.binlog import (
+    MAX_TRANSACTION_ROWS,
+    BinlogReader,
+    BinlogResyncRequired,
+    Commit,
+    RowChanges,
+)
 from connectors.sources.mysql.client import MySQLClient, generate_id, row2doc
 from connectors.sources.mysql.common import (
     DEFAULT_FETCH_SIZE,
     RETRIES,
     RETRY_INTERVAL,
     format_list,
+)
+from connectors.sources.mysql.streaming import (
+    BINLOG_STATE,
+    SERVER_VARIABLES,
+    BinlogConfigurationError,
+    check_privileges,
+    check_server,
+    current_position,
+    start_position,
+    streaming_problems,
+    uncommitted_transactions,
 )
 from connectors.sources.mysql.validator import MySQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
@@ -23,6 +52,7 @@ from connectors.sources.shared.database.generic_database import (
     is_wildcard,
 )
 from connectors.sources.shared.database.sql_source import (
+    RETIRED,
     TABLE_STREAM_PREFIX,
     CheckpointedSqlSource,
     cursor_configuration,
@@ -32,7 +62,18 @@ from connectors.utils import (
     CancellableSleeps,
     RetryStrategy,
     retryable,
+    ssl_context,
 )
+
+# A checkpoint follows a commit when the reader has nothing more to hand over, and at the latest after this many changes or seconds.
+BINLOG_CHECKPOINT_CHANGES = 1000
+BINLOG_CHECKPOINT_SECONDS = 1
+BINLOG_IDLE_CHECKPOINT_SECONDS = 2
+BINLOG_POLL_SECONDS = 0.5
+
+
+class StreamNotSelectedError(Exception):
+    pass
 
 
 def time_text(value):
@@ -52,6 +93,14 @@ class MySqlDataSource(CheckpointedSqlSource):
     advanced_rules_enabled = True
     incremental_sync_enabled = True
     checkpointing_enabled = True
+    streaming_sync_enabled = True
+    position_safe_fields = (
+        "password",
+        "fetch_size",
+        "retry_count",
+        "binlog_server_id",
+        "binlog_max_transaction_rows",
+    )
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
@@ -132,7 +181,27 @@ class MySqlDataSource(CheckpointedSqlSource):
                 "ui_restrictions": ["advanced"],
             },
             **cursor_configuration(order=11),
-            **document_id_configuration(order=14),
+            "binlog_server_id": {
+                "display": "numeric",
+                "label": "Server id for streaming syncs",
+                "order": 14,
+                "required": False,
+                "tooltip": "The server id a streaming sync uses when it reads the binary log as a replica. It must differ from the id of every server, replica and other connector of the same MySQL topology. Leave empty to use a random id.",
+                "type": "int",
+                "ui_restrictions": ["advanced"],
+            },
+            "binlog_max_transaction_rows": {
+                "default_value": MAX_TRANSACTION_ROWS,
+                "display": "numeric",
+                "label": "Rows of a transaction held by streaming syncs",
+                "order": 15,
+                "required": False,
+                "tooltip": "A streaming sync holds the changed rows of a transaction in memory until the transaction commits. A transaction that changes more rows of the streamed tables fails the streaming sync, which then needs a full sync.",
+                "type": "int",
+                "ui_restrictions": ["advanced"],
+                "validations": [{"type": "greater_than", "constraint": 0}],
+            },
+            **document_id_configuration(order=16),
         }
 
     def serialize(self, doc):
@@ -245,12 +314,13 @@ class MySqlDataSource(CheckpointedSqlSource):
 
                     await self._sleeps.sleep(0)
             else:
+                binlog_position = await self._snapshot_binlog_position(client)
                 tables, tables_can_be_hidden = await self._tables(client)
                 await self._check_table_ids(client, tables)
                 for table in tables:
                     read_streams.add(self._table_stream(table))
                     async for item in self._snapshot_table(client, table):
-                        yield item  # noqa: ASYNC119
+                        yield self._with_binlog_position(item, binlog_position)  # noqa: ASYNC119
 
             async for checkpoint in self._streams_not_read(
                 client, read_streams, tables_can_be_hidden
@@ -275,7 +345,9 @@ class MySqlDataSource(CheckpointedSqlSource):
             await self._check_table_ids(client, tables)
             for table in tables:
                 async for item in self._incremental_table(client, table):
-                    yield item  # noqa: ASYNC119
+                    yield self._with_binlog_position(  # noqa: ASYNC119
+                        item, self._binlog_position(item)
+                    )
 
     def _selected_tables(self):
         selected = self.selected_streams()
@@ -311,7 +383,270 @@ class MySqlDataSource(CheckpointedSqlSource):
     async def discover(self):
         """Every table of the database the user may read and that has a primary key is a stream."""
         async with self.mysql_client() as client:
-            return await self._table_streams(client, await client.get_all_table_names())
+            catalog = await self._table_streams(
+                client, await client.get_all_table_names()
+            )
+            variables = await client.global_variables(SERVER_VARIABLES)
+        if streaming_problems(variables):
+            return catalog
+        return Catalog(
+            [
+                replace(
+                    stream,
+                    supported_sync_modes=[
+                        *stream.supported_sync_modes,
+                        SYNC_MODE_STREAMING,
+                    ],
+                )
+                for stream in catalog.streams
+            ]
+        )
+
+    def _binlog_position(self, item):
+        """The binlog position that is stored for the stream of a checkpoint."""
+        if not isinstance(item, Checkpoint):
+            return None
+        checkpoint = self.checkpoint(item.stream)
+        state = checkpoint.state if checkpoint is not None else None
+        return state.get(BINLOG_STATE) if isinstance(state, dict) else None
+
+    def _with_binlog_position(self, item, position):
+        if (
+            position is None
+            or not isinstance(item, Checkpoint)
+            or not isinstance(item.state, dict)
+            or item.state == RETIRED
+        ):
+            return item
+        return replace(item, state=item.state | {BINLOG_STATE: position})
+
+    async def _snapshot_binlog_position(self, client):
+        """The position a streaming sync continues from after this full sync, read before the first row."""
+        if self._checkpoints:
+            # The rows the interrupted sync read are only covered by the position it took.
+            return next(
+                (
+                    checkpoint.state[BINLOG_STATE]
+                    for checkpoint in self._checkpoints.values()
+                    if isinstance(checkpoint.state, dict)
+                    and checkpoint.state.get(BINLOG_STATE)
+                ),
+                None,
+            )
+
+        try:
+            position, reason = await current_position(client)
+        except aiomysql.Error as e:
+            position, reason = None, str(e)
+        if position is None:
+            self._logger.info(
+                f"Not storing a binary log position, so a streaming sync can't follow this sync: {reason}"
+            )
+        return position
+
+    def _streamed_tables(self):
+        """The stored state of every table a streaming sync follows, by table."""
+        selected = self._selected_tables()
+        if selected is None:
+            configured = configured_tables(self.tables)
+            wanted = None if is_wildcard(configured) else set(configured)
+        else:
+            wanted = {
+                table
+                for table, stream in selected.items()
+                if stream.sync_mode == SYNC_MODE_STREAMING
+            }
+            if not wanted:
+                msg = "No table is selected with the sync mode 'streaming'."
+                raise StreamNotSelectedError(msg)
+
+        states = {}
+        without_position = []
+        for stream, checkpoint in self._checkpoints.items():
+            table = stream.removeprefix(TABLE_STREAM_PREFIX)
+            if table == stream or (wanted is not None and table not in wanted):
+                continue
+            state = checkpoint.state
+            if isinstance(state, dict) and state.get(BINLOG_STATE):
+                states[table] = state
+            elif state != RETIRED:
+                without_position.append(table)
+        without_position += sorted((wanted or set()) - set(self._checkpoints_tables()))
+
+        if not states:
+            reason = "no full sync stored a binary log position, which needs a server with log_bin enabled"
+            if not without_position:
+                msg = f"Streaming can't start: {reason}. Run a full sync."
+                raise BinlogConfigurationError(msg)
+            streams = [self._table_stream(table) for table in without_position]
+            raise StreamingResyncRequired(streams, reason)
+        if without_position:
+            self._logger.warning(
+                f"Not streaming the tables {format_list(sorted(without_position))}: they have no binary log position yet. The next full sync stores one."
+            )
+        return states
+
+    def _checkpoints_tables(self):
+        return [
+            stream.removeprefix(TABLE_STREAM_PREFIX)
+            for stream in self._checkpoints
+            if stream.startswith(TABLE_STREAM_PREFIX)
+        ]
+
+    def _resync_required(self, error, states):
+        if error.table is not None:
+            return StreamingResyncRequired(
+                self._table_stream(error.table), error.reason
+            )
+        streams = [self._table_stream(table) for table in states]
+        return StreamingResyncRequired(streams, error.reason)
+
+    def _replication_settings(self):
+        return {
+            "host": self.configuration["host"],
+            "port": int(self.configuration["port"]),
+            "user": self.configuration["user"],
+            "password": self.configuration["password"],
+            "charset": "utf8mb4",
+            "ssl": ssl_context(certificate=self.certificate)
+            if self.ssl_enabled
+            else None,
+        }
+
+    def _change_operations(self, changes):
+        """The operations on the documents of the rows a binlog event changed, with the ids and values of a full sync."""
+        table = changes.table
+        stream = self._table_stream(table)
+        timestamp = iso_utc(
+            datetime.fromtimestamp(changes.timestamp, tz=timezone.utc)
+            if changes.timestamp
+            else None
+        )
+        for change in changes.rows:
+            before_id = (
+                self._doc_id(table, change.before, changes.primary_key)
+                if change.before is not None
+                else None
+            )
+            doc = None
+            if change.after is not None:
+                doc = self.serialize(
+                    doc=row2doc(
+                        row=list(change.after.values()),
+                        column_names=list(change.after),
+                        primary_key_columns=changes.primary_key,
+                        table=table,
+                        timestamp=timestamp,
+                        make_id=self._doc_id,
+                    )
+                )
+                doc[STREAM_FIELD] = stream
+            # A row whose primary key changed is another document.
+            if before_id is not None and (doc is None or doc["_id"] != before_id):
+                yield {"_id": before_id, STREAM_FIELD: stream}, None, OP_DELETE
+            if doc is not None:
+                yield doc, None, OP_INDEX
+
+    async def get_docs_streaming(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
+        """Follows the binary log from the position a full sync or an earlier streaming sync stored.
+
+        Yields:
+            The index and delete operations of every row change, and after a transaction the position.
+        """
+        if filtering is not None and filtering.has_advanced_rules():
+            msg = "Streaming sync does not support advanced sync rules."
+            raise NotImplementedError(msg)
+
+        async with self.mysql_client() as client:
+            variables = await client.global_variables(SERVER_VARIABLES)
+            # A full sync of a server that can't be streamed stored no position, and the next one would store none either.
+            check_server(variables)
+            states = self._streamed_tables()
+            self._streaming_sync_keeps_ids(
+                {self._table_stream(table): state for table, state in states.items()}
+            )
+            positions = []
+            if self.streaming_position() is not None:
+                positions.append(self.streaming_position())
+            else:
+                # Without a saved position the log is read from where the full sync read the tables.
+                for state in states.values():
+                    if state[BINLOG_STATE] not in positions:
+                        positions.append(state[BINLOG_STATE])
+            await self._check_table_ids(client, (await self._tables(client))[0])
+            check_privileges(
+                await client.grants(), self.configuration["user"], positions[0]
+            )
+            try:
+                position = await start_position(client, positions, variables)
+            except BinlogResyncRequired as e:
+                raise self._resync_required(e, states) from e
+
+        if variables.get("binlog_row_metadata", "").upper() != "FULL":
+            self._logger.info(
+                "binlog_row_metadata is not FULL: column names come from the tables as they are when a change is read, "
+                "and a change of columns that is read late needs a full sync"
+            )
+        self._logger.info(
+            f"Streaming the tables {format_list(sorted(states))} of database '{self.database}'"
+        )
+
+        source_time = None
+
+        reader = BinlogReader(
+            connection_settings=self._replication_settings(),
+            database=self.database,
+            tables=list(states),
+            position=position,
+            logger_=self._logger,
+            server_id=self.configuration["binlog_server_id"],
+            max_transaction_rows=self.configuration["binlog_max_transaction_rows"],
+            uncommitted_transactions=uncommitted_transactions(variables),
+        )
+        unsaved = 0
+        moved = False
+        last_checkpoint = time.monotonic()
+        try:
+            async with reader:
+                while True:
+                    item = await reader.get(BINLOG_POLL_SECONDS)
+                    if isinstance(item, RowChanges):
+                        for operation in self._change_operations(item):
+                            yield operation  # noqa: ASYNC119
+                        unsaved += len(item.rows)
+                        source_time = item.timestamp or source_time
+                    elif item is None and reader.idle_at is not None:
+                        # The server sends a heartbeat when it has nothing else to send.
+                        source_time = max(source_time or 0, reader.idle_at)
+                    elif isinstance(item, Commit):
+                        moved = moved or item.position != position
+                        position = item.position
+                        # A busy server sends no heartbeats, and its transactions need not change a followed table.
+                        if item.timestamp:
+                            source_time = max(source_time or 0, item.timestamp)
+
+                    waited = time.monotonic() - last_checkpoint
+                    if item is None:
+                        due = waited >= BINLOG_IDLE_CHECKPOINT_SECONDS
+                    else:
+                        # Inside a transaction the checkpoint has the position before it, which is where a restart continues.
+                        due = (moved or unsaved) and (
+                            (isinstance(item, Commit) and not reader.pending())
+                            or unsaved >= BINLOG_CHECKPOINT_CHANGES
+                            or waited >= BINLOG_CHECKPOINT_SECONDS
+                        )
+                    if due:
+                        yield StreamPosition(  # noqa: ASYNC119
+                            position,
+                            source_time=source_time,
+                            # A heartbeat is the server saying that its binary log has nothing more.
+                            caught_up=item is None and reader.caught_up,
+                        )
+                        unsaved = 0
+                        moved = False
+                        last_checkpoint = time.monotonic()
+        except BinlogResyncRequired as e:
+            raise self._resync_required(e, states) from e
 
     def _id_prefix(self, tables):
         return "_".join(sorted(tables))

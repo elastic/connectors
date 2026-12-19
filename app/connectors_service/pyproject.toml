@@ -56,6 +56,7 @@ dependencies = [
     "pymongo==4.20.3; platform_machine=='x86_64'",
     "pymongo[srv]==4.20.3; platform_machine=='aarch64' or platform_machine=='arm64'",
     "smbprotocol==1.10.1",
+    "mysql-replication==1.0.17",
     "cryptography==50.0.0",
     "pyOpenSSL==26.4.0",
     "pyasn1==0.6.5",
