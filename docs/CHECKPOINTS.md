@@ -205,7 +205,7 @@ MySQL runs the query of an advanced sync rule once, as it is written, and reads 
 
 A `fetch_size` of 0 or less fails the validation of the configuration of PostgreSQL, MySQL, Microsoft SQL Server and Oracle, also for a connector that was saved before the field had a validation. With 0 a read returns no rows without an error, and the full sync would delete every document. An empty `fetch_size` uses the default, 5000 for MySQL and 50 for the others.
 
-These sources read every page in its own statement, and an interrupted full sync continues an unfinished table after the saved key, where PostgreSQL reads it again from its start. A row whose key moves across the reader or the saved key is missed and its document deleted, or it is indexed under both keys, until the next full sync.
+These sources read every page in its own statement, and an interrupted full sync continues an unfinished table after the saved key, where PostgreSQL reads it again from its start. A row whose key moves across the reader or the saved key is missed and its document deleted, or it is indexed under both keys, until the next full sync. MySQL reads the pages of a table in one `REPEATABLE READ`, read-only transaction with a consistent snapshot, so there a row is only missed or indexed twice when its key moves across the saved key between an interrupted sync and the one that continues it.
 
 When a synced table is no longer listed and the user cannot see tables it has no privilege on, the connector cannot tell a dropped table from a hidden one. The sync fails and deletes nothing. Grant the privilege from the table above, or list the tables to sync in `tables`: a table that is listed and cannot be read fails the sync, and one that is no longer listed has its documents deleted.
 
