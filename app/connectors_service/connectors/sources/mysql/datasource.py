@@ -4,9 +4,9 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import aiomysql
-from connectors_sdk.source import BaseDataSource, ConfigurableFieldValueError
+from connectors_sdk.source import ConfigurableFieldValueError
 
-from connectors.sources.mysql.client import MySQLClient, row2doc
+from connectors.sources.mysql.client import MySQLClient, generate_id, row2doc
 from connectors.sources.mysql.common import (
     DEFAULT_FETCH_SIZE,
     RETRIES,
@@ -15,8 +15,12 @@ from connectors.sources.mysql.common import (
 )
 from connectors.sources.mysql.validator import MySQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
+    ID_ANY,
+    ID_NUMBER,
     QueryIdColumnsError,
+    SqlDocumentIds,
     configured_tables,
+    document_id_configuration,
     is_wildcard,
 )
 from connectors.utils import (
@@ -25,8 +29,20 @@ from connectors.utils import (
     retryable,
 )
 
+NUMERIC_TYPES = (
+    "tinyint",
+    "smallint",
+    "mediumint",
+    "int",
+    "bigint",
+    "year",
+    "decimal",
+    "float",
+    "double",
+)
 
-class MySqlDataSource(BaseDataSource):
+
+class MySqlDataSource(SqlDocumentIds):
     """MySQL"""
 
     name = "MySQL"
@@ -111,6 +127,7 @@ class MySqlDataSource(BaseDataSource):
                 "type": "int",
                 "ui_restrictions": ["advanced"],
             },
+            **document_id_configuration(order=11),
         }
 
     def mysql_client(self):
@@ -187,6 +204,7 @@ class MySqlDataSource(BaseDataSource):
         """
         if filtering and filtering.has_advanced_rules():
             advanced_rules = filtering.get_advanced_rules()
+            await self._check_rule_ids(advanced_rules)
 
             for query_info in advanced_rules:
                 tables = query_info.get("tables", [])
@@ -230,7 +248,38 @@ class MySqlDataSource(BaseDataSource):
             async for doc in docs_generator:
                 yield self.serialize(doc=doc)  # noqa: ASYNC119
 
+    def _id_names(self):
+        return []
+
+    def _doc_id(self, tables, row, key_names):
+        if self._deconflicted_ids:
+            tables = tables if isinstance(tables, list) else [tables]
+            return self._deconflicted_id(tables, row, key_names)
+        return generate_id(tables, row, key_names)
+
+    async def _check_rule_ids(self, rules):
+        queries = []
+        async with self.mysql_client() as client:
+            for rule in rules:
+                tables = rule.get("tables", [])
+                id_columns = rule.get("id_columns") or [
+                    column
+                    for table in tables
+                    for column in await client.get_primary_key_column_names(table)
+                ]
+                queries.append((tables, "_".join(sorted(tables)), len(id_columns)))
+        self._check_query_ids(queries)
+
     async def _yield_all_docs_from_tables(self, client, tables):
+        async def key_id_values(table):
+            types = await client.get_primary_key_column_types(table)
+            return [
+                ID_NUMBER if types.get(column) in NUMERIC_TYPES else ID_ANY
+                for column in await client.get_primary_key_column_names(table)
+            ]
+
+        await self._check_table_ids({table: table for table in tables}, key_id_values)
+
         for table in tables:
             primary_key_columns = await client.get_primary_key_column_names(table)
 
@@ -240,6 +289,8 @@ class MySqlDataSource(BaseDataSource):
                 )
                 continue
 
+            if len(primary_key_columns) > 1:
+                await self._warn_ambiguous_key(table, key_id_values)
             last_update_time = await client.get_last_update_time(table)
             column_names = await client.get_column_names_for_table(table)
 
@@ -250,6 +301,7 @@ class MySqlDataSource(BaseDataSource):
                     primary_key_columns=primary_key_columns,
                     table=table,
                     timestamp=last_update_time,
+                    make_id=self._doc_id,
                 )
 
     async def _yield_docs_custom_query(self, client, tables, query, id_columns):
@@ -285,6 +337,7 @@ class MySqlDataSource(BaseDataSource):
                 primary_key_columns=primary_key_columns,
                 table=tables,
                 timestamp=max(last_update_times) if len(last_update_times) else None,
+                make_id=self._doc_id,
             )
 
     async def get_tables_to_fetch(self):
