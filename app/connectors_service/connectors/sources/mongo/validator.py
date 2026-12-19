@@ -11,6 +11,9 @@ from connectors_sdk.filtering.validation import (
 )
 from fastjsonschema import JsonSchemaValueException
 
+WRITE_STAGES = ("$out", "$merge")
+SUB_PIPELINE_STAGES = ("$lookup", "$unionWith")
+
 
 def check_find_options(find_options):
     if find_options.get("allow_partial_results"):
@@ -81,6 +84,33 @@ class MongoAdvancedRulesValidator(AdvancedRulesValidator):
                 is_valid=False,
                 validation_message=str(e),
             )
+
+        pipeline = advanced_rules.get("aggregate", {}).get("pipeline", [])
+        write_stage = next(self._write_stages(pipeline), None)
+        if write_stage is not None:
+            return SyncRuleValidationResult(
+                rule_id=SyncRuleValidationResult.ADVANCED_RULES,
+                is_valid=False,
+                validation_message=f"'{write_stage}' is not supported in an 'aggregate' pipeline: it writes to the source database.",
+            )
+
         return SyncRuleValidationResult.valid_result(
             rule_id=SyncRuleValidationResult.ADVANCED_RULES
         )
+
+    def _write_stages(self, pipeline):
+        """Yields the stages of a pipeline and of its sub-pipelines that write to a collection."""
+        if not isinstance(pipeline, list):
+            return
+
+        for stage in pipeline:
+            if not isinstance(stage, dict):
+                continue
+            for name, definition in stage.items():
+                if name in WRITE_STAGES:
+                    yield name
+                elif name == "$facet" and isinstance(definition, dict):
+                    for sub_pipeline in definition.values():
+                        yield from self._write_stages(sub_pipeline)
+                elif name in SUB_PIPELINE_STAGES and isinstance(definition, dict):
+                    yield from self._write_stages(definition.get("pipeline"))
