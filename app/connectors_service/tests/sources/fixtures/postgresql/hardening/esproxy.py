@@ -8,6 +8,7 @@
     python esproxy.py <listen port> <elasticsearch url>
 
 Control: POST /_pgh/faults {"bulk_429": 0.3, "item_429": 0.2, "delay": 1.5, "status": 503, "status_rate": 1.0}
+`item_status` and `item_error` change the status and the error type of the operations `item_429` rejects.
 """
 
 import asyncio
@@ -102,9 +103,11 @@ async def proxy(request):
                     op: {
                         "_index": meta.get("_index"),
                         "_id": meta.get("_id"),
-                        "status": 429,
+                        "status": faults.get("item_status", 429),
                         "error": {
-                            "type": "es_rejected_execution_exception",
+                            "type": faults.get(
+                                "item_error", "es_rejected_execution_exception"
+                            ),
                             "reason": "injected",
                         },
                     }
@@ -131,9 +134,11 @@ async def proxy(request):
                             op: {
                                 "_index": meta.get("_index"),
                                 "_id": meta.get("_id"),
-                                "status": 429,
+                                "status": faults.get("item_status", 429),
                                 "error": {
-                                    "type": "es_rejected_execution_exception",
+                                    "type": faults.get(
+                                        "item_error", "es_rejected_execution_exception"
+                                    ),
                                     "reason": "injected",
                                 },
                             }
