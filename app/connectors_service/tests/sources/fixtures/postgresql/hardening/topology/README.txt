@@ -12,6 +12,7 @@ Scenarios (./bg.sh <name> <script> <args> runs one in the background, output in 
   t1_failover.py <major> <primary port> <standby port> [failover-slot] [lagging-standby]
       rebuild the pair with mkpair.sh before every run; for failover-slot add: -c sync_replication_slots=on
       with held-back the stream has to continue after the failover; make the pair with: -c sync_replication_slots=on -c synchronized_standby_slots=standby_slot
+      (the promoted server keeps the setting and the scenario starts pg_receivewal on the slot it names, in place of a new standby)
       without it every failover has to end in a resync error, also with failover-slot and manual-slot
   t2_standby.py <major> <primary port> <standby port> [quick]
   PGH_PG_PORT=19529 t3_pgbouncer.py            (T3_BOUNCER=19531 T3_ID=0 for the pgbouncer without prepared statements)

@@ -5,7 +5,7 @@
 #
 """Failover: the connector streams from the primary, the primary dies, the standby is promoted and the connector reaches it.
 
-    python t1_failover.py <major> <primary port> <standby port> [failover-slot] [held-back] [manual-slot] [lagging-standby] [write-past] [repoint]
+    python t1_failover.py <major> <primary port> <standby port> [failover-slot] [held-back] [no-standby] [manual-slot] [lagging-standby] [write-past] [repoint]
 
 The connector connects to an address that stays (a proxy on PGH_T_VIP, by default the primary port plus 200) and that
 leads to the new primary after the failover, as a virtual address or a DNS name does. With `repoint` the port in the
@@ -14,7 +14,9 @@ configuration of the connector is changed, which clears the position of the stre
 With `failover-slot` (PostgreSQL 17) the slot of the connector is altered to FAILOVER after the full sync,
 and the standby synchronizes it (sync_replication_slots), to see what a failover slot would give.
 With `held-back` the pair was made with synchronized_standby_slots: only then, and with `failover-slot`, the stream
-has to continue after the failover. Every other failover has to end in a resync error.
+has to continue after the failover. The promoted server keeps the setting, which is what the connector reads, and gets a
+reader of the slot it names (pg_receivewal), as a new standby would be. With `no-standby` that reader only comes after the
+stream said that the server holds changes back. Every other failover has to end in a resync error.
 With `manual-slot` (PostgreSQL 16) a slot of the same name is created on the standby, as a tool that copies slots would.
 With `lagging-standby` the standby stops replaying before the primary dies, so the connector is ahead of it.
 With `write-past` the new primary then writes until its log reaches past the stored position.
@@ -59,6 +61,8 @@ MANUAL_SLOT = "manual-slot" in sys.argv[4:]
 LAGGING = "lagging-standby" in sys.argv[4:]
 WRITE_PAST = "write-past" in sys.argv[4:]
 REPOINT = "repoint" in sys.argv[4:]
+# With held-back: the promoted server has no reader of the slot it waits for at first.
+NO_STANDBY = "no-standby" in sys.argv[4:]
 VIP = int(os.environ.get("PGH_T_VIP", PPORT + 200))
 PREFIX = os.environ.get("PGH_T_PREFIX", "pgh-t-")
 A, B = f"{PREFIX}pg{VER}a", f"{PREFIX}pg{VER}b"
@@ -170,8 +174,15 @@ async def main():
         await task
         replayed = psql(B, "SELECT pg_last_wal_replay_lsn()")
         log(psql(B, "SELECT pg_promote(true, 60)"))
-        if FAILOVER_SLOT and "keep-standby-slots" not in sys.argv:
-            # The new primary has no standby yet. With the setting left as it is, its WAL sender waits for the missing slot and the stream stalls without an error.
+        if HELD_BACK and not NO_STANDBY:
+            # The new primary has no standby yet, and its WAL sender waits for the slot the setting names. A reader of that slot stands in for the new standby.
+            psql(B, "SELECT pg_create_physical_replication_slot('standby_slot')")
+            sh(
+                "docker", "exec", "-d", B, "bash", "-c",
+                "mkdir -p /tmp/standby && pg_receivewal -h 127.0.0.1 -U postgres -D /tmp/standby -S standby_slot -s 1 --synchronous",
+            )  # fmt: skip
+        elif FAILOVER_SLOT and "keep-standby-slots" not in sys.argv:
+            # Without a standby the WAL sender of the new primary would wait for the missing slot and the stream would stall without an error.
             psql(B, "ALTER SYSTEM SET synchronized_standby_slots = ''")
             psql(B, "SELECT pg_reload_conf()")
         standby = await asyncpg.create_pool(dsn(DB, port=SPORT), min_size=1, max_size=4)
@@ -289,6 +300,41 @@ async def main():
             )
         elif FAILOVER_SLOT and HELD_BACK and not ahead:
             await connector.wait_streaming(180)
+            if NO_STANDBY:
+                section("The new primary waits for a standby slot it does not have")
+
+                async def _behind():
+                    health = await connector.health()
+                    waits = service.grep("waits for the server")
+                    if waits and not health.get("caught_up"):
+                        return health, waits[-1]
+                    return None
+
+                try:
+                    health, warning = await wait_for(
+                        "the stream to say that the server holds changes back",
+                        _behind,
+                        120,
+                        2,
+                    )
+                except Exception as e:
+                    health, warning = await connector.health(), repr(e)
+                check(
+                    "synchronized_standby_slots" in warning
+                    and not health.get("caught_up"),
+                    f"the stream is not caught up and names synchronized_standby_slots while the server sends nothing ({health}, {warning[-300:]})",
+                )
+                await asyncio.sleep(45)
+                health = await connector.health()
+                check(
+                    (health.get("lag_seconds") or 0) >= 30,
+                    f"the lag grows while the server sends nothing ({health})",
+                )
+                psql(B, "SELECT pg_create_physical_replication_slot('standby_slot')")
+                sh(
+                    "docker", "exec", "-d", B, "bash", "-c",
+                    "mkdir -p /tmp/standby && pg_receivewal -h 127.0.0.1 -U postgres -D /tmp/standby -S standby_slot -s 1 --synchronous",
+                )  # fmt: skip
             await asyncio.sleep(5)
             jobs = await connector.jobs("streaming")
             log(
