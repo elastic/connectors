@@ -159,8 +159,177 @@ Also found, not a difference between the stores: `DELETE _connector/{id}?delete_
 
 ## Not run
 
-- More than one Elasticsearch node. The lease is set and compared by the node that receives the request.
-- A secured Elasticsearch with these harnesses.
+More than one Elasticsearch node and a secured Elasticsearch were not part of these runs. They are in [the next section](#secured-cluster-of-three-nodes).
+
 - MySQL and SQL Server on the endpoints.
 - The scenarios of the PostgreSQL harness other than the ones above (data shapes, PostgreSQL failures, Elasticsearch failures, soak).
 - The clock skew scenario against the direct store. A service that waits to take a job over compares `lease_expires_at` with its own clock there before it tries.
+
+## Secured cluster of three nodes
+
+Run on 19 December 2026, after the runs above, to check the two things they left out: more than one Elasticsearch node, and security.
+
+In short: every scenario of the runs above passes on a secured cluster of three nodes with the service on an API key of the agentless connector kind, and the stream survives the loss, the restart and the freeze of any node without a full sync. Two things were found. A key with only `manage_connector` cannot start the service, and what a real agentless key has on top of it is what the service needs. And the lease followed the clock of whichever node got the request, so a node whose clock is a minute ahead took a job from a worker that was alive. The prototype now runs every lease request on one node.
+
+### Setup
+
+- Three processes of the prototype build (Elasticsearch 9.7.0-SNAPSHOT) on one machine, 1 GB heap each, one cluster: `discovery.seed_hosts` and `cluster.initial_master_nodes` name the three, security on with a file realm superuser, a trial license, no TLS (the nodes listen on loopback only), `cluster.routing.allocation.disk.threshold_enabled: false` because the disk of the machine is above the high watermark.
+- Replicas: nothing had to be set. The template of the connector indices has `auto_expand_replicas: 0-1`, so `.elastic-connectors-v1` and `.elastic-connectors-sync-jobs-v1` have one replica on a cluster of more than one node, and the content indices have the default of one. A superuser can change the setting of the two connector indices (they are hidden indices, not system indices), the key of the service cannot (403).
+- The service uses an API key. The harness uses a second key of the superuser for its own requests: it creates connectors, reads content indices and writes to the connector indices directly.
+- `PGH_SERVICE_ES` gives the services of a run the nodes in turn. In every scenario with two services they talk to two different nodes (2 and 3), and the harness to a third (1) or to all three.
+- PostgreSQL 17 and MongoDB 7 in Docker, the same service settings as above.
+
+New in the harnesses for this: `PGH_ES_API_KEY`, `PGH_SERVICE_API_KEY`, `PGH_SERVICE_ES`, `PGH_INDEX_PREFIX`, several URLs in `PGH_ES`, the same five for MongoDB as `MDBH_*`, `esproxy.py` with several nodes behind it, an API key and several nodes for `endpoints.py`, and `s21.py` for the node faults.
+
+### The API key
+
+The agentless connector key that Fleet creates has two role descriptors: the one of the connector package (cluster `manage_connector`; `read`, `write`, `monitor`, `create_index`, `auto_configure`, `maintenance`, `view_index_metadata` on `.elastic-connectors*`, `content-*` and `.search-acl-filter-*`) and `_elastic_agent_checks` with cluster `monitor`, which Fleet adds to the key of every agent.
+
+| Key | What happens |
+| --- | --- |
+| The connector descriptor alone | The service does not start. Its preflight check asks `GET /`, which is `cluster:monitor/main`, gets a 403 and tries again with a growing delay. `GET _capabilities` (`cluster:monitor/nodes/capabilities`), `GET _license` and `GET _xpack` are refused too. This is so on every release, it has nothing to do with the endpoints |
+| Both descriptors | Everything below ran on this key. `GET _capabilities` answers on every node, and the service chose the API store: the jobs have `trigger_method: on_demand`, `lease_timeout` and events with the time of Elasticsearch, which only the endpoints write |
+
+Refused with both descriptors, in every run: `PUT <content index>/_settings`. A job that fences its writes raises `index.gc_deletes` of its content index to 30 minutes, the key has no `manage` on `content-*`, the service logs `Could not raise index.gc_deletes` and goes on. The index then forgets the version of a deleted document after the default of 60 seconds, so the one case the fence leaves open (an old write of a worker that lost the job, arriving after the new worker deleted the document) is open after 60 seconds, not after 30 minutes. See [operations.md](operations.md). The key needs `manage` on `content-*`, or the service has to set the value when it creates the index, which `create_index` allows.
+
+Two details: the store reads a 403 from `GET _capabilities` as "no endpoints" and writes the job document directly, while the long poll reads the same 403 as "ask the endpoint". And the client retries the 403 of the settings request once.
+
+### The emulation again
+
+`endpoints.py` with the service key, its 73 requests spread over the three nodes in turn: 0 differences, on the build before and after the change of the lease clock below.
+
+### PostgreSQL scenarios
+
+PostgreSQL 17, takeover timeout 10 seconds unless said otherwise, two services on nodes 2 and 3 where a scenario has two.
+
+| Scenario | Checks | Result |
+| --- | --- | --- |
+| Kill ladder (`s16.py ladder 8`) | 9 | pass. 8 kills, write epochs 3 to 19, one generation, index equal to PostgreSQL (158,883 rows after 5,546 transactions) |
+| Two services (`s16.py two 4`) | 20 | pass. Takeovers 10.6, 10.1, 10.0 and 9.6 s after the kill, at most one reader of the slot in 574 samples |
+| Frozen worker (`s11.py zombie 30 2`) | 21 | pass. The other service streams 31 and 30 s after the SIGSTOP. The frozen service continues after 57 and 61 s, its next report gets a 409 and it stops without saving anything. The three requests the harness sends in its name (a position, a heartbeat, a status) get 409 `status_exception` in both rounds. Nothing stale or resurrected |
+| Rejected documents (`s11.py rejected`) | 14 | pass. 61 rejected documents counted and recorded, the same count and record after SIGKILL and restart of the service |
+| Job document deleted (`s16.py deleted`) | 19 | pass after the change to the scenario below. Created again without a position, the slot of the lost position dropped, the job reads its tables again. In the round where the worker was running, the first run of the new job failed once (restart count 1), see "Found" |
+| Streaming off and on (`s16.py pause`) | 28 | pass after the change to the scenario below |
+| Changes while streaming (`s16.py changes`) | 34 | pass after the change to the scenario below |
+| Clock of the service off by 300 s (`s18.py 300 30`) | 31 | pass. The owner kept the job for 80 s in all four rounds, takeovers 31.2, 28.6, 27.2 and 27.2 s after the kill with 29.2, 27.4, 26.4 and 26.7 s of lease left |
+| Again on the build with the change of the lease clock: `s16.py two 3`, `s11.py zombie 30 1` | 17, 11 | pass. Takeovers after 12.1, 11.6 and 10.0 s. The other service streams 32 s after the SIGSTOP, the frozen one continues after 82 s and stops |
+| One service behind a proxy that sends every request to the next node (`esproxy.py`, then `s16.py ladder 4`, `s20.py churn`, `s16.py two 2`) | 9, 3, 14 | pass. 10,242 requests, 3,414 to each node. Takeovers after 9.1 and 9.6 s |
+
+`s16.py deleted`, `pause` and `changes` each failed first, for a reason in the scenarios: they were written when a stream without a position waited for a full sync. Since the streaming job takes that snapshot itself, a job whose document was deleted, or that is turned on after its position was released, is `in_progress` and reads its tables, and the slot of the old position is dropped and created again within a second, so "no slot exists" is never seen. Two checks now expect `in_progress`, and two waits read the `Dropped replication slot` line of the service. The scenarios had not been run since that change.
+
+### The snapshot taken by the streaming job
+
+`s20.py` had only run against the emulation of the endpoints. The state of a snapshot in progress is stored in `start_position.snapshot` of the stream, through the job-level checkpoint.
+
+| Scenario | Checks | Result |
+| --- | --- | --- |
+| `wal`: 2,000,000 rows on a server that keeps 64 MB of WAL for a slot | 9 | pass. Snapshot of 196 s, 407 MB of WAL written meanwhile, the slot never retained more than 24.5 MB, no full sync |
+| `churn`: the table changes everywhere while it is read | 3 | pass. 11,389 transactions during a snapshot of 104 s, 461,243 rows equal |
+| `kill`: SIGKILL at random moments of the snapshot | 8 | pass. 8 kills, one snapshot from the first chunk to the last, the key saved in the job only moved forward (42,547 to 563,211), the slot was created once, 637,700 rows equal |
+| `add`: a second table is selected while the first one streams | 4 | pass. The first stream was at most 1.7 s behind, one slot for both tables, 620,000 rows equal |
+| `existing`: streaming is turned on for a table a full sync read before | 8 | pass. The end of the snapshot deleted the 2,000 documents whose rows were gone, one full sync in all |
+
+After a snapshot the job has `snapshot: done` and `start_position.snapshot: null` for the stream: the endpoint stores the null inside `start_position` as the direct store does.
+
+### MongoDB scenarios
+
+MongoDB 7, a replica set of one member, `MDBH_*` settings as for PostgreSQL.
+
+| Scenario | Result |
+| --- | --- |
+| `s9_job.py ladder 6` | pass, 6 of 6 claims, write epochs 3 to 15, index equal to MongoDB |
+| `s9_job.py two 4` | pass, takeovers after 11.3, 9.8, 10.7 and 8.9 s, at most one change stream reader in 433 samples |
+| `s9_job.py deleted` | pass, 4 of 4 |
+| `s3_kill.py 6 stream double term handoff --docs 5000` | pass, 6 of 6, converged 1.3 to 55.9 s after the restart |
+
+### Node faults
+
+`s21.py`: two services on one connector, on nodes 2 and 3, three writers (about 60 transactions a second), takeover timeout 10 seconds. The harness asks all three nodes. At every fault a row is written, and the time until its document exists is the time the stream needed to continue. After every step: no full sync and no new generation, no stream with a new snapshot, at most one reader of the replication slot, every change of worker with a higher write epoch, a lease that has not ended, index equal to PostgreSQL.
+
+First run, on the build before the change of the lease clock, 76 checks, all pass:
+
+| Fault | Service that streams on | Row at the fault indexed after | Worker | Green again after the node is back |
+| --- | --- | --- | --- | --- |
+| SIGKILL of node 2, the node of the service that streams | node 2 | 12.7 s | taken over by the service on node 3, epoch 3 to 5 | 23.7 s |
+| SIGKILL of node 3, the elected master | node 3 | 11.8 s | taken over, 5 to 7 | 8.0 s |
+| SIGKILL of node 2, with the primary of the sync jobs index | node 2 | 11.6 s | taken over, 7 to 9 | 16.6 s |
+| SIGKILL of node 1, the master, which no service talks to | node 3 | 2.7 s | kept | 9.6 s |
+| Restart of node 1 | node 3 | 0.5 s | kept | 15.3 s |
+| Restart of node 2 | node 3 | 0.5 s | kept | 15.6 s |
+| Restart of node 3, with the primary of the sync jobs index | node 3 | 12.3 s | taken over, 9 to 11 | 9.6 s |
+| SIGSTOP of node 2 for 30 s, the node of the service that streams and of the primary | node 2 | 30.6 s | kept | at once |
+| The same again | node 2 | 30.5 s | kept | at once |
+
+Second run, on the build with the change, 76 checks, all pass:
+
+| Fault | Service that streams on | Row at the fault indexed after | Worker | Green again after the node is back |
+| --- | --- | --- | --- | --- |
+| SIGKILL of node 2, the node of the service that streams | node 2 | 12.7 s | taken over, epoch 3 to 5 | 14.6 s |
+| SIGKILL of node 3, the elected master | node 3 | 11.7 s | taken over, 5 to 7 | 15.6 s |
+| SIGKILL of node 1, with the primary of the sync jobs index | node 2 | 1.2 s | kept | 8.1 s |
+| SIGKILL of node 1, which no service talks to | node 2 | 0.5 s | kept | 8.0 s |
+| Restart of node 1 | node 2 | 0.5 s | kept | 9.0 s |
+| Restart of node 2, with the primary of the sync jobs index | node 2 | 11.1 s | taken over, 7 to 9 | 9.5 s |
+| Restart of node 3 | node 3 | 9.6 s | taken over, 9 to 11 | 11.1 s |
+| SIGSTOP of node 2 for 30 s, the node of the service that streams | node 2 | 30.6 s | kept | at once |
+| SIGSTOP of node 1 for 30 s, with the primary of the sync jobs index | node 2 | 3.5 s | kept | at once |
+| SIGSTOP of node 2 for 90 s, the node of the service that streams | node 2 | 38.1 s | taken over, 3 to 5 | 21.1 s |
+| SIGSTOP of node 1 for 90 s, with the primary of the sync jobs index | node 3 | 0.5 s | kept | at once |
+
+The two stops of 90 seconds are a run of their own (`PGH_ES_NODE_PAUSE=90`, 20 checks, all pass).
+
+What the rows say:
+
+- A service whose node is gone does not move to another node: its configuration has one host. Its requests fail, the other service takes the job when the lease has ended, 10 seconds after the last report, and the first service finds a job it no longer holds when its node is back. A deployment with one service needs a load balancer in front of the nodes, which the run behind `esproxy.py` stands for.
+- The loss of a node no service talks to costs the stream 2.7 seconds when it was the master, and nothing that the probe can see when it was not.
+- The loss of the node with the primary of the sync jobs index, with the service on another node, cost 1.2 seconds: the replica became the primary and the next report of the worker was accepted with the sequence number it had. A stop of that node, with the documents on other nodes, left the stream writing: only its reports waited.
+- A node that is stopped for 30 seconds is still a member of the cluster: Elasticsearch takes a node out after about 30 seconds without an answer. Until then every write to an index with a copy on that node waits, the bulk requests of the stream and the checkpoint of a service that wants to take the job over alike. So nothing was taken over, the stream stood still for the 30 seconds and the owner went on. With a stop of 90 seconds Elasticsearch took the node out: the other service logged its takeover 14 seconds after the stop, its claim was answered after 36 seconds, and the row written at the stop had its document after 38.1 seconds. The service on the stopped node got a 409 ten seconds after its node continued and stopped without saving.
+- 1,783 and 1,705 samples of the slot never had two readers, and the write epochs of the job only went up, 3 to 11 in both runs.
+- A first version of the run had the harness ask node 1 only, and reported 196 seconds for the kill of that node, which was the time until the harness could ask again. The stream had gone on (lag 0.2 to 0.8 seconds in the service log).
+
+### Node clocks
+
+The lease was set and compared with the clock of the node that received the request. To see what a difference between node clocks does, node 3 ran with a wall clock 60 seconds ahead: a library loaded into its JVM adds 60 seconds to `clock_gettime(CLOCK_REALTIME)`, and node stats showed the node at +60.0 seconds. The scenario is `s18.py 0 30`: the clocks of the services are right, the lease is 30 seconds, the services take the nodes in turn.
+
+Before the change, owner on node 2, other service on node 3:
+
+| Time | What happened |
+| --- | --- |
+| 15:52:14 | The owner claims the job through node 2 with write epoch 5 and streams. Its lease ends at 15:52:44 by the clock of node 2 |
+| 15:52:15 | The other service reads the job through node 3, which answers `_lease_expired: true`: it is 15:53:15 there. It logs "Taking over a streaming sync that stopped reporting", claims with write epoch 7, which node 3 accepts, and ends the replication session of the owner |
+| 15:52:19 | The next report of the owner gets a 409. It logs "This worker no longer runs the sync job, stopping without saving positions or job state" and stops |
+
+So with node clocks that differ by more than the lease, two workers can hold the job at once in their own view: here for 4 seconds, in general until the next report of the worker that was robbed, a few seconds. In that window the write epoch does what it is for. The position of the old worker is refused, and its index and delete operations carry the lower epoch as document version, so Elasticsearch rejects them on every document the new worker wrote. The replication slot had one reader throughout. The index was equal to PostgreSQL afterwards (140,574 rows). What is wrong is the takeover itself: a job that changes hands whenever a service on the node that is ahead looks at it, and the other way around a service on a node with the right clock that waits a minute longer for a job whose worker is dead.
+
+The change in the prototype: the checkpoint and the read of a job run on the node with the primary of the sync jobs index, whichever node receives the request, so one clock sets and compares every lease. After it, on the same cluster with node 3 still 60 seconds ahead and the primary on node 1, 31 checks, all pass:
+
+| Owner on | Other service on | The owner kept the job for 80 s | Claims sent meanwhile | Takeover after the kill | Lease left at the kill |
+| --- | --- | --- | --- | --- | --- |
+| node 2 | node 3 (ahead) | yes | 0 | 27.3 s | 25.9 s |
+| node 1 | node 2 | yes | 0 | 27.3 s | 26.3 s |
+| node 3 (ahead) | node 1 | yes | 0 | 27.7 s | 25.9 s |
+| node 2 | node 3 (ahead) | yes | 0 | 27.3 s | 26.0 s |
+
+What is left: when the primary moves to a node with another clock, a lease that is running is compared with the new clock once, so that one takeover comes earlier or later by the difference. With node clocks kept together by NTP that is milliseconds.
+
+With node clocks that agree, the lease behaved in every run of this section: takeovers 9.1 to 12.7 seconds after a kill with a lease of 10 seconds, also when the node with the primary of the sync jobs index was the one that died, and of two workers never both.
+
+### Found
+
+| # | Where | Severity | Finding | State |
+| --- | --- | --- | --- | --- |
+| 1 | Elasticsearch prototype | medium | The lease followed the clock of the node that received the request. A node clock that is ahead by more than the lease takes the job from a live worker, one that is behind delays a takeover | Fixed in the prototype, local commit `b3cb6a0b8dc8` "Run the lease requests of a streaming connector sync job on one node" |
+| 2 | Connector service, with the agentless key | low | `index.gc_deletes` of the content index cannot be raised: 403 on `PUT _settings`. The fence then protects a deleted document for 60 seconds, not 30 minutes | Open. Belongs to the branch that added the fence, `poc/streaming-framework`: set it when the index is created, or give the key `manage` on `content-*` |
+| 3 | Connector service | low | A 403 on `GET _capabilities` makes the store write the job document directly, on a cluster that has the endpoints. A key that can start the service has `monitor`, so this needs a role that allows `GET /` and refuses `GET _capabilities` | Open, `poc/streaming-framework` |
+| 4 | Connector service | low | A streaming job whose document was deleted while its worker ran is created and claimed again at once. Its first run can fail with `SlotInUseError`, because it drops the slot of the lost position while the old run of the same service still reads it. The scheduler starts the job again after the restart delay, 27 seconds here, and the index is equal afterwards | Open. New with the snapshot taken by the streaming job, `poc/postgresql-snapshot-while-streaming`: before it, the job waited for a full sync at this point |
+| 5 | Harness | | `s16.py deleted`, `pause` and `changes` expected a job that waits for a full sync and a moment without a slot | Fixed here, see above |
+| 6 | Harness | | `endpoints.py` could not be started as its documentation said: it needs `PYTHONPATH=.` | Fixed in the documentation |
+
+### Not run
+
+- TLS between the nodes and on HTTP.
+- A node clock that is off on the build before the change with the owner on that node. The unit test of the prototype covers it: the other worker is refused for 90 seconds with a lease of 30.
+- The primary of the sync jobs index moving between nodes with different clocks.
+- A node stopped for longer than a few minutes, a network partition, a full disk.
+- MySQL and SQL Server.
+- `yamlRestCompatTest` of the plugin after the change.

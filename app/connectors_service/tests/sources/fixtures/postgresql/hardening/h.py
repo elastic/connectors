@@ -12,6 +12,7 @@ stream: missing, resurrected, stale, duplicate and wrong-id documents.
 import asyncio
 import contextlib
 import hashlib
+import itertools
 import os
 import random
 import re
@@ -30,6 +31,12 @@ SERVICE_DIR = os.environ.get(
     "PGH_SERVICE_DIR", os.path.abspath(os.path.join(HERE, *[".."] * 5))
 )
 ES_URL = os.environ.get("PGH_ES", "http://localhost:19500")
+# For a secured Elasticsearch: the key of the harness's own requests and the key the services get.
+ES_API_KEY = os.environ.get("PGH_ES_API_KEY")
+SERVICE_API_KEY = os.environ.get("PGH_SERVICE_API_KEY")
+# The services of a run take these URLs in turn, so two services of a scenario talk to two nodes.
+SERVICE_ES = itertools.cycle(os.environ.get("PGH_SERVICE_ES", ES_URL).split(","))
+INDEX_PREFIX = os.environ.get("PGH_INDEX_PREFIX", "search-")
 PG_HOST = "127.0.0.1"
 PG_PORT = int(os.environ.get("PGH_PG_PORT", "19517"))
 SUPER = ("postgres", "changeme")
@@ -91,7 +98,9 @@ def cluster_uuid(client):
     """The UUID of the cluster behind an async client, which is part of the name of a slot."""
     urls = tuple(node.base_url for node in client.transport.node_pool.all())
     if urls not in _cluster_uuids:
-        with Elasticsearch(list(urls), request_timeout=30) as sync_client:
+        with Elasticsearch(
+            list(urls), api_key=ES_API_KEY, request_timeout=30
+        ) as sync_client:
             _cluster_uuids[urls] = sync_client.info()["cluster_uuid"]
     return _cluster_uuids[urls]
 
@@ -101,7 +110,8 @@ def encode(value):
     return str(value)
 
 
-es = AsyncElasticsearch(ES_URL, request_timeout=120)
+# Several URLs separated by commas are the nodes of one cluster.
+es = AsyncElasticsearch(ES_URL.split(","), api_key=ES_API_KEY, request_timeout=120)
 
 
 async def api(method, path, body=None, client=None):
@@ -199,9 +209,12 @@ class Service:
             f"  - connector_id: {cid}\n    service_type: {service_type}\n"
             for cid in connector_ids
         )
+        self.es_url = es_url or next(SERVICE_ES)
+        if SERVICE_API_KEY:
+            extra = f"  api_key: {SERVICE_API_KEY}\n{extra}"
         with open(self.config, "w") as f:
             f.write(
-                f"elasticsearch:\n  host: {es_url or ES_URL}\n  bulk:\n    checkpoint:\n      interval: {checkpoint_interval}\n{extra}"
+                f"elasticsearch:\n  host: {self.es_url}\n  bulk:\n    checkpoint:\n      interval: {checkpoint_interval}\n{extra}"
                 f"service:\n  idling: {idling}\n  heartbeat: 30\n  job_cleanup_interval: 30\n  log_level: {log_level}\n{service_extra}"
                 f"connectors:\n{connectors}"
             )
@@ -355,7 +368,7 @@ class Connector:
     ):
         cid += SUFFIX
         self.cid = cid
-        self.index = index or f"search-{cid}"
+        self.index = index or f"{INDEX_PREFIX}{cid}"
         self.database = database
         self.schema = schema
         self.es = es_client or es

@@ -228,6 +228,9 @@ class FakeReplicatedDatabase(FakeDatabase):
         self.wal_sender_timeout = 60000
         self.blockers = []
         self.slot_wait = None
+        # The next transaction id, and the ids of the transactions that are open.
+        self.next_xid = 700
+        self.open_xids = set()
         # Bytes the WAL grows by between two looks at its end.
         self.wal_growth = 0
         # max_slot_wal_keep_size in megabytes.
@@ -283,6 +286,12 @@ class FakeReplicatedDatabase(FakeDatabase):
             if self.wal_growth:
                 self.wal_end = format_lsn(parse_lsn(end) + self.wal_growth)
             return [(end,)]
+        if query == queries.snapshot_xmax():
+            return [(str(self.next_xid),)]
+        if query == queries.snapshot_xmin():
+            return [(str(min(self.open_xids, default=self.next_xid)),)]
+        if query == queries.transactions_below(xid=self.next_xid):
+            return list(self.blockers)
         if query == queries.slot_wal_limit():
             return [(self.wal_limit,)]
         if query == queries.table_sizes(schema=self.schema):
@@ -1452,7 +1461,7 @@ async def test_streaming_skips_tables_it_does_not_stream(es, connector_index, da
     assert "lsn" not in streams(connector_index)[stream("b")]["state"]
 
 
-async def test_streaming_waits_with_a_table_no_full_sync_prepared(
+async def test_streaming_reads_a_table_no_full_sync_prepared_next_to_the_others(
     es, connector_index, database
 ):
     database.data = {"a": table(1), "b": table(1)}
@@ -1466,9 +1475,11 @@ async def test_streaming_waits_with_a_table_no_full_sync_prepared(
     _, _, task = start_streaming(connector_index)
 
     await until(lambda: position(connector_index, "a") == "0/1100")
+    await until(lambda: stream_entry(connector_index, "b").get("snapshot") == "done")
     await stop(task)
 
-    assert set(es.docs) == ids("a", 1)
+    assert set(es.docs) == ids("a", 1) | ids("b", 1)
+    assert es.docs["xe_public_b_1"]["public_b_name"] == "changed"
 
 
 async def test_streaming_hands_on_a_large_transaction_before_it_ends(database):
@@ -2038,23 +2049,22 @@ async def test_streaming_with_an_empty_selection_opens_no_replication_stream(
     assert position(connector_index, "a") == "0/1000"
 
 
-async def test_streaming_needs_a_full_sync_first(es, connector_index, database):
+async def test_streaming_reads_a_table_itself_that_no_full_sync_prepared(
+    es, connector_index, database
+):
     database.data = {"a": table(1)}
     select(connector_index, full=["a"])
     await full_sync(connector_index)
     select(connector_index, streaming=["a"])
 
     # The last full sync read the table, without a slot.
-    error = await failed_streaming(connector_index)
-    assert "no full sync has prepared the server for streaming it" in error
-    assert stream_entry(connector_index, "a")["snapshot"] == "pending"
-
     _, job_index, task = start_streaming(connector_index)
-    await task
+    await until(lambda: stream_entry(connector_index, "a").get("snapshot") == "done")
+    await stop(task)
 
-    assert job_index.source["status"] == JobStatus.SUSPENDED.value
-    assert "a full sync takes them" in job_index.source["events"][-1]["reason"]
-    assert database.started_from == []
+    assert job_index.source["error"] is None
+    assert database.started_from == ["0/1000"]
+    assert database.chunks == [("a", [1])]
 
 
 async def test_source_says_which_tables_no_full_sync_prepared(database):

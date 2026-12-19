@@ -1151,6 +1151,8 @@ class Extractor:
                 if isinstance(doc, Checkpoint):
                     # Downloads queue their documents when they finish, the checkpoint has to come after them.
                     await lazy_downloads.join()
+                    if doc.complete and doc.stream in self.checkpoints.stream_markers:
+                        await self._delete_stale_stream_docs(doc.stream)
                     await self.put_doc(doc)
                     continue
 
@@ -1198,7 +1200,9 @@ class Extractor:
                     doc[TIMESTAMP_FIELD] = iso_utc()
 
                 if self.checkpoints is not None:
-                    doc[SNAPSHOT_FIELD] = self.checkpoints.marker
+                    doc[SNAPSHOT_FIELD] = self.checkpoints.marker_of(
+                        doc.get(STREAM_FIELD)
+                    )
 
                 # if we need to call lazy_download we push it in lazy_downloads
                 if self.content_extraction_enabled and lazy_download is not None:
@@ -1249,6 +1253,32 @@ class Extractor:
                 {"_op_type": OP_DELETE, "_index": self.index, "_id": doc_id}
             )
             self.counters.increment(DELETES_QUEUED)
+
+    async def _delete_stale_stream_docs(self, stream):
+        """Deletes what the snapshot the streaming job took of a stream did not see:
+        documents from before it whose rows are gone."""
+        query = self.checkpoints.stream_sweep_query(stream)
+        if query is None:
+            return
+        await self._settled()
+        if self.checkpoints.stream_rejected(stream):
+            self._logger.warning(
+                f"Not deleting documents of stream '{stream}' from before its snapshot: documents of the stream were rejected "
+                "while it was taken, and an older copy can be the only one. A full sync deletes them."
+            )
+            return
+        # Without a refresh the search still returns the old copy of a document the snapshot rewrote.
+        await self.client.refresh(self.index)
+        deleted = 0
+        async for doc_id in self.client.yield_document_ids(self.index, query):
+            await self.put_doc(
+                {"_op_type": OP_DELETE, "_index": self.index, "_id": doc_id}
+            )
+            self.counters.increment(DELETES_QUEUED)
+            deleted += 1
+        self._logger.info(
+            f"The snapshot of stream '{stream}' is complete, deleting {deleted} documents from before it whose rows are gone"
+        )
 
     async def _delete_stale_snapshot_docs(self):
         """Deletes what a finished snapshot did not see: documents of completely

@@ -24,6 +24,16 @@ state and one entry per stream:
             "rejected_document_count": 0
         }
     }
+
+A source with `streaming_snapshot_enabled` takes the snapshot of a pending stream in the
+streaming job itself. While it does, `start_position` of the stream also has
+
+    "own_snapshot": {
+        "marker": "<stamped on every document of the stream until the snapshot is done>",
+        "sweep": ["<the markers the documents of the stream had before>"],
+        "rejected": false,
+        "state": <the last acknowledged checkpoint of the stream>
+    }
 """
 
 import copy
@@ -216,6 +226,26 @@ def destination_of(stream):
     return ((stream or {}).get("start_position") or {}).get("destination")
 
 
+def own_snapshot_of(stream):
+    """The progress of the snapshot the streaming job takes of a stream itself, `None` if it takes none."""
+    return ((stream or {}).get("start_position") or {}).get("own_snapshot")
+
+
+def with_own_snapshot(stream, own):
+    """The start position of a pending stream with the progress `own` of its snapshot."""
+    return start_position(snapshot_of(stream)) | {"own_snapshot": own}
+
+
+def snapshots_while_streaming(source_klass):
+    return getattr(source_klass, "streaming_snapshot_enabled", False) is True
+
+
+def full_sync_unfinished(connector):
+    """Whether a full sync was interrupted and continues. Its sweep deletes documents that do not carry its marker."""
+    checkpoint = (connector.sync_cursor or {}).get("checkpoint") or {}
+    return bool(checkpoint.get("snapshot"))
+
+
 def pending_stream(definition, snapshot_id=None):
     """A stream that waits for the next full sync. `snapshot_id` is the last one, which it does not start from."""
     return {
@@ -264,6 +294,8 @@ class Refresh:
     result: dict = field(default_factory=dict)
     # The dead letter counters the job has, which follow the rejected documents they are a part of.
     dead_letter_counters: tuple = ()
+    # The streaming job takes the snapshots of pending streams itself.
+    takes_snapshots: bool = False
 
     @property
     def changed(self):
@@ -273,15 +305,19 @@ class Refresh:
     def reason(self):
         return ", ".join(self.reasons)
 
-    def startable(self):
-        return any(
-            stream.get("snapshot") == SNAPSHOT_DONE for stream in self.result.values()
+    def read(self, stream):
+        # After a change that points at other data the scheduler first releases what the job held, once the new source answers.
+        return stream.get("snapshot") == SNAPSHOT_DONE or (
+            self.takes_snapshots and not self.invalidated
         )
+
+    def startable(self):
+        return any(self.read(stream) for stream in self.result.values())
 
     def reading(self, status):
         """The status of every stream that is read from here on."""
         for name, stream in self.result.items():
-            if stream.get("snapshot") == SNAPSHOT_DONE:
+            if self.read(stream):
                 self.streams[name] = (self.streams.get(name) or {}) | {
                     "status": status,
                     "error": None,
@@ -315,6 +351,16 @@ def plan_refresh(job, connector, source_klass, forget=False):
         ),
     )
     snapshot_id, states, destination = completed_snapshot(connector)
+    refresh.takes_snapshots = snapshots_while_streaming(
+        source_klass
+    ) and not full_sync_unfinished(connector)
+    if snapshots_while_streaming(source_klass):
+        # A stream the full sync read without preparing it for streaming stays pending.
+        states = {
+            name: state
+            for name, state in states.items()
+            if source_klass.can_stream_from(state)
+        }
 
     stored = _settings(job.configuration, job.filtering, job.pipeline)
     current = _settings(
@@ -423,6 +469,14 @@ def plan_refresh(job, connector, source_klass, forget=False):
         refresh.reasons.append(
             f"a full sync took the snapshots of {len(seeded)} streams"
         )
+    for name, stream in list(refresh.result.items()):
+        # The progress of a snapshot is worth nothing once the reader starts elsewhere or runs without the stream.
+        if own_snapshot_of(stream) is not None and (
+            seeded or not refresh.takes_snapshots
+        ):
+            changes = {"start_position": start_position(snapshot_of(stream))}
+            refresh.streams[name] = changes
+            refresh.result[name] = stream | changes
     for label, names in (
         ("selected", added),
         ("changed", redefined),

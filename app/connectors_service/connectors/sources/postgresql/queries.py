@@ -418,6 +418,31 @@ class PostgreSQLQueries(Queries):
         """Query to get max_slot_wal_keep_size in megabytes, -1 when a slot keeps WAL without a limit"""
         return "SELECT CAST(setting AS bigint) FROM pg_settings WHERE name = 'max_slot_wal_keep_size'"
 
+    def snapshot_xmax(self):
+        """Query to get the first transaction id that is not assigned yet"""
+        return "SELECT CAST(pg_snapshot_xmax(pg_current_snapshot()) AS text)"
+
+    def snapshot_xmin(self):
+        """Query to get the lowest transaction id that is still open"""
+        return "SELECT CAST(pg_snapshot_xmin(pg_current_snapshot()) AS text)"
+
+    def transactions_below(self, **kwargs):
+        """Query to get the open transactions with an id below `xid`, in the columns of `blocking_transactions`.
+
+        Every transaction with an id holds a lock on it, which every user sees. The id in a lock has 32 bits.
+        """
+        xid = int(kwargs["xid"]) % 2**32
+        return (
+            f"SELECT 'backend', CAST(l.pid AS text), CAST(a.usename AS text), a.application_name, a.state, "
+            f"CAST(extract(epoch FROM now() - a.xact_start) AS bigint) "
+            f"FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
+            f"WHERE l.locktype = 'transactionid' AND l.mode = 'ExclusiveLock' AND l.granted AND l.pid <> pg_backend_pid() "
+            f"AND CAST(CAST(l.transactionid AS text) AS bigint) < {xid} "
+            f"UNION ALL SELECT 'prepared', p.gid, CAST(p.owner AS text), NULL, NULL, "
+            f"CAST(extract(epoch FROM now() - p.prepared) AS bigint) "
+            f"FROM pg_prepared_xacts p WHERE CAST(CAST(p.transaction AS text) AS bigint) < {xid}"
+        )
+
     def replication_slot(self, **kwargs):
         """Query to get the row of a replication slot as JSON, its columns differ between versions"""
         return f"SELECT CAST(to_jsonb(s) AS text) FROM pg_replication_slots s WHERE slot_name = {literal(kwargs['name'])}"

@@ -39,12 +39,16 @@ async def slots(rig):
     ]
 
 
+seen_errors = {}
+
+
 async def resync_errors(connector):
-    return [
-        j
-        for j in await connector.jobs("streaming")
-        if j["status"] == "error" and "invalidated" in str(j.get("error"))
-    ]
+    """The times the streaming job failed because its slot was invalidated. It starts again by itself, so its status does not say."""
+    job = await connector.streaming_job() or {}
+    restart = job.get("restart") or {}
+    if "invalidated" in str(restart.get("last_error")):
+        seen_errors[restart.get("last_error_at")] = {"error": restart["last_error"]}
+    return list(seen_errors.values())
 
 
 async def main():
@@ -84,14 +88,18 @@ async def main():
                 len(errors) == before + 1,
                 f"round {i}: one streaming job asks for a full sync: {str(errors[0].get('error'))[:300] if errors else None}",
             )
-            await asyncio.sleep(25)
-            check(
-                len(await resync_errors(connector)) == before + 1
-                and not await connector.jobs("streaming", ("pending", "in_progress")),
-                f"round {i}: no streaming job runs or restarts without a position",
-            )
             await stop()
             rig.check_monitor(f"round {i}: invalidated slot")
+            # The next attempt of the job creates a new slot and reads the tables again in place.
+            await connector.wait_streaming(180)
+            await rig.clean(
+                f"round {i}: after the streaming job read the tables again",
+                timeout=600,
+            )
+            check(
+                len(await resync_errors(connector)) == before + 1,
+                f"round {i}: the job failed once and recovered without a full sync",
+            )
             await connector.sync("full")
             await connector.wait_streaming(180)
             await rig.clean(f"round {i}: after the full sync", EVERYTHING, timeout=180)

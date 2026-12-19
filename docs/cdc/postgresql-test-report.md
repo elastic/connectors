@@ -601,3 +601,106 @@ All 14 checks pass. A first run with 600,000 rows completed in 67 seconds, befor
 `s12.py` changed with it: its full sync under 400 MB of extra WAL may now stop with "was invalidated" where it had to complete before. It was not rerun.
 
 Not run: PostgreSQL 13 to 16 and 18 (`safe_wal_size` exists from 13, `invalidation_reason` from 17, the unit tests cover a slot without it), a standby, a managed service.
+## Round four: the streaming job takes the snapshot
+
+19 December 2026, on `poc/postgresql-snapshot-while-streaming`. The streaming job reads a pending table itself, in chunks, between the changes it applies ([postgresql-snapshot-while-streaming.md](postgresql-snapshot-while-streaming.md)). No scenario of `s20.py` runs a full sync to start streaming, except `existing`, which starts from one.
+
+| | |
+| --- | --- |
+| Elasticsearch | 9.6.0 in Docker, stock, security off, 1 GB heap, one node. Jobs are written directly |
+| PostgreSQL | 17 for every scenario, 13 and 18 for the rows that say so. One server with `max_slot_wal_keep_size=64MB` and `checkpoint_timeout=30s`, one with 2 GB |
+| Service | macOS, one process per scenario, `fetch_size` 1,000, `streaming_takeover_timeout` 10 s |
+| Load | Scenarios of another test effort on the same machine. The core ladder ran in two lanes next to each other |
+
+### Scenarios of the snapshot, PostgreSQL 17
+
+| Scenario | What ran | Result |
+| --- | --- | --- |
+| `wal`: the failure of the first long run | 2,000,000 rows on the server that keeps 64 MB of WAL. Another database wrote 0.75 MB and another table of the same database 0.25 MB of WAL a second the whole time | 9 of 9 checks. Snapshot done after 199 s, 408 MB of WAL written meanwhile. The slot retained at most 19.8 MB and was `reserved` at every sample. Index equal to the table, streaming continued through 500 inserts, 2,000 updates and 2,000 deletes |
+| `churn`: writes on the table while it is read | 400,000 rows, three writers: inserts, updates, deletes, keys moved to the end of the table and to negative keys, in front of everything that was read | 3 of 3. Snapshot done after 99 s, 12,788 transactions meanwhile. Missing 0, stale 0, resurrected 0, duplicate 0, wrong id 0 of 472,565 rows |
+| `kill 8`: SIGKILL during the snapshot | 600,000 rows, one writer, 8 kills 3 to 12 s apart, restart after 0 to 3 s | 7 of 7. One marker from the first chunk to the last, the saved key only moved forward (44,544 to 618,043), the slot was created once. Done after 206 s, index equal (640,650 rows) |
+| `add`: a second table joins | 20,000 rows streaming with 40 changes a second, then a table of 600,000 rows is selected | 4 of 4. Snapshot of the second table done after 55 s. A change of the first table was in the index after 0.7 s median and 1.3 s at most during the snapshot, 1.0 s at most before. `lag_seconds` of the job at most 1.6 s. One slot, both tables equal |
+| `existing`: streaming turned on after a full sync | 100,000 rows read by a full sync with sync mode `full`, then 1,000 rows deleted, 1,000 updated, 1,000 moved to other keys, 300 inserted, then streaming on | 8 of 8. Snapshot in place done after 14 s, the job never failed, the end of the snapshot deleted 2,000 documents (deleted rows and old keys), index equal |
+| `quiet`: nobody writes | 300,000 rows, the server wrote 3 kB of WAL in the smoke run | 2 of 2. Done after 34 s, 8,800 rows a second |
+| `blocked`: an open transaction | A transaction of another user is idle after a write when the first snapshot starts, and again when a second table joins the stream. "Wait for open transactions" is 30 s | See below |
+
+`blocked`, first run: 8 of 10. The first snapshot waited, warned after 10 s with the backend and its application, and failed after 35 s with the same names, and no slot was left. After the commit it completed. When the second table joined, the first stream kept running (100 updates in the index within 1.1 s), no row of the second table was read, the job failed after the wait and completed after the commit, and the row of the held transaction had its document. Two checks failed:
+
+- The warning and the error for the second table did not name the transaction. The lookup read `backend_xid` from `pg_stat_activity`, which the connector's user does not see for a session of another user. Fixed: the open transactions are found through their `transactionid` locks in `pg_locks`, which every user sees. Rerun below.
+- The scenario looked for the warning 15 s after the selection changed, before the job had been claimed again and waited its 10 s. The scenario now looks after the job failed.
+
+`blocked`, after the fix: 10 of 10. Warning after 10 s and error after 43 s for the second table both name "backend 364 of user 'postgres' (application 'batch-job')".
+
+### The same on PostgreSQL 13 and 18
+
+On 13, one server with `max_slot_wal_keep_size=64MB` and `checkpoint_timeout=30s` for all five scenarios, so `churn` and `kill` also ran against the small limit. On 18 that did not hold, see below the table.
+
+| Scenario | PostgreSQL 13.23 | PostgreSQL 18.7 |
+| --- | --- | --- |
+| `quiet`, 100,000 rows | 2 of 2, 14 s | 2 of 2, 14 s |
+| `blocked` | 10 of 10 | 10 of 10, on a server with 2 GB |
+| `churn`, 400,000 rows | 3 of 3. 99 s, 12,669 transactions, missing 0, stale 0, resurrected 0, duplicate 0 of 472,209 rows | 3 of 3 on a server with 2 GB. 84 s, 11,080 transactions, missing 0, stale 0, resurrected 0, duplicate 0 of 463,752 rows |
+| `kill 6`, 600,000 rows | 7 of 7. 6 kills, one marker, keys 42,521 to 483,741, slot created once, 168 s | 7 of 7 on a server with 2 GB. 6 kills, one marker, keys 47,530 to 474,662, slot created once, 168 s |
+| `wal`, 2,000,000 rows | 9 of 9. 199 s, 409 MB of WAL, slot retained at most 19.8 MB, never lost | 9 of 9 with the table vacuumed first. 184 s, 428 MB of WAL, slot retained at most 30.8 MB, never lost. Without the vacuum: 6 of 9, see below |
+
+PostgreSQL 18 turns data checksums on by default. The first read of rows that were just loaded then writes their pages to the WAL, and updates write more full pages after every checkpoint. On the server with 64 MB and a checkpoint every 30 seconds:
+
+- `churn` wrote 7 MB of WAL a second. The slot was invalidated 19 seconds after the job started and again in every later attempt: 6 attempts in 12 minutes, each with a new slot and from the first chunk, until the run was stopped. A slot trails the WAL by 20 to 40 seconds also while it is read, which is 140 MB or more here. No slot survives that limit on that server, whoever reads it. `churn`, `kill` and `blocked` then ran on a server with 2 GB.
+- `wal` without a vacuum wrote 1,277 MB of WAL in 227 seconds, three times what 13 and 17 wrote, because the snapshot's own reads wrote pages. The slot was invalidated once, 35 seconds in. The job failed, started again 15 seconds later with a new slot and completed: index equal to the table, streaming continued. 3 of 9 checks failed: the slot was lost once, it retained up to 80.4 MB, and the job logged "Run a full sync". This is the first failure the snapshot by the streaming job repaired by itself in a live run.
+- `wal` with `VACUUM big` before the start, which is the state of a table that was not just loaded: 9 of 9.
+
+What follows from it is in "Limits" of [postgresql-snapshot-while-streaming.md](postgresql-snapshot-while-streaming.md) and in the operator table of [operations.md](operations.md): the limit has to cover the WAL of the time a slot trails, and a job whose slot is lost for that reason starts over with a growing delay.
+
+### The core ladder again, PostgreSQL 17
+
+The scenarios that round three ran on every version, on the code of this round, in two lanes on two servers. The fault scenarios ran on the server that keeps 64 MB of WAL.
+
+| Scenarios | Checks | Failed |
+| --- | --- | --- |
+| `s1.py types` (with `PGH_DECONFLICTED=1`), `names`, `coll` | 125, 53, 18 | 0 |
+| `s2.py`, `s3.py`, `s4.py`, `s6.py` | 22, 51, 73, 14 | 0 |
+| `s17.py` | 23 | 0 |
+| `s16.py ladder 10` | 10 | 0 |
+| `s5a.py 3`, `s7.py 3` | 51, 10 | 0 |
+| `s5b.py 2` | 52 | 0 |
+| `s5d.py` | 38 | 2, see below. After the fix and the change of the scenario: 39 of 39 |
+
+Lane A and `s5a.py`, `s7.py`, `s5b.py` ran on `d7fc0b64` plus the fix of defect 44, `s5d.py` on that merged with `poc/hardening-harnesses` at `d034334a`. Where a scenario runs "the full sync the error asks for" after a resync error, the full sync and the new attempt of the streaming job both lead to the same index.
+
+`s5d.py` failed two checks:
+
+- "The positions survive a wrong host": defect 46 below. The index was equal again 60 seconds after the host was restored, through a new snapshot of every table.
+- "The streaming job says that orders waits for a full sync": the job no longer waits, it read the table itself. The scenario now checks that.
+
+On the head with the fix of defect 46, `e76ccbba`, on the PostgreSQL 17 server that keeps 64 MB: `s20.py existing` 8 of 8, `add 300000` 4 of 4, `kill 4 400000` 7 of 7.
+
+### Defects found in round four
+
+| # | Defect | Fix |
+| --- | --- | --- |
+| 44 | A table that waits for open transactions before it joins a stream did not name them when they belong to another user: `pg_stat_activity` hides `backend_xid` from a user without `pg_read_all_stats` | The open transactions are read from their `transactionid` locks in `pg_locks`. Unit test and `s20.py blocked` |
+| 45 | A full sync that started while the streaming job had its slot from a snapshot of its own, and no full sync had stored a slot, took the slot of the stream for itself | The full sync takes the slot the saved position does not name, and a job that takes a snapshot saves a position before its first row. Unit test |
+| 46 | A host that is changed to one that does not answer, and changed back, cost the position: the streaming job was claimed for the snapshots the changed host asks for, released the slot on the old host and failed on the new one. Before, a job without a snapshot was not claimed, and the scheduler applies such a change only once the new host answers | A job whose configuration points at other data is not claimed for a snapshot until the scheduler has applied the change. Unit test, `s5d.py` |
+
+### Harness changes in round four
+
+- `s20.py` is new.
+- `s5d.py`: a table that is selected for streaming again is read by the streaming job. The scenario waited for the message that the table waits for a full sync.
+- `s12.py`: after its slot is invalidated the streaming job fails once and reads the tables again by itself. The scenario waited for a job that stays failed until a full sync, and now checks that the index converges without one. Not rerun.
+
+### Mistakes of this run
+
+- The first three starts of `s20.py` ran the service from a copy of the package that `make` had installed into the virtual environment, without this branch's changes. Nothing was claimed, which showed it. `pip install --no-deps -e .` in the worktree fixed it, and every result of this round is from after that.
+- A first start of `s20.py` failed in its setup and left its service running. Two more services then ran on the same connector until all three were killed.
+- Uncommitted files of the worktree were stashed for about ten seconds while `s20.py blocked` ran, to test a commit on its own. Its service had started before and is not restarted by that scenario.
+- `s20.py blocked` on PostgreSQL 18 ended in its setup the first time, on a version conflict between the harness and the service writing the connector document. The rerun passed 10 of 10.
+
+### Not run in round four
+
+- PostgreSQL 14, 15 and 16. On 13 and 18 only the five scenarios above.
+- A standby as source, a failover during a snapshot, PgBouncer, a managed service.
+- The streaming job endpoints of the Elasticsearch prototype. `own_snapshot` is stored inside `start_position`, which the unit tests send through the API store against a fake of the endpoints. No prototype node was available.
+- A table larger than 2 million rows, and rows wider than about 150 bytes.
+- `s12.py`, the soak, the topology and scale scenarios, and the rest of round three outside the core ladder.
+- A snapshot while a full sync is unfinished, a full sync that starts during a snapshot, and more than 1,000 markers on one stream: unit tests only.
+- Two services on one connector during a snapshot.

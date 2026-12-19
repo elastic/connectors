@@ -91,20 +91,25 @@ from connectors.streaming_state import (
     MAX_COUNTER,
     POSITION_STREAM,
     RESTART_RESET_AFTER,
+    SNAPSHOT_DONE,
     SNAPSHOT_PENDING,
     STREAM_COUNTERS,
     after,
     destination_of,
     event,
+    full_sync_unfinished,
     has_streaming_streams,
+    own_snapshot_of,
     plan_refresh,
     release_resources,
     restart_delay,
     saturate,
     snapshot_of,
+    snapshots_while_streaming,
     start_position,
     streaming_enabled,
     wanted_definitions,
+    with_own_snapshot,
 )
 from connectors.utils import truncate_id
 
@@ -241,6 +246,11 @@ class SyncJobRunner:
         self._lag_warned_at = None
         # The last position the source yielded, `None` once it yielded something after it.
         self._newest_position = None
+        # The claim found a configuration that points at other data, so this run takes no snapshot.
+        self._invalidated = False
+        # The snapshots this streaming job takes itself, by stream, and the checkpoint of each that is saved.
+        self._own_snapshots = {}
+        self._saved_own_snapshots = {}
         self.running = False
         self._enable_bulk_operations_logging = self.bulk_options.get(
             "enable_operations_logging"
@@ -397,7 +407,7 @@ class SyncJobRunner:
         selected = self.connector.selected_streams
         if self.sync_job.job_type != JobType.STREAMING or selected is None:
             return selected
-        started = self.sync_job.started_streams()
+        started = {*self.sync_job.started_streams(), *self._streams_to_snapshot()}
         waiting = [
             stream.get("name")
             for stream in selected
@@ -410,6 +420,104 @@ class SyncJobRunner:
             )
         return [stream for stream in selected if stream.get("name") not in waiting]
 
+    def _streams_to_snapshot(self):
+        """The pending streams whose snapshot this streaming job takes itself, by name."""
+        if (
+            self._invalidated
+            or not snapshots_while_streaming(self.source_klass)
+            or full_sync_unfinished(self.connector)
+        ):
+            return {}
+        return {
+            name: stream
+            for name, stream in self.sync_job.streams.items()
+            if stream.get("snapshot") == SNAPSHOT_PENDING
+        }
+
+    async def _prepare_own_snapshots(self):
+        """Gives every snapshot this job takes its marker, and notes the markers of the documents its end deletes.
+
+        Both are stored before the source reads, so a job that continues the snapshot stamps and deletes the same.
+        """
+        client = self.sync_orchestrator.es_management_client
+        new = {}
+        for name, stream in self._streams_to_snapshot().items():
+            own = own_snapshot_of(stream)
+            if own is None:
+                sweep = await client.stream_markers(self.sync_job.index_name, name)
+                if sweep is None:
+                    self.sync_job.log_warning(
+                        f"The documents of stream '{name}' have too many different snapshot markers to tell the ones from before its snapshot, "
+                        "so documents of rows that were deleted meanwhile stay until a full sync"
+                    )
+                own = {
+                    "marker": uuid.uuid4().hex,
+                    "sweep": sweep or [],
+                    "rejected": False,
+                    "state": None,
+                }
+                new[name] = {"start_position": with_own_snapshot(stream, own)}
+            self._own_snapshots[name] = own
+            self._saved_own_snapshots[name] = Checkpoint(name, own.get("state"))
+        if new:
+            await self.sync_job.owner_write(
+                self._owner(), streams=new, lease_timeout=self._lease_timeout()
+            )
+        self.checkpoints.stream_markers = {
+            name: own["marker"] for name, own in self._own_snapshots.items()
+        }
+        self.checkpoints.stream_sweeps = {
+            name: own["sweep"] for name, own in self._own_snapshots.items()
+        }
+        self.checkpoints.stream_rejected = self._rejected_in_own_snapshot
+
+    def _rejected_in_own_snapshot(self, stream):
+        own = self._own_snapshots.get(stream) or {}
+        return bool(own.get("rejected") or self._rejected.by_stream.get(stream))
+
+    def _own_snapshot_changes(self):
+        """What the acknowledged checkpoints of the snapshots this job takes change on their streams, and those checkpoints."""
+        changes, acknowledged = {}, {}
+        for name, own in self._own_snapshots.items():
+            checkpoint = self.checkpoints.streams.get(name)
+            rejected = self._rejected_in_own_snapshot(name)
+            if checkpoint is None or (
+                checkpoint is self._saved_own_snapshots.get(name)
+                and rejected == bool(own.get("rejected"))
+            ):
+                continue
+            stream = self.sync_job.streams.get(name)
+            if stream is None:
+                continue
+            acknowledged[name] = (checkpoint, rejected)
+            if checkpoint.complete:
+                changes[name] = {
+                    "snapshot": SNAPSHOT_DONE,
+                    "start_position": start_position(
+                        snapshot_of(stream),
+                        checkpoint.state,
+                        self.checkpoints.destination,
+                    ),
+                }
+            else:
+                changes[name] = {
+                    "start_position": with_own_snapshot(
+                        stream,
+                        own | {"state": checkpoint.state, "rejected": rejected},
+                    )
+                }
+        return changes, acknowledged
+
+    def _own_snapshots_saved(self, acknowledged):
+        for name, (checkpoint, rejected) in acknowledged.items():
+            self._saved_own_snapshots[name] = checkpoint
+            self._own_snapshots[name]["rejected"] = rejected
+            if checkpoint.complete:
+                del self._own_snapshots[name]
+                self.sync_job.log_info(
+                    f"The snapshot of stream '{name}' is done, it is streamed from here on"
+                )
+
     async def _prepare_checkpoints(self):
         self.checkpoints = await self._load_checkpoints()
         streaming = self.sync_job.job_type == JobType.STREAMING
@@ -419,6 +527,10 @@ class SyncJobRunner:
             self.data_provider.set_streaming_position(self._saved_position)
             self.data_provider.set_checkpoints(
                 {
+                    name: Checkpoint(name, (own_snapshot_of(stream) or {}).get("state"))
+                    for name, stream in self._streams_to_snapshot().items()
+                }
+                | {
                     name: Checkpoint(name, state, complete=True)
                     for name, state in self.sync_job.started_streams().items()
                 }
@@ -655,7 +767,7 @@ class SyncJobRunner:
             if self._reported_stream_counts.get(stream) != counts:
                 changes[stream] = dict(counts)
         if status is not None:
-            for stream in self.sync_job.started_streams():
+            for stream in {*self.sync_job.started_streams(), *self._own_snapshots}:
                 changes[stream] = changes.get(stream, {}) | {
                     "status": status.value,
                     "error": error,
@@ -989,6 +1101,7 @@ class SyncJobRunner:
             return False
 
         refresh = plan_refresh(job, self.connector, self.source_klass)
+        self._invalidated = refresh.invalidated
         if refresh.invalidated:
             await self._release_outdated_resources()
         previous = job.status.value
@@ -1057,7 +1170,7 @@ class SyncJobRunner:
                 reason="a content sync is waiting or running",
             )
             return False
-        if not job.started_streams():
+        if not job.started_streams() and not self._streams_to_snapshot():
             self.sync_job.log_info(
                 "No stream has a snapshot yet, the streaming sync waits for a full sync"
             )
@@ -1108,9 +1221,10 @@ class SyncJobRunner:
 
     async def _save_streaming_position(self):
         position = self._acknowledged_position()
+        streams, acknowledged = self._own_snapshot_changes()
         _, operations, persisted_at = self._persisted_checkpoints
         options = self.bulk_options.get("checkpoint", {})
-        if position == self._saved_position or (
+        if (position == self._saved_position and not streams) or (
             time.monotonic() - persisted_at
             < options.get("interval", DEFAULT_CHECKPOINT_INTERVAL)
             and self.checkpoints.acknowledged_operations - operations
@@ -1131,12 +1245,16 @@ class SyncJobRunner:
             # The position only moves past a rejected document together with its record.
             doc.update(self._rejected_record())
         await self.sync_job.owner_write(
-            self._owner(), doc=doc, lease_timeout=self._lease_timeout()
+            self._owner(),
+            doc=doc,
+            streams=streams or None,
+            lease_timeout=self._lease_timeout(),
         )
         self._fence.renewed(mark)
         self._rejected_reported = rejected_version
         self._saved_position = position
         self._persisted_checkpoints = persisting
+        self._own_snapshots_saved(acknowledged)
         await self._position_saved()
 
     async def _streaming_sync_done(self, sync_status, sync_error=None, reason=None):
@@ -1158,8 +1276,14 @@ class SyncJobRunner:
         )
         position = None
         save_position = True
+        acknowledged = {}
+        if self.checkpoints is not None:
+            own_changes, acknowledged = self._own_snapshot_changes()
+            for name, changes in own_changes.items():
+                streams[name] = streams.get(name, {}) | changes
         if isinstance(sync_error, StreamingResyncRequired):
             for stream in sync_error.streams:
+                acknowledged.pop(stream, None)
                 if stream in job.streams:
                     # It keeps the id of the snapshot it had, so only a later full sync brings it back.
                     streams[stream] = streams.get(stream, {}) | {
@@ -1170,7 +1294,9 @@ class SyncJobRunner:
                         "status": JobStatus.ERROR.value,
                         "error": doc["error"],
                     }
-            if not set(job.started_streams()) - set(sync_error.streams):
+            if not {*job.started_streams(), *self._own_snapshots} - set(
+                sync_error.streams
+            ):
                 # No stream is left that the position is good for.
                 save_position = False
                 doc.update({"position": None, "checkpointed_at": None})
@@ -1227,6 +1353,7 @@ class SyncJobRunner:
                 f"Failed to store the end of the streaming sync, another worker takes it over when its lease runs out: {e}"
             )
             return
+        self._own_snapshots_saved(acknowledged)
         if position is not None:
             self._saved_position = position
             await self._position_saved()
@@ -1375,6 +1502,8 @@ class SyncJobRunner:
                 self.sync_job.index_name, gc_deletes
             )
         await self._prepare_stream_mappings()
+        if job_type == JobType.STREAMING:
+            await self._prepare_own_snapshots()
 
         await self.sync_orchestrator.async_bulk(
             self.sync_job.index_name,

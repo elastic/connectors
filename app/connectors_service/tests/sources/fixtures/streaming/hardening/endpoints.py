@@ -6,7 +6,9 @@
 """Sends the same requests to the streaming job endpoints of a live Elasticsearch and to their emulation
 in the unit tests (`FakeJobsServer`), and compares the answers and the stored job after every step.
 
-    cd app/connectors_service && .venv/bin/python tests/sources/fixtures/streaming/hardening/endpoints.py http://localhost:9200 [user password]
+    cd app/connectors_service && PYTHONPATH=. .venv/bin/python tests/sources/fixtures/streaming/hardening/endpoints.py http://localhost:9200 [user password | api_key]
+
+Several URLs separated by commas are the nodes of one cluster, and the requests go to them in turn.
 """
 
 import asyncio
@@ -408,7 +410,10 @@ async def send(perform, method, path, body):
 
 async def main(url, user=None, password=None):
     live = AsyncElasticsearch(
-        url, basic_auth=(user, password) if user else None, request_timeout=30
+        url.split(","),
+        basic_auth=(user, password) if password else None,
+        api_key=user if user and not password else None,
+        request_timeout=30,
     )
     fake = FakeJobsServer(api=True)
     fake.now = datetime.now(timezone.utc)

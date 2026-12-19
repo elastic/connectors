@@ -34,6 +34,7 @@ number of documents it left there.
 
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -170,6 +171,12 @@ class SyncCheckpoints:
         self.acknowledged_at = None
         # How far the source was read at the last acknowledged checkpoint of every stream that reports it.
         self._source_times = {}
+        # Streams whose snapshot the streaming job takes itself: the marker of their documents,
+        # and the markers of the documents the end of the snapshot deletes.
+        self.stream_markers = {}
+        self.stream_sweeps = {}
+        # Asked whether a document of a stream was rejected since its snapshot started.
+        self.stream_rejected: Callable[[str], bool] = lambda stream: False
 
         snapshot = stored.get("snapshot")
         if snapshot is not None:
@@ -219,6 +226,24 @@ class SyncCheckpoints:
     def marker(self):
         """Stamped on every document, a full sync only deletes documents that have one."""
         return self.snapshot_id or NO_SNAPSHOT
+
+    def marker_of(self, stream):
+        return self.stream_markers.get(stream) or self.marker
+
+    def stream_sweep_query(self, stream):
+        """Matches the documents of a stream that were in the index before the streaming job took its snapshot
+        and that neither the snapshot nor a change wrote since, `None` if there can be none."""
+        markers = self.stream_sweeps.get(stream)
+        if not markers:
+            return None
+        return {
+            "bool": {
+                "filter": [
+                    {"term": {STREAM_FIELD: stream}},
+                    {"terms": {SNAPSHOT_FIELD: markers}},
+                ]
+            }
+        }
 
     @property
     def unwritten_ids(self):
