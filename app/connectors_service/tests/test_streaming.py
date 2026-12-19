@@ -218,12 +218,6 @@ def stored_position(
     return job
 
 
-def bridge_only(connector_index, what):
-    """Skips a test of something the connector API does not store for a streaming job."""
-    if jobs_of(connector_index).api:
-        pytest.skip(f"the connector API does not store {what}")
-
-
 def position(connector_index):
     return streaming_job(connector_index)["position"]
 

@@ -66,11 +66,6 @@ def jobs_fixture(request):
     return jobs_server(request)
 
 
-def bridge_only(jobs, what):
-    if jobs.api:
-        pytest.skip(f"the connector API does not have {what}")
-
-
 def connector(jobs):
     return Connector(Mock(), {"_id": "1", "_source": jobs.connectors["1"]})
 
@@ -725,7 +720,7 @@ async def test_endpoints_refuse_what_elasticsearch_refuses(body, message):
     assert "worker_id" not in jobs.docs[JOB_ID]["_source"]
 
 
-async def test_api_store_keeps_the_copy_of_the_connector_while_streaming_is_off():
+async def test_api_store_refreshes_the_copy_of_the_connector_while_streaming_is_off():
     jobs = FakeJobsServer(api=True)
     jobs.connectors["1"] = {
         "index_name": INDEX,
@@ -734,14 +729,42 @@ async def test_api_store_keeps_the_copy_of_the_connector_while_streaming_is_off(
         "scheduling": {"streaming": {"enabled": False}},
     }
     job = await create(jobs)
-
-    assert await job.take(
-        "scheduler", doc={"connector": {"id": "1"}, "status": "canceled"}
+    assert await job.manage(
+        "scheduler",
+        doc={"status": "canceled", "release_at": after(60)},
     )
-    assert stored(jobs)["status"] == "canceled"
 
-    with pytest.raises(ConflictError):
-        await job.take("scheduler", doc={"status": "pending"})
+    jobs.connectors["1"]["pipeline"] = {"name": "another"}
+    scheduler = await read(jobs)
+    refresh = plan_refresh(scheduler, connector(jobs), FakeStreamingSource)
+    assert refresh.doc["connector"]["pipeline"]["name"] == "another"
+    assert await scheduler.manage("scheduler", doc=refresh.doc)
+
+    assert stored(jobs)["status"] == "canceled"
+    assert stored(jobs)["release_at"]
+    assert stored(jobs)["connector"]["pipeline"]["name"] == "another"
+    assert stored(jobs)["generation"] == 2
+    # The job has the settings of its connector now, so the next pass of the scheduler writes nothing.
+    again = await read(jobs)
+    assert not plan_refresh(again, connector(jobs), FakeStreamingSource).changed
+
+
+async def test_api_store_asks_for_pending_when_the_restart_left_the_status():
+    """Streaming was turned off after the scheduler read the connector: the restart keeps the status, the checkpoint moves it."""
+    jobs = FakeJobsServer(api=True)
+    jobs.connectors["1"] = {
+        "index_name": INDEX,
+        "service_type": "fake_streaming",
+        "configuration": {},
+        "scheduling": {"streaming": {"enabled": False}},
+    }
+    job = await create(jobs)
+    assert await job.manage("scheduler", doc={"status": "canceled"})
+
+    assert await job.manage("scheduler", doc={"status": "pending"})
+
+    assert stored(jobs)["status"] == "pending"
+    assert jobs.requests[-1][2]["status"] == "pending"
 
 
 async def test_bridge_store_writes_with_a_conditional_scripted_update():
