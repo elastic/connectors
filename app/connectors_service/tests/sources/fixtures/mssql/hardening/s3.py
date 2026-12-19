@@ -299,10 +299,14 @@ async def main():
             section(
                 "A column is added and a second capture instance is created: the stream switches to it"
             )
+            # Rows of this step alone: the writers delete rows of the first 3,000.
+            await db.execute(
+                "INSERT INTO orders (tenant, seq) VALUES (N'note', 900042), (N'note', 900045)"
+            )
             await db.execute("ALTER TABLE orders ADD note nvarchar(40) NULL")
             await be.enable_table(db, "orders", "dbo_orders_v2")
             await db.execute(
-                "UPDATE orders SET note = N'captured', v = N'after the second instance' WHERE seq = 42 AND tenant = N'a_b'"
+                "UPDATE orders SET note = N'captured', v = N'after the second instance' WHERE seq = 900042 AND tenant = N'note'"
             )
             await rig.write(rounds=5)
 
@@ -328,7 +332,7 @@ async def main():
                 "EXEC sys.sp_cdc_disable_table @source_schema = N'dbo', @source_name = N'orders', @capture_instance = N'dbo_orders'"
             )
             await db.execute(
-                "UPDATE orders SET note = N'after the drop' WHERE seq = 45 AND tenant = N'a_b'"
+                "UPDATE orders SET note = N'after the drop' WHERE seq = 900045 AND tenant = N'note'"
             )
             await rig.write(rounds=5)
             await rig.clean(
