@@ -705,6 +705,8 @@ async def test_new_generation_starts_the_record_of_rejected_documents_again(jobs
 
     assert stored(jobs)[REJECTED_DOCUMENT_COUNT] == 0
     assert stored(jobs)[REJECTED_DOCUMENTS] == []
+
+
 async def test_api_store_keeps_expected_answers_from_the_retries():
     """The retries log a warning for every error they see, and a job that does not exist is read at every poll."""
     jobs = FakeJobsServer(api=True)
