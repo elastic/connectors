@@ -14,7 +14,7 @@ from connectors_sdk.filtering.validation import (
     FilteringValidationResult,
     FilteringValidationState,
 )
-from connectors_sdk.source import BaseDataSource
+from connectors_sdk.source import STREAM_FIELD, BaseDataSource, Checkpoint
 
 
 class FakeSource(BaseDataSource):
@@ -169,3 +169,63 @@ class PremiumFake(FakeSource):
     @classmethod
     def is_premium():
         return True
+
+
+class FakeCheckpointingSource(BaseDataSource):
+    """Reads in-memory tables page by page and yields a checkpoint after every page.
+
+    A test sets the class attributes:
+    - `tables`: `{table: {primary key: row}}`, read by full syncs
+    - `changes`: `[(table, primary key, operation, row)]`, read by incremental syncs
+    - `unreadable`: tables a full sync gives up on after their first page
+    """
+
+    name = "Fake checkpointing"
+    service_type = "fake_checkpointing"
+    incremental_sync_enabled = True
+    checkpointing_enabled = True
+
+    tables = {}
+    changes = []
+    unreadable = ()
+    page_size = 2
+
+    @classmethod
+    def get_default_configuration(cls):
+        return {}
+
+    async def ping(self):
+        pass
+
+    def _doc(self, table, key, row):
+        return {"_id": f"{table}-{key}", STREAM_FIELD: table} | row
+
+    async def get_docs(self, filtering=None):
+        for table, rows in self.tables.items():
+            checkpoint = self.checkpoint(table)
+            if checkpoint is not None and checkpoint.complete:
+                continue
+
+            last_key = checkpoint.state["key"] if checkpoint else 0
+            while page := sorted(key for key in rows if key > last_key)[
+                : self.page_size
+            ]:
+                for key in page:
+                    yield self._doc(table, key, rows[key]), None
+                last_key = page[-1]
+                yield Checkpoint(table, {"key": last_key})
+                if table in self.unreadable:
+                    break
+            else:
+                yield Checkpoint(table, {"key": last_key}, complete=True)
+
+    async def get_docs_incrementally(self, sync_cursor, filtering=None):
+        for table in self.tables:
+            checkpoint = self.checkpoint(table)
+            offset = checkpoint.state.get("offset", 0) if checkpoint else 0
+            for position, (changed_table, key, operation, row) in enumerate(
+                self.changes
+            ):
+                if changed_table == table and position >= offset:
+                    yield self._doc(table, key, row), None, operation
+                    yield Checkpoint(table, {"offset": position + 1})

@@ -1,0 +1,1209 @@
+#
+# Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+# or more contributor license agreements. Licensed under the Elastic License 2.0;
+# you may not use this file except in compliance with the Elastic License 2.0.
+#
+"""Runs sync jobs of a checkpointing source through the real job runner,
+orchestrator, extractor and sink against an in-memory Elasticsearch."""
+
+import asyncio
+import copy
+import uuid
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+from connectors_sdk.source import STREAM_FIELD, BaseDataSource, Checkpoint
+
+from connectors.checkpoints import (
+    CHECKPOINT_KEY,
+    NO_SNAPSHOT,
+    SNAPSHOT_FIELD,
+    SyncCheckpoints,
+)
+from connectors.es.sink import (
+    BULK_RESPONSES,
+    DOCS_DROPPED_TOO_LARGE,
+    END_DOCS,
+    OP_DELETE,
+    OP_INDEX,
+    OP_UPDATE,
+    RESULT_ERROR,
+    Extractor,
+    Sink,
+)
+from connectors.protocol import Connector, JobStatus, JobType, SyncJob
+from connectors.protocol.connectors import ProtocolError
+from connectors.sync_job_runner import SyncJobRunner
+from tests.fake_sources import FakeCheckpointingSource
+
+INDEX = "search-fake"
+OTHER_INDEX = "search-other"
+DESTINATION = "destination"
+PREVIOUS_SNAPSHOT = "previous-snapshot"
+BULK_OPTIONS = {
+    "chunk_size": 4,
+    "max_concurrency": 2,
+    "retry_interval": 0,
+    "checkpoint": {"interval": 0},
+}
+
+real_sleep = asyncio.sleep
+
+
+async def until(condition):
+    for _ in range(2000):
+        if condition():
+            return
+        await real_sleep(0)
+    msg = "Condition was never met"
+    raise AssertionError(msg)
+
+
+async def settle():
+    for _ in range(200):
+        await real_sleep(0)
+
+
+def _matches(doc, query):
+    ((kind, body),) = query.items()
+    match kind:
+        case "term":
+            ((field, value),) = body.items()
+            return doc.get(field) == value
+        case "terms":
+            ((field, values),) = body.items()
+            return doc.get(field) in values
+        case "exists":
+            return body["field"] in doc
+        case "bool":
+            return all(_matches(doc, q) for q in body.get("filter", [])) and not any(
+                _matches(doc, q) for q in body.get("must_not", [])
+            )
+    raise NotImplementedError(kind)
+
+
+class FakeElasticsearch:
+    """Stands in for `ESManagementClient` with an in-memory content index.
+
+    Searches only see what was written before the last refresh. A test can hold
+    the bulk requests that contain an id, reject an id or fail it with a 429.
+    The retry of a 429 is slow, which gives later requests time to overtake it.
+    """
+
+    def __init__(self):
+        self.indices = {INDEX: uuid.uuid4().hex}
+        self.aliases = {}
+        self.docs = {}
+        self.searchable = {}
+        self.bulk_requests = []
+        self.rejected = set()
+        self.transient_failures = {}
+        self.removed_fields = ()
+        self.unmarked_ids = set()
+        self._held = {}
+        self._failed = []
+
+    def seed(self, docs):
+        self.docs.update(copy.deepcopy(docs))
+        self.searchable = copy.deepcopy(self.docs)
+
+    def replace_index(self, name):
+        """Deletes the index and its documents, and creates an empty one under `name`."""
+        self.indices = {name: uuid.uuid4().hex}
+        self.docs = {}
+        self.searchable = {}
+
+    def hold(self, doc_id):
+        self._held[doc_id] = asyncio.get_running_loop().create_future()
+
+    def fail_held(self):
+        for held in self._held.values():
+            held.set_exception(ConnectionError("Elasticsearch is gone"))
+        self._held = {}
+
+    def written_ids(self):
+        return [doc_id for request in self.bulk_requests for _, doc_id in request]
+
+    async def bulk_insert(self, operations, pipeline):
+        actions = []
+        lines = iter(operations)
+        for line in lines:
+            ((op, meta),) = line.items()
+            actions.append((op, meta["_id"], None if op == OP_DELETE else next(lines)))
+        self.bulk_requests.append([(op, doc_id) for op, doc_id, _ in actions])
+
+        for action in actions:
+            if action[1] in self._held:
+                await self._held[action[1]]
+            if action in self._failed:
+                await settle()
+
+        return {"items": [{action[0]: self._apply(action)} for action in actions]}
+
+    def _apply(self, action):
+        op, doc_id, body = action
+        item = {"_id": doc_id, "_index": INDEX}
+        if self.transient_failures.get(doc_id):
+            self.transient_failures[doc_id] -= 1
+            self._failed.append(action)
+            return item | {"status": 429, "error": {"type": "es_rejected_execution"}}
+        if op == OP_DELETE:
+            found = self.docs.pop(doc_id, None) is not None
+            return item | {
+                "status": 200 if found else 404,
+                "result": "deleted" if found else "not_found",
+            }
+        if doc_id in self.rejected:
+            return item | {
+                "status": 400,
+                "error": {"type": "document_parsing_exception", "reason": "no"},
+            }
+
+        existed = doc_id in self.docs
+        doc = body["doc"] if op == OP_UPDATE else body
+        removed = self.removed_fields + (
+            (SNAPSHOT_FIELD,) if doc_id in self.unmarked_ids else ()
+        )
+        doc = {k: v for k, v in doc.items() if k not in removed}
+        self.docs[doc_id] = (self.docs.get(doc_id, {}) if op == OP_UPDATE else {}) | doc
+        return item | {
+            "status": 200 if existed else 201,
+            "result": "updated" if existed else "created",
+        }
+
+    async def refresh(self, index):
+        self.searchable = copy.deepcopy(self.docs)
+
+    async def count_documents(self, index, query):
+        return sum(_matches(doc, query) for doc in self.searchable.values())
+
+    async def yield_document_ids(self, index, query):
+        for doc_id, doc in list(self.searchable.items()):
+            if _matches(doc, query):
+                yield doc_id
+
+    async def yield_existing_documents_metadata(self, index):
+        for doc_id, doc in list(self.docs.items()):
+            yield doc_id, doc.get("_timestamp")
+
+    async def get_index_or_alias(self, index, ignore_unavailable=False):
+        return {"mappings": {}} if await self.get_index_uuids(index) else None
+
+    async def get_index_uuids(self, index):
+        name = self.aliases.get(index, index)
+        return {name: self.indices[name]} if name in self.indices else {}
+
+    async def create_content_index(self, index, language_code):
+        self.indices[index] = uuid.uuid4().hex
+
+    async def ensure_content_index_id_mapping(self, index):
+        pass
+
+    async def ensure_checkpoint_fields_mapping(self, index):
+        pass
+
+    async def close(self):
+        pass
+
+
+class FakeIndex:
+    """One document of a connectors index. Partial updates merge objects and replace everything else, like Elasticsearch does."""
+
+    feature_use_connectors_api = False
+    serverless = True
+
+    def __init__(self, source):
+        self.source = source
+        self.updates = []
+        self.client = Mock(count=AsyncMock(return_value={"count": 0}))
+
+    async def fetch_response_by_id(self, doc_id):
+        return {
+            "_id": doc_id,
+            "_source": copy.deepcopy(self.source),
+            "_seq_no": 1,
+            "_primary_term": 1,
+        }
+
+    async def update(self, doc_id, doc, if_seq_no=None, if_primary_term=None):
+        self.updates.append(copy.deepcopy(doc))
+        self._merge(self.source, copy.deepcopy(doc))
+
+    def _merge(self, target, doc):
+        for key, value in doc.items():
+            if isinstance(value, dict) and isinstance(target.get(key), dict):
+                self._merge(target[key], value)
+            else:
+                target[key] = value
+
+    def cursor_writes(self):
+        return [update for update in self.updates if "sync_cursor" in update]
+
+
+def rows(*keys, **fields):
+    return {key: {"title": f"row {key}"} | fields for key in keys}
+
+
+def previously_synced(table, *keys):
+    return {
+        f"{table}-{key}": {
+            "id": f"{table}-{key}",
+            "title": "old",
+            STREAM_FIELD: table,
+            SNAPSHOT_FIELD: PREVIOUS_SNAPSHOT,
+        }
+        for key in keys
+    }
+
+
+@pytest.fixture(autouse=True)
+def no_waiting():
+    async def _yield(*_):
+        await real_sleep(0)
+
+    with patch.object(asyncio, "sleep", _yield):
+        yield
+
+
+@pytest.fixture
+def source(monkeypatch):
+    for attribute, value in (("tables", {}), ("changes", []), ("unreadable", ())):
+        monkeypatch.setattr(FakeCheckpointingSource, attribute, value)
+    return FakeCheckpointingSource
+
+
+@pytest.fixture
+def es():
+    fake = FakeElasticsearch()
+    with (
+        patch("connectors.es.sink.ESManagementClient", return_value=fake),
+        patch("connectors.sync_job_runner.ESManagementClient", return_value=fake),
+    ):
+        yield fake
+
+
+@pytest.fixture
+def connector_index():
+    return FakeIndex(
+        {
+            "index_name": INDEX,
+            "service_type": "fake_checkpointing",
+            "status": "connected",
+            "last_sync_status": "completed",
+            "features": {"incremental_sync": {"enabled": True}},
+            "sync_cursor": None,
+        }
+    )
+
+
+def create_job(
+    connector_index,
+    job_type=JobType.FULL,
+    source_klass=FakeCheckpointingSource,
+    filtering=None,
+    index_name=INDEX,
+    **bulk_options,
+):
+    job_index = FakeIndex(
+        {
+            "job_type": job_type.value,
+            "status": "pending",
+            "connector": {
+                "id": "1",
+                "index_name": index_name,
+                "service_type": source_klass.service_type,
+                "configuration": {},
+                "filtering": filtering or {},
+                "pipeline": {"name": "pipeline"},
+            },
+        }
+    )
+    runner = SyncJobRunner(
+        source_klass=source_klass,
+        sync_job=SyncJob(job_index, {"_id": "job", "_source": job_index.source}),
+        connector=Connector(
+            connector_index, {"_id": "1", "_source": connector_index.source}
+        ),
+        es_config={
+            "host": "http://nowhere.com:9200",
+            "bulk": BULK_OPTIONS | bulk_options,
+        },
+        service_config={},
+    )
+    return runner, job_index
+
+
+async def run_job(connector_index, **kwargs):
+    runner, job_index = create_job(connector_index, **kwargs)
+    await runner.execute()
+    return runner, job_index
+
+
+async def crash(task, connector_index, es):
+    """Stops a job like a dying process does, nothing is written from here on."""
+    persisted = copy.deepcopy(connector_index.source)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    es.fail_held()
+    await settle()
+    connector_index.source.clear()
+    connector_index.source.update(persisted | {"last_sync_status": "error"})
+
+
+def checkpoint_state(connector_index):
+    return (connector_index.source["sync_cursor"] or {}).get(CHECKPOINT_KEY)
+
+
+def snapshot_streams(connector_index):
+    snapshot = (checkpoint_state(connector_index) or {}).get("snapshot") or {}
+    return {stream["stream"]: stream for stream in snapshot.get("streams", [])}
+
+
+def streams(connector_index):
+    return {
+        stream["stream"]: stream
+        for stream in checkpoint_state(connector_index)["streams"]
+    }
+
+
+def destination(es, index_name=INDEX):
+    return f"{index_name}/{es.indices[es.aliases.get(index_name, index_name)]}"
+
+
+def ids(table, *keys):
+    return {f"{table}-{key}" for key in keys}
+
+
+async def test_checkpoint_is_not_saved_past_an_unresolved_bulk_request(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2, 3, 4, 5, 6)}
+    es.hold("t-3")
+
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+
+    # The third bulk request finished while the second one is still held.
+    await until(lambda: "t-6" in es.docs and "t" in snapshot_streams(connector_index))
+    await settle()
+    assert snapshot_streams(connector_index)["t"]["state"] == {"key": 2}
+    assert set(es.docs) == ids("t", 1, 2, 5, 6)
+
+    await crash(job, connector_index, es)
+    assert snapshot_streams(connector_index)["t"]["state"] == {"key": 2}
+
+    es.bulk_requests.clear()
+    _, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert set(es.docs) == ids("t", 1, 2, 3, 4, 5, 6)
+    assert es.written_ids() == ["t-3", "t-4", "t-5", "t-6"]
+    assert checkpoint_state(connector_index) == {
+        "destination": destination(es),
+        "streams": [{"stream": "t", "state": {"key": 6}, "complete": True}],
+        "snapshot": None,
+    }
+
+
+async def test_rejected_update_keeps_the_previous_copy(es, connector_index, source):
+    source.tables = {"t": rows(1, 2, 3)}
+    es.seed(previously_synced("t", 2, 9))
+    es.rejected = {"t-2"}
+
+    runner, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert set(es.docs) == ids("t", 1, 2, 3)
+    assert es.docs["t-2"]["title"] == "old"
+    assert es.docs["t-2"][SNAPSHOT_FIELD] == PREVIOUS_SNAPSHOT
+
+    stats = runner.sync_orchestrator.ingestion_stats()
+    assert stats[f"{BULK_RESPONSES}.{RESULT_ERROR}"] == 1
+    assert job_index.source["indexed_document_count"] == 2
+    assert job_index.source["deleted_document_count"] == 1
+    assert runner.sync_orchestrator.error_monitor.total_error_count == 1
+
+    # The cursor moved past the rejected document.
+    assert streams(connector_index)["t"] == {
+        "stream": "t",
+        "state": {"key": 3},
+        "complete": True,
+    }
+
+
+async def test_rejected_update_keeps_the_previous_copy_after_a_resume(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2, 3, 4)}
+    es.seed(previously_synced("t", 2, 9))
+    es.rejected = {"t-2"}
+    es.hold("t-3")
+
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: "t" in snapshot_streams(connector_index))
+    await crash(job, connector_index, es)
+
+    snapshot = checkpoint_state(connector_index)["snapshot"]
+    assert snapshot["streams"][0]["state"] == {"key": 2}
+    assert snapshot["unwritten_ids"] == ["t-2"]
+
+    await run_job(connector_index)
+
+    assert set(es.docs) == ids("t", 1, 2, 3, 4)
+    assert es.docs["t-2"]["title"] == "old"
+
+
+async def test_resumed_snapshot_only_deletes_what_complete_streams_did_not_see(
+    es, connector_index, source
+):
+    source.tables = {"a": rows(1, 2, 3, 4), "b": rows(1, 2, 3, 4)}
+    es.seed(
+        previously_synced("a", 1, 2, 3, 4, 99) | previously_synced("b", 1, 2, 3, 4, 99)
+    )
+    es.hold("a-3")
+
+    runner, job_index = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: "a" in snapshot_streams(connector_index))
+    job_index.source["status"] = JobStatus.CANCELING.value
+    await job
+    es.fail_held()
+    await settle()
+
+    assert job_index.source["status"] == JobStatus.CANCELED.value
+    assert snapshot_streams(connector_index) == {
+        "a": {"stream": "a", "state": {"key": 2}, "complete": False}
+    }
+    snapshot_id = es.docs["a-1"][SNAPSHOT_FIELD]
+    assert snapshot_id != PREVIOUS_SNAPSHOT
+
+    # The resumed job cannot read all of `b`.
+    source.unreadable = ("b",)
+    es.bulk_requests.clear()
+    _, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert not {"a-1", "a-2"} & set(es.written_ids())
+    assert set(es.docs) == ids("a", 1, 2, 3, 4) | ids("b", 1, 2, 3, 4, 99)
+    assert {
+        doc[SNAPSHOT_FIELD]
+        for doc_id, doc in es.docs.items()
+        if doc_id in ids("a", 1, 2, 3, 4)
+    } == {snapshot_id}
+    assert checkpoint_state(connector_index) == {
+        "destination": destination(es),
+        "streams": [
+            {"stream": "a", "state": {"key": 4}, "complete": True},
+            {"stream": "b", "state": {"key": 2}, "complete": False},
+        ],
+        "snapshot": None,
+    }
+
+    source.unreadable = ()
+    await run_job(connector_index)
+
+    assert set(es.docs) == ids("a", 1, 2, 3, 4) | ids("b", 1, 2, 3, 4)
+
+
+@pytest.mark.parametrize("chunk_size", [2, 100], ids=["two requests", "one request"])
+@pytest.mark.parametrize("second_operation", [OP_INDEX, OP_UPDATE, OP_DELETE])
+async def test_operations_on_one_id_are_applied_in_emission_order(
+    es, connector_index, source, second_operation, chunk_size
+):
+    source.tables = {"t": {}}
+    source.changes = [
+        ("t", 1, OP_INDEX, {"version": 1}),
+        ("t", 1, second_operation, {"version": 2}),
+        ("t", 2, OP_INDEX, {"version": 1}),
+    ]
+    es.transient_failures = {"t-1": 1}
+
+    _, job_index = await run_job(
+        connector_index, job_type=JobType.INCREMENTAL, chunk_size=chunk_size
+    )
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert es.transient_failures == {"t-1": 0}
+    if second_operation == OP_DELETE:
+        assert "t-1" not in es.docs
+    else:
+        assert es.docs["t-1"]["version"] == 2
+    assert streams(connector_index)["t"]["state"] == {"offset": 3}
+
+
+class FakeSourceWithoutCheckpoints(BaseDataSource):
+    name = "Fake without checkpoints"
+    service_type = "fake"
+
+    def __init__(self, configuration):
+        super().__init__(configuration)
+        self._sync_cursor = {"some": "cursor"}
+
+    @classmethod
+    def get_default_configuration(cls):
+        return {}
+
+    async def ping(self):
+        pass
+
+    async def get_docs(self, filtering=None):
+        yield {"_id": "1"}, None
+
+
+async def test_source_without_checkpoints_syncs_as_before(es, connector_index):
+    es.seed({"gone": {"id": "gone"}})
+
+    _, job_index = await run_job(
+        connector_index, source_klass=FakeSourceWithoutCheckpoints
+    )
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert set(es.docs) == {"1"}
+    assert SNAPSHOT_FIELD not in es.docs["1"]
+    assert [write["sync_cursor"] for write in connector_index.cursor_writes()] == [
+        {"some": "cursor"}
+    ]
+
+
+async def test_incremental_sync_keeps_an_unfinished_snapshot_intact(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2, 3, 4)}
+    es.hold("t-3")
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: "t" in snapshot_streams(connector_index))
+    await crash(job, connector_index, es)
+    snapshot = copy.deepcopy(checkpoint_state(connector_index)["snapshot"])
+
+    source.changes = [("t", 1, OP_INDEX, {"title": "changed"})]
+    await run_job(connector_index, job_type=JobType.INCREMENTAL)
+
+    # The new copy is stamped, otherwise the resumed snapshot would delete it.
+    assert es.docs["t-1"] == es.docs["t-1"] | {
+        "title": "changed",
+        SNAPSHOT_FIELD: snapshot["id"],
+    }
+    assert checkpoint_state(connector_index) == {
+        "destination": destination(es),
+        "streams": [{"stream": "t", "state": {"offset": 1}, "complete": False}],
+        "snapshot": snapshot,
+    }
+
+    await run_job(connector_index)
+
+    assert set(es.docs) == ids("t", 1, 2, 3, 4)
+    assert es.docs["t-1"]["title"] == "changed"
+
+
+@pytest.mark.parametrize(
+    "resumed_job",
+    [{"filtering": {"rules": [{"id": "new"}]}}, {"checkpoint": {"resume": False}}],
+    ids=["changed sync rules", "resume disabled"],
+)
+async def test_full_sync_starts_over(es, connector_index, source, resumed_job):
+    source.tables = {"t": rows(1, 2, 3, 4)}
+    es.seed(previously_synced("t", 9))
+    es.hold("t-3")
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: "t" in snapshot_streams(connector_index))
+    await crash(job, connector_index, es)
+    interrupted_snapshot = es.docs["t-1"][SNAPSHOT_FIELD]
+
+    es.bulk_requests.clear()
+    await run_job(connector_index, **resumed_job)
+
+    assert es.written_ids() == ["t-1", "t-2", "t-3", "t-4", "t-9"]
+    assert set(es.docs) == ids("t", 1, 2, 3, 4)
+    assert interrupted_snapshot not in {doc[SNAPSHOT_FIELD] for doc in es.docs.values()}
+
+
+async def test_nothing_is_deleted_when_the_pipeline_removes_the_snapshot_field(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2)}
+    es.seed(previously_synced("t", 9))
+    es.removed_fields = (SNAPSHOT_FIELD,)
+
+    _, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert set(es.docs) == ids("t", 1, 2, 9)
+
+
+async def test_nothing_is_deleted_without_a_complete_stream(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2, 3, 4)}
+    source.unreadable = ("t",)
+    es.seed(previously_synced("t", 9))
+
+    _, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert set(es.docs) == ids("t", 1, 2, 9)
+    assert job_index.source["deleted_document_count"] == 0
+
+
+async def test_full_sync_that_reads_no_stream_deletes_nothing(
+    es, connector_index, source, caplog
+):
+    source.tables = {}
+    es.seed(previously_synced("t", 1, 2))
+
+    with caplog.at_level("INFO"):
+        _, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert set(es.docs) == ids("t", 1, 2)
+    assert job_index.source["deleted_document_count"] == 0
+    assert "Not deleting documents: the sync read no stream" in caplog.text
+
+
+async def test_document_whose_marker_the_pipeline_removed_is_kept(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2)}
+    es.seed(previously_synced("t", 9))
+    es.unmarked_ids = {"t-2"}
+
+    await run_job(connector_index)
+
+    assert set(es.docs) == ids("t", 1, 2)
+
+
+async def test_documents_without_a_marker_are_kept_and_counted(
+    es, connector_index, source, caplog
+):
+    source.tables = {"t": rows(1)}
+    es.seed(
+        previously_synced("t", 9)
+        | {
+            "t-7": {"id": "t-7", STREAM_FIELD: "t"},
+            "t-8": {"id": "t-8", STREAM_FIELD: "t"},
+        }
+    )
+
+    with caplog.at_level("WARNING"):
+        await run_job(connector_index)
+
+    assert set(es.docs) == ids("t", 1, 7, 8)
+    assert caplog.text.count(f"2 documents have no '{SNAPSHOT_FIELD}' field") == 1
+
+
+async def test_full_sync_deletes_what_an_incremental_sync_wrote(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2)}
+    await run_job(connector_index)
+    source.changes = [("t", 3, OP_INDEX, {"title": "new"})]
+    await run_job(connector_index, job_type=JobType.INCREMENTAL)
+    assert es.docs["t-3"][SNAPSHOT_FIELD] == NO_SNAPSHOT
+
+    await run_job(connector_index)
+
+    assert set(es.docs) == ids("t", 1, 2)
+
+
+async def test_emptied_source_deletes_everything(es, connector_index, source):
+    source.tables = {"t": {}}
+    es.seed(previously_synced("t", 1, 2))
+
+    await run_job(connector_index)
+
+    assert es.docs == {}
+
+
+@pytest.mark.parametrize(
+    "checkpoint_options, saved_during_job",
+    [
+        ({"interval": 3600, "max_docs": 1000}, False),
+        ({"interval": 3600, "max_docs": 2}, True),
+        ({"interval": 0, "max_docs": 1000}, True),
+    ],
+)
+async def test_checkpoints_are_saved_when_due(
+    es, connector_index, source, checkpoint_options, saved_during_job
+):
+    source.tables = {"t": rows(1, 2, 3, 4)}
+    es.hold("t-3")
+
+    runner, _ = create_job(connector_index, checkpoint=checkpoint_options)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: runner.checkpoints and runner.checkpoints.version == 1)
+    await settle()
+
+    assert bool(connector_index.cursor_writes()) == saved_during_job
+
+    es._held.pop("t-3").set_result(None)
+    await job
+    assert streams(connector_index)["t"]["complete"] is True
+
+
+async def test_failed_save_is_retried(es, connector_index, source):
+    source.tables = {"t": rows(1, 2, 3, 4)}
+    es.hold("t-3")
+    runner, _ = create_job(connector_index)
+    update = runner.connector.update_sync_cursor
+    runner.connector.update_sync_cursor = AsyncMock(
+        side_effect=[ProtocolError("unavailable"), ProtocolError("unavailable")]
+    )
+
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: runner.connector.update_sync_cursor.await_count == 2)
+    runner.connector.update_sync_cursor = update
+    await until(lambda: "t" in snapshot_streams(connector_index))
+
+    es._held.pop("t-3").set_result(None)
+    await job
+
+
+async def test_skipped_sync_keeps_the_checkpoints(es, connector_index, source):
+    source.tables = {"t": rows(1, 2)}
+    await run_job(connector_index)
+    saved = copy.deepcopy(checkpoint_state(connector_index))
+
+    with patch.object(source, "changed", AsyncMock(return_value=False)):
+        await run_job(connector_index)
+
+    assert checkpoint_state(connector_index) == saved
+
+
+def test_incremental_sync_starts_from_the_last_sync():
+    cursor = {
+        "own": "value",
+        CHECKPOINT_KEY: {
+            "destination": DESTINATION,
+            "streams": [{"stream": "t", "state": 1, "complete": True}],
+            "snapshot": None,
+        },
+    }
+    checkpoints = SyncCheckpoints(
+        cursor, JobType.INCREMENTAL, "fingerprint", DESTINATION
+    )
+
+    assert checkpoints.streams == {"t": Checkpoint("t", 1, True)}
+    assert checkpoints.snapshot_id is None
+    assert not checkpoints.is_snapshot
+
+    checkpoints.acknowledge(Checkpoint("t", 2), operations=5)
+    checkpoints.unwritten("ignored")
+
+    assert checkpoints.unwritten_ids == set()
+    assert checkpoints.cursor() == {
+        "own": "value",
+        CHECKPOINT_KEY: {
+            "destination": DESTINATION,
+            "streams": [{"stream": "t", "state": 2, "complete": False}],
+            "snapshot": None,
+        },
+    }
+    assert checkpoints.final_cursor(None) == {
+        CHECKPOINT_KEY: checkpoints.cursor()[CHECKPOINT_KEY]
+    }
+
+
+def test_sweep_query_covers_complete_streams():
+    checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint", DESTINATION)
+    stale = {"term": {SNAPSHOT_FIELD: checkpoints.snapshot_id}}
+    marked = {"exists": {"field": SNAPSHOT_FIELD}}
+
+    assert checkpoints.sweep_query() is None
+
+    checkpoints.acknowledge(Checkpoint("a", 1), operations=1)
+    assert checkpoints.sweep_query() is None
+
+    checkpoints.acknowledge(Checkpoint("b", 1, complete=True), operations=2)
+    assert checkpoints.sweep_query() == {
+        "bool": {
+            "filter": [marked, {"terms": {STREAM_FIELD: ["b"]}}],
+            "must_not": [stale],
+        }
+    }
+
+    checkpoints.acknowledge(Checkpoint("a", 2, complete=True), operations=3)
+    assert checkpoints.sweep_query() == {
+        "bool": {"filter": [marked], "must_not": [stale]}
+    }
+
+
+def test_nothing_is_swept_when_too_many_writes_failed():
+    checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint", DESTINATION)
+    checkpoints.acknowledge(Checkpoint("t", 1, complete=True), operations=3)
+
+    with patch("connectors.checkpoints.MAX_UNWRITTEN_IDS", 2):
+        for doc_id in ("1", "2", "2"):
+            checkpoints.unwritten(doc_id)
+        assert checkpoints.sweep_query() is not None
+
+        checkpoints.unwritten("3")
+
+    assert checkpoints.unwritten_ids == {"1", "2"}
+    assert checkpoints.sweep_query() is None
+    assert checkpoints.cursor()[CHECKPOINT_KEY]["snapshot"]["sweepable"] is False
+
+    resumed = SyncCheckpoints(
+        checkpoints.cursor(), JobType.FULL, "fingerprint", DESTINATION
+    )
+    assert resumed.resumed
+    assert resumed.sweep_query() is None
+
+
+async def test_sink_records_dropped_and_noop_documents_as_unwritten():
+    checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint", DESTINATION)
+    client = Mock()
+    client.bulk_insert = AsyncMock(
+        return_value={
+            "items": [{"index": {"_id": "noop", "status": 200, "result": "noop"}}]
+        }
+    )
+    queue = Mock()
+    queue.get = AsyncMock(
+        side_effect=[
+            (
+                1,
+                {
+                    "_op_type": OP_INDEX,
+                    "_index": INDEX,
+                    "_id": "big",
+                    "doc": {"body": "x" * 2_000_000},
+                },
+            ),
+            (1, {"_op_type": OP_INDEX, "_index": INDEX, "_id": "noop", "doc": {}}),
+            (0, END_DOCS),
+        ]
+    )
+    sink = Sink(
+        client=client,
+        queue=queue,
+        chunk_size=100,
+        pipeline={"name": "pipeline"},
+        chunk_mem_size=100,
+        max_concurrency=1,
+        max_retries=0,
+        retry_interval=0,
+        error_monitor=Mock(),
+        max_text_document_size=1,
+        checkpoints=checkpoints,
+    )
+
+    await sink.run()
+
+    assert sink.counters.get(DOCS_DROPPED_TOO_LARGE) == 1
+    assert checkpoints.unwritten_ids == {"big", "noop"}
+    assert not checkpoints.expects_snapshot_documents()
+
+
+async def test_extractor_records_failed_downloads_as_unwritten():
+    checkpoints = SyncCheckpoints(None, JobType.FULL, "fingerprint", DESTINATION)
+    extractor = Extractor(None, Mock(), INDEX, checkpoints=checkpoints)
+
+    await extractor._deferred_index(
+        AsyncMock(side_effect=Exception("download failed")),
+        "1",
+        {"_timestamp": "now"},
+        OP_INDEX,
+    )
+
+    assert checkpoints.unwritten_ids == {"1"}
+
+
+async def test_checkpoint_is_queued_after_pending_downloads():
+    checkpoints = SyncCheckpoints(None, JobType.INCREMENTAL, "fingerprint", DESTINATION)
+    queued = []
+    queue = Mock()
+    queue.put = AsyncMock(side_effect=queued.append)
+    extractor = Extractor(None, queue, INDEX, checkpoints=checkpoints)
+
+    async def download(doit=True, timestamp=None):
+        await settle()
+        return {"body": "downloaded"}
+
+    async def docs():
+        yield {"_id": "1"}, download, OP_INDEX
+        yield Checkpoint("t", 1)
+
+    await extractor.run(docs(), JobType.INCREMENTAL)
+
+    assert [
+        item if isinstance(item, (str, Checkpoint)) else item["_id"] for item in queued
+    ] == [
+        "1",
+        Checkpoint("t", 1),
+        END_DOCS,
+    ]
+
+
+async def test_snapshot_ends_before_its_job_is_marked_as_completed(
+    es, connector_index, source, monkeypatch
+):
+    source.tables = {"t": rows(1, 2)}
+    seen = []
+    done = SyncJob.done
+
+    async def _done(self, *args, **kwargs):
+        seen.append(copy.deepcopy(checkpoint_state(connector_index)))
+        await done(self, *args, **kwargs)
+
+    monkeypatch.setattr(SyncJob, "done", _done)
+    await run_job(connector_index)
+
+    assert seen == [
+        {
+            "destination": destination(es),
+            "streams": [{"stream": "t", "state": {"key": 2}, "complete": True}],
+            "snapshot": None,
+        }
+    ]
+
+
+async def test_full_sync_reads_everything_after_a_service_that_stopped_as_its_job_completed(
+    es, connector_index, source, monkeypatch
+):
+    source.tables = {"t": rows(1, 2, 3, 4)}
+    es.hold("t-3")
+    persisted = []
+    done = SyncJob.done
+
+    async def _done_then_stop(self, *args, **kwargs):
+        await done(self, *args, **kwargs)
+        persisted.append(copy.deepcopy(connector_index.source))
+
+    monkeypatch.setattr(SyncJob, "done", _done_then_stop)
+    runner, job_index = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: "t" in snapshot_streams(connector_index))
+    es._held.pop("t-3").set_result(None)
+    await job
+    connector_index.source.clear()
+    connector_index.source.update(persisted[0] | {"last_sync_status": "error"})
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+
+    source.tables = {"t": rows(2, 3, 4, 5)}
+    es.bulk_requests.clear()
+    await run_job(connector_index)
+
+    assert sorted(es.written_ids()) == ["t-1", "t-2", "t-3", "t-4", "t-5"]
+    assert set(es.docs) == ids("t", 2, 3, 4, 5)
+
+
+async def test_job_fails_when_its_final_cursor_is_not_saved(
+    es, connector_index, source, monkeypatch
+):
+    source.tables = {"t": rows(1, 2)}
+    update_sync_cursor = Connector.update_sync_cursor
+    elasticsearch_is_gone = [True]
+
+    async def _lose_final_cursor(self, cursor):
+        if elasticsearch_is_gone[0] and cursor[CHECKPOINT_KEY]["snapshot"] is None:
+            msg = "Elasticsearch is gone"
+            raise ConnectionError(msg)
+        await update_sync_cursor(self, cursor)
+
+    monkeypatch.setattr(Connector, "update_sync_cursor", _lose_final_cursor)
+    _, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "Elasticsearch is gone" in job_index.source["error"]
+    assert "t" in snapshot_streams(connector_index)
+
+    elasticsearch_is_gone[0] = False
+    _, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert checkpoint_state(connector_index)["snapshot"] is None
+
+
+def _another_index(es):
+    es.replace_index(OTHER_INDEX)
+    return OTHER_INDEX
+
+
+def _recreated_index(es):
+    es.replace_index(INDEX)
+    return INDEX
+
+
+def _alias(es):
+    es.indices = {"backing-1": uuid.uuid4().hex}
+    es.aliases = {INDEX: "backing-1"}
+
+
+def _repointed_alias(es):
+    es.replace_index("backing-2")
+    es.aliases = {INDEX: "backing-2"}
+    return INDEX
+
+
+def _no_index(es):
+    es.indices = {}
+
+
+DESTINATION_CHANGES = pytest.mark.parametrize(
+    "prepare, change",
+    [
+        (None, _another_index),
+        (None, _recreated_index),
+        (_alias, _repointed_alias),
+        (_no_index, _recreated_index),
+    ],
+    ids=[
+        "another index",
+        "recreated index",
+        "repointed alias",
+        "recreated index that the interrupted sync created",
+    ],
+)
+
+
+async def interrupt_full_sync(es, connector_index, source):
+    """Leaves a snapshot in which `a` is complete and `b` is half read."""
+    source.tables = {"a": rows(1, 2), "b": rows(1, 2, 3, 4)}
+    es.hold("b-3")
+    runner, _ = create_job(connector_index)
+    job = asyncio.create_task(runner.execute())
+    await until(lambda: "b" in snapshot_streams(connector_index))
+    await crash(job, connector_index, es)
+
+    assert snapshot_streams(connector_index) == {
+        "a": {"stream": "a", "state": {"key": 2}, "complete": True},
+        "b": {"stream": "b", "state": {"key": 2}, "complete": False},
+    }
+    es.bulk_requests.clear()
+
+
+@DESTINATION_CHANGES
+async def test_full_sync_reads_everything_into_a_changed_index(
+    es, connector_index, source, prepare, change
+):
+    if prepare:
+        prepare(es)
+    await interrupt_full_sync(es, connector_index, source)
+
+    index_name = change(es)
+    runner, job_index = await run_job(connector_index, index_name=index_name)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert not runner.checkpoints.resumed
+    assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2, 3, 4)
+    assert checkpoint_state(connector_index) == {
+        "destination": destination(es, index_name),
+        "streams": [
+            {"stream": "a", "state": {"key": 2}, "complete": True},
+            {"stream": "b", "state": {"key": 4}, "complete": True},
+        ],
+        "snapshot": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "prepare", [None, _alias, _no_index], ids=["index", "alias", "created by the sync"]
+)
+async def test_full_sync_resumes_on_an_unchanged_index(
+    es, connector_index, source, prepare
+):
+    if prepare:
+        prepare(es)
+    await interrupt_full_sync(es, connector_index, source)
+
+    runner, job_index = await run_job(connector_index)
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert runner.checkpoints.resumed
+    assert es.written_ids() == ["b-3", "b-4"]
+    assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2, 3, 4)
+
+
+async def test_full_sync_does_not_resume_on_an_index_it_cannot_identify(
+    es, connector_index, source
+):
+    es.get_index_uuids = AsyncMock(return_value=None)
+    await interrupt_full_sync(es, connector_index, source)
+
+    runner, _ = await run_job(connector_index)
+
+    assert not runner.checkpoints.resumed
+    assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2, 3, 4)
+
+
+@DESTINATION_CHANGES
+async def test_incremental_sync_reads_everything_into_a_changed_index(
+    es, connector_index, source, prepare, change
+):
+    if prepare:
+        prepare(es)
+    source.tables = {"t": rows(1, 2)}
+    source.changes = [("t", 3, OP_INDEX, {}), ("t", 4, OP_INDEX, {})]
+    await run_job(connector_index)
+    await run_job(connector_index, job_type=JobType.INCREMENTAL)
+    assert streams(connector_index)["t"]["state"] == {"offset": 2}
+
+    index_name = change(es)
+    _, job_index = await run_job(
+        connector_index, job_type=JobType.INCREMENTAL, index_name=index_name
+    )
+
+    assert job_index.source["status"] == JobStatus.COMPLETED.value
+    assert set(es.docs) == ids("t", 3, 4)
+    assert checkpoint_state(connector_index) == {
+        "destination": destination(es, index_name),
+        "streams": [{"stream": "t", "state": {"offset": 2}, "complete": False}],
+        "snapshot": None,
+    }
+
+
+async def test_incremental_sync_continues_on_an_unchanged_index(
+    es, connector_index, source
+):
+    source.tables = {"t": rows(1, 2)}
+    source.changes = [("t", 3, OP_INDEX, {})]
+    await run_job(connector_index)
+    await run_job(connector_index, job_type=JobType.INCREMENTAL)
+
+    source.changes.append(("t", 4, OP_INDEX, {}))
+    es.bulk_requests.clear()
+    await run_job(connector_index, job_type=JobType.INCREMENTAL)
+
+    assert es.written_ids() == ["t-4"]
+
+
+@pytest.mark.parametrize("job_type", [JobType.FULL, JobType.INCREMENTAL])
+def test_checkpoints_of_another_destination_are_dropped(job_type):
+    cursor = {
+        "own": "value",
+        CHECKPOINT_KEY: {
+            "destination": "another",
+            "streams": [{"stream": "t", "state": 1, "complete": True}],
+            "snapshot": {
+                "id": "snapshot",
+                "fingerprint": "fingerprint",
+                "streams": [{"stream": "t", "state": 1, "complete": False}],
+                "unwritten_ids": ["1"],
+                "sweepable": True,
+                "written": True,
+            },
+        },
+    }
+    checkpoints = SyncCheckpoints(cursor, job_type, "fingerprint", DESTINATION)
+
+    assert checkpoints.invalidated
+    assert not checkpoints.resumed
+    assert checkpoints.streams == {}
+    assert checkpoints.unwritten_ids == set()
+    assert checkpoints.cursor() == {
+        "own": "value",
+        CHECKPOINT_KEY: {"destination": DESTINATION, "streams": [], "snapshot": None},
+    }
+
+
+def test_checkpoints_are_dropped_without_a_destination():
+    saved = SyncCheckpoints(None, JobType.FULL, "fingerprint", None)
+    saved.acknowledge(Checkpoint("t", 1), operations=1)
+
+    checkpoints = SyncCheckpoints(saved.cursor(), JobType.FULL, "fingerprint", None)
+
+    assert checkpoints.invalidated
+    assert not checkpoints.resumed

@@ -170,6 +170,10 @@ async def get_docs_incrementally(self, sync_cursor, filtering=None):
 
 If increment sync is enabled for a connector, you need to make sure `self._sync_cursor` is updated at the end of both full and incremental sync. Take a look at [Sharepoint Online connector](../connectors/sources/sharepoint_online.py) implementation as an example.
 
+### Resuming interrupted syncs
+
+A data source can save its progress during a sync, so that the next sync continues an interrupted one. See [Sync checkpoints](./CHECKPOINTS.md).
+
 ## Implementing a new source
 
 Implementing a new source is done by creating a new class whose responsibility is to send back documents from the targeted source.

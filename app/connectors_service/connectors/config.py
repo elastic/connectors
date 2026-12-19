@@ -34,6 +34,8 @@ DEFAULT_MAX_TEXT_DOCUMENT_SIZE = 3
 DEFAULT_DISPLAY_EVERY = 100
 DEFAULT_MAX_CONCURRENCY = 5
 DEFAULT_CONCURRENT_DOWNLOADS = 10
+DEFAULT_CHECKPOINT_INTERVAL = 30
+DEFAULT_CHECKPOINT_MAX_DOCS = 50000
 
 # --- File handling defaults ----------------------------------------------------------
 DEFAULT_MAX_FILE_SIZE = 10485760  # 10MiB
@@ -86,6 +88,11 @@ def _default_config():
                     "max_error_rate": 0.15,
                     "error_window_size": 100,
                     "error_queue_size": 10,
+                },
+                "checkpoint": {
+                    "interval": DEFAULT_CHECKPOINT_INTERVAL,
+                    "max_docs": DEFAULT_CHECKPOINT_MAX_DOCS,
+                    "resume": True,
                 },
             },
             "max_retries": DEFAULT_ELASTICSEARCH_MAX_RETRIES,

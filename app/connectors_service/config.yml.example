@@ -207,6 +207,19 @@
 ##  When the queue grows past this size, the oldest entry is dropped.
 #elasticsearch.bulk.error_monitor.error_queue_size: 10
 #
+#
+##  Connectors that emit checkpoints save their sync progress during a sync,
+##  so that the next sync can continue an interrupted one.
+#
+##  Minimum number of seconds between two saves.
+#elasticsearch.bulk.checkpoint.interval: 30
+#
+##  Save earlier when this many documents were acknowledged since the last save.
+#elasticsearch.bulk.checkpoint.max_docs: 50000
+#
+##  When false, a full sync always starts from scratch.
+#elasticsearch.bulk.checkpoint.resume: true
+#
 ## ------------------------------- Elasticsearch: Experimental ------------------------
 #
 ##  Experimental configuration options for Elasticsearch interactions.

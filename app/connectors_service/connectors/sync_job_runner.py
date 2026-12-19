@@ -4,12 +4,14 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import asyncio
+import hashlib
+import json
 import time
 
 import elasticsearch
 from connectors_sdk.config import DataSourceFrameworkConfig
 from connectors_sdk.logger import logger
-from connectors_sdk.source import BaseDataSource
+from connectors_sdk.source import BaseDataSource, Checkpoint
 from elastic_transport import ConnectionError as ElasticTransportConnectionError
 from elasticsearch import (
     ApiError,
@@ -18,9 +20,15 @@ from elasticsearch import (
     AuthorizationException as ElasticAuthorizationException,
 )
 
+from connectors.checkpoints import SyncCheckpoints
+from connectors.config import (
+    DEFAULT_CHECKPOINT_INTERVAL,
+    DEFAULT_CHECKPOINT_MAX_DOCS,
+)
 from connectors.es.client import License, with_concurrency_control
 from connectors.es.index import DocumentNotFoundError
 from connectors.es.license import requires_platinum_license
+from connectors.es.management_client import ESManagementClient
 from connectors.es.sink import (
     CREATES_QUEUED,
     DELETES_QUEUED,
@@ -118,6 +126,8 @@ class SyncJobRunner:
         self.sync_orchestrator = None
         self.job_reporting_task = None
         self.bulk_options = self.es_config.get("bulk", {})
+        self.checkpoints = None
+        self._persisted_checkpoints = (0, 0, time.monotonic())
         self._start_time = None
         self.running = False
         self._enable_bulk_operations_logging = self.bulk_options.get(
@@ -157,6 +167,18 @@ class SyncJobRunner:
             )
 
             self.sync_job.log_debug("Instantiated data provider for the sync job.")
+
+            self.checkpoints = await self._load_checkpoints()
+            if self.checkpoints is not None:
+                if self.checkpoints.invalidated:
+                    self.sync_job.log_info(
+                        f"The checkpoints were not saved for the current index {self.sync_job.index_name}, reading everything"
+                    )
+                if self.checkpoints.resumed:
+                    self.sync_job.log_info(
+                        f"Resuming the unfinished full sync {self.checkpoints.snapshot_id}"
+                    )
+                self.data_provider.set_checkpoints(dict(self.checkpoints.streams))
 
             if not await self.data_provider.changed():
                 self.sync_job.log_info("No change in remote source, skipping sync")
@@ -210,6 +232,7 @@ class SyncJobRunner:
                         f"Failed to check job status; will retry. Error: {e}",
                         exc_info=True,
                     )
+                await self._persist_checkpoints()
                 await asyncio.sleep(JOB_CHECK_INTERVAL)
             sync_error = self.sync_orchestrator.get_error()
             sync_status = JobStatus.COMPLETED if sync_error is None else JobStatus.ERROR
@@ -236,6 +259,77 @@ class SyncJobRunner:
                 await self.sync_orchestrator.close()
             if self.data_provider is not None:
                 await self.data_provider.close()
+
+    async def _load_checkpoints(self):
+        if (
+            not self.sync_job.is_content_sync()
+            or getattr(self.source_klass, "checkpointing_enabled", False) is not True
+        ):
+            return None
+
+        # The orchestrator and its client only exist once the source was validated.
+        client = ESManagementClient(self.es_config)
+        try:
+            destination = await self._destination(client)
+        finally:
+            await client.close()
+
+        return SyncCheckpoints(
+            self.connector.sync_cursor,
+            self.sync_job.job_type,
+            self._job_fingerprint(),
+            destination,
+            resume=self.bulk_options.get("checkpoint", {}).get("resume", True),
+        )
+
+    async def _destination(self, client):
+        """Changes when the index name changes, the index is created again or an alias gets other indices.
+
+        `None` if the index does not exist or has no UUID.
+        """
+        uuids = await client.get_index_uuids(self.sync_job.index_name)
+        if not uuids:
+            return None
+        return f"{self.sync_job.index_name}/{','.join(sorted(uuids.values()))}"
+
+    def _job_fingerprint(self):
+        """Changes with the settings that decide which documents a sync writes and how."""
+        settings = [
+            self.sync_job.configuration.to_dict(),
+            dict(self.sync_job.filtering),
+            dict(self.sync_job.pipeline),
+        ]
+        return hashlib.sha256(
+            json.dumps(settings, sort_keys=True, default=str).encode(UTF_8)
+        ).hexdigest()
+
+    async def _persist_checkpoints(self):
+        """Saves newly acknowledged checkpoints, at most once per interval unless many documents were acknowledged."""
+        if self.checkpoints is None:
+            return
+
+        version, operations, persisted_at = self._persisted_checkpoints
+        options = self.bulk_options.get("checkpoint", {})
+        if self.checkpoints.version == version or (
+            time.monotonic() - persisted_at
+            < options.get("interval", DEFAULT_CHECKPOINT_INTERVAL)
+            and self.checkpoints.acknowledged_operations - operations
+            < options.get("max_docs", DEFAULT_CHECKPOINT_MAX_DOCS)
+        ):
+            return
+
+        persisting = (
+            self.checkpoints.version,
+            self.checkpoints.acknowledged_operations,
+            time.monotonic(),
+        )
+        try:
+            await self.connector.update_sync_cursor(self.checkpoints.cursor())
+            self._persisted_checkpoints = persisting
+        except _RETRIABLE_INGESTION_STATS_ERRORS as e:
+            self.sync_job.log_warning(
+                f"Failed to save checkpoints; will retry. Error: {e}", exc_info=True
+            )
 
     def _data_source_framework_config(self):
         return DataSourceFrameworkConfig(
@@ -274,6 +368,9 @@ class SyncJobRunner:
         if job_type != JobType.INCREMENTAL:
             return False
 
+        if self.checkpoints is not None:
+            return False
+
         # Data provider has to have the method get_docs_incrementally (inherent from BaseDataSource or implemented in a subclass)
         if not hasattr(data_provider, "get_docs_incrementally"):
             return False
@@ -301,6 +398,15 @@ class SyncJobRunner:
         await self.sync_orchestrator.prepare_content_index(
             index_name=self.sync_job.index_name, language_code=self.sync_job.language
         )
+        if self.checkpoints is not None:
+            if self.checkpoints.destination is None:
+                # The index did not exist when the checkpoints were loaded.
+                self.checkpoints.destination = await self._destination(
+                    self.sync_orchestrator.es_management_client
+                )
+            await self.sync_orchestrator.prepare_checkpoint_fields(
+                self.sync_job.index_name
+            )
 
         await self.sync_orchestrator.async_bulk(
             self.sync_job.index_name,
@@ -317,6 +423,7 @@ class SyncJobRunner:
                 job_type, self.data_provider
             ),
             enable_bulk_operations_logging=self._enable_bulk_operations_logging,
+            checkpoints=self.checkpoints,
         )
 
     async def _sync_done(self, sync_status, sync_error=None):
@@ -341,6 +448,17 @@ class SyncJobRunner:
             INDEXED_DOCUMENT_VOLUME: ingestion_stats.get(INDEXED_DOCUMENT_VOLUME, 0),
             DELETED_DOCUMENT_COUNT: ingestion_stats.get(DELETED_DOCUMENT_COUNT, 0),
         }
+
+        if (
+            self.checkpoints is not None
+            and sync_status == JobStatus.COMPLETED
+            and self.sync_orchestrator is not None
+            and self.data_provider
+        ):
+            # A job that is completed while the cursor still has its snapshot would be continued by the next full sync, which then reads nothing.
+            await self.connector.update_sync_cursor(
+                self.checkpoints.final_cursor(self.data_provider.sync_cursor())
+            )
 
         if await self.reload_sync_job():
             if await self.reload_connector():
@@ -367,6 +485,16 @@ class SyncJobRunner:
                     else None
                 )
             )
+            if self.checkpoints is not None:
+                if (
+                    sync_status == JobStatus.COMPLETED
+                    and self.sync_orchestrator is not None
+                ):
+                    sync_cursor = self.checkpoints.final_cursor(sync_cursor)
+                else:
+                    sync_cursor = self.checkpoints.cursor()
+                    # `sync_done` only writes the cursor of a completed job.
+                    await self.connector.update_sync_cursor(sync_cursor)
             await self.connector.sync_done(
                 self.sync_job if await self.reload_sync_job() else None,
                 cursor=sync_cursor,
@@ -436,7 +564,12 @@ class SyncJobRunner:
     async def prepare_docs(self):
         self.sync_job.log_debug(f"Using pipeline {self.sync_job.pipeline}")
 
-        async for doc, lazy_download, operation in self.generator():
+        async for item in self.generator():
+            if isinstance(item, Checkpoint):
+                yield item
+                continue
+
+            doc, lazy_download, operation = item
             doc_id = str(doc.get("_id", ""))
             doc_id_size = len(doc_id.encode(UTF_8))
 
@@ -465,7 +598,25 @@ class SyncJobRunner:
             doc["_run_ml_inference"] = self.sync_job.pipeline["run_ml_inference"]
             yield doc, lazy_download, operation
 
+    async def _checkpointed_docs(self):
+        if self.sync_job.job_type == JobType.FULL:
+            async for item in self.data_provider.get_docs(
+                filtering=self.sync_job.filtering
+            ):
+                yield item if isinstance(item, Checkpoint) else (*item, OP_INDEX)
+        else:
+            async for item in self.data_provider.get_docs_incrementally(
+                sync_cursor=self.connector.sync_cursor,
+                filtering=self.sync_job.filtering,
+            ):
+                yield item
+
     async def generator(self):
+        if self.checkpoints is not None:
+            async for item in self._checkpointed_docs():
+                yield item
+            return
+
         skip_unchanged_documents = self._skip_unchanged_documents_enabled(
             self.sync_job.job_type, self.data_provider
         )

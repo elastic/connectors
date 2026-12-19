@@ -23,15 +23,18 @@ import copy
 import functools
 import logging
 import time
+from collections import deque
 
 from connectors_sdk.filtering.basic_rule import BasicRuleEngine, parse
 from connectors_sdk.filtering.validation import Filter
 from connectors_sdk.logger import logger, tracer
+from connectors_sdk.source import Checkpoint
 from connectors_sdk.utils import (
     iso_utc,
 )
 from elastic_transport import JsonSerializer
 
+from connectors.checkpoints import SNAPSHOT_FIELD
 from connectors.config import (
     DEFAULT_CHUNK_MAX_MEM_SIZE,
     DEFAULT_CHUNK_SIZE,
@@ -175,6 +178,9 @@ class Sink:
       serialized bulk-op JSON. Must be ``>= 0``; ``0`` and ``None`` disable
       the cap. Binary attachments (any doc carrying an `_attachment` key)
       are governed by ``service.max_file_download_size``.
+    - `checkpoints` -- a `SyncCheckpoints` that is told about checkpoints
+      taken from the queue once every operation queued before them has a
+      final outcome -- default: `None`
     """
 
     def __init__(
@@ -191,9 +197,17 @@ class Sink:
         logger_=None,
         enable_bulk_operations_logging=False,
         max_text_document_size=None,
+        checkpoints=None,
     ):
         self.client = client
         self.queue = queue
+        self.checkpoints = checkpoints
+        self._batch_num = 0
+        self._operations = 0
+        # ids of every dispatched batch whose bulk request has no final outcome yet, by batch number
+        self._unresolved = {}
+        # checkpoints and futures waiting for the batches before them, as (batch number, operations, mark)
+        self._marks = deque()
         self.chunk_size = chunk_size
         self.pipeline = pipeline
         self.chunk_mem_size = chunk_mem_size * 1024 * 1024
@@ -299,6 +313,17 @@ class Sink:
                 return item[action].get("_id")
         return None
 
+    def _retry_positions(self, entries, failed):
+        """Adds later operations on the failed ids, so that a retry cannot overwrite a newer operation."""
+        first_failure = {}
+        for i in failed:
+            first_failure.setdefault(self._bulk_item_doc_id(entries[i][0]), i)
+        return [
+            i
+            for i, entry in enumerate(entries)
+            if first_failure.get(self._bulk_item_doc_id(entry[0]), len(entries)) <= i
+        ]
+
     def _is_transient_item_failure(self, item):
         for action in (OP_INDEX, OP_DELETE, OP_CREATE, OP_UPDATE):
             if action not in item:
@@ -346,13 +371,14 @@ class Sink:
                     )
                 )
 
-                retry_ops = [line for i in failed for line in entries[i]]
+                retried = self._retry_positions(entries, failed)
+                retry_ops = [line for i in retried for line in entries[i]]
                 retry_items = (
                     await self.client.bulk_insert(retry_ops, pipeline_name)
                 ).get("items", [])
-                if len(retry_items) != len(failed):
+                if len(retry_items) != len(retried):
                     break
-                for i, item in zip(failed, retry_items, strict=True):
+                for i, item in zip(retried, retry_items, strict=True):
                     items[i] = item
 
             still_failing = [
@@ -418,6 +444,11 @@ class Sink:
                 self.counters.increment(DOCS_DROPPED, namespace=BULK_RESPONSES)
 
             successful_result = result in SUCCESSFUL_RESULTS
+            if self.checkpoints is not None and action_item != OP_DELETE:
+                if successful_result and result != "noop":
+                    self.checkpoints.written()
+                else:
+                    self.checkpoints.unwritten(doc_id)
             if not successful_result:
                 if "error" in item[action_item]:
                     error = item[action_item].get("error")
@@ -487,6 +518,30 @@ class Sink:
 
         return await self.queue.get()
 
+    async def _wait_for_ids(self, ids):
+        """Holds a batch back while an earlier batch still works on one of its ids, so that operations on an id are applied in emission order."""
+        while any(not ids.isdisjoint(other) for other in self._unresolved.values()):
+            self.bulk_tasks.raise_any_exception()
+            await asyncio.wait(
+                self.bulk_tasks.tasks, return_when=asyncio.FIRST_COMPLETED
+            )
+
+    async def _resolve_batch(self, batch_num, operations, stats):
+        # A batch that raises stays unresolved, which keeps every later mark unacknowledged.
+        res = await self._batch_bulk(operations, stats)
+        del self._unresolved[batch_num]
+        self._acknowledge()
+        return res
+
+    def _acknowledge(self):
+        resolved = min(self._unresolved, default=self._batch_num + 1) - 1
+        while self._marks and self._marks[0][0] <= resolved:
+            _, operations, mark = self._marks.popleft()
+            if isinstance(mark, Checkpoint):
+                self.checkpoints.acknowledge(mark, operations)
+            elif not mark.done():
+                mark.set_result(None)
+
     async def run(self):
         try:
             await self._run()
@@ -514,29 +569,42 @@ class Sink:
         """
         try:
             batch = []
+            batch_ids = set()
             # stats is a dictionary containing stats for 3 operations. In each sub-dictionary, it is a doc id to size map.
             stats = {OP_INDEX: {}, OP_UPDATE: {}, OP_DELETE: {}}
             bulk_size = 0
             overhead_size = None
-            batch_num = 0  # incremented per dispatched batch
 
             async def _dispatch_batch():
-                nonlocal batch_num, stats, bulk_size
-                batch_num += 1
+                nonlocal batch_ids, stats, bulk_size
+                await self._wait_for_ids(batch_ids)
+                self._batch_num += 1
+                self._unresolved[self._batch_num] = batch_ids
                 await self.bulk_tasks.put(
                     functools.partial(
-                        self._batch_bulk,
+                        self._resolve_batch,
+                        self._batch_num,
                         copy.copy(batch),
                         copy.copy(stats),
                     ),
-                    name=f"Elasticsearch Sink: _bulk batch #{batch_num}",
+                    name=f"Elasticsearch Sink: _bulk batch #{self._batch_num}",
                 )
                 batch.clear()
+                batch_ids = set()
                 stats = {OP_INDEX: {}, OP_UPDATE: {}, OP_DELETE: {}}
                 bulk_size = 0
 
             while True:
                 doc_size, doc = await self.fetch_doc()
+                if isinstance(doc, (Checkpoint, asyncio.Future)):
+                    # Whoever awaits a future needs the open batch to be sent, a checkpoint can wait for it to fill up.
+                    if batch and isinstance(doc, asyncio.Future):
+                        await _dispatch_batch()
+                    self._marks.append(
+                        (self._batch_num + bool(batch), self._operations, doc)
+                    )
+                    self._acknowledge()
+                    continue
                 if doc in (END_DOCS, EXTRACTOR_ERROR):
                     break
                 operation = doc["_op_type"]
@@ -565,6 +633,8 @@ class Sink:
                             f"({self.max_text_document_size}B)"
                         )
                         self.counters.increment(DOCS_DROPPED_TOO_LARGE)
+                        if self.checkpoints is not None:
+                            self.checkpoints.unwritten(doc_id)
                         continue
                 # Flush before adding if this doc would overflow either cap.
                 # `len(ops)` matches `_bulk_op`'s output (1 entry for delete,
@@ -590,6 +660,8 @@ class Sink:
                     stats[operation][doc_id] = max(doc_size - overhead_size, 0)
                 self.counters.increment(operation, namespace=BULK_OPERATIONS)
                 batch.extend(ops)
+                batch_ids.add(doc_id)
+                self._operations += 1
                 bulk_size += doc_size
 
                 # Also flush when this doc fills the batch up to (or past) the
@@ -602,7 +674,9 @@ class Sink:
 
             await self.bulk_tasks.join(raise_on_error=True)
             if len(batch) > 0:
-                await self._batch_bulk(batch, stats)
+                self._batch_num += 1
+                self._unresolved[self._batch_num] = batch_ids
+                await self._resolve_batch(self._batch_num, batch, stats)
         except Exception as e:
             self.error = e
             raise
@@ -622,6 +696,7 @@ class Extractor:
     - content_extraction_enabled: if `True`, download content -- default `True`
     - display_every -- display a log every `display_every` doc -- default: `DEFAULT_DISPLAY_EVERY`
     - concurrent_downloads: -- concurrency level for downloads -- default: `DEFAULT_CONCURRENT_DOWNLOADS`
+    - checkpoints: the `SyncCheckpoints` of a data source that yields checkpoints -- default: `None`
     """
 
     def __init__(
@@ -636,9 +711,11 @@ class Extractor:
         concurrent_downloads=DEFAULT_CONCURRENT_DOWNLOADS,
         logger_=None,
         skip_unchanged_documents=False,
+        checkpoints=None,
     ):
         if filter_ is None:
             filter_ = Filter()
+        self.checkpoints = checkpoints
         self.client = client
         self.queue = queue
         self.index = index
@@ -682,6 +759,8 @@ class Extractor:
             self._logger.error(
                 f"Failed to do deferred index operation for doc {doc_id}: {ex}"
             )
+            if self.checkpoints is not None:
+                self.checkpoints.unwritten(doc_id)
 
     def force_cancel(self):
         self._canceled = True
@@ -692,12 +771,20 @@ class Extractor:
 
         await self.queue.put(doc)
 
+    async def _sanitize(self, generator):
+        async for item in generator:
+            if isinstance(item, Checkpoint):
+                yield item
+            else:
+                doc, *other = item
+                yield (sanitize(doc), *other)
+
     async def run(self, generator, job_type):
-        sanitized_generator = (
-            (sanitize(doc), *other) async for doc, *other in generator
-        )
+        sanitized_generator = self._sanitize(generator)
         try:
             match job_type:
+                case JobType.FULL | JobType.INCREMENTAL if self.checkpoints is not None:
+                    await self.get_docs_incrementally(sanitized_generator)
                 case JobType.FULL:
                     await self.get_docs(sanitized_generator)
                 case JobType.INCREMENTAL:
@@ -873,6 +960,12 @@ class Extractor:
         num_downloads = 0
         try:
             async for count, doc in aenumerate(generator):
+                if isinstance(doc, Checkpoint):
+                    # Downloads queue their documents when they finish, the checkpoint has to come after them.
+                    await lazy_downloads.join()
+                    await self.put_doc(doc)
+                    continue
+
                 self.counters.increment(DOCS_EXTRACTED)
                 doc, lazy_download, operation = doc
                 if count % self.display_every == 0:
@@ -901,6 +994,9 @@ class Extractor:
                 if TIMESTAMP_FIELD not in doc:
                     doc[TIMESTAMP_FIELD] = iso_utc()
 
+                if self.checkpoints is not None:
+                    doc[SNAPSHOT_FIELD] = self.checkpoints.marker
+
                 # if we need to call lazy_download we push it in lazy_downloads
                 if self.content_extraction_enabled and lazy_download is not None:
                     num_downloads += 1
@@ -927,7 +1023,60 @@ class Extractor:
             # wait for all downloads to be finished
             await lazy_downloads.join()
 
+        if self.checkpoints is not None and self.checkpoints.is_snapshot:
+            await self._delete_stale_snapshot_docs()
         await self.put_doc(END_DOCS)
+
+    async def _delete_stale_snapshot_docs(self):
+        """Deletes what a finished snapshot did not see: documents of completely
+        enumerated streams that were not written during the snapshot."""
+        # The sink resolves the future when everything queued so far has a final outcome.
+        settled = asyncio.get_running_loop().create_future()
+        await self.put_doc(settled)
+        await settled
+
+        query = self.checkpoints.sweep_query()
+        if query is None:
+            reason = (
+                "no stream was enumerated completely or too many writes failed"
+                if self.checkpoints.streams
+                else "the sync read no stream, check which tables or collections are selected"
+            )
+            self._logger.info(f"Not deleting documents: {reason}")
+            return
+
+        # Without a refresh the search still returns the old copy of a document this sync rewrote.
+        await self.client.refresh(self.index)
+        unmarked = await self.client.count_documents(
+            self.index, {"bool": {"must_not": [{"exists": {"field": SNAPSHOT_FIELD}}]}}
+        )
+        if unmarked:
+            self._logger.warning(
+                f"{unmarked} documents have no '{SNAPSHOT_FIELD}' field and are never deleted by a full sync. "
+                "They were written before the field existed or by an ingest pipeline that removes it"
+            )
+        snapshot_id = self.checkpoints.snapshot_id
+        if (
+            self.checkpoints.expects_snapshot_documents()
+            and await self.client.count_documents(
+                self.index, {"term": {SNAPSHOT_FIELD: snapshot_id}}
+            )
+            == 0
+        ):
+            self._logger.error(
+                f"Not deleting documents: none of them has '{SNAPSHOT_FIELD}' set to '{snapshot_id}', "
+                "check that the ingest pipeline keeps this field"
+            )
+            return
+
+        kept = self.checkpoints.unwritten_ids
+        async for doc_id in self.client.yield_document_ids(self.index, query):
+            if doc_id in kept:
+                continue
+            await self.put_doc(
+                {"_op_type": OP_DELETE, "_index": self.index, "_id": doc_id}
+            )
+            self.counters.increment(DELETES_QUEUED)
 
     async def get_access_control_docs(self, generator):
         """Iterate on a generator of access control documents to fill a queue with bulk operations for the `Sink` to consume.
@@ -1080,6 +1229,9 @@ class SyncOrchestrator:
             )
             self._logger.info(f"Content index successfully created:  {index_name}")
 
+    async def prepare_checkpoint_fields(self, index_name):
+        await self.es_management_client.ensure_checkpoint_fields_mapping(index_name)
+
     def done(self):
         """
         An async task (which this mimics) should be "done" if:
@@ -1181,6 +1333,7 @@ class SyncOrchestrator:
         options=None,
         skip_unchanged_documents=False,
         enable_bulk_operations_logging=False,
+        checkpoints=None,
     ):
         """Performs a batch of `_bulk` calls, given a generator of documents
 
@@ -1193,6 +1346,7 @@ class SyncOrchestrator:
         - sync_rules_enabled: if enabled, applies rules -- default: `False`
         - content_extraction_enabled: if enabled, will download content -- default: `True`
         - options: dict of options (from `elasticsearch.bulk` in the config file)
+        - checkpoints: the `SyncCheckpoints` of a data source that yields checkpoints -- default: `None`
         """
         if self._extractor_task is not None or self._sink_task is not None:
             msg = "Async bulk task has already started."
@@ -1243,6 +1397,7 @@ class SyncOrchestrator:
             concurrent_downloads=concurrent_downloads,
             logger_=self._logger,
             skip_unchanged_documents=skip_unchanged_documents,
+            checkpoints=checkpoints,
         )
         self._extractor_task = asyncio.create_task(
             self._extractor.run(generator, job_type),
@@ -1266,6 +1421,7 @@ class SyncOrchestrator:
             logger_=self._logger,
             enable_bulk_operations_logging=enable_bulk_operations_logging,
             max_text_document_size=max_text_document_size,
+            checkpoints=checkpoints,
         )
         self._sink_task = asyncio.create_task(
             self._sink.run(), name=f"Sink for {job_type} sync to {index}"
