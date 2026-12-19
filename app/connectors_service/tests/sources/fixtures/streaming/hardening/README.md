@@ -39,6 +39,7 @@ One at a time: they share ports.
 | `$PY f2_health.py poison` | Documents Elasticsearch rejects in a stream and in a full sync | 1 | Rejected documents |
 | `$PY f2_health.py breaker` | Only rejected documents with low thresholds: the job fails | 1 | Rejected documents |
 | `$PY f2_health.py blocked` | The index refuses writes: the job fails without moving its position | 1 | Rejected documents |
+| `.venv/bin/python tests/sources/fixtures/streaming/hardening/endpoints.py http://localhost:9200 [user password]`, run from `app/connectors_service` | The same 73 requests to the streaming job endpoints of a live Elasticsearch and to their emulation in the unit tests, with the answers and the stored job compared after every step. Needs an Elasticsearch with the endpoints | 1 | [Endpoint store test report](../../../../../../../docs/cdc/endpoint-store-test-report.md) |
 | `$PY f2_health.py lag` | Lag while idle, with a slow Elasticsearch, with MongoDB frozen | 5 | Lag |
 
 ## Output

@@ -37,7 +37,7 @@ Environment:
 | `MDBH_ES_URL` | `http://localhost:<MDBH_PORT_BASE>` | Elasticsearch |
 | `MDBH_PREFIX` | `mdbh` | Prefix of container names, connector ids and indices |
 | `MDBH_MONGO_IMAGE` | `mongo:7` | MongoDB image |
-| `MDBH_STOCK` | unset | Set for an Elasticsearch without the streaming job type: jobs are listed from the index |
+| `MDBH_STOCK` | unset | Set for an Elasticsearch without the streaming job type: jobs are listed, read and deleted in the index. Without it the harness uses the sync job API for all three |
 | `MDBH_IDLE` | unset | `service.idle_job_timeout` in seconds. The kill scenarios use 60, the default of the service is 300 |
 | `MDBH_LONG_POLL` | unset | `0` sets `service.long_poll: false`, so the services poll every `idling` seconds |
 | `MDBH_SERVICE_DIR` | this checkout | `app/connectors_service` with the `.venv` that runs the service |

@@ -646,11 +646,7 @@ async def deleted():
     connector = rig.connector
 
     async def delete():
-        await connector.es.delete(
-            index=".elastic-connectors-sync-jobs",
-            id=connector.streaming_job_id,
-            refresh=True,
-        )
+        await connector.delete_streaming_job()
 
     async def recreated():
         async def _again():
