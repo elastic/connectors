@@ -1338,6 +1338,89 @@ async def test_connector_without_a_selection_streams_what_the_full_sync_read(job
     assert all(stream["snapshot"] == SNAPSHOT_DONE for stream in streams.values())
 
 
+async def test_dead_letter_settings_keep_the_position(jobs):
+    await create(jobs)
+    select(jobs, "t")
+    full_sync(jobs, "s1", t={"lsn": 5})
+    await refreshed(jobs)
+    job = await read(jobs)
+    await job.take("A", doc={"position": {"lsn": 9}})
+
+    jobs.connectors["1"]["configuration"] = jobs.connectors["1"]["configuration"] | {
+        "dead_letter_enabled": {"value": True},
+        "dead_letter_retention": {"value": "7d"},
+    }
+    refresh = await refreshed(jobs)
+
+    assert not refresh.invalidated
+    assert refresh.reasons == ["the configuration changed"]
+    assert stored(jobs)["position"] == {"lsn": 9}
+    assert stored(jobs)["streams"]["t"]["snapshot"] == SNAPSHOT_DONE
+
+
+DEAD_LETTER_COUNTS = (
+    "dead_letter_document_count",
+    "dead_letter_failed_count",
+    "dead_letter_withheld_count",
+)
+
+
+async def test_dead_letter_counts_are_saved_with_the_record_they_belong_to(jobs):
+    job, owner = await claimed(jobs)
+    record = rejections(2).to_doc() | {
+        "dead_letter_data_stream": "logs-dead-letters",
+        "dead_letter_error": "the data stream is missing",
+    }
+    record |= dict(zip(DEAD_LETTER_COUNTS, (1, 1, 0), strict=True))
+
+    await job.owner_write(owner, doc={"position": {"lsn": 7}} | record)
+
+    assert {key: stored(jobs)[key] for key in record} == record
+
+    await job.owner_write(owner, doc={"dead_letter_error": None})
+
+    assert stored(jobs)["dead_letter_error"] is None
+    assert [stored(jobs)[key] for key in DEAD_LETTER_COUNTS] == [1, 1, 0]
+    assert stored(jobs)["position"] == {"lsn": 7}
+
+
+async def test_new_generation_counts_dead_letter_entries_from_zero(jobs):
+    await create(jobs)
+    select(jobs, "t")
+    full_sync(jobs, "s1", t={"lsn": 5})
+    await refreshed(jobs)
+    job = await read(jobs)
+    await job.take(
+        "A",
+        doc={"rejected_document_count": 5}
+        | dict(zip(DEAD_LETTER_COUNTS, (4, 1, 2), strict=True)),
+    )
+
+    jobs.connectors["1"]["pipeline"] = {"name": "another"}
+    job = await read(jobs)
+    refresh = plan_refresh(job, connector(jobs), FakeStreamingSource)
+    refresh.new_generation(job.generation + 1)
+    await job.take("A", doc=refresh.doc, streams=refresh.streams or None)
+
+    assert stored(jobs)["rejected_document_count"] == 0
+    assert [stored(jobs)[key] for key in DEAD_LETTER_COUNTS] == [0, 0, 0]
+
+
+async def test_new_generation_adds_no_dead_letter_counts(jobs):
+    await create(jobs)
+    select(jobs, "t")
+    full_sync(jobs, "s1", t={"lsn": 5})
+    await refreshed(jobs)
+
+    jobs.connectors["1"]["pipeline"] = {"name": "another"}
+    job = await read(jobs)
+    refresh = plan_refresh(job, connector(jobs), FakeStreamingSource)
+    refresh.new_generation(job.generation + 1)
+    await job.take("A", doc=refresh.doc, streams=refresh.streams or None)
+
+    assert not [key for key in DEAD_LETTER_COUNTS if key in stored(jobs)]
+
+
 async def test_configuration_that_points_at_other_data_forgets_the_snapshots(jobs):
     await create(jobs)
     select(jobs, "t")

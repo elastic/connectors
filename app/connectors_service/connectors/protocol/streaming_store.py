@@ -79,13 +79,24 @@ CHECKPOINT_FIELDS = (
     # Sent with the position, so Elasticsearch stores the position past a rejected document and its record or neither.
     "rejected_document_count",
     "rejected_documents",
+    "dead_letter_data_stream",
+    "dead_letter_document_count",
+    "dead_letter_failed_count",
+    "dead_letter_withheld_count",
+    "dead_letter_error",
     "worker_hostname",
     "started_at",
     "completed_at",
     "canceled_at",
 )
 # The endpoint removes these when they are null and answers 400 to a null in any other field.
-CLEARABLE_FIELDS = ("position", "checkpointed_at", "error", "release_at")
+CLEARABLE_FIELDS = (
+    "position",
+    "checkpointed_at",
+    "error",
+    "release_at",
+    "dead_letter_error",
+)
 CHECKPOINT_STREAM_FIELDS = (
     "definition",
     "snapshot",
