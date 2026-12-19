@@ -1345,6 +1345,113 @@ async def test_mysql_advanced_rules_ignore_the_selection(es, mysql):
     assert set(es.docs) == mysql.ids("a", 1)
 
 
+class TyingMySQL:
+    """The pool and connection of a MySQL server that returns the rows of a query in
+    the opposite order for every other statement, as rows that tie in an ORDER BY
+    can be."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.statements = []
+
+    async def acquire(self):
+        return self
+
+    def cursor(self, *_):
+        return TyingCursor(self)
+
+    def release(self, connection):
+        pass
+
+    def close(self):
+        pass
+
+    async def wait_closed(self):
+        pass
+
+    async def ping(self):
+        pass
+
+
+class TyingCursor:
+    description = [("id",), ("category",)]
+
+    def __init__(self, server):
+        self.server = server
+        self.pending = []
+
+    def __await__(self):
+        async def itself():
+            return self
+
+        return itself().__await__()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        pass
+
+    async def close(self):
+        pass
+
+    async def execute(self, statement, parameters=None):
+        if statement.startswith("SELECT TABLE_NAME"):
+            self.pending = [("a",)]
+        elif "COLUMN_KEY = 'PRI'" in statement:
+            self.pending = [("id",)]
+        elif "UPDATE_TIME" in statement:
+            self.pending = [(None,)]
+        elif statement.startswith("SET SESSION") or statement.endswith("LIMIT 0"):
+            self.pending = []
+        else:
+            statements = self.server.statements
+            rows = self.server.rows[:: -1 if len(statements) % 2 else 1]
+            statements.append(statement)
+            page = re.search(r"LIMIT (\d+) OFFSET (\d+)", statement)
+            if page:
+                limit, offset = int(page[1]), int(page[2])
+                rows = rows[offset : offset + limit]
+            self.pending = rows
+
+    async def fetchmany(self, size):
+        batch, self.pending = self.pending[:size], self.pending[size:]
+        return batch
+
+    async def fetchall(self):
+        return await self.fetchmany(len(self.pending))
+
+    async def fetchone(self):
+        return (await self.fetchmany(1) or [None])[0]
+
+
+async def test_mysql_rule_query_reads_rows_that_tie_in_its_order_once(es):
+    server = TyingMySQL([(1, "a"), (2, "a"), (3, "a"), (4, "a")])
+    query = "SELECT id, category FROM a ORDER BY category"
+    connector_index = FakeIndex(
+        {
+            "index_name": INDEX,
+            "service_type": MYSQL.name,
+            "status": "connected",
+            "last_sync_status": "completed",
+            "features": {"sync_rules": {"basic": {"enabled": True}}},
+            "sync_cursor": None,
+        }
+    )
+    es.seed(stale("gone"))
+
+    with (
+        patch("aiomysql.create_pool", AsyncMock(return_value=server)),
+        patch.object(MySqlDataSource, "_remote_validation", AsyncMock()),
+    ):
+        await Sync(MYSQL, None, connector_index).full(
+            filtering=query_rules({"tables": ["a"], "query": query})
+        )
+
+    assert set(es.docs) == {"a_1", "a_2", "a_3", "a_4"}
+    assert server.statements == [query]
+
+
 def colliding_tables():
     user = FakeTable(
         {"code": "role", "id": 5, "name": "a", "updated_at": 1},

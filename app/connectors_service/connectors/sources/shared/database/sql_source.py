@@ -29,16 +29,26 @@ from connectors_sdk.catalog import (
 )
 from connectors_sdk.source import (
     STREAM_FIELD,
+    BaseDataSource,
     Checkpoint,
     ConfigurableFieldValueError,
+    StreamingResyncRequired,
 )
 
 from connectors.es.sink import OP_INDEX
 from connectors.sources.shared.database.generic_database import (
+    DECONFLICTED_IDS_LABEL,
     ID_ANY,
     ID_NUMBER,
-    RETIRED,
-    SqlDocumentIds,
+    IdShape,
+    ambiguous_ids_warning,
+    ambiguous_key,
+    ambiguous_pairs,
+    check_document_ids,
+    deconflicted_id,
+    related_id_prefixes,
+    same_field_columns,
+    same_field_key_warning,
 )
 
 TABLE_STREAM_PREFIX = "table:"
@@ -46,6 +56,8 @@ QUERY_STREAM_PREFIX = "query:"
 POSITION_COLUMN = "_sync_position"
 CHECKPOINT_ROWS = 1000
 DEFAULT_CURSOR_OVERLAP = 300
+# State of a stream whose documents a full sync deleted, the next one forgets the stream.
+RETIRED = {"retired": True}
 
 DATETIME = "datetime"
 NUMERIC = "numeric"
@@ -60,6 +72,7 @@ CURSOR_NAMES = (
     "modified",
 )
 CURSOR_NAME_PARTS = ("updat", "modif")
+DECONFLICTED_IDS = "deconflicted_ids"
 
 
 @dataclass(frozen=True)
@@ -135,6 +148,115 @@ def cursor_configuration(order):
             "ui_restrictions": ["advanced"],
         },
     }
+
+
+def document_id_configuration(order):
+    return {
+        DECONFLICTED_IDS: {
+            "display": "toggle",
+            "label": DECONFLICTED_IDS_LABEL,
+            "order": order,
+            "tooltip": "Gives every row an id that no row of another table can have, so tables such as user and user_role can be synced into one index. Changing this setting changes document ids and costs a full reindex: incremental and streaming syncs fail until a full sync has indexed every row again, which also deletes the documents with the old ids.",
+            "type": "bool",
+            "ui_restrictions": ["advanced"],
+            "value": True,
+        }
+    }
+
+
+class DocumentIdsChangedError(Exception):
+    """The index holds documents with ids of the other scheme, which only a full sync replaces."""
+
+
+class SqlDocumentIds(BaseDataSource):
+    """Builds the document ids of a SQL source and keeps the two schemes out of one index."""
+
+    _id_suffix = ""
+
+    @classmethod
+    def existing_connector_values(cls):
+        return {DECONFLICTED_IDS: False}
+
+    @property
+    def _deconflicted_ids(self):
+        # A configuration without the field was stored before the field existed, and reading it would return the default of new connectors.
+        return self.configuration.has_field(DECONFLICTED_IDS) and bool(
+            self.configuration[DECONFLICTED_IDS]
+        )
+
+    def _id_names(self):
+        """The names a deconflicted id starts with, the ones the released ids start with."""
+        raise NotImplementedError
+
+    def _deconflicted_id(self, tables, row, key_names, key_columns=None):
+        """`key_columns` are the key columns by the names of the database, for a `Row`."""
+        if key_columns is not None:
+            row, key_names = row.columns, key_columns
+        return deconflicted_id(
+            self._id_names(),
+            tables,
+            [row.get(name) for name in key_names],
+            self._id_suffix,
+        )
+
+    def _warn_ambiguous_ids(self, names):
+        """Logs once per sync for the tables in `names`, whose rows share a released id for some key values."""
+        seen = self.__dict__.setdefault("_ambiguous_ids", set())
+        names = [name for name in names if name not in seen]
+        if names:
+            seen.update(names)
+            self._logger.warning(ambiguous_ids_warning(names))
+
+    def _warn_same_field_key(self, table, key_columns):
+        """Logs once per sync for a table whose rows share a released id because key columns get the same field name."""
+        if self._deconflicted_ids:
+            return
+        same_field = same_field_columns(key_columns)
+        warned = self.__dict__.setdefault("_same_field_keys", set())
+        if same_field and table not in warned:
+            warned.add(table)
+            self._logger.warning(same_field_key_warning(table, same_field))
+
+    def _id_state(self):
+        """What the stored state of a sync says about the ids of its documents."""
+        return {DECONFLICTED_IDS: True} if self._deconflicted_ids else {}
+
+    def _full_sync_writes_ids(self):
+        # The cursor is saved with a partial update, which can't remove a key, so off is written out.
+        self._sync_cursor = {DECONFLICTED_IDS: self._deconflicted_ids}
+        if any(
+            isinstance(checkpoint.state, dict)
+            and checkpoint.state != RETIRED
+            and bool(checkpoint.state.get(DECONFLICTED_IDS)) != self._deconflicted_ids
+            for checkpoint in self.synced_streams().values()
+        ):
+            self._logger.warning(
+                f"'{DECONFLICTED_IDS_LABEL}' was turned {'on' if self._deconflicted_ids else 'off'} since the last full sync. "
+                "This sync indexes every row under its new id and deletes the documents with the old ids when it completes, until then the index has both."
+            )
+
+    def _incremental_sync_keeps_ids(self, sync_cursor):
+        """Raises `DocumentIdsChangedError` unless the last completed full sync wrote the ids this sync would write."""
+        if bool((sync_cursor or {}).get(DECONFLICTED_IDS)) != self._deconflicted_ids:
+            msg = (
+                f"'{DECONFLICTED_IDS_LABEL}' is {'on' if self._deconflicted_ids else 'off'} and no full sync has completed with that setting. "
+                "An incremental sync would index rows under new ids next to the documents they already have, so nothing is synced. Run a full sync."
+            )
+            raise DocumentIdsChangedError(msg)
+        self._sync_cursor = {DECONFLICTED_IDS: self._deconflicted_ids}
+
+    def _streaming_sync_keeps_ids(self, states):
+        """Raises `StreamingResyncRequired` for the streams in `states`, stored states by stream, whose documents have ids of the other scheme."""
+        changed = sorted(
+            stream
+            for stream, state in states.items()
+            if bool(state.get(DECONFLICTED_IDS)) != self._deconflicted_ids
+        )
+        if changed:
+            raise StreamingResyncRequired(
+                changed,
+                f"'{DECONFLICTED_IDS_LABEL}' was turned {'on' if self._deconflicted_ids else 'off'} and the documents have the ids from before",
+            )
 
 
 class SqlQueries:
@@ -250,36 +372,53 @@ class CheckpointedSqlSource(SqlDocumentIds):
     def _id_values(self, column):
         return ID_NUMBER if column.category == NUMERIC else ID_ANY
 
-    async def _check_table_ids(self, client, tables):  # pyright: ignore[reportIncompatibleMethodOverride]
+    async def _check_table_ids(self, client, tables):
         """Raises `DocumentIdCollisionError` if rows of two of the tables can get the same document id."""
-
-        async def key_values(table):
+        if self._deconflicted_ids:
+            return
+        prefixes = {table: self._id_prefix([table]) for table in tables}
+        shapes = []
+        for table in sorted(related_id_prefixes(prefixes)):
             key = self._id_columns(await client.table_columns(table))
-            return [self._id_values(column) for column in key]
-
-        await super()._check_table_ids(
-            {table: self._id_prefix([table]) for table in tables}, key_values
+            if key:
+                shapes.append(
+                    IdShape(
+                        f"table '{table}'",
+                        prefixes[table],
+                        tuple(self._id_values(column) for column in key),
+                    )
+                )
+        check_document_ids(shapes)
+        self._warn_ambiguous_ids(
+            f"{first} and {second}" for first, second in ambiguous_pairs(shapes)
         )
 
-    async def _warn_ambiguous_key(self, table, key):  # pyright: ignore[reportIncompatibleMethodOverride]
-        async def key_values(_):
-            return [self._id_values(column) for column in key]
-
-        await super()._warn_ambiguous_key(
-            table, key_values, [column.name for column in key]
+    def _warn_ambiguous_key(self, table, key):
+        if self._deconflicted_ids:
+            return
+        self._warn_same_field_key(table, [column.name for column in key])
+        shape = IdShape(
+            f"table '{table}'", "", tuple(self._id_values(column) for column in key)
         )
+        if ambiguous_key(shape):
+            self._warn_ambiguous_ids([shape.name])
 
     def _check_query_ids(self, queries):
         """Raises `DocumentIdCollisionError` if rows of two advanced rule queries can get the same document id.
 
         `queries` are pairs of the tables of a rule and the number of its id columns. Queries on the same tables share ids.
         """
-        super()._check_query_ids(
-            [
-                (tables, self._id_prefix(tables), id_columns)
-                for tables, id_columns in queries
-            ]
-        )
+        if self._deconflicted_ids:
+            return
+        shapes = {}
+        for tables, id_columns in queries:
+            prefix = self._id_prefix(tables)
+            shapes[tuple(sorted(tables)), id_columns] = IdShape(
+                f"the query on {', '.join(sorted(tables))}",
+                prefix,
+                (ID_ANY,) * id_columns,
+            )
+        check_document_ids(list(shapes.values()))
 
     def _table_cursor_columns(self):
         cursor_columns = {}
@@ -403,7 +542,7 @@ class CheckpointedSqlSource(SqlDocumentIds):
                 yield Checkpoint(stream, None)
             return
 
-        await self._warn_ambiguous_key(table, self._id_columns(columns))
+        self._warn_ambiguous_key(table, self._id_columns(columns))
         state = (checkpoint.state if checkpoint is not None else None) or {}
         position = state.get("pk")
         if "cursor" in state:
@@ -513,7 +652,7 @@ class CheckpointedSqlSource(SqlDocumentIds):
             )
             return
 
-        await self._warn_ambiguous_key(table, self._id_columns(columns))
+        self._warn_ambiguous_key(table, self._id_columns(columns))
         checkpoint = self.checkpoint(stream)
         state = (checkpoint.state if checkpoint is not None else None) or {}
         last = state.get("cursor") or {}

@@ -23,6 +23,7 @@ SYNCED = {
     "last_synced": "2026-01-02T03:04:05+00:00",
     "last_sync_status": "completed",
     "last_indexed_document_count": 1000,
+    "sync_cursor": {"checkpoint": {"streams": [], "snapshot": None}},
 }
 
 

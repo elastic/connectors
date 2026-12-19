@@ -8,7 +8,6 @@ import contextlib
 import ssl
 from dataclasses import dataclass
 from functools import cached_property, partial
-from urllib.parse import quote
 
 from asyncpg.exceptions import (
     PostgresConnectionError,
@@ -17,11 +16,18 @@ from asyncpg.exceptions import (
     ReadOnlySQLTransactionError,
 )
 from asyncpg.exceptions._base import InternalClientError
-from sqlalchemy import event, text
+from sqlalchemy import URL, event, text
 from sqlalchemy.exc import InterfaceError, ProgrammingError
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from connectors.sources.postgresql.queries import PostgreSQLQueries
+from connectors.sources.postgresql.queries import (
+    OVERSIZED_COLUMN,
+    PostgreSQLQueries,
+)
+from connectors.sources.postgresql.replication import (
+    DEFAULT_NETWORK_TIMEOUT,
+    set_keepalive,
+)
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
@@ -39,6 +45,11 @@ class Column:
     type: str
     category: str
     key_position: int | None
+
+
+def primary_key(columns):
+    key = [column for column in columns if column.key_position is not None]
+    return sorted(key, key=lambda column: column.key_position)
 
 
 @dataclass
@@ -78,6 +89,14 @@ def connection_is_dead(error):
     return False
 
 
+DEFAULT_QUERY_TIMEOUT = 300
+COLUMN_CHANGE_RETRIES = 3
+DEFAULT_MAX_COLUMN_SIZE = 1024 * 1024
+# Rows with a value above the size limit that are logged one by one per table, the rest is counted.
+OVERSIZED_ROWS_LOGGED = 10
+OVERSIZED_ROWS_COUNTED = 1000
+
+
 class PostgreSQLClient:
     def __init__(
         self,
@@ -94,6 +113,9 @@ class PostgreSQLClient:
         retry_count=DEFAULT_RETRY_COUNT,
         fetch_size=DEFAULT_FETCH_SIZE,
         advanced_rules_statement_timeout=0,
+        query_timeout=DEFAULT_QUERY_TIMEOUT,
+        network_timeout=DEFAULT_NETWORK_TIMEOUT,
+        max_column_size=DEFAULT_MAX_COLUMN_SIZE,
     ):
         self.host = host
         self.port = port
@@ -102,7 +124,8 @@ class PostgreSQLClient:
         self.database = database
         self.schema = schema
         self.tables = tables
-        self.retry_count = retry_count
+        # The retry helper counts attempts, with 0 it would run nothing and every read would come back empty.
+        self.retry_count = max(retry_count or 0, 1)
         self.fetch_size = fetch_size
         # A job queued before the field existed has no value for it.
         self.advanced_rules_statement_timeout = advanced_rules_statement_timeout or 0
@@ -113,17 +136,38 @@ class PostgreSQLClient:
         self.connection_pool = None
         self.connection = None
         self._logger = logger_
+        self.query_timeout = query_timeout
+        self.network_timeout = network_timeout
+        self.max_column_size = max_column_size
+        # Tables with date or time values the driver can't decode, which are read as NULL.
+        self._out_of_range = set()
+        self._columns = {}
+        self._oversized_rows = {}
 
     def set_logger(self, logger_):
         self._logger = logger_
 
     @cached_property
     def engine(self):
-        connection_string = f"postgresql+asyncpg://{self.user}:{quote(self.password)}@{self.host}:{self.port}/{self.database}"
+        url = URL.create(
+            "postgresql+asyncpg",
+            username=self.user,
+            password=self.password,
+            host=self.host,
+            port=self.port,
+            database=self.database,
+        )
         engine = create_async_engine(
-            connection_string,
+            url,
             connect_args=self._get_connect_args(),
         )
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def _keepalive(dbapi_connection, _record):
+            transport = getattr(dbapi_connection.driver_connection, "_transport", None)
+            sock = transport.get_extra_info("socket") if transport else None
+            if sock is not None:
+                set_keepalive(sock, self.network_timeout)
 
         @event.listens_for(engine.sync_engine, "handle_error")
         def _replace_dead_connection(context):
@@ -186,6 +230,8 @@ class PostgreSQLClient:
             async with self._connection() as connection:
                 cursor = await connection.execute(text(query))
                 return cursor
+        except asyncio.TimeoutError as e:
+            raise self._no_answer() from e
         except Exception as exception:
             self._logger.warning(
                 f"Something went wrong while getting cursor. Exception: {exception}"
@@ -252,6 +298,8 @@ class PostgreSQLClient:
                 ProgrammingError,
                 QueryCanceledError,
                 ReadOnlySQLTransactionError,
+                ValueError,
+                OverflowError,
             ],
         )(func)
 
@@ -267,8 +315,12 @@ class PostgreSQLClient:
             )
         }
 
+    async def unreadable_tables(self):
+        rows = await self.rows(self.queries.unreadable_tables(schema=self.schema))
+        return {table for [table] in rows}
+
     async def table_columns(self, table):
-        return [
+        columns = [
             Column(*row)
             async for row in fetch(
                 cursor_func=partial(
@@ -279,6 +331,8 @@ class PostgreSQLClient:
                 retry_count=self.retry_count,
             )
         ]
+        self._columns[table] = columns
+        return columns
 
     async def schema_columns(self):
         """The columns of every table of the schema the user may read, by table."""
@@ -328,16 +382,19 @@ class PostgreSQLClient:
         self._logger.debug(f"Streaming records from database for table '{table}'")
         record_count = 0
         while True:
-            query = self.queries.table_data(
-                schema=self.schema,
-                table=table,
-                order_by=order_by,
-                limit=self.fetch_size,
-                where=where,
-            )
-            column_names, rows = await self._snapshot_page(  # pyright: ignore
-                query, parameters, snapshot
-            )
+
+            async def _read(select, where=where, parameters=parameters):
+                query = self.queries.table_data(
+                    schema=self.schema,
+                    table=table,
+                    order_by=order_by,
+                    limit=self.fetch_size,
+                    where=where,
+                    select=select,
+                )
+                return await self._snapshot_page(query, parameters, snapshot)
+
+            column_names, rows = await self._rows_of(table, order_by, _read)
             record_count += len(rows)
             yield column_names[:-1], rows
 
@@ -347,6 +404,79 @@ class PostgreSQLClient:
             parameters = self.queries.position_parameters(rows[-1][-1])
             await asyncio.sleep(0)
         self._logger.info(f"Found {record_count} records from table '{table}'")
+
+    async def _rows_of(self, table, keep, read, alias=None):
+        """Runs `read` with the select list of the table and returns column names and rows.
+
+        Values above the size limit are cut or left out. Date and time values outside the range of Python
+        are read as NULL once the driver could not decode a row, one such value would otherwise fail every sync of the table.
+        """
+        attempts = 0
+        while True:
+            columns = self._columns.get(table)
+            if columns is None:
+                columns = self._columns[table] = await self.table_columns(table)
+            select = self.queries.row_values(
+                columns,
+                keep,
+                alias,
+                self.max_column_size,
+                table in self._out_of_range,
+            )
+            try:
+                column_names, rows = await read(select)
+                break
+            except (ValueError, OverflowError) as e:
+                if table in self._out_of_range:
+                    raise
+                self._logger.warning(
+                    f"Table '{table}' has a date or time value that Python can't represent ({e}). "
+                    "Values before year 1, after year 9999 and the time 24:00 are indexed as null."
+                )
+                self._out_of_range.add(table)
+            except ProgrammingError:
+                # The statement names the columns of the table, which can have changed since they were read.
+                attempts += 1
+                if select is None or attempts > COLUMN_CHANGE_RETRIES:
+                    raise
+                current = await self.table_columns(table)
+                if current == columns:
+                    raise
+                self._columns[table] = current
+        if OVERSIZED_COLUMN not in column_names:
+            return column_names, rows
+        return self._without_oversized(table, keep, list(column_names), rows)
+
+    def _without_oversized(self, table, keep, column_names, rows):
+        """Takes the column that names the values above the size limit out of the rows, and logs those rows."""
+        marker = column_names.index(OVERSIZED_COLUMN)
+        key = [column_names.index(column.name) for column in keep]
+        del column_names[marker]
+        cleaned = []
+        for row in rows:
+            if row[marker]:
+                self._log_oversized(
+                    table,
+                    {
+                        column.name: row[index]
+                        for column, index in zip(keep, key, strict=True)
+                    },
+                    row[marker],
+                )
+            cleaned.append((*row[:marker], *row[marker + 1 :]))
+        return column_names, cleaned
+
+    def _log_oversized(self, table, key, columns):
+        count = self._oversized_rows[table] = self._oversized_rows.get(table, 0) + 1
+        if count <= OVERSIZED_ROWS_LOGGED:
+            self._logger.warning(
+                f"Table '{table}', row {key}: {', '.join(columns)} above the limit of {self.max_column_size} bytes per value. "
+                f"Text is indexed up to its first {self.max_column_size} characters, values of other types are indexed as null."
+            )
+        elif count % OVERSIZED_ROWS_COUNTED == 0:
+            self._logger.warning(
+                f"Table '{table}': {count} rows with a value above the limit of {self.max_column_size} bytes were read so far"
+            )
 
     async def table_snapshot(self):
         """Opens a snapshot of the database in which a table is read, `None` if it can't be opened."""
@@ -363,8 +493,7 @@ class PostgreSQLClient:
             await connection.execute(text(self.queries.ping()))
         except Exception as e:
             self._logger.warning(
-                f"Could not open a snapshot to read a table in ({e}), reading it without one. "
-                "Rows whose key moves meanwhile can be missed until the next full sync."
+                f"Could not open a snapshot to read a table in ({e}), reading it without one"
             )
             if connection is not None:
                 await TableSnapshot(connection).close()
@@ -397,8 +526,21 @@ class PostgreSQLClient:
                 await snapshot.close()
         return await self._page(query, parameters)  # pyright: ignore
 
+    def _no_answer(self):
+        """The driver raises a timeout without a word about what timed out."""
+        return TimeoutError(
+            f"PostgreSQL on {self.host} did not answer: no connection within {self.network_timeout} seconds "
+            f"or no result of a statement within {self.query_timeout} seconds"
+        )
+
     async def _page(self, query, parameters=None):
         async def _execute():
+            try:
+                return await _run()
+            except asyncio.TimeoutError as e:
+                raise self._no_answer() from e
+
+        async def _run():
             async with self._connection() as connection:
                 # A single statement needs no transaction, and skipping it saves two round trips per page.
                 await connection.execution_options(isolation_level="AUTOCOMMIT")
@@ -406,6 +548,10 @@ class PostgreSQLClient:
                 return list(result.keys()), result.fetchall()
 
         return await self._retryable(_execute)()  # pyright: ignore
+
+    async def rows(self, query):
+        _, rows = await self._page(query)  # pyright: ignore
+        return rows
 
     async def data_streamer(self, query):
         """Streams the result of a query.
@@ -461,11 +607,18 @@ class PostgreSQLClient:
         Returns:
             dictionary: Connection arguments
         """
+        # Positions are stored as text. In another date style a later sync could not read them, or would swap day and month.
+        connect_args: dict = {"server_settings": {"DateStyle": "ISO, MDY"}}
+        if self.query_timeout:
+            # Without it a statement on a connection that was dropped without a word never returns.
+            connect_args["command_timeout"] = self.query_timeout
+        if self.network_timeout:
+            connect_args["timeout"] = self.network_timeout
         if not self.ssl_enabled:
-            return {}
+            return connect_args
 
         pem_format = get_pem_format(key=self.ssl_ca)
         ctx = ssl.create_default_context()
         ctx.load_verify_locations(cadata=pem_format)
-        connect_args = {"ssl": ctx}
+        connect_args["ssl"] = ctx
         return connect_args

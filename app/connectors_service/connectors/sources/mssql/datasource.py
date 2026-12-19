@@ -17,7 +17,6 @@ from connectors.sources.shared.database.generic_database import (
     Row,
     check_fetch_size,
     configured_tables,
-    document_id_configuration,
     hash_id,
     is_wildcard,
     map_column_names,
@@ -26,6 +25,7 @@ from connectors.sources.shared.database.sql_source import (
     TABLE_STREAM_PREFIX,
     CheckpointedSqlSource,
     cursor_configuration,
+    document_id_configuration,
 )
 
 # Connector will skip the below tables if it gets from the input

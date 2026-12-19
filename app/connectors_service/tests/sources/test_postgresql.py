@@ -8,7 +8,7 @@
 import asyncio
 import ssl
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from ipaddress import (
     IPv4Address,
@@ -39,6 +39,7 @@ from asyncpg.types import (
     Path,
     Point,
     Polygon,
+    Range,
 )
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
 from connectors_sdk.source import (
@@ -59,9 +60,9 @@ from connectors.sources.postgresql import (
     PostgreSQLDataSource,
     PostgreSQLQueries,
 )
-from connectors.sources.postgresql.client import Column, TableSnapshot
-from connectors.sources.postgresql.datasource import id_values, primary_key
-from connectors.sources.postgresql.queries import POSITION_COLUMN
+from connectors.sources.postgresql.client import Column
+from connectors.sources.postgresql.datasource import primary_key
+from connectors.sources.postgresql.queries import OVERSIZED_COLUMN, POSITION_COLUMN
 from connectors.sources.shared.database.generic_database import QueryIdColumnsError
 from tests.sources.support import create_source as create_source_with_defaults
 
@@ -161,8 +162,8 @@ class CursorAsync:
         Returns:
             list: List of columns
         """
-        if str(self.query).startswith("SELECT *, ARRAY"):
-            return ["ids", "names", POSITION_COLUMN]
+        if OVERSIZED_COLUMN in str(self.query):
+            return ["ids", "names", OVERSIZED_COLUMN, POSITION_COLUMN]
         return ["ids", "names"]
 
     def fetchmany(self, size):
@@ -189,6 +190,8 @@ class CursorAsync:
                 schema=SCHEMA, table=CUSTOMER_TABLE
             ):
                 return [("ids",)]
+            elif self.query == query_object.unreadable_tables(schema=SCHEMA):
+                return []
             elif self.query == query_object.existing_tables(schema=SCHEMA):
                 return [(TABLE,), (CUSTOMER_TABLE,)]
             elif self.query == query_object.table_columns(schema=SCHEMA, table=TABLE):
@@ -199,8 +202,10 @@ class CursorAsync:
                     (TABLE, "names", "text", "S", None),
                     (CUSTOMER_TABLE, "ids", "integer", "N", 0),
                 ]
-            elif self.query.startswith("SELECT *, ARRAY"):
-                return [(1, "abcd", ["1"]), (2, "xyz", ["2"])]
+            elif OVERSIZED_COLUMN in self.query:
+                return [(1, "abcd", [], ["1"]), (2, "xyz", [], ["2"])]
+            elif self.query.startswith("SET LOCAL"):
+                return []
             elif self.query.lower() == "select * from customer":
                 return [(1, "customer_1"), (2, "customer_2")]
             elif self.query == query_object.ping():
@@ -248,6 +253,46 @@ def test_get_connect_args():
     # Execute
     with patch.object(ssl, "create_default_context", return_value=MockSsl()):
         client._get_connect_args()
+
+
+@pytest.mark.asyncio
+async def test_zero_retries_still_reads():
+    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    client = create_client(engine, retry_count=0)
+
+    rows = [row async for row in client.data_streamer(query=QUERY)]
+
+    assert rows == [COLUMNS, *QUERY_ROWS]
+
+
+def test_engine_takes_user_and_password_as_they_are():
+    client = PostgreSQLClient(
+        host="db",
+        port=5432,
+        user="co:nn/ect%or@x",
+        password="p@ss/w:rd%?#",
+        database="shop",
+        schema="public",
+        tables="*",
+        ssl_enabled=False,
+        ssl_ca="",
+        logger_=Mock(),
+    )
+
+    url = client.engine.url
+
+    assert (url.username, url.password, url.host, url.database) == (
+        "co:nn/ect%or@x",
+        "p@ss/w:rd%?#",
+        "db",
+        "shop",
+    )
+
+
+def test_sessions_print_dates_in_one_style_whatever_the_role_is_set_to():
+    assert create_client()._get_connect_args()["server_settings"] == {
+        "DateStyle": "ISO, MDY"
+    }
 
 
 @pytest.mark.asyncio
@@ -756,7 +801,7 @@ def test_table_primary_key_query():
         "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
         "JOIN pg_class t ON t.oid = i.indrelid "
         "JOIN pg_constraint c ON c.conindid = i.indexrelid "
-        'WHERE i.indrelid = \'"test_schema"."test_table"\'::regclass '
+        'WHERE i.indrelid = CAST(\'"test_schema"."test_table"\' AS regclass) '
         "AND t.relkind = 'r' "
         "AND c.contype = 'p' "
         "ORDER BY array_position(i.indkey, a.attnum)"
@@ -781,7 +826,7 @@ def test_table_primary_key_query_with_special_characters():
         "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
         "JOIN pg_class t ON t.oid = i.indrelid "
         "JOIN pg_constraint c ON c.conindid = i.indexrelid "
-        'WHERE i.indrelid = \'"test-schema"."test_table-with.special"chars"\'::regclass '
+        'WHERE i.indrelid = CAST(\'"test-schema"."test_table-with.special""chars"\' AS regclass) '
         "AND t.relkind = 'r' "
         "AND c.contype = 'p' "
         "ORDER BY array_position(i.indkey, a.attnum)"
@@ -1208,6 +1253,60 @@ async def test_serialize_bitstring():
 
 
 @pytest.mark.asyncio
+async def test_serialize_types_json_has_no_form_for():
+    async with create_postgresql_source() as source:
+        doc = {
+            "interval": timedelta(days=1, hours=2, minutes=3, seconds=4),
+            "negative": -timedelta(seconds=1, microseconds=500000),
+            "intervals": [timedelta(0)],
+            "range": Range(1, 5),
+            "open": Range(None, Decimal("10.5"), upper_inc=True),
+            "empty": Range(empty=True),
+            "nan": float("nan"),
+            "infinity": Decimal("Infinity"),
+            "finite": [float("-inf"), 1.5],
+        }
+
+        assert source.serialize(doc) == {
+            "interval": "P1DT2H3M4S",
+            "negative": "-P0DT0H0M1.5S",
+            "intervals": ["P0DT0H0M0S"],
+            "range": {"gte": 1, "lt": 5},
+            "open": {"lte": 10.5},
+            "empty": {"empty": True},
+            "nan": None,
+            "infinity": None,
+            "finite": [None, 1.5],
+        }
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        PostgreSQLQueries().table_columns(schema='s"x', table="t'y:z"),
+        PostgreSQLQueries().table_primary_key(schema='s"x', table="t'y:z"),
+    ],
+)
+def test_queries_quote_the_names_of_a_relation(query):
+    assert """CAST('"s""x"."t''y\\:z"' AS regclass)""" in query
+
+
+def test_queries_quote_names_and_escape_colons():
+    queries = PostgreSQLQueries()
+    key = [Column('k"1', 'my"ty:pe', "U", 0)]
+
+    assert queries.table_data(schema="s", table='t"a:b', order_by=key, limit=5) == (
+        'SELECT *, ARRAY[CAST("k""1" AS text)] AS "_sync_position" '
+        'FROM ONLY "s"."t""a\\:b" ORDER BY "k""1" LIMIT 5'
+    )
+    assert queries.after(key) == (
+        '("k""1") > (CAST(CAST(:key_0 AS text) AS my"ty\\:pe))'
+    )
+    assert "nspname = 'o''b\\:c'" in queries.schema_columns(schema="o'b:c")
+    assert "table_schema = 'o''b'" in queries.all_tables(database="d", schema="o'b")
+
+
+@pytest.mark.asyncio
 async def test_serialize_all_special_types():
     """Test serialization of all PostgreSQL special types together"""
     # Setup
@@ -1334,7 +1433,15 @@ class FakeEngine:
         return FakeConnection(self)
 
 
-def create_client(engine=None, fetch_size=2, retry_count=1, statement_timeout=0):
+def create_client(
+    engine=None,
+    fetch_size=2,
+    retry_count=1,
+    statement_timeout=0,
+    max_column_size=0,
+    columns=(),
+    **kwargs,
+):
     client = PostgreSQLClient(
         host="127.0.0.1",
         port=5432,
@@ -1349,9 +1456,12 @@ def create_client(engine=None, fetch_size=2, retry_count=1, statement_timeout=0)
         retry_count=retry_count,
         fetch_size=fetch_size,
         advanced_rules_statement_timeout=statement_timeout,
+        max_column_size=max_column_size,
+        **kwargs,
     )
     if engine is not None:
         client.engine = engine
+        client.table_columns = AsyncMock(return_value=list(columns))
     return client
 
 
@@ -1368,13 +1478,13 @@ LABEL = Column("label", "text", "S", None)
         (
             [ID],
             None,
-            'SELECT *, ARRAY[CAST("id" AS text)] AS "_sync_position" FROM "public"."emp_table" ORDER BY "id" LIMIT 50',
+            'SELECT *, ARRAY[CAST("id" AS text)] AS "_sync_position" FROM ONLY "public"."emp_table" ORDER BY "id" LIMIT 50',
         ),
         (
             [TENANT, SEQ],
             PostgreSQLQueries().after([TENANT, SEQ]),
             (
-                'SELECT *, ARRAY[CAST("tenant" AS text), CAST("Seq No" AS text)] AS "_sync_position" FROM "public"."emp_table" '
+                'SELECT *, ARRAY[CAST("tenant" AS text), CAST("Seq No" AS text)] AS "_sync_position" FROM ONLY "public"."emp_table" '
                 'WHERE ("tenant", "Seq No") > (CAST(CAST(:key_0 AS text) AS character varying(20)), CAST(CAST(:key_1 AS text) AS bigint)) '
                 'ORDER BY "tenant", "Seq No" LIMIT 50'
             ),
@@ -1412,7 +1522,7 @@ def test_cursor_high_water_query():
     )
 
     assert query == (
-        'SELECT CAST("updated_at" AS text) AS "_sync_position" FROM "public"."emp_table" '
+        'SELECT CAST("updated_at" AS text) AS "_sync_position" FROM ONLY "public"."emp_table" '
         'WHERE "updated_at" IS NOT NULL AND "updated_at" <= now() ORDER BY "updated_at" DESC LIMIT 1'
     )
 
@@ -1445,7 +1555,7 @@ def test_cursor_high_water_is_a_value_later_rows_can_pass(type_, where):
     )
 
     assert query == (
-        'SELECT CAST("c" AS text) AS "_sync_position" FROM "public"."emp_table" '
+        'SELECT CAST("c" AS text) AS "_sync_position" FROM ONLY "public"."emp_table" '
         f'WHERE {where} ORDER BY "c" DESC LIMIT 1'
     )
 
@@ -1603,6 +1713,17 @@ async def test_cursor_ceiling_of_a_type_without_one_is_the_value():
 
 
 @pytest.mark.asyncio
+async def test_cursor_high_water_is_read_in_the_snapshot_of_the_rows():
+    client = create_client(FakeEngine([POSITION_COLUMN], []))
+    snapshot = object()
+    client._snapshot_page = AsyncMock(return_value=([POSITION_COLUMN], [("7",)]))
+
+    assert await client.cursor_high_water(TABLE, UPDATED_AT, snapshot) == "7"
+
+    assert client._snapshot_page.await_args.args[1:] == (None, snapshot)
+
+
+@pytest.mark.asyncio
 async def test_table_columns():
     connection = ConnectionAsync()
     async with create_postgresql_source() as source:
@@ -1625,7 +1746,7 @@ def test_table_columns_query():
         "JOIN pg_type t ON t.oid = a.atttypid "
         "JOIN pg_class c ON c.oid = a.attrelid "
         "LEFT JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY(i.indkey) AND c.relkind = 'r' "
-        """WHERE a.attrelid = '"public"."emp_table"'::regclass """
+        """WHERE a.attrelid = CAST('"public"."emp_table"' AS regclass) """
         "AND a.attnum > 0 AND NOT a.attisdropped "
         "ORDER BY a.attnum"
     )
@@ -1769,12 +1890,21 @@ async def test_get_docs_reads_tables_without_counting_or_scanning_them():
             docs = documents([item async for item in source.get_docs()])
 
     queries = PostgreSQLQueries()
+    columns = [Column("ids", "integer", "N", 0), Column("names", "text", "S", None)]
     assert connection.queries == [
+        queries.unreadable_tables(schema=SCHEMA),
         queries.all_tables(database="xe", schema=SCHEMA),
+        queries.schema_columns(schema=SCHEMA),
         queries.table_columns(schema=SCHEMA, table=TABLE),
         "SET LOCAL idle_in_transaction_session_timeout = 0",
         queries.ping(),
-        'SELECT *, ARRAY[CAST("ids" AS text)] AS "_sync_position" FROM "public"."emp_table" ORDER BY "ids" LIMIT 50',
+        queries.table_data(
+            schema=SCHEMA,
+            table=TABLE,
+            order_by=columns[:1],
+            limit=50,
+            select=queries.row_values(columns, columns[:1], limit=1024 * 1024),
+        ),
     ]
     assert [doc["_timestamp"] for doc in docs] == [TIME, TIME]
 
@@ -1939,156 +2069,6 @@ async def test_validate_config_rejects_malformed_table_cursor_columns(
     ) as source:
         with pytest.raises(ConfigurableFieldValueError, match="table:column"):
             await source.validate_config()
-
-
-@pytest.mark.parametrize(
-    "type_, category, text, expected",
-    [
-        ("integer", "N", "2024", True),
-        ("integer", "N", "archive", False),
-        ("numeric(10,2)", "N", "1.50", True),
-        ("numeric(10,2)", "N", "archive", False),
-        ("boolean", "B", "True", True),
-        ("timestamp with time zone", "D", "2024-01-01 00:00:00+00:00", True),
-        ("timestamp with time zone", "D", "archive", False),
-        ("character(2)", "S", "abc", False),
-        ("text", "S", "archive", True),
-        ("integer[]", "A", "archive", True),
-        ("some_domain", "N", "archive", True),
-    ],
-)
-def test_id_values_of_a_key_column_type(type_, category, text, expected):
-    assert id_values(Column("key", type_, category, 0)).can_be(text) is expected
-
-
-@pytest.mark.asyncio
-async def test_client_reads_a_table_without_a_snapshot_it_cannot_open():
-    client = create_client()
-    client.engine = Mock(connect=AsyncMock(side_effect=OSError("down")))
-
-    assert await client.table_snapshot() is None
-    assert "reading it without one" in str(client._logger.warning.call_args)
-
-    connection = AsyncMock()
-    connection.execute.side_effect = OSError("reset")
-    client.engine = Mock(connect=AsyncMock(return_value=connection))
-
-    assert await client.table_snapshot() is None
-    connection.close.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_client_opens_a_snapshot_that_may_stay_idle():
-    client = create_client()
-    connection = AsyncMock()
-    client.engine = Mock(connect=AsyncMock(return_value=connection))
-
-    snapshot = await client.table_snapshot()
-
-    assert snapshot.connection is connection
-    connection.execution_options.assert_awaited_once_with(
-        isolation_level="REPEATABLE READ", postgresql_readonly=True
-    )
-    assert [str(call.args[0]) for call in connection.execute.await_args_list] == [
-        "SET LOCAL idle_in_transaction_session_timeout = 0",
-        "SELECT 1+1",
-    ]
-    await snapshot.close()
-    await snapshot.close()
-    connection.close.assert_awaited_once()
-
-
-def snapshot_connection(*outcomes):
-    connection = AsyncMock()
-    connection.execute = AsyncMock(side_effect=outcomes)
-    return connection
-
-
-def page_result(*rows):
-    return Mock(
-        keys=Mock(return_value=["id", POSITION_COLUMN]),
-        fetchall=Mock(return_value=list(rows)),
-    )
-
-
-@pytest.mark.asyncio
-async def test_client_reads_every_page_of_a_table_in_its_snapshot():
-    client = create_client(fetch_size=2)
-    client._page = AsyncMock()
-    connection = snapshot_connection(
-        page_result((1, ["1"]), (2, ["2"])), page_result((3, ["3"]))
-    )
-
-    pages = [
-        rows
-        async for _, rows in client.table_pages(
-            TABLE, [ID], snapshot=TableSnapshot(connection)
-        )
-    ]
-
-    assert pages == [[(1, ["1"]), (2, ["2"])], [(3, ["3"])]]
-    assert connection.execute.await_count == 2
-    assert connection.execute.await_args_list[1].args[1] == {"key_0": "2"}
-    client._page.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_client_reads_the_cursor_value_in_the_snapshot():
-    client = create_client()
-    client._page = AsyncMock()
-    result = Mock(keys=Mock(return_value=["max"]), fetchall=Mock(return_value=[("7",)]))
-    snapshot = TableSnapshot(snapshot_connection(result))
-
-    assert await client.cursor_high_water(TABLE, UPDATED_AT, snapshot) == "7"
-    client._page.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_client_reads_on_without_a_table_snapshot_that_is_gone():
-    client = create_client()
-    client._page = AsyncMock(return_value=(["id"], [(2,)]))
-    connection = snapshot_connection(OSError("connection reset"))
-    snapshot = TableSnapshot(connection)
-
-    assert await client._snapshot_page("SELECT 1", None, snapshot) == (["id"], [(2,)])
-    assert await client._snapshot_page("SELECT 1", None, snapshot) == (["id"], [(2,)])
-
-    assert snapshot.connection is None
-    connection.close.assert_awaited_once()
-    assert connection.execute.await_count == 1
-    client._logger.warning.assert_called_once()
-    assert "reading the rest of the table as it is now" in str(
-        client._logger.warning.call_args
-    )
-
-
-@pytest.mark.asyncio
-async def test_client_ends_a_table_snapshot_whose_statement_failed():
-    client = create_client()
-    client._page = AsyncMock()
-    connection = snapshot_connection(
-        ProgrammingError("SELECT", None, Exception("permission denied"))
-    )
-    snapshot = TableSnapshot(connection)
-
-    with pytest.raises(ProgrammingError):
-        await client._snapshot_page("SELECT 1", None, snapshot)
-
-    assert snapshot.connection is None
-    connection.close.assert_awaited_once()
-    client._page.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_client_keeps_a_table_snapshot_after_a_value_it_cannot_decode():
-    client = create_client()
-    connection = snapshot_connection(ValueError("year 10000 is out of range"))
-    snapshot = TableSnapshot(connection)
-
-    with pytest.raises(ValueError):
-        await client._snapshot_page("SELECT 1", None, snapshot)
-
-    assert snapshot.connection is connection
 
 
 @pytest.mark.asyncio
