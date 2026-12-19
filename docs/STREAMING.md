@@ -163,7 +163,7 @@ The index is looked up at every claim. A job that is running does not notice tha
 
 ### Deleted job document
 
-If the document is missing, the scheduler creates it again. It has no position, and its streams wait for the next full sync: it does not start from the snapshots of the last one, which the lost position followed. Because nothing can continue from what the source held for that position, the source is asked to release it.
+If the document is missing, the scheduler creates it again. It has no position, and its streams wait for the next full sync: it does not start from the snapshots of the last one, which the lost position followed. Because nothing can continue from what the source held for that position, the source is asked to release it. When the source can't release it yet, for example because the worker of the deleted job still reads from the backend, the scheduler of that service asks again on its next passes, until the release worked or a full sync is waiting, running or has prepared the streams.
 
 The write epoch went with the document, and the documents it wrote keep their versions. The first claim of a job without an epoch, and a full or incremental sync that finds no epoch on the streaming job, read the highest version of the content index and start above it.
 

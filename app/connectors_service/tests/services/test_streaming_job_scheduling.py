@@ -61,6 +61,7 @@ def scheduler(connector_index, content_sync=False, **service_config):
     service = JobSchedulingService.__new__(JobSchedulingService)
     service.service_config = service_config
     service._streaming_released = set()
+    service._streaming_release_failed = set()
     service.sync_job_index = FakeIndex({}, jobs_of(connector_index))
     service.sync_job_index.content_sync_waiting_or_running = AsyncMock(
         return_value=content_sync
@@ -209,6 +210,47 @@ async def test_deleted_streaming_job_is_created_again_without_a_position(
     assert job["status"] == JobStatus.PENDING.value
     # What the source held for the lost position is released, the next full sync starts over.
     assert source.released == [("1", "one")]
+
+
+async def test_release_for_a_deleted_streaming_job_is_tried_again_after_it_failed(
+    connector_index, source, monkeypatch
+):
+    stored_position(connector_index, 0, position={"offset": 7})
+    service = await schedule(connector_index)
+    del jobs_of(connector_index).docs[streaming_job_id("1")]
+    release = source.release_streaming_resources
+    # The worker of the deleted job still reads from the backend when the job is created again.
+    monkeypatch.setattr(
+        source, "release_streaming_resources", AsyncMock(side_effect=RuntimeError)
+    )
+    await schedule(connector_index, service)
+    assert source.released == []
+
+    monkeypatch.setattr(source, "release_streaming_resources", release)
+    await schedule(connector_index, service)
+    await schedule(connector_index, service)
+
+    assert source.released == [("1", "one")]
+
+
+async def test_failed_release_is_not_tried_again_once_a_full_sync_prepared_the_streams(
+    connector_index, source, monkeypatch
+):
+    stored_position(connector_index, 0, position={"offset": 7})
+    service = await schedule(connector_index)
+    del jobs_of(connector_index).docs[streaming_job_id("1")]
+    release = source.release_streaming_resources
+    monkeypatch.setattr(
+        source, "release_streaming_resources", AsyncMock(side_effect=RuntimeError)
+    )
+    await schedule(connector_index, service)
+
+    monkeypatch.setattr(source, "release_streaming_resources", release)
+    # What the backend holds now belongs to the snapshots of that full sync.
+    stored_position(connector_index, 1, position=None)
+    await schedule(connector_index, service)
+
+    assert source.released == []
 
 
 async def test_failed_streaming_job_starts_again_when_its_delay_has_passed(
