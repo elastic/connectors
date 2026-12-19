@@ -233,7 +233,6 @@ def offset(connector_index):
 
 
 def events(connector_index):
-    bridge_only(connector_index, "events")
     return [
         (event["from"], event["to"], event["reason"])
         for event in streaming_job(connector_index)["events"]
@@ -582,7 +581,6 @@ async def test_streaming_takes_the_snapshots_of_a_full_sync_when_it_is_claimed(
         "destination": f"{INDEX}/{INDEX_UUID}",
     }
     assert job["streams"]["u"]["start_position"]["state"] == {"key": 0}
-    bridge_only(connector_index, "the generation and the counters at a claim")
     assert job["generation"] == 2
     assert job["indexed_document_count"] == 0
     assert (
@@ -1296,7 +1294,6 @@ async def test_streaming_that_is_turned_off_ends_as_canceled(
 async def test_counters_continue_in_a_generation_and_start_over_in_the_next(
     es, connector_index, source
 ):
-    bridge_only(connector_index, "the counters of the job")
     stored_position(connector_index, 0)
     source.changes = [(1, OP_INDEX, {"title": "one"}), (2, OP_INDEX, {"title": "two"})]
     _, _, task = start(connector_index)
@@ -1326,7 +1323,6 @@ async def test_counters_continue_in_a_generation_and_start_over_in_the_next(
 async def test_counters_stop_at_the_highest_value_their_fields_hold(
     es, connector_index, source
 ):
-    bridge_only(connector_index, "the counters of the job")
     job = stored_position(connector_index, 0)
     job.update(
         indexed_document_count=MAX_COUNTER - 1,
@@ -1384,7 +1380,6 @@ async def test_write_epoch_only_goes_up(es, connector_index, source):
 
 
 async def test_history_keeps_the_last_status_changes(es, connector_index, source):
-    bridge_only(connector_index, "events")
     stored_position(connector_index, 0)
     job = streaming_job(connector_index)
     for _ in range(MAX_EVENTS):
@@ -1466,6 +1461,7 @@ async def test_streaming_does_not_continue_on_a_changed_index(
     assert connector_index.source["sync_cursor"] == cursor
 
     # Without a full sync on the index nothing is streamed, and the job does not fail again.
+    job["status"] = JobStatus.PENDING.value
     _, _, task = start(connector_index)
     await task
     assert job["status"] == JobStatus.SUSPENDED.value
@@ -1533,6 +1529,8 @@ async def test_streaming_fails_on_a_changed_index_that_an_incremental_sync_wrote
     assert job["streams"][STREAM]["snapshot"] == SNAPSHOT_PENDING
     assert source.started_from == []
 
+    # The scheduler starts a job that failed again, a worker only claims one that waits.
+    job["status"] = JobStatus.PENDING.value
     _, _, task = start(connector_index)
     await task
     assert job["status"] == JobStatus.SUSPENDED.value
