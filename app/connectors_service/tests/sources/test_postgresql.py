@@ -697,6 +697,48 @@ async def test_get_docs_with_advanced_rules(filtering, expected_response):
             )
 
 
+@pytest.mark.asyncio
+async def test_get_docs_with_advanced_rules_reports_unprefixed_missing_id_columns():
+    async def data_streamer(*args, **kwargs):
+        yield ["names"]
+        yield ["abcd"]
+
+    filtering = Filter(
+        {
+            ADVANCED_SNIPPET: {
+                "value": [
+                    {
+                        "tables": [TABLE],
+                        "query": "select names from emp_table",
+                        "id_columns": ["ids"],
+                    }
+                ]
+            }
+        }
+    )
+
+    async with create_source(
+        PostgreSQLDataSource,
+        database="xe",
+        tables="*",
+        schema="public",
+        port=5432,
+    ) as source:
+        with (
+            patch.object(
+                source.postgresql_client,
+                "get_table_primary_key",
+                AsyncMock(return_value=["ids"]),
+            ),
+            patch.object(source.postgresql_client, "data_streamer", data_streamer),
+        ):
+            with pytest.raises(
+                QueryIdColumnsError, match=r"does not return its id columns ids\."
+            ):
+                async for _ in source.get_docs(filtering=filtering):
+                    pass
+
+
 def test_table_primary_key_query():
     """Test that the table_primary_key method generates the correct SQL query"""
     # Setup

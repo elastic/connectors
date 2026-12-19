@@ -760,7 +760,7 @@ async def test_query_that_does_not_return_its_id_columns_fails_the_sync_and_dele
     _, job_index = await run_job(connector_index, filtering=filtering)
 
     assert job_index.source["status"] == JobStatus.ERROR.value
-    assert "does not return its id columns public_b_id" in job_index.source["error"]
+    assert "does not return its id columns id." in job_index.source["error"]
     assert job_index.source["deleted_document_count"] == 0
     assert set(es.docs) == ids("a", 1, 2) | ids("b", 1, 2)
 
