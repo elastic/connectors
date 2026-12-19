@@ -320,7 +320,7 @@ Not run: everything a campaign would add, such as kills at chosen points, failov
 - Computed columns are `null` in documents written by the stream and have their value in documents written by a full sync.
 - A capture instance created with a column list makes the stream write `null` for the other columns, which a full sync then fills in again. Capture all columns.
 - Values of a new column that were written before its capture instance existed are missing until a full sync.
-- A renamed column is a dropped and an added column to the capture instance: the new name is `null` until a second capture instance exists. A renamed table is a new stream and needs a full sync.
+- SQL Server refuses to rename a column of a table that has a capture instance: `sp_rename` fails with "Cannot alter column ... because it is 'REPLICATED'". To rename one, disable change data capture for the table, rename the column, enable change data capture again and run a full sync. A renamed table is a new stream and needs a full sync.
 - SQL Server limits captured values to `max text repl size` (65536 bytes by default) and fails the writing statement above that. This is a server setting to raise, the connector is not involved.
 - `_timestamp` of a document written by the stream is the time it was read, not the commit time.
 - When one table needs a full sync the whole job fails, and the other tables are not streamed until it is started again. The scheduler starts the job again after a delay that grows from 15 seconds to 15 minutes, with the tables that still have a snapshot.
