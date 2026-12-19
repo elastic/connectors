@@ -35,6 +35,7 @@ One at a time: they share ports.
 | `$PY f1_fence.py partition 3 --takeover 10 --hold 90` | The same, delivered 90 seconds after B converged. `--gc-deletes 10m` sets `index.gc_deletes` | 8 | Proof |
 | `$PY f4_idle.py 3 --idle 60` | A runs a full sync and is frozen until the job cleanup of B failed the job | 6 | Proof, row "A runs a full sync" |
 | `$PY f3_sql_lag.py postgresql` | `sync_health` of a PostgreSQL stream while idle, under writes and with the server frozen. Also `mysql`, `mssql` | 2 to 4 | Lag |
+| `$PY f5_sql_smoke.py mysql` | Full sync, then inserts, updates, deletes and a rolled-back transaction while streaming, a clean stop and a kill of the service with writes meanwhile: the index equals the table after every step. Also `mssql` | 2 to 3 | Smoke runs in mysql.md and mssql.md |
 | `$PY f2_health.py poison` | Documents Elasticsearch rejects in a stream and in a full sync | 1 | Rejected documents |
 | `$PY f2_health.py breaker` | Only rejected documents with low thresholds: the job fails | 1 | Rejected documents |
 | `$PY f2_health.py blocked` | The index refuses writes: the job fails without moving its position | 1 | Rejected documents |

@@ -283,6 +283,22 @@ The streaming job (`GET .elastic-connectors-sync-jobs/_doc/<connector id>-stream
 
 **Reconcile.** Keep a full sync schedule. It is the only thing that repairs a lost position, columns that were not captured and fields of dropped columns.
 
+## Smoke run through the service
+
+A smoke run, not a hardening campaign: SQL Server 2022 (amd64 image under emulation) with change data capture enabled in Docker, the connector service of `poc/hardening-harnesses` at `56f64263` and a stock Elasticsearch 9.6.0 with jobs written directly, on 18 December 2026. The scenario is [`f5_sql_smoke.py`](../../app/connectors_service/tests/sources/fixtures/streaming/hardening/f5_sql_smoke.py) of the streaming harness, which compares every row of the table with the documents of the index after each step.
+
+| Step | Result |
+| --- | --- |
+| Full sync of 2,000 rows with the table selected as `streaming` | equal |
+| Three rounds of 60 inserts, 20 updates, 10 deletes, an update across the table and a transaction that is rolled back (an insert, an update and a delete) while the job streams | equal at 2,150 rows, nothing of the rolled-back transaction in the index |
+| The same changes while the service is stopped with `SIGINT`, then a restart | equal at 2,200 rows |
+| The same changes before and after a `SIGKILL` of the service, then a restart | equal at 2,300 rows, about 60 seconds after the restart |
+| Whole run | one full sync, no failed streaming job |
+
+6 of 6 checks. `f3_sql_lag.py mssql` of the same harness, which reads `sync_health` while the table is idle, written to and with the server frozen, passed 4 of 4.
+
+Not run: everything a campaign would add, such as kills at chosen points, failover, schema changes while streaming, large transactions, other versions.
+
 ## Known limits
 
 - At-least-once. After a crash the changes since the last saved position are applied again, in order.

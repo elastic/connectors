@@ -268,6 +268,22 @@ The reader converts the values of a row image to what `aiomysql` returns for a `
 
 `TIME` values could not be synced at all before this change: `serialize` has no rule for them and the sync failed. They are now written as MySQL prints them (`-12:34:56`, `838:59:58.123000`), by full, incremental and streaming syncs.
 
+## Smoke run through the service
+
+A smoke run, not a hardening campaign: MySQL 8.4 in Docker, the connector service of `poc/hardening-harnesses` at `56f64263` and a stock Elasticsearch 9.6.0 with jobs written directly, on 18 December 2026. The scenario is [`f5_sql_smoke.py`](../../app/connectors_service/tests/sources/fixtures/streaming/hardening/f5_sql_smoke.py) of the streaming harness, which compares every row of the table with the documents of the index after each step.
+
+| Step | Result |
+| --- | --- |
+| Full sync of 2,000 rows with the table selected as `streaming` | equal |
+| Three rounds of 60 inserts, 20 updates, 10 deletes, an update across the table and a transaction that is rolled back (an insert, an update and a delete) while the job streams | equal at 2,150 rows, nothing of the rolled-back transaction in the index |
+| The same changes while the service is stopped with `SIGINT`, then a restart | equal at 2,200 rows |
+| The same changes before and after a `SIGKILL` of the service, then a restart | equal at 2,300 rows, about 60 seconds after the restart |
+| Whole run | one full sync, no failed streaming job |
+
+6 of 6 checks, in two runs. `f3_sql_lag.py mysql` of the same harness, which reads `sync_health` while the table is idle, written to and with the server frozen, passed 4 of 4. [`transactions.py`](../../app/connectors_service/tests/sources/fixtures/mysql/transactions.py) ran in process against MySQL 8.4 with and without GTID positions: the changes the reader handed over equalled the tables after transactions that were rolled back, rolled back to a savepoint, and prepared with XA and then committed or rolled back.
+
+Not run: everything a campaign would add, such as kills at chosen points, failover, schema changes while streaming, large transactions, other versions.
+
 ## Known limits
 
 - **Old fields after `ALTER TABLE`.** See [Column changes](#column-changes). Only a full sync rewrites documents of rows that did not change.

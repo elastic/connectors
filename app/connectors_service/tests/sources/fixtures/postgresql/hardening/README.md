@@ -12,7 +12,8 @@ The scenarios of `f.py` also run a monitor: tables that never change must have a
 cd app/connectors_service
 make .venv/bin/elastic-ingest && .venv/bin/pip install --no-deps -e ../../libs/connectors_sdk
 
-# An Elasticsearch with the streaming job type on localhost:19500 (PGH_ES), and PostgreSQL containers
+# An Elasticsearch on localhost:19500 (PGH_ES): one with the streaming job type, or a stock 9.6.0 with ALLOW_ES_VERSION_MISMATCH=true
+# in the environment of the scenarios, where the service writes the streaming job itself. And PostgreSQL containers
 docker run -d --name pgh-pg17 -e POSTGRES_PASSWORD=changeme -p 127.0.0.1:19517:5432 postgres:17 \
   -c wal_level=logical -c max_slot_wal_keep_size=2GB -c max_replication_slots=60 -c max_wal_senders=60 -c max_prepared_transactions=20
 docker run -d --name pgh-pgf -e POSTGRES_PASSWORD=changeme -p 127.0.0.1:19518:5432 postgres:17 \
@@ -59,7 +60,7 @@ A scenario prints `ok` or `FAIL` per check and ends with `ALL CHECKS PASSED` or 
 
 ## Topology
 
-`topology/` has the scenarios that need more than one server: failover to a standby with and without a synchronized slot (`t1_failover.py`), logical decoding on a standby (`t2_standby.py`), pgbouncer in transaction mode (`t3_pgbouncer.py`), stock Elasticsearch (`t4_stock.py`), authentication and TLS of both connections (`t5_auth.py`) uvloop (`t6_uvloop.py`) and a slot on a standby that a recovery conflict invalidates (`t7_conflict.py`). `t1_failover.py` also takes `manual-slot`, `lagging-standby` and `write-past`: a standby that is behind the connector when it is promoted, and that writes past the stored position afterwards. The connector of `t1_failover.py` connects through a proxy whose address stays and leads to the new primary after the failover. With `repoint` the port in its configuration is changed, which clears the position of the streaming job. `topology/README.txt` says how to start the servers and run them. `mkpair.sh` builds a primary and a standby, `PGH_T_PREFIX` prefixes their names.
+`topology/` has the scenarios that need more than one server: failover to a standby with and without a synchronized slot (`t1_failover.py`), logical decoding on a standby (`t2_standby.py`), pgbouncer in transaction mode (`t3_pgbouncer.py`), stock Elasticsearch (`t4_stock.py`), authentication and TLS of both connections (`t5_auth.py`) uvloop (`t6_uvloop.py`) and a slot on a standby that a recovery conflict invalidates (`t7_conflict.py`). `t1_failover.py` also takes `manual-slot`, `lagging-standby` and `write-past`: a standby that is behind the connector when it is promoted, and that writes past the stored position afterwards. `failover-slot held-back` is the one failover after which the stream has to continue, and `no-standby` with it leaves the promoted server without a reader of the slot it waits for at first. The connector of `t1_failover.py` connects through a proxy whose address stays and leads to the new primary after the failover. With `repoint` the port in its configuration is changed, which clears the position of the streaming job. `topology/README.txt` says how to start the servers and run them. `mkpair.sh` builds a primary and a standby, `PGH_T_PREFIX` prefixes their names.
 
 ## Scale
 
