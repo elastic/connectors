@@ -16,7 +16,7 @@ import sys
 import time
 
 from f import FULL, INCREMENTAL, PORT, STREAMED, Rig, docker
-from h import SUFFIX, Service, Table, check, log, run, section
+from h import JOB_API, SUFFIX, Service, Table, check, log, run, section
 
 PHASE = sys.argv[1]
 EVERYTHING = list(STREAMED | INCREMENTAL | FULL)
@@ -32,6 +32,8 @@ async def seen(service, text, since, timeout):
 
 
 async def job_doc(connector, job_id):
+    if JOB_API:
+        return await connector.job(job_id)
     return (await connector.es.get(index=".elastic-connectors-sync-jobs", id=job_id))[
         "_source"
     ]

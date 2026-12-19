@@ -43,6 +43,8 @@ os.makedirs(LOGS, exist_ok=True)
 SUFFIX = os.environ.get("PGH_SUFFIX", "")
 # The value of "Deconflicted document ids" of the connectors of a run, unless a scenario sets it.
 DECONFLICTED = os.environ.get("PGH_DECONFLICTED", "") == "1"
+# For an Elasticsearch with the streaming job endpoints: the harness reads and deletes sync jobs through the `_connector` API too.
+JOB_API = os.environ.get("PGH_JOB_API", "") == "1"
 
 started = time.monotonic()
 failures = []
@@ -461,6 +463,8 @@ class Connector:
     async def streaming_job(self):
         """The one streaming job of the connector, `None` if it has none."""
         try:
+            if JOB_API:
+                return await self.job(self.streaming_job_id)
             return (
                 await self.es.get(
                     index=".elastic-connectors-sync-jobs", id=self.streaming_job_id
@@ -468,6 +472,18 @@ class Connector:
             )["_source"]
         except NotFoundError:
             return None
+
+    async def delete_streaming_job(self):
+        if JOB_API:
+            await self.api(
+                "DELETE", f"/_connector/_sync_job/{self.streaming_job_id}?force=true"
+            )
+            return
+        await self.es.delete(
+            index=".elastic-connectors-sync-jobs",
+            id=self.streaming_job_id,
+            refresh=True,
+        )
 
     async def health(self):
         return ((await self.streaming_job()) or {}).get("sync_health") or {}
@@ -553,6 +569,14 @@ class Connector:
 
     async def jobs(self, job_type=None, statuses=None):
         await self.es.indices.refresh(index=".elastic-connectors-sync-jobs")
+        if JOB_API:
+            path = f"/_connector/_sync_job?connector_id={self.cid}&size=200"
+            if job_type:
+                path += f"&job_type={job_type}"
+            listed = (await self.api("GET", path))["results"]
+            return [
+                job for job in listed if statuses is None or job["status"] in statuses
+            ]
         filters = [{"term": {"connector.id": self.cid}}]
         if job_type:
             filters.append({"term": {"job_type": job_type}})
