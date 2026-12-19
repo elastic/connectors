@@ -13,6 +13,7 @@ real client runs too.
 """
 
 import asyncio
+import copy
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ from connectors_sdk.source import STREAM_FIELD
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.catalog import NOT_DISCOVERED, CatalogPublisher
+from connectors.checkpoints import CHECKPOINT_KEY
 from connectors.protocol import JobStatus, JobType
 from connectors.sources.mssql import MSSQLClient, MSSQLDataSource, MSSQLQueries
 from connectors.sources.mssql.cdc import (
@@ -48,6 +50,7 @@ from connectors.streaming_state import (
     start_position,
     stream_definition,
 )
+from connectors.sync_job_runner import SyncJobRunner
 from tests.sources.support import create_source
 from tests.sources.test_sql_checkpointing import (
     MSSQL,
@@ -120,6 +123,8 @@ class FakeCdcDatabase(FakeDatabase):
         self.sees_capture_job = True
         self.capture_job_runs = True
         self.seconds_since_scan = 1
+        # Seconds since the capture job last ended a scan, and since it last ended one that found nothing.
+        self.scans = (1.0, 1.0)
         self.instances = {}
         self.modified = {}
         self.log_lsn = 100
@@ -295,6 +300,9 @@ class FakeCdcDatabase(FakeDatabase):
 
     async def seconds_since_capture_scan(self):
         return self.seconds_since_scan
+
+    async def capture_scans(self):
+        return self.scans
 
     async def _page(self, query, parameters=None):
         limit, columns, name, where = CHANGES.match(query).groups()
@@ -511,7 +519,8 @@ async def test_full_sync_stores_the_last_captured_lsn_with_every_captured_table(
         "cursor": {"column": "updated_at", "value": "1", "pk": None},
         "cdc": position(captured),
     }
-    assert "cdc" not in sync.state("plain")
+    # A sync that continues this one after an interruption finds the position with whatever table was saved.
+    assert sync.state("plain")["cdc"] == position(captured)
 
 
 async def test_full_sync_takes_the_position_before_it_reads_the_table(
@@ -613,6 +622,96 @@ async def test_interrupted_full_sync_keeps_the_position_it_started_with(
     _, task = sync.start()
     await until(lambda: indexed(es) == sync.expected())
     await stop(task)
+
+
+async def crash_before_the_checkpoint_of(sync, es, table_name):
+    """Runs a full sync until the documents of the first rows of a table are written, and kills it with the checkpoints of the tables before it saved."""
+    save = SyncJobRunner._save_cursor
+    reached = asyncio.Event()
+
+    async def save_until_the_table(self, cursor):
+        if reached.is_set():
+            msg = "Elasticsearch is gone"
+            raise ConnectionError(msg)
+        snapshot = (cursor or {}).get(CHECKPOINT_KEY, {}).get("snapshot") or {}
+        streams = snapshot.get("streams", [])
+        if any(stream["stream"] == sync.stream(table_name) for stream in streams):
+            # The state of the save before this one, which the checkpoint interval skipped.
+            earlier = copy.deepcopy(cursor)
+            earlier[CHECKPOINT_KEY]["snapshot"]["streams"] = [
+                stream
+                for stream in streams
+                if stream["stream"] != sync.stream(table_name)
+            ]
+            await save(self, earlier)
+            reached.set()
+            await asyncio.Event().wait()
+        await save(self, cursor)
+
+    with patch.object(SyncJobRunner, "_save_cursor", save_until_the_table):
+        runner, _ = sync.create_job()
+        job = asyncio.create_task(runner.execute())
+        await until(reached.is_set)
+        await crash(job, sync.connector_index, es)
+    assert sync.stream(table_name) not in snapshot_streams(sync.connector_index)
+    assert sync.id(table_name, 1) in es.docs
+
+
+async def test_continued_full_sync_keeps_the_position_for_a_table_without_a_checkpoint(
+    es, sync, database, orders
+):
+    database.data["parcels"] = table(1, 2)
+    database.enable_cdc("parcels")
+    started_at = database.log_lsn
+    await crash_before_the_checkpoint_of(sync, es, "parcels")
+    assert snapshot_streams(sync.connector_index)[sync.stream("orders")]["complete"]
+
+    # The row is gone when the next sync reads the table, and its document has the id of the snapshot that sync continues.
+    database.delete("parcels", 1)
+    await sync.full()
+
+    assert sync.position("parcels") == position(started_at)
+    _, task = sync.start()
+    await until(lambda: indexed(es) == sync.expected())
+    await stop(task)
+    assert sync.id("parcels", 1) not in es.docs
+
+
+async def test_continued_full_sync_keeps_the_position_of_a_table_without_a_capture_instance(
+    es, sync, database
+):
+    database.data["plain"] = table(1, 2)
+    database.data["parcels"] = table(1, 2)
+    database.enable_cdc("parcels")
+    started_at = database.log_lsn
+    await crash_before_the_checkpoint_of(sync, es, "parcels")
+    assert snapshot_streams(sync.connector_index)[sync.stream("plain")]["complete"]
+
+    database.delete("parcels", 1)
+    await sync.full()
+
+    assert sync.position("plain") == position(started_at)
+    assert sync.position("parcels") == position(started_at)
+    _, task = sync.start(tables=["parcels"])
+    await until(lambda: sync.id("parcels", 1) not in es.docs)
+    await stop(task)
+
+
+async def test_continued_full_sync_takes_no_position_when_the_first_attempt_stored_none(
+    es, sync, database, orders
+):
+    database.data["parcels"] = table(1, 2)
+    database.enable_cdc("parcels")
+    database.cdc_readable = False
+    await crash_before_the_checkpoint_of(sync, es, "parcels")
+
+    database.cdc_readable = True
+    database.delete("parcels", 1)
+    await sync.full()
+
+    # Nothing covers the rows the first attempt read, so the stream needs a full sync that starts anew.
+    assert sync.position("parcels") is None
+    assert "Run a full sync" in await sync.failed()
 
 
 async def test_streaming_applies_inserts_updates_and_deletes(
@@ -1322,6 +1421,8 @@ def test_change_data_capture_queries():
     assert "sys.fn_cdc_get_max_lsn()" in queries.cdc_max_lsn()
     assert "sys.fn_cdc_map_lsn_to_time" in queries.cdc_max_lsn()
     assert "sys.dm_cdc_log_scan_sessions" in queries.seconds_since_capture_scan()
+    assert "empty_scan_count > 0" in queries.capture_scans()
+    assert "session_id > 0" in queries.capture_scans()
 
 
 async def test_streaming_fails_when_a_capture_instance_lacks_the_primary_key(
@@ -1822,6 +1923,20 @@ async def test_client_reads_access_to_change_data_capture():
     assert await client.seconds_since_capture_scan() == 42
 
 
+@pytest.mark.parametrize(
+    "result, expected",
+    [
+        ((1500, 6250), (1.5, 6.25)),
+        ((2000, None), (2.0, None)),
+        ((None, None), (None, None)),
+    ],
+)
+async def test_client_reads_the_scans_of_the_capture_job(result, expected):
+    client = mssql_client([[result]])
+
+    assert await client.capture_scans() == expected
+
+
 async def test_streaming_checkpoints_of_a_table_that_is_caught_up_have_the_server_time(
     es, sync, database, orders
 ):
@@ -1839,7 +1954,113 @@ async def test_streaming_checkpoints_of_a_table_that_is_caught_up_have_the_serve
         await until(lambda: any(c.source_time is not None for c in checkpoints))
         await stop(task)
 
-    # The commit time of the last captured LSN plus the time since then, on the clock of the server.
+    # The clock of the server when the capture job last found nothing to capture, one second before the poll.
+    assert {c.source_time for c in checkpoints if c.source_time is not None} == {
+        datetime(2026, 1, 2, 3, 4, 5, 500000, tzinfo=timezone.utc)
+    }
+
+
+async def collected_checkpoints(sync, done):
+    checkpoints = []
+    make_position = MSSQLDataSource._cdc_position
+
+    def collect(self):
+        checkpoints.append(make_position(self))
+        return checkpoints[-1]
+
+    with patch.object(MSSQLDataSource, "_cdc_position", collect):
+        _, task = sync.start()
+        await until(lambda: done(checkpoints))
+        await stop(task)
+    return checkpoints
+
+
+async def test_streaming_is_not_caught_up_while_the_capture_job_does_not_scan(
+    es, sync, database, orders
+):
+    await sync.full()
+    database.insert("orders", row(4))
+    # The job was stopped 45 seconds ago, rows written since then are in no change table.
+    database.scans = (45.0, 45.0)
+
+    checkpoints = await collected_checkpoints(
+        sync, lambda found: any(c.source_time is not None for c in found)
+    )
+
+    assert "xe_dbo_orders_4" in es.docs
+    assert not any(c.caught_up for c in checkpoints)
+    # The last captured transaction was committed after that scan, which the fake server allows.
+    assert {c.source_time for c in checkpoints if c.source_time is not None} == {
+        datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    }
+
+
+async def test_capture_job_that_stopped_dates_the_stream_at_its_last_empty_scan():
+    committed_at = datetime(2026, 1, 2, 3, 0, 0, tzinfo=timezone.utc)
+    async with create_source(MSSQLDataSource, database="xe", schema="dbo") as source:
+        source._sees_capture_job = True
+        source.mssql_client.capture_scans = AsyncMock(return_value=(45.0, 45.0))
+
+        # The clock of the server is 03:05:00, the capture job last found the log empty at 03:04:15.
+        assert await source._captured_until(committed_at, 300) == (
+            datetime(2026, 1, 2, 3, 4, 15, tzinfo=timezone.utc),
+            False,
+        )
+
+        source.mssql_client.capture_scans = AsyncMock(return_value=(3.0, 3.0))
+        assert await source._captured_until(committed_at, 300) == (
+            datetime(2026, 1, 2, 3, 4, 57, tzinfo=timezone.utc),
+            True,
+        )
+
+
+async def test_streaming_is_not_caught_up_after_a_scan_that_captured_transactions(
+    es, sync, database, orders
+):
+    await sync.full()
+    database.insert("orders", row(4))
+    # The last scan ended a second ago with transactions, the log was last found empty 8 seconds ago.
+    database.scans = (1.0, 8.0)
+
+    checkpoints = await collected_checkpoints(
+        sync, lambda found: any(c.source_time is not None for c in found)
+    )
+
+    assert not any(c.caught_up for c in checkpoints)
+    # The last captured transaction was committed after the log was last found empty.
+    assert {c.source_time for c in checkpoints if c.source_time is not None} == {
+        datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    }
+
+
+async def test_streaming_is_not_caught_up_before_the_first_scan_since_the_server_started(
+    es, sync, database, orders
+):
+    await sync.full()
+    database.scans = (None, None)
+
+    checkpoints = await collected_checkpoints(
+        sync, lambda found: any(c.source_time is not None for c in found)
+    )
+
+    assert not any(c.caught_up for c in checkpoints)
+    assert {c.source_time for c in checkpoints if c.source_time is not None} == {
+        datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    }
+
+
+async def test_streaming_takes_the_change_tables_for_complete_without_permission_to_see_the_capture_job(
+    es, sync, database, orders
+):
+    await sync.full()
+    database.sees_capture_job = False
+    database.capture_scans = AsyncMock()
+
+    checkpoints = await collected_checkpoints(
+        sync, lambda found: any(c.caught_up for c in found)
+    )
+
+    database.capture_scans.assert_not_called()
     assert {c.source_time for c in checkpoints if c.source_time is not None} == {
         datetime(2026, 1, 2, 3, 4, 6, 500000, tzinfo=timezone.utc)
     }
