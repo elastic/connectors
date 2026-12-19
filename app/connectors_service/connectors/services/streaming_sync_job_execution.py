@@ -32,6 +32,8 @@ class StreamingSyncJobExecutionService(JobExecutionService):
         self._job_tasks = {}
         # The claims that failed in a row and the time of the next attempt, by job id.
         self._failed_claims = {}
+        # Since when a job waits for the run this service still has of it, by job id.
+        self._waiting_for_run = {}
 
     @cached_property
     def display_name(self):
@@ -91,7 +93,8 @@ class StreamingSyncJobExecutionService(JobExecutionService):
     async def _jobs_to_run(self, connector_ids):
         async for sync_job in self.sync_job_index.streaming_jobs(connector_ids):
             if sync_job.status in CLAIMABLE:
-                yield sync_job
+                if not self._old_run_holds(sync_job):
+                    yield sync_job
                 continue
             if (
                 sync_job.status.value not in RUNNING_STATUSES
@@ -107,6 +110,29 @@ class StreamingSyncJobExecutionService(JobExecutionService):
                 continue
             sync_job.log_info("Taking over a streaming sync that stopped reporting")
             yield sync_job
+
+    def _old_run_holds(self, sync_job):
+        """A job that can be claimed again waits until the run this service has of it ended, for the takeover timeout at most.
+
+        That run still reads the source, and the next one fails on what it holds there, such as a replication slot.
+        """
+        task = self._job_tasks.get(sync_job.id)
+        if task is None or task.done():
+            self._waiting_for_run.pop(sync_job.id, None)
+            return False
+        since, waited_for = self._waiting_for_run.get(sync_job.id, (None, None))
+        if waited_for is not task:
+            since = time.monotonic()
+            self._waiting_for_run[sync_job.id] = (since, task)
+        if time.monotonic() - since >= streaming_takeover_timeout(self.service_config):
+            sync_job.log_warning(
+                "The run this service has of the streaming sync has not ended, starting the next one next to it"
+            )
+            return False
+        sync_job.log_debug(
+            "The streaming sync can be claimed again, waiting for the run of this service to end"
+        )
+        return True
 
     async def _sync(self, sync_job):
         # Ending a canceled job writes no document, so it does not wait for a content sync.
