@@ -175,6 +175,14 @@ class MSSQLQueries(Queries, SqlQueries):
         """Query to get the seconds since the capture job last scanned the transaction log, NULL when it never did since the server started"""
         return "SELECT DATEDIFF(second, MAX(end_time), GETDATE()) FROM sys.dm_cdc_log_scan_sessions"
 
+    def capture_scans(self):
+        """Query to get the seconds since the capture job last ended a log scan, and since it last ended one that found nothing to capture"""
+        return (
+            "SELECT DATEDIFF_BIG(millisecond, MAX(end_time), GETDATE()), "
+            "DATEDIFF_BIG(millisecond, MAX(CASE WHEN empty_scan_count > 0 THEN end_time END), GETDATE()) "
+            "FROM sys.dm_cdc_log_scan_sessions WHERE session_id > 0"
+        )
+
     def cdc_changes(self, capture_instance, columns, limit, position, to_lsn):
         """Query to get one page of a change table after a position, in the order the changes were made.
 

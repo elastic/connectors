@@ -105,7 +105,7 @@ In command order the result is the rows 2, 3 and 4. In `__$seqval` order, which 
 
 ### The poll loop
 
-Every `cdc_poll_interval` seconds (default 2) the stream reads `sys.fn_cdc_get_max_lsn()`. Nothing else happens while no table is behind that LSN, so an idle database costs one small statement per poll. Otherwise one round follows:
+Every `cdc_poll_interval` seconds (default 2) the stream reads `sys.fn_cdc_get_max_lsn()`, and when the user may see the capture job, when it last scanned the log (see [Lag](#lag)). Nothing else happens while no table is behind that LSN, so an idle database costs two small statements per poll. Otherwise one round follows:
 
 1. Read the capture instances of the schema (one statement).
 2. For every streamed table, read the pages of its change table up to that LSN (one statement for a table without changes).
@@ -168,11 +168,22 @@ The check is made when the job starts, in every round, and again after reading, 
 
 The lag has two parts: the capture job scans the log every 5 seconds by default (`pollinginterval` of the capture job), and the stream polls every `cdc_poll_interval` seconds. With the defaults a change is in the index between about 1 and 8 seconds after its commit.
 
+**What `sync_health` says.** A table that is at the last captured LSN has everything its change table has. Whether the change table has everything that was committed depends on the capture job, so every poll also reads `sys.dm_cdc_log_scan_sessions`:
+
+| The capture job | `caught_up` | `source_time`, from which the lag is computed |
+| --- | --- | --- |
+| ended a scan that found nothing to capture in the last 20 seconds, and no scan after it | `true` | when that scan ended |
+| last found nothing to capture longer ago: it is stopped, SQL Server Agent is not running, or it scans less often than every 20 seconds | `false` | when that scan ended, so the lag grows for as long as nothing is scanned |
+| last ended a scan that captured transactions, so the log may have more | `false` | the commit time of the last captured transaction |
+| has not scanned since the server started | `false` | the commit time of the last captured transaction |
+
+While rows are written, the lag is therefore a few seconds and the stream is caught up again after the first scan that finds nothing, 5 seconds later with the defaults. This needs `VIEW DATABASE STATE`. Without it the stream can't see the capture job, takes the change tables for complete and reports `caught_up` and no lag also while the capture job is stopped.
+
 ### The capture job and SQL Server Agent
 
 CDC only captures while its capture job runs, and the job is run by SQL Server Agent. When it does not run, no error occurs anywhere: the change tables just stop growing. The changes are not lost, since the transaction log keeps them until the job has processed them.
 
-A streaming job therefore does not fail. Every minute it reads the time of the last log scan from `sys.dm_cdc_log_scan_sessions`, and logs a warning with the remedy when the last scan is older than 5 minutes or there was none since the server started. This needs `VIEW DATABASE STATE`. Without that permission the job logs once that it cannot report a stopped capture job.
+A streaming job therefore does not fail. It is not caught up and its lag grows from the last scan of the capture job, see [Lag](#lag), so `sync_health` reports `lagging` once the lag passes `service.streaming_lag_warning_threshold`. Every minute it also logs a warning with the remedy when the last scan is older than 5 minutes or there was none since the server started. Both need `VIEW DATABASE STATE`. Without that permission the job logs once that it cannot report a stopped capture job.
 
 ## Server requirements and permissions
 
@@ -200,7 +211,7 @@ Permissions of the connector's user:
 | --- | --- |
 | `SELECT` on the tables, as before | Full and incremental syncs |
 | `GRANT SELECT ON SCHEMA::cdc TO [user]` | Reading `cdc.change_tables`, `cdc.captured_columns` and the change tables. Without it full syncs store no position and a streaming job fails with this command in its error |
-| `GRANT VIEW DATABASE STATE TO [user]` | Optional: the warning about a capture job that does not run |
+| `GRANT VIEW DATABASE STATE TO [user]` | Optional, recommended: lag and `caught_up` that include the capture job, and the warning about a capture job that does not run |
 
 `db_datareader` includes the first two. The connector never writes to the database and creates nothing in it.
 
@@ -229,7 +240,7 @@ Turn streaming on as described in [Streaming syncs](../STREAMING.md): set `sched
 | CDC is disabled for a table, or the table is dropped | `StreamingResyncRequired` in the next round | Run a full sync, which also removes the documents of a dropped table |
 | The user loses `SELECT` on a streamed table | The job fails with "may not read table" and starts again with its delay. The capture instance still exists, so the position of the table is kept | Grant `SELECT` on the table. Streaming continues from the position, no full sync is needed while the change table still has the changes |
 | "Deconflicted document ids" was changed | `StreamingResyncRequired` for every streamed table when the next job starts | Run a full sync, which indexes every row under its new id and deletes the documents with the old ids, see [document-ids.md](document-ids.md#changing-it) |
-| The capture job or SQL Server Agent is not running | The job keeps running and applies nothing. A warning every minute, if the user has `VIEW DATABASE STATE` | Start the Agent, `EXEC sys.sp_cdc_start_job`. The stream catches up, nothing is lost |
+| The capture job or SQL Server Agent is not running | The job keeps running and applies nothing. If the user has `VIEW DATABASE STATE`: `caught_up` is `false`, the lag grows, and a warning is logged every minute after 5 minutes | Start the Agent, `EXEC sys.sp_cdc_start_job`. The stream catches up, nothing is lost |
 | A column was added | The stream continues and indexes the column as `null`, with a warning | Create a second capture instance, see [Schema changes](#schema-changes) |
 | The old capture instance is dropped before the stream reached the new one | `StreamingResyncRequired` | Run a full sync. Wait for the log line about the switch next time |
 | The primary key of a table is dropped, or a capture instance does not capture it | The job fails with a message that names the table | Restore the key or create a capture instance with all columns |
@@ -314,7 +325,7 @@ Not run: everything a campaign would add, such as kills at chosen points, failov
 - The lag in the logs is measured against the last captured transaction of the database, not per table.
 - An idle database does not move the position, since there is no new LSN. The position stays valid because the cleanup job does not remove the last captured LSN.
 - A change table row without `__$command_id`, written by a SQL Server version that predates the column, fails the job.
-- The framework limits of [streaming syncs](../STREAMING.md) apply: takeover of a killed job after `service.streaming_takeover_timeout` (60 seconds), and what [operations.md](operations.md#what-remains) lists for a worker whose job was taken over. The lag in `sync_health` is the lag behind the change tables, a stopped capture job does not show in it.
+- The framework limits of [streaming syncs](../STREAMING.md) apply: takeover of a killed job after `service.streaming_takeover_timeout` (60 seconds), and what [operations.md](operations.md#what-remains) lists for a worker whose job was taken over. Without `VIEW DATABASE STATE` the lag in `sync_health` is the lag behind the change tables, and a stopped capture job does not show in it.
 
 ## Alternatives rejected
 

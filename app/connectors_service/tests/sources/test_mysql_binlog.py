@@ -5,7 +5,7 @@
 #
 import asyncio
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, Mock, patch
 from zoneinfo import ZoneInfo
 
@@ -22,9 +22,11 @@ from pymysqlreplication.event import (
     XAPrepareEvent,
     XidEvent,
 )
+from pymysqlreplication.packet import BinLogPacketWrapper
 from pymysqlreplication.row_event import (
     DeleteRowsEvent,
     PartialUpdateRowsEvent,
+    RowsEvent,
     TableMapEvent,
     UpdateRowsEvent,
     WriteRowsEvent,
@@ -177,7 +179,8 @@ class FixedTimeZone:
 
 
 def convert(column_, value, source=None, time_zone=None):
-    return converter(column_, time_zone or FixedTimeZone(0))(value, source)
+    convert_ = converter(column_, time_zone or FixedTimeZone(0))
+    return value if convert_ is None else convert_(value, source)
 
 
 def test_values_become_what_a_select_returns():
@@ -229,6 +232,74 @@ def test_dates_the_client_can_not_represent_are_zero_dates():
     )
     assert convert(datetime_column, None, NONE_SOURCE.NULL) is None
     assert convert(datetime_column, datetime(2026, 1, 2)) == datetime(2026, 1, 2)
+
+
+class TimePacket:
+    read_int_be_by_size = BinLogPacketWrapper.read_int_be_by_size
+    read_int24_be = BinLogPacketWrapper.read_int24_be
+
+    def __init__(self, data):
+        self.data = data
+
+    def read(self, size):
+        data, self.data = self.data[:size], self.data[size:]
+        return data
+
+
+def decoded_time(text, fsp):
+    """What the client decodes from the bytes MySQL writes to a row image for a TIME(fsp) value."""
+    negative = text.startswith("-")
+    clock, _, fraction = text.lstrip("-").partition(".")
+    hours, minutes, seconds = (int(part) for part in clock.split(":"))
+    microseconds = int(fraction.ljust(6, "0")[:fsp].ljust(6, "0"))
+    packed = ((hours << 12 | minutes << 6 | seconds) << 24) + microseconds
+    packed = -packed if negative else packed
+    size = (fsp + 1) // 2
+    unit = 10 ** (6 - 2 * size)
+    fraction_part = (
+        -((-packed % (1 << 24)) // unit) if negative else microseconds // unit
+    )
+    event = RowsEvent.__new__(RowsEvent)
+    event.packet = TimePacket(
+        (0x800000 + (packed >> 24)).to_bytes(3, "big")
+        + fraction_part.to_bytes(size, "big", signed=True)
+    )
+    return event._RowsEvent__read_time2(column(FIELD_TYPE.TIME2, fsp=fsp))
+
+
+@pytest.mark.parametrize(
+    "text, fsp",
+    [
+        ("-12:34:56.789", 3),
+        ("-12:34:56.8", 1),
+        ("-12:34:56.79", 2),
+        ("-12:34:56.7891", 4),
+        ("-12:34:56.78912", 5),
+        ("-12:34:56.789123", 6),
+        ("-00:00:00.000001", 6),
+        ("-838:59:58.999999", 6),
+        ("-00:59:59.9", 1),
+        ("-01:00:00.000", 3),
+        ("-838:59:59", 0),
+        ("12:34:56.789123", 6),
+        ("00:00:00.999999", 6),
+        ("00:00:00.5", 1),
+    ],
+)
+def test_times_with_a_fraction_are_what_a_select_returns(text, fsp):
+    time_column = column(FIELD_TYPE.TIME2, fsp=fsp)
+    clock, _, fraction = text.lstrip("-").partition(".")
+    hours, minutes, seconds = (int(part) for part in clock.split(":"))
+    expected = timedelta(
+        hours=hours,
+        minutes=minutes,
+        seconds=seconds,
+        microseconds=int(fraction.ljust(6, "0")),
+    )
+    expected = -expected if text.startswith("-") else expected
+
+    assert convert(time_column, decoded_time(text, fsp)) == expected
+    assert convert(time_column, None) is None
 
 
 def test_timestamps_are_in_the_time_zone_of_the_session():

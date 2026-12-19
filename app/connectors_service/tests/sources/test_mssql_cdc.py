@@ -120,6 +120,8 @@ class FakeCdcDatabase(FakeDatabase):
         self.sees_capture_job = True
         self.capture_job_runs = True
         self.seconds_since_scan = 1
+        # Seconds since the capture job last ended a scan, and since it last ended one that found nothing.
+        self.scans = (1.0, 1.0)
         self.instances = {}
         self.modified = {}
         self.log_lsn = 100
@@ -295,6 +297,9 @@ class FakeCdcDatabase(FakeDatabase):
 
     async def seconds_since_capture_scan(self):
         return self.seconds_since_scan
+
+    async def capture_scans(self):
+        return self.scans
 
     async def _page(self, query, parameters=None):
         limit, columns, name, where = CHANGES.match(query).groups()
@@ -1322,6 +1327,8 @@ def test_change_data_capture_queries():
     assert "sys.fn_cdc_get_max_lsn()" in queries.cdc_max_lsn()
     assert "sys.fn_cdc_map_lsn_to_time" in queries.cdc_max_lsn()
     assert "sys.dm_cdc_log_scan_sessions" in queries.seconds_since_capture_scan()
+    assert "empty_scan_count > 0" in queries.capture_scans()
+    assert "session_id > 0" in queries.capture_scans()
 
 
 async def test_streaming_fails_when_a_capture_instance_lacks_the_primary_key(
@@ -1822,6 +1829,20 @@ async def test_client_reads_access_to_change_data_capture():
     assert await client.seconds_since_capture_scan() == 42
 
 
+@pytest.mark.parametrize(
+    "result, expected",
+    [
+        ((1500, 6250), (1.5, 6.25)),
+        ((2000, None), (2.0, None)),
+        ((None, None), (None, None)),
+    ],
+)
+async def test_client_reads_the_scans_of_the_capture_job(result, expected):
+    client = mssql_client([[result]])
+
+    assert await client.capture_scans() == expected
+
+
 async def test_streaming_checkpoints_of_a_table_that_is_caught_up_have_the_server_time(
     es, sync, database, orders
 ):
@@ -1839,7 +1860,113 @@ async def test_streaming_checkpoints_of_a_table_that_is_caught_up_have_the_serve
         await until(lambda: any(c.source_time is not None for c in checkpoints))
         await stop(task)
 
-    # The commit time of the last captured LSN plus the time since then, on the clock of the server.
+    # The clock of the server when the capture job last found nothing to capture, one second before the poll.
+    assert {c.source_time for c in checkpoints if c.source_time is not None} == {
+        datetime(2026, 1, 2, 3, 4, 5, 500000, tzinfo=timezone.utc)
+    }
+
+
+async def collected_checkpoints(sync, done):
+    checkpoints = []
+    make_position = MSSQLDataSource._cdc_position
+
+    def collect(self):
+        checkpoints.append(make_position(self))
+        return checkpoints[-1]
+
+    with patch.object(MSSQLDataSource, "_cdc_position", collect):
+        _, task = sync.start()
+        await until(lambda: done(checkpoints))
+        await stop(task)
+    return checkpoints
+
+
+async def test_streaming_is_not_caught_up_while_the_capture_job_does_not_scan(
+    es, sync, database, orders
+):
+    await sync.full()
+    database.insert("orders", row(4))
+    # The job was stopped 45 seconds ago, rows written since then are in no change table.
+    database.scans = (45.0, 45.0)
+
+    checkpoints = await collected_checkpoints(
+        sync, lambda found: any(c.source_time is not None for c in found)
+    )
+
+    assert "xe_dbo_orders_4" in es.docs
+    assert not any(c.caught_up for c in checkpoints)
+    # The last captured transaction was committed after that scan, which the fake server allows.
+    assert {c.source_time for c in checkpoints if c.source_time is not None} == {
+        datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    }
+
+
+async def test_capture_job_that_stopped_dates_the_stream_at_its_last_empty_scan():
+    committed_at = datetime(2026, 1, 2, 3, 0, 0, tzinfo=timezone.utc)
+    async with create_source(MSSQLDataSource, database="xe", schema="dbo") as source:
+        source._sees_capture_job = True
+        source.mssql_client.capture_scans = AsyncMock(return_value=(45.0, 45.0))
+
+        # The clock of the server is 03:05:00, the capture job last found the log empty at 03:04:15.
+        assert await source._captured_until(committed_at, 300) == (
+            datetime(2026, 1, 2, 3, 4, 15, tzinfo=timezone.utc),
+            False,
+        )
+
+        source.mssql_client.capture_scans = AsyncMock(return_value=(3.0, 3.0))
+        assert await source._captured_until(committed_at, 300) == (
+            datetime(2026, 1, 2, 3, 4, 57, tzinfo=timezone.utc),
+            True,
+        )
+
+
+async def test_streaming_is_not_caught_up_after_a_scan_that_captured_transactions(
+    es, sync, database, orders
+):
+    await sync.full()
+    database.insert("orders", row(4))
+    # The last scan ended a second ago with transactions, the log was last found empty 8 seconds ago.
+    database.scans = (1.0, 8.0)
+
+    checkpoints = await collected_checkpoints(
+        sync, lambda found: any(c.source_time is not None for c in found)
+    )
+
+    assert not any(c.caught_up for c in checkpoints)
+    # The last captured transaction was committed after the log was last found empty.
+    assert {c.source_time for c in checkpoints if c.source_time is not None} == {
+        datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    }
+
+
+async def test_streaming_is_not_caught_up_before_the_first_scan_since_the_server_started(
+    es, sync, database, orders
+):
+    await sync.full()
+    database.scans = (None, None)
+
+    checkpoints = await collected_checkpoints(
+        sync, lambda found: any(c.source_time is not None for c in found)
+    )
+
+    assert not any(c.caught_up for c in checkpoints)
+    assert {c.source_time for c in checkpoints if c.source_time is not None} == {
+        datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    }
+
+
+async def test_streaming_takes_the_change_tables_for_complete_without_permission_to_see_the_capture_job(
+    es, sync, database, orders
+):
+    await sync.full()
+    database.sees_capture_job = False
+    database.capture_scans = AsyncMock()
+
+    checkpoints = await collected_checkpoints(
+        sync, lambda found: any(c.caught_up for c in found)
+    )
+
+    database.capture_scans.assert_not_called()
     assert {c.source_time for c in checkpoints if c.source_time is not None} == {
         datetime(2026, 1, 2, 3, 4, 6, 500000, tzinfo=timezone.utc)
     }
