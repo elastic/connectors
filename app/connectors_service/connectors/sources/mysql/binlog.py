@@ -1028,9 +1028,18 @@ class BinlogTranslator:
             sum(transaction.rows for transaction in held) > self._max_rows
             or sum(transaction.size for transaction in held) > self._max_bytes
         ):
+            limits = f"{self._max_rows} rows or {self._max_bytes // (1024 * 1024)} MB of binlog events, prepared XA transactions included"
+            if self._before_snapshot():
+                # A full sync would store a position after this transaction again, and the stream would read it again from there.
+                msg = (
+                    f"A transaction from before the last full sync changed more rows of the streamed tables than the stream holds in memory until it commits ({limits}). "
+                    "The stream reads the last transactions before the position of a full sync again, so another full sync does not get past it. "
+                    "Raise 'Rows of a transaction held by streaming syncs' above the rows of that transaction, streaming then continues from its position. "
+                    "Or run FLUSH BINARY LOGS on the server and then a full sync."
+                )
+                raise BinlogError(msg)
             msg = (
-                f"a transaction changed more rows of the streamed tables than the stream holds in memory until it commits "
-                f"({self._max_rows} rows or {self._max_bytes // (1024 * 1024)} MB of binlog events, prepared XA transactions included). "
+                f"a transaction changed more rows of the streamed tables than the stream holds in memory until it commits ({limits}). "
                 "Change fewer rows per transaction or raise 'Rows of a transaction held by streaming syncs'"
             )
             raise BinlogResyncRequired(msg)
