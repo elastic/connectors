@@ -5,10 +5,18 @@
 #
 
 import os
+from unittest.mock import Mock
 
 import pytest
 
-from connectors.config import _nest_configs, add_defaults, load_config
+from connectors.config import (
+    _nest_configs,
+    add_defaults,
+    idle_job_timeout,
+    load_config,
+    streaming_pause_retention,
+    streaming_takeover_timeout,
+)
 
 HERE = os.path.dirname(__file__)
 FIXTURES_DIR = os.path.abspath(os.path.join(HERE, "fixtures"))
@@ -169,6 +177,37 @@ def test_service_lifecycle_intervals_are_consistent():
     assert service["preflight_idle"] >= 1
     assert service["max_concurrent_content_syncs"] >= 1
     assert 0 < service["max_file_download_size"] <= 1024**3
+
+
+def test_job_timeouts_have_defaults_and_a_minimum():
+    assert streaming_takeover_timeout({}) == 60
+    assert idle_job_timeout({}) == 300
+    assert streaming_takeover_timeout({"streaming_takeover_timeout": 12.5}) == 12.5
+    assert idle_job_timeout({"idle_job_timeout": 90}) == 90
+    # Below these a report that is a little late already costs the job.
+    assert streaming_takeover_timeout({"streaming_takeover_timeout": 1}) == 5
+    assert idle_job_timeout({"idle_job_timeout": 10}) == 60
+
+
+def test_pause_retention_of_a_connector_overrides_the_service_setting():
+    def connector(**streaming):
+        return Mock(streaming_sync_scheduling=streaming)
+
+    assert streaming_pause_retention({}) == 86400
+    assert streaming_pause_retention({"streaming_pause_retention": 600}) == 600
+    assert streaming_pause_retention({}, connector(enabled=False)) == 86400
+    assert (
+        streaming_pause_retention(
+            {"streaming_pause_retention": 600}, connector(pause_retention=0)
+        )
+        == 0
+    )
+    assert (
+        streaming_pause_retention(
+            {"streaming_pause_retention": 600}, connector(pause_retention="soon")
+        )
+        == 600
+    )
 
 
 def test_waiting_for_changes_is_on_by_default():

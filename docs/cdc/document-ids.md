@@ -116,6 +116,7 @@ A source lists the fields that get another value than their default in a connect
 Changing the setting changes document ids. It costs one full sync of everything the connector syncs, and until that sync completes the index has documents with both ids.
 
 1. Incremental syncs fail with `'Deconflicted document ids' is on and no full sync has completed with that setting`. They index nothing.
+2. The streaming job is suspended, as for every changed setting its position depends on. Its position is cleared and its streams wait for a snapshot. It streams again after a full sync.
 3. Nothing starts a full sync for this. The next scheduled one, or one that is started by hand, reads every row and writes it under its new id. An interrupted full sync from before the change is not continued. When it completes it deletes the documents it did not write, which are the ones with the old ids, in the streams it read to their end. It stores new positions, for PostgreSQL in a new replication slot with a new snapshot. A warning in its log says that the ids change.
 4. Streaming starts again by itself when `scheduling.streaming.enabled` is set. Incremental syncs work again.
 

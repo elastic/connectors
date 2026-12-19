@@ -20,7 +20,6 @@ from connectors.es.index import DocumentNotFoundError
 from connectors.es.index_watcher import IndexWatcher
 from connectors.protocol import (
     DataSourceError,
-    JobStatus,
     JobTriggerMethod,
     JobType,
     ServiceTypeNotConfiguredError,
@@ -1104,96 +1103,45 @@ async def test_state_is_kept_when_the_poll_fails(
     assert set(service._data_source_checks) == {"1"}
 
 
-def streaming_connector(
-    position=None, last_sync_status=JobStatus.COMPLETED, selected_streams=None
+@pytest.mark.asyncio
+@patch("connectors.services.job_scheduling.get_source_klass")
+async def test_streaming_that_is_turned_off_is_acted_on_while_scheduling_waits_after_an_error(
+    get_source_klass_mock, connector_index_mock, set_env
 ):
+    source_klass = Mock(streaming_sync_enabled=True)
+    source_klass.return_value.streaming_unavailable = None
+    get_source_klass_mock.return_value = source_klass
     connector = mock_connector(service_type="fake_streaming")
-    connector.id = "1"
-    connector.selected_streams = selected_streams
     connector.streaming_sync_scheduling = {"enabled": True}
-    connector.last_sync_status = last_sync_status
-    connector.sync_cursor = {
-        "checkpoint": {
-            "streams": [{"stream": "t", "state": position, "complete": True}]
-        }
-    }
-    return connector
-
-
-async def keep_streaming_alive(connector, sync_job_index_mock, streaming_job_exists):
-    sync_job_index_mock.streaming_sync_exists = AsyncMock(
-        return_value=streaming_job_exists
+    connector.selected_streams = None
+    connector.heartbeat.side_effect = Exception("write refused")
+    connector_index_mock.supported_connectors.return_value = AsyncIterator(
+        [connector], reusable=True
     )
-    sync_job_index_mock.content_sync_waiting_or_running = AsyncMock(return_value=False)
-    service = JobSchedulingService(load_config(CONFIG_FILE))
-    service.sync_job_index = sync_job_index_mock
-    await service._keep_streaming_sync_alive(connector)
+    service = create_service(JobSchedulingService, config_file=CONFIG_FILE)
+    service.idling = 3
+    service.idling_after_error = 30
+    service.source_list = {"fake_streaming": "tests.fake_sources:FakeSource"}
+    service._manage_streaming_sync = AsyncMock()
+    turned_off = {"id": "1", "scheduling": {"streaming": {"enabled": False}}}
 
+    stop_after_polls(service, 2)
+    await service.run()
 
-@pytest.mark.asyncio
-async def test_streaming_sync_is_created_after_a_full_sync_stored_a_position(
-    sync_job_index_mock, set_env
-):
-    connector = streaming_connector(position={"offset": 1})
-    await keep_streaming_alive(connector, sync_job_index_mock, False)
+    assert connector.prepare.await_count == 1
+    service._manage_streaming_sync.assert_not_awaited()
 
-    sync_job_index_mock.create.assert_awaited_once_with(
-        connector=connector,
-        trigger_method=JobTriggerMethod.SCHEDULED,
-        job_type=JobType.STREAMING,
+    connector.streaming_sync_scheduling = {"enabled": False}
+    assert service._streaming_settings_changed(turned_off)
+    stop_after_polls(service, 3)
+    await service.run()
+
+    # The connector is still left alone, only its streaming sync is looked after, once.
+    assert connector.prepare.await_count == 1
+    service._manage_streaming_sync.assert_awaited_once()
+    assert service._manage_streaming_sync.await_args.args == (
+        connector,
+        source_klass,
+        None,
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "selected_streams, created",
-    [
-        (None, True),
-        ([], False),
-        ([{"name": "t", "sync_mode": "streaming"}], True),
-        ([{"name": "t", "sync_mode": "full"}], False),
-    ],
-)
-async def test_streaming_sync_is_only_created_for_a_selection_with_a_streaming_stream(
-    sync_job_index_mock, selected_streams, created, set_env
-):
-    connector = streaming_connector(
-        position={"offset": 1}, selected_streams=selected_streams
-    )
-    await keep_streaming_alive(connector, sync_job_index_mock, False)
-
-    assert sync_job_index_mock.create.await_count == int(created)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "position, last_sync_status, streaming_job_exists",
-    [
-        (None, JobStatus.COMPLETED, False),
-        ({"offset": 1}, JobStatus.ERROR, False),
-        ({"offset": 1}, JobStatus.COMPLETED, True),
-    ],
-)
-async def test_streaming_sync_is_not_created(
-    sync_job_index_mock, position, last_sync_status, streaming_job_exists, set_env
-):
-    connector = streaming_connector(position, last_sync_status)
-    await keep_streaming_alive(connector, sync_job_index_mock, streaming_job_exists)
-
-    sync_job_index_mock.create.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_scheduling_a_connector_remembers_its_streaming_settings(set_env):
-    connector = streaming_connector()
-    connector.selected_streams = [
-        {"name": "orders", "sync_mode": "streaming", "cursor_field": "updated_at"},
-        {"name": "users", "sync_mode": "full"},
-    ]
-    connector.prepare = AsyncMock(side_effect=DocumentNotFoundError())
-    service = JobSchedulingService(load_config(CONFIG_FILE))
-    service.running = True
-
-    await service._schedule(connector)
-
-    assert service._streaming_settings == {"1": (True, [("orders", "updated_at")])}
+    assert not service._streaming_settings_changed(turned_off)

@@ -36,6 +36,7 @@ from connectors_sdk.source import (
     Checkpoint,
     ConfigurableFieldValueError,
     StreamingResyncRequired,
+    StreamPosition,
 )
 from pymongo import AsyncMongoClient
 from pymongo.errors import OperationFailure
@@ -123,6 +124,21 @@ def _resume_token(stored):
     }
 
 
+def _token_timestamp(token):
+    """The cluster time a resume token stands for.
+
+    A version 1 or 2 token starts with the type byte of a timestamp, its seconds and its increment.
+    Without changes the server returns the token of the newest oplog entry it scanned.
+    """
+    data = token.get("_data") if isinstance(token, dict) else None
+    if not isinstance(data, str) or not data.startswith("82") or len(data) < 18:
+        return None
+    try:
+        return Timestamp(int(data[2:10], 16), int(data[10:18], 16))
+    except ValueError:
+        return None
+
+
 class MajorityReadConcernUnavailable(Exception):
     def __init__(self):
         super().__init__(
@@ -140,6 +156,7 @@ class MongoDataSource(BaseDataSource):
     advanced_rules_enabled = True
     checkpointing_enabled = True
     streaming_sync_enabled = True
+    position_safe_fields = ("password",)
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
@@ -532,6 +549,8 @@ class MongoDataSource(BaseDataSource):
                 stream,
                 "no full sync stored a change stream position, which needs a collection on a replica set or a sharded cluster",
             )
+        # Without a saved position the stream starts where the full sync read the collection.
+        state = self.streaming_position() or state
         cluster_time = state.get("cluster_time")
         db = self.get_client()[self.configuration["database"]]
         collection = db[self.configuration["collection"]]
@@ -565,8 +584,8 @@ class MongoDataSource(BaseDataSource):
                     >= CHANGE_STREAM_IDLE_CHECKPOINT_SECONDS
                 )
                 if idle or unsaved_changes >= CHANGE_STREAM_CHECKPOINT_CHANGES:
-                    yield Checkpoint(
-                        stream, {"resume_token": _stored_token(token)}, complete=True
+                    yield StreamPosition(
+                        {"resume_token": _stored_token(token)},
                     )
                     unsaved_changes = 0
                     last_checkpoint = time.monotonic()

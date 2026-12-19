@@ -35,6 +35,7 @@ class MyDataSource(BaseDataSource):
 - An incremental sync must implement `get_docs_incrementally` and yields checkpoints the same way.
 - `self.synced_streams()` returns the checkpoints of the last sync by stream. A full sync uses it to decide about a stream it no longer reads: a complete checkpoint has its documents deleted, an incomplete one keeps them. This also holds when the sync reads no stream at all, for example with an [empty stream selection](DISCOVERY.md#connector-document): the SQL sources then delete the documents of every stream.
 - `self._sync_cursor` still works and is written when a sync completes.
+- `can_continue_full_sync()` is asked before a full sync continues an interrupted one. A source returns `False` when what it read before the interruption can no longer be completed into a consistent copy. The full sync then starts over with a new snapshot.
 
 A checkpoint covers everything yielded before it, in all streams. Yield one per page, not per document.
 
@@ -52,7 +53,7 @@ A full sync of a checkpointing source is a snapshot. It writes every document it
 
 The next full sync resumes an unfinished snapshot when the job has the same configuration, sync rules and pipeline settings, and writes to the same [destination index](#destination-index). Otherwise it starts a new snapshot and rewrites everything. Set `elasticsearch.bulk.checkpoint.resume: false` to always start a new one, for example after changing the ingest pipeline itself.
 
-Documents written by an incremental sync while a snapshot is unfinished get its snapshot id too. Without an unfinished snapshot an incremental sync sets `_sync_snapshot` to `none`, so every document a checkpointing source writes has the field.
+Documents written by an incremental sync while a snapshot is unfinished get its snapshot id too. Without an unfinished snapshot an incremental or streaming sync sets `_sync_snapshot` to `none`, so every document a checkpointing source writes has the field.
 
 ## Destination index
 
@@ -61,15 +62,19 @@ Checkpoints belong to the index they were saved for. They are stored with the co
 - a full sync starts a new snapshot and reads everything,
 - an incremental sync gets no checkpoints, so `self.checkpoint(stream)` returns `None` for every stream, as in the first sync of a connector.
 
-`self.synced_streams()` is empty in both, because the index has no documents of an earlier sync.
+`self.synced_streams()` is empty in both, because the index has no documents of an earlier sync. The id of the last completed full sync is dropped with the checkpoints, so a streaming job takes no snapshots from the cursor until a full sync completed on the new index.
+
+The position of a streaming sync is not in `sync_cursor`. It is on the streaming job document `<connector id>-streaming`, and every stream entry there names the destination of the full sync it starts from in `start_position.destination`. A streaming job that is claimed for an index with another destination fails once with "Run a full sync": its `position` is cleared and its streams go back to `snapshot: pending`, and it is not started again until a full sync completed on the new index. See [Another index](STREAMING.md#another-index).
 
 If the index name is an alias, the UUIDs of all its indices count, so pointing the alias to another index or adding an index to it drops the checkpoints. The same goes for the backing indices of a data stream, which change on every rollover.
 
-A sync that creates the index saves its checkpoints for the index it created. If Elasticsearch returns no UUID for an index, checkpoints are never reused. A sync that may not read the index fails before it loads the checkpoints and leaves them as they are.
+A sync that creates the index saves its checkpoints for the index it created. If Elasticsearch returns no UUID for an index, as Serverless does, the destination is the index name alone and checkpoints are never reused: every full sync starts a new snapshot and an incremental sync gets no checkpoints. A streaming sync does continue on such an index, see [Another index](STREAMING.md#another-index). A sync that may not read the index fails before it loads the checkpoints and leaves them as they are.
 
-The index is looked up when a sync starts. If it is replaced while a sync runs, that sync does not notice and the next one drops the checkpoints.
+The index is looked up when a sync starts, and when a streaming job is claimed. If it is replaced while a sync runs, that sync does not notice and the next one drops the checkpoints.
 
-Only checkpoints are bound to the index. What a source keeps in `self._sync_cursor` is passed on as before.
+The destination is part of the checkpoint state, so it is saved with the write that saves the checkpoints. A worker that lost its job can't change it, see [Jobs that lost their worker](#jobs-that-lost-their-worker).
+
+Only checkpoints and the streaming position are bound to the index. What a source keeps in `self._sync_cursor` is passed on as before. What streaming left on the backend, such as a replication slot, stays until the full sync on the new index and the streaming sync after it replace it, or until streaming is turned off.
 
 ## Deleting documents
 
@@ -99,6 +104,10 @@ An incremental sync deletes one kind of document: when the source yields a docum
 If Elasticsearch finally rejects a write, and the sync stays below the `error_monitor` thresholds, the checkpoint moves past it. One bad document can't block a sync forever, but an incremental sync does not try it again until it changes or a full sync runs. The rejection is logged and counted in `bulk_item_responses.result_errors`.
 
 The previous copy of that document is never deleted by the snapshot. The same goes for documents that were dropped for their size, dropped by the ingest pipeline or whose download failed. Their ids are stored with the snapshot. Above 10000 ids, or when no document in the index has the snapshot id although documents were written, the snapshot deletes nothing.
+
+## Jobs that lost their worker
+
+A sync of a checkpointing source stores a `worker_id` on its job and reports with it. When the job cleanup failed the job, because it did not report for `service.idle_job_timeout` seconds, a worker that comes back stops: it starts no bulk request once its last report is half that time old, its writes carry a version that a later sync outranks, and it can no longer save checkpoints. [cdc/operations.md](cdc/operations.md#write-path-fencing) describes the mechanism, which streaming syncs share.
 
 ## Stored state
 

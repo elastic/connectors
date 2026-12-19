@@ -217,6 +217,24 @@ async def test_update_by_script():
         index=index_name, id=doc_id, script=script
     )
 
+    await index.update_by_script(
+        doc_id,
+        script,
+        if_seq_no=3,
+        if_primary_term=1,
+        source_includes=["a"],
+        retry_on_conflict=5,
+    )
+    index.client.update.assert_awaited_with(
+        index=index_name,
+        id=doc_id,
+        script=script,
+        if_seq_no=3,
+        if_primary_term=1,
+        source_includes=["a"],
+        retry_on_conflict=5,
+    )
+
 
 @pytest.mark.asyncio
 async def test_get_all_docs_with_error(mock_responses, patch_logger, patch_sleep):

@@ -2307,7 +2307,7 @@ async def test_orphaned_idle_jobs(get_all_docs, set_env):
 @pytest.mark.asyncio
 @patch("connectors.protocol.SyncJobIndex.get_all_docs")
 async def test_idle_jobs(get_all_docs, set_env):
-    job = Mock()
+    job = streaming_job("idle", last_seen="2020-01-01T00:00:00Z")
     get_all_docs.return_value = AsyncIterator([job])
     config = load_config(CONFIG)
     connector_ids = [1, 2]
@@ -2573,39 +2573,6 @@ def test_property_as_datetime(indexed_timestamp, expected_datetime):
 
 
 @pytest.mark.asyncio
-@patch("connectors.protocol.SyncJobIndex.index")
-async def test_create_streaming_job_writes_the_document_when_the_api_rejects_the_type(
-    index_method, set_env
-):
-    index_method.return_value = {"_id": "job-id"}
-    connector = Mock()
-    connector.id = "id"
-    connector.index_name = "index_name"
-    connector.filtering.get_active_filter.transform_filtering.return_value = Filter()
-    connector.pipeline = Pipeline({})
-    sync_job_index = SyncJobIndex(elastic_config=load_config(CONFIG)["elasticsearch"])
-    sync_job_index.feature_use_connectors_api = True
-    unknown_type = ApiError("Unknown ConnectorSyncJobType", Mock(status=400), {})
-    sync_job_index.api.connector_sync_job_create = AsyncMock(side_effect=unknown_type)
-
-    job_id = await sync_job_index.create(
-        connector=connector,
-        trigger_method=JobTriggerMethod.ON_DEMAND,
-        job_type=JobType.STREAMING,
-    )
-
-    assert job_id == "job-id"
-    assert index_method.call_args.args[0]["job_type"] == "streaming"
-
-    with pytest.raises(ApiError):
-        await sync_job_index.create(
-            connector=connector,
-            trigger_method=JobTriggerMethod.ON_DEMAND,
-            job_type=JobType.FULL,
-        )
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "error, expected",
     [
@@ -2655,24 +2622,159 @@ async def test_streaming_job_queries(get_all_docs, set_env):
 
     get_all_docs.return_value = AsyncIterator([])
     assert not await sync_job_index.streaming_sync_running("1")
-    filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
+    filters = get_all_docs.call_args_list[-2].kwargs["query"]["bool"]["filter"]
     assert {"range": {"last_seen": {"gt": "now-60s"}}} in filters
 
     get_all_docs.return_value = AsyncIterator([])
-    assert not await sync_job_index.streaming_sync_exists("1")
+    assert not await sync_job_index.streaming_sync_running("1", threshold=10)
+    filters = get_all_docs.call_args_list[-2].kwargs["query"]["bool"]["filter"]
+    assert {"range": {"last_seen": {"gt": "now-10s"}}} in filters
 
-    stale = Mock()
-    get_all_docs.return_value = AsyncIterator([stale])
-    assert [job async for job in sync_job_index.stale_streaming_jobs(["1"])] == [stale]
-    filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
-    assert {"range": {"last_seen": {"lte": "now-60s"}}} in filters
-    assert {"terms": {"connector.id": ["1"]}} in filters
 
-    get_all_docs.return_value = AsyncIterator([stale])
-    assert [job async for job in sync_job_index.stale_streaming_jobs(None)] == [stale]
-    filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
-    assert {"range": {"last_seen": {"lte": "now-60s"}}} in filters
-    assert not any("connector.id" in clause.get("terms", {}) for clause in filters)
+def seconds_ago(seconds):
+    return iso_utc(datetime.now(timezone.utc) - timedelta(seconds=seconds))
+
+
+@pytest.mark.asyncio
+@patch("connectors.protocol.SyncJobIndex.get_all_docs")
+async def test_job_is_left_to_a_worker_that_declared_a_longer_timeout(
+    get_all_docs, set_env
+):
+    """Services with different timeouts must not take a job from a worker that still holds its lease."""
+    sync_job_index = SyncJobIndex(elastic_config=load_config(CONFIG)["elasticsearch"])
+    sync_job_index.client = Mock()
+    sync_job_index.client.indices.refresh = AsyncMock()
+    patient = streaming_job("a", last_seen=seconds_ago(30), lease_timeout=120)
+    gone = streaming_job("b", last_seen=seconds_ago(300), lease_timeout=120)
+    undeclared = streaming_job("c", last_seen=seconds_ago(30))
+
+    get_all_docs.return_value = AsyncIterator([patient, gone, undeclared])
+    assert [job async for job in sync_job_index.idle_jobs(["1"], threshold=10)] == [
+        gone,
+        undeclared,
+    ]
+
+    get_all_docs.side_effect = [AsyncIterator([]), AsyncIterator([patient])]
+    assert await sync_job_index.streaming_sync_running("1", threshold=10)
+    get_all_docs.side_effect = [AsyncIterator([]), AsyncIterator([gone, undeclared])]
+    assert not await sync_job_index.streaming_sync_running("1", threshold=10)
+
+
+def test_job_without_a_report_is_abandoned():
+    assert streaming_job("a").abandoned(60)
+    assert streaming_job("a", last_seen=seconds_ago(61)).abandoned(60)
+    assert not streaming_job("a", last_seen=seconds_ago(30)).abandoned(60)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result, reported", [("updated", True), ("noop", False)])
+async def test_sync_job_report_tells_whether_the_worker_still_runs_the_job(
+    result, reported
+):
+    index = Mock()
+    index.update_by_script = AsyncMock(return_value={"result": result})
+    sync_job = SyncJob(elastic_index=index, doc_source={"_id": "1"})
+
+    assert await sync_job.report("worker-a", {"indexed_document_count": 3}) is reported
+
+    # Reports, the cancel API and the stream state of the job meet on the document.
+    assert index.update_by_script.await_args.kwargs["retry_on_conflict"] == 5
+    script = index.update_by_script.await_args.kwargs["script"]
+    assert "ctx._source.worker_id == params.worker_id" in script["source"]
+    assert "ctx.op = 'none'" in script["source"]
+    assert script["params"] == {
+        "worker_id": "worker-a",
+        "statuses": ["in_progress", "canceling"],
+        "doc": {"indexed_document_count": 3},
+    }
+
+
+@pytest.mark.asyncio
+async def test_sync_job_adopt_names_the_worker_of_a_claimed_job():
+    index = Mock()
+    index.update_by_script = AsyncMock()
+    sync_job = SyncJob(elastic_index=index, doc_source={"_id": "1"})
+
+    await sync_job.adopt("worker-a", write_epoch=4, lease_timeout=300)
+
+    assert index.update_by_script.await_args.kwargs["script"]["params"]["doc"] == {
+        "worker_id": "worker-a",
+        "write_epoch": 4,
+        "lease_timeout": 300,
+    }
+
+
+@pytest.mark.asyncio
+async def test_connector_write_epochs():
+    index = Mock()
+    index.update_by_script = AsyncMock(
+        return_value={
+            "result": "updated",
+            "get": {"_source": {"write_epoch_counter": 9}},
+        }
+    )
+    connector = Connector(elastic_index=index, doc_source={"_id": "1"})
+
+    assert await connector.reserve_write_epoch() == 9
+    kwargs = index.update_by_script.await_args.kwargs
+    assert kwargs["source_includes"] == ["write_epoch_counter"]
+    assert kwargs["retry_on_conflict"] == 5
+    assert kwargs["script"]["params"] == {"floor": 0, "step": 1}
+
+    assert await connector.register_write_epoch(9)
+    assert index.update_by_script.await_args.kwargs["script"]["params"] == {"epoch": 9}
+
+    index.update_by_script.return_value = {"result": "noop"}
+    assert not await connector.register_write_epoch(8)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result, saved", [("updated", True), ("noop", False)])
+async def test_update_sync_cursor_of_a_write_epoch(result, saved):
+    index = Mock()
+    index.update_by_script = AsyncMock(return_value={"result": result})
+    connector = Connector(elastic_index=index, doc_source={"_id": "1"})
+
+    assert await connector.update_sync_cursor(SYNC_CURSOR, write_epoch=3) is saved
+
+    script = index.update_by_script.await_args.kwargs["script"]
+    assert "write_epoch" in script["source"]
+    assert script["params"] == {"epoch": 3, "cursor": SYNC_CURSOR}
+
+
+def streaming_job(job_id, **source):
+    return SyncJob(elastic_index=Mock(), doc_source={"_id": job_id, "_source": source})
+
+
+@pytest.mark.asyncio
+async def test_disable_streaming_only_changes_the_flag():
+    index = Mock()
+    index.update = AsyncMock()
+    connector = Connector(elastic_index=index, doc_source={"_id": "1", "_source": {}})
+
+    await connector.disable_streaming()
+
+    index.update.assert_awaited_once_with(
+        doc_id="1", doc={"scheduling": {"streaming": {"enabled": False}}}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("floor, step, source", [(0, 1, "s > 0"), (7, 0, "s > 0")])
+async def test_reserved_write_epochs_leave_the_odd_ones_to_the_streaming_job(
+    floor, step, source
+):
+    index = Mock()
+    index.update_by_script = AsyncMock(
+        return_value={"get": {"_source": {"write_epoch_counter": 8}}}
+    )
+    connector = Connector(elastic_index=index, doc_source={"_id": "1", "_source": {}})
+
+    assert await connector.reserve_write_epoch(floor=floor, step=step) == 8
+
+    script = index.update_by_script.await_args.kwargs["script"]
+    assert script["params"] == {"floor": floor, "step": step}
+    assert "n % 2 != 0" in script["source"]
 
 
 @pytest.mark.parametrize(
@@ -2788,3 +2890,35 @@ def test_content_execution_wakes_up_for_a_streaming_job_that_stopped(
     job = {"job_type": job_type, "status": status}
 
     assert content_execution_wake_up(job) is wakes_up
+
+
+@pytest.mark.parametrize(
+    "status, silent_for, wakes_up",
+    [
+        ("canceling", 120, True),
+        ("canceling", 61, True),
+        ("canceling", 5, False),
+        ("in_progress", 120, False),
+        ("canceled", 120, False),
+    ],
+)
+def test_streaming_execution_wakes_up_for_a_canceled_job_without_a_worker(
+    status, silent_for, wakes_up
+):
+    canceled = {
+        "job_type": "streaming",
+        "status": status,
+        "last_seen": seconds_ago(silent_for),
+    }
+
+    assert streaming_execution_wake_up(canceled, takeover_timeout=59.5) is wakes_up
+    assert not streaming_execution_wake_up(
+        {
+            "job_type": "streaming",
+            "status": "canceling",
+            "last_seen": seconds_ago(600),
+        }
+    )
+    assert not streaming_execution_wake_up(
+        {"job_type": "streaming", "status": "canceling"}, takeover_timeout=59.5
+    )

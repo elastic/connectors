@@ -4,6 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import asyncio
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -47,7 +48,7 @@ def es():
 def connector_index(request):
     index = index_mock()
     sync_job_index = index_mock()
-    sync_job_index.stale_streaming_jobs = Mock(side_effect=lambda *_: AsyncIterator([]))
+    sync_job_index.streaming_jobs = Mock(side_effect=lambda *_: AsyncIterator([]))
     # A poll reads the connectors or asks whether a job is pending first, depending on the service.
     index.polls = Mock()
     type(index.polls).call_count = property(
@@ -61,6 +62,27 @@ def connector_index(request):
         patch(f"{request.param}.SyncJobIndex", return_value=sync_job_index),
     ):
         yield index
+
+
+def checkpoint_stream(es, count):
+    """The writes of a worker to the one streaming job document of connector 1: saved positions and heartbeats."""
+    now = datetime.now(timezone.utc)
+    return [
+        lambda n=n: es.put_job(
+            "1-streaming",
+            job_type="streaming",
+            status="in_progress",
+            worker_id="worker",
+            last_seen=(now + timedelta(seconds=n)).isoformat(),
+        )
+        for n in range(count)
+    ]
+
+
+def streaming_job(es, status, **fields):
+    return lambda: es.put_job(
+        "1-streaming", job_type="streaming", status=status, **fields
+    )
 
 
 async def polls_while(service, connector_index, writes, pace=0.02):
@@ -92,45 +114,77 @@ async def test_reports_of_a_running_streaming_job_wake_no_service(
 ):
     service = make_service(service_klass)
     asked = len(es.requests)
-    reports = [
-        lambda count=count: es.put_job(
-            "1-streaming",
-            job_type="streaming",
-            status="in_progress",
-            indexed_document_count=count,
-        )
-        for count in range(10)
-    ]
 
-    assert await polls_while(service, connector_index, reports) == 0
+    assert await polls_while(service, connector_index, checkpoint_stream(es, 10)) == 0
     assert len(es.requests) > asked
 
 
 @pytest.mark.parametrize(
-    "service_klass, job_type, status, polls",
+    "service_klass, job_type, status, fields, polls",
     [
-        (StreamingSyncJobExecutionService, "streaming", "pending", 1),
-        (StreamingSyncJobExecutionService, "streaming", "suspended", 1),
-        (StreamingSyncJobExecutionService, "full", "completed", 1),
-        (StreamingSyncJobExecutionService, "full", "error", 1),
-        (StreamingSyncJobExecutionService, "full", "pending", 0),
-        (StreamingSyncJobExecutionService, "access_control", "completed", 0),
-        (ContentSyncJobExecutionService, "streaming", "suspended", 1),
-        (ContentSyncJobExecutionService, "streaming", "pending", 0),
-        (AccessControlSyncJobExecutionService, "streaming", "suspended", 0),
+        (StreamingSyncJobExecutionService, "streaming", "pending", {}, 1),
+        (StreamingSyncJobExecutionService, "streaming", "suspended", {}, 1),
+        (StreamingSyncJobExecutionService, "full", "completed", {}, 1),
+        (StreamingSyncJobExecutionService, "full", "error", {}, 1),
+        (StreamingSyncJobExecutionService, "full", "pending", {}, 0),
+        (StreamingSyncJobExecutionService, "access_control", "completed", {}, 0),
+        (
+            StreamingSyncJobExecutionService,
+            "streaming",
+            "canceling",
+            {"last_seen": "2026-01-01T00:00:00+00:00"},
+            1,
+        ),
+        (
+            StreamingSyncJobExecutionService,
+            "streaming",
+            "canceling",
+            {"last_seen": "2999-01-01T00:00:00+00:00"},
+            0,
+        ),
+        (ContentSyncJobExecutionService, "streaming", "suspended", {}, 1),
+        (ContentSyncJobExecutionService, "streaming", "pending", {}, 0),
+        (AccessControlSyncJobExecutionService, "streaming", "suspended", {}, 0),
     ],
 )
 @pytest.mark.parametrize("connector_index", [EXECUTION], indirect=True)
 @pytest.mark.asyncio
 async def test_execution_service_wakes_up_for_the_jobs_it_waits_for(
-    service_klass, job_type, status, polls, connector_index, es, set_env
+    service_klass, job_type, status, fields, polls, connector_index, es, set_env
 ):
     service = make_service(service_klass)
 
     def _write():
-        es.put_job(job_type=job_type, status=status)
+        es.put_job(job_type=job_type, status=status, **fields)
 
     assert await polls_while(service, connector_index, [_write]) == polls
+
+
+@pytest.mark.parametrize("connector_index", [EXECUTION], indirect=True)
+@pytest.mark.asyncio
+async def test_streaming_job_that_stops_and_starts_wakes_its_service_once_per_change(
+    connector_index, es, set_env
+):
+    """The document is the same through every status, so only its status tells the writes apart."""
+    service = make_service(StreamingSyncJobExecutionService)
+    running = asyncio.ensure_future(service.run())
+    await polls_after(connector_index)
+
+    async def polls_for(writes):
+        before = connector_index.supported_connectors.call_count
+        for write in writes:
+            write()
+            await asyncio.sleep(0.02)
+        return await polls_after(connector_index, 0.05) - before
+
+    assert await polls_for(checkpoint_stream(es, 3)) == 0
+    assert await polls_for([streaming_job(es, "suspended")]) == 1
+    assert await polls_for(checkpoint_stream(es, 3)) == 0
+    assert await polls_for([streaming_job(es, "error")]) == 0
+    assert await polls_for([streaming_job(es, "pending")]) == 1
+    assert await polls_for(checkpoint_stream(es, 3)) == 0
+
+    await stop(service, running)
 
 
 def streaming(enabled):
