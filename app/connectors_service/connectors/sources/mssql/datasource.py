@@ -196,30 +196,29 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 await self.mssql_client.get_table_primary_key(table)
             )
         primary_key_columns = sorted(primary_key_columns)
-        return map_column_names(
-            column_names=primary_key_columns, schema=self.schema, tables=tables
+        return (
+            map_column_names(
+                column_names=primary_key_columns, schema=self.schema, tables=tables
+            ),
+            primary_key_columns,
         )
-
-    async def _key_columns(self, tables):
-        """The key columns by the names of the database, in the order `get_primary_key` has their field names."""
-        columns = []
-        for table in tables:
-            columns.extend(await self.mssql_client.get_table_primary_key(table))
-        return sorted(columns)
 
     async def yield_rows_for_query(self, primary_key_columns, tables, query):
         streamer = self.mssql_client.data_streamer(query=query)
-        columns = await anext(streamer)
-        column_names = map_column_names(
-            column_names=columns, schema=self.schema, tables=tables
-        )
-
-        missing = set(primary_key_columns) - set(column_names)
+        raw_column_names = await anext(streamer)
+        returned = {column.lower() for column in raw_column_names}
+        missing = {
+            column for column in primary_key_columns if column.lower() not in returned
+        }
         if missing:
             raise QueryIdColumnsError.not_returned(tables, query, missing)
 
+        column_names = map_column_names(
+            column_names=raw_column_names, schema=self.schema, tables=tables
+        )
+
         async for row in streamer:
-            yield Row(column_names, columns, row)
+            yield Row(column_names, raw_column_names, row)
 
     def _table_stream(self, table):
         return f"{TABLE_STREAM_PREFIX}{self.schema}.{table}"
@@ -269,9 +268,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
 
         return make_doc
 
-    async def fetch_documents_from_query(
-        self, tables, query, id_columns, id_column_names=None
-    ):
+    async def fetch_documents_from_query(self, tables, query, id_columns):
         """Fetches all the data from the given query and format them in Elasticsearch documents
 
         Args:
@@ -289,7 +286,6 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 tables=tables,
                 query=query,
                 id_columns=id_columns,
-                id_column_names=id_column_names,
             )
             async for doc in docs_generator:
                 yield doc
@@ -299,17 +295,14 @@ class MSSQLDataSource(CheckpointedSqlSource):
             )
             raise
 
-    async def _yield_docs_custom_query(
-        self, tables, query, id_columns=None, id_column_names=None
-    ):
-        """`id_column_names` are the id columns of the rule as it has them, `id_columns` their field names."""
-        primary_key_columns = await self.get_primary_key(tables=tables)
-        key_columns = None
-        if self._deconflicted_ids:
-            key_columns = await self._key_columns(tables)
+    async def _yield_docs_custom_query(self, tables, query, id_columns=None):
+        primary_key_columns, key_columns = await self.get_primary_key(tables=tables)
 
         if id_columns:
-            primary_key_columns, key_columns = id_columns, id_column_names
+            key_columns = id_columns
+            primary_key_columns = map_column_names(
+                column_names=id_columns, schema=self.schema, tables=tables
+            )
 
         if not primary_key_columns:
             raise QueryIdColumnsError.no_key(tables, query)
@@ -333,7 +326,7 @@ class MSSQLDataSource(CheckpointedSqlSource):
         )
 
         async for row in self.yield_rows_for_query(
-            primary_key_columns=primary_key_columns,
+            primary_key_columns=key_columns,
             tables=tables,
             query=query,
         ):
@@ -382,7 +375,9 @@ class MSSQLDataSource(CheckpointedSqlSource):
                         rule.get("tables"),
                         len(
                             rule.get("id_columns")
-                            or await self.get_primary_key(tables=rule.get("tables"))
+                            or (await self.get_primary_key(tables=rule.get("tables")))[
+                                0
+                            ]
                         ),
                     )
                     for rule in advanced_rules
@@ -393,11 +388,6 @@ class MSSQLDataSource(CheckpointedSqlSource):
                 tables = rule.get("tables")
                 id_columns = rule.get("id_columns", [])
 
-                if id_columns:
-                    id_columns = map_column_names(
-                        column_names=id_columns, schema=self.schema, tables=tables
-                    )
-
                 stream = self._query_stream(rule)
                 read_streams.add(stream)
                 async for item in self._snapshot_query(
@@ -406,7 +396,6 @@ class MSSQLDataSource(CheckpointedSqlSource):
                         tables=tables,
                         query=query,
                         id_columns=id_columns,
-                        id_column_names=rule.get("id_columns"),
                     ),
                 ):
                     yield item
