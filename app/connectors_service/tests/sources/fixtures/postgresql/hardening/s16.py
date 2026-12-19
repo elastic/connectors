@@ -306,6 +306,7 @@ async def changes():
             "CREATE TABLE extra (k integer PRIMARY KEY, rid bigint NOT NULL DEFAULT nextval('rid_seq'), v text DEFAULT md5(random()::text)); "
             "INSERT INTO extra (k) SELECT g FROM generate_series(1, 300) g"
         )
+        dropped = rig.service.log_size()
         await connector.reconfigure(
             tables="items,orders,fixed,inc,inc_fixed,plain,plain_fixed,extra"
         )
@@ -330,7 +331,8 @@ async def changes():
         )
 
         async def _released():
-            return not await slots(rig)
+            # The job creates the slot again at once for the snapshots it takes itself.
+            return rig.service.grep("Dropped replication slot", dropped)
 
         await wait_for(
             "the slot of the old configuration to be released", _released, 120
@@ -621,8 +623,8 @@ async def pause():
         await asyncio.sleep(10)
         doc = await job(rig)
         check(
-            doc["status"] in ("pending", "suspended") and doc["position"] is None,
-            f"turned on after the deadline: the job waits for a full sync ({summary(doc)})",
+            doc["status"] == "in_progress",
+            f"turned on after the deadline: the job reads its tables again itself ({summary(doc)})",
         )
         await connector.sync("full")
         await rig.streaming_recovers("after the deadline")
@@ -667,6 +669,7 @@ async def deleted():
             if not running:
                 rig.service.stop()
                 await job_is(rig, "suspended")
+            since = rig.service.log_size()
             await delete()
             if not running:
                 rig.service.start()
@@ -677,19 +680,20 @@ async def deleted():
                 f"round {round_}: created again without a position and without snapshots ({summary(doc)})",
             )
 
-            async def _released():
-                return not await slots(rig)
+            async def _released(since=since):
+                # The job creates the slot again at once for the snapshots it takes itself.
+                return rig.service.grep("Dropped replication slot", since)
 
             await wait_for("the slots to be released", _released, 120)
             check(
                 True,
                 f"round {round_}: the source released the slot of the lost position (was {(before.get('position') or {}).get('slot')})",
             )
-            await asyncio.sleep(10)
-            doc = await job(rig)
+            # The first run of the new job fails when the worker of the deleted job still reads the slot, and the scheduler starts it again.
+            doc = await job_is(rig, "in_progress", timeout=180)
             check(
-                doc["status"] in ("pending", "suspended"),
-                f"round {round_}: the job waits for a full sync ({doc['status']})",
+                True,
+                f"round {round_}: the job reads its tables again itself (restart count {(doc.get('restart') or {}).get('count')})",
             )
             await stop()
             first_try = await connector.sync("full", expect=None)
