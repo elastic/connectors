@@ -116,6 +116,10 @@ class FakeDatabase:
         self.network_timeout = 60
         self.table_snapshots = []
         self.high_water_snapshots = []
+        # Called before and after a chunk of a table is read, with what happens in the database meanwhile.
+        self.before_chunk = None
+        self.after_chunk = None
+        self.chunks = []
 
     def client(self, **kwargs):
         self.tables = kwargs["tables"]
@@ -228,6 +232,39 @@ class FakeDatabase:
                 [str(rows[-1][name]) for name in names]
             )
             await real_sleep(0)
+
+    async def table_chunk(self, table, key, after=None):
+        if self.before_chunk is not None:
+            await self.before_chunk(table, after)
+        names = [column.name for column in key]
+        where = parameters = None
+        if after is not None:
+            where = self.queries.after(key)
+            parameters = self.queries.position_parameters(after)
+        rows = sorted(
+            (
+                dict(row)
+                for row in self.data[table].rows
+                if self._selected(row, key, where, parameters)
+            ),
+            key=lambda row: [row[name] for name in names],
+        )[: self.fetch_size]
+        self.read_ids += [f"{table}_{row['id']}" for row in rows]
+        self.chunks.append((table, [row["id"] for row in rows]))
+        column_names = [column.name for column in self.data[table].columns]
+        chunk = (
+            column_names,
+            [
+                (
+                    *(row[name] for name in column_names),
+                    [str(row[name]) for name in names],
+                )
+                for row in rows
+            ],
+        )
+        if self.after_chunk is not None:
+            await self.after_chunk(table, rows)
+        return chunk
 
     def _selected(self, row, order_by, where, parameters):
         values = [row[column.name] for column in order_by]
