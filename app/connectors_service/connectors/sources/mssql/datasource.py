@@ -15,6 +15,7 @@ from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
     QueryIdColumnsError,
+    check_fetch_size,
     hash_id,
     map_column_names,
 )
@@ -105,6 +106,7 @@ class MSSQLDataSource(BaseDataSource):
                 "required": False,
                 "type": "int",
                 "ui_restrictions": ["advanced"],
+                "validations": [{"type": "greater_than", "constraint": 0}],
             },
             "retry_count": {
                 "default_value": DEFAULT_RETRY_COUNT,
@@ -144,6 +146,10 @@ class MSSQLDataSource(BaseDataSource):
 
     def advanced_rules_validators(self):
         return [MSSQLAdvancedRulesValidator(self)]
+
+    async def validate_config(self):
+        await super().validate_config()
+        check_fetch_size(self.configuration["fetch_size"])
 
     async def close(self):
         self.mssql_client.close()

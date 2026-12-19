@@ -32,16 +32,21 @@ class PostgreSQLQueries(Queries):
         )
 
     def table_data(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
-        """Query to get the table data"""
-        return f'SELECT * FROM "{kwargs["schema"]}"."{kwargs["table"]}" ORDER BY {kwargs["columns"]} LIMIT {kwargs["limit"]} OFFSET {kwargs["offset"]}'
+        """Query to get one page of the table in primary key order, starting after a given key"""
+        columns = ", ".join(f'"{column}"' for column in kwargs["columns"])
+        where = ""
+        if kwargs["after_key"]:
+            parameters = ", ".join(
+                f":{name}" for name in self._key_parameters(kwargs["columns"])
+            )
+            where = f" WHERE ({columns}) > ({parameters})"
+        return f'SELECT * FROM "{kwargs["schema"]}"."{kwargs["table"]}"{where} ORDER BY {columns} LIMIT {kwargs["limit"]}'
 
-    def table_last_update_time(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
-        """Query to get the last update time of the table"""
-        return f'SELECT MAX(pg_xact_commit_timestamp(xmin)) FROM "{kwargs["schema"]}"."{kwargs["table"]}"'
+    def table_data_parameters(self, key):
+        return dict(zip(self._key_parameters(key), key, strict=True))
 
-    def table_data_count(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
-        """Query to get the number of rows in the table"""
-        return f'SELECT COUNT(*) FROM "{kwargs["schema"]}"."{kwargs["table"]}"'
+    def _key_parameters(self, columns):
+        return [f"key_{position}" for position in range(len(columns))]
 
     def all_schemas(self):
         """Query to get all schemas of database"""
