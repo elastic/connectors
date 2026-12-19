@@ -19,6 +19,7 @@ A stream with sync mode `streaming` whose entry on the streaming job has `snapsh
 
 - the source sets `streaming_snapshot_enabled`. PostgreSQL does. The other sources keep today's behaviour: the stream waits for a full sync
 - the cursor of the connector has no unfinished full sync. That full sync would delete what the snapshot wrote, see "Classic full syncs"
+- the job has the configuration of the connector in every field that says where the data is. After a change of the host, the database or the schema the scheduler first releases the slot of the old configuration, which it does once the new one answers. A host that is wrong for a while and corrected costs nothing that way
 
 Nothing changes for a stream whose snapshot is `done`.
 
