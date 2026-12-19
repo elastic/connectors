@@ -581,3 +581,23 @@ Neither lost or corrupted a document. Both follow from the fixes of 18 December 
 - Stock Elasticsearch 8.19, and the prototype Elasticsearch with the streaming job type. Every job of this round was written directly.
 - The first-head campaign again on `9e5d17aa`: only the scenarios the two fixes touch and the soak ran there. The fixes change the keepalive handling of the stream and one branch of the scheduler.
 - What "Not tested in round two" lists.
+
+## After round three: a full sync that outlasts the WAL the server keeps
+
+19 December 2026. A first full sync of 100 million rows on a Serverless project ran 8 hours 16 minutes, the server wrote more WAL than `max_slot_wal_keep_size` meanwhile, and the streaming job failed 16 seconds after the full sync completed. The full sync now looks at its slot once a minute and estimates at its start ("A full sync that outlasts the WAL the server keeps" in [postgresql.md](postgresql.md)).
+
+`s19.py` on PostgreSQL 17 with `max_slot_wal_keep_size=64MB` and `checkpoint_timeout=30s`, Elasticsearch 9.6.0: 2 million rows through a sink of 200 operations per request and one request at a time, another database writing 1 MB of WAL a second.
+
+| Time | What |
+| --- | --- |
+| Start | Warning: "The handover of this full sync to streaming is at risk", with 2,000,000 rows, 11 minutes at the assumed 3,000 rows a second, 1,002 kB of WAL a second, 64 MB kept, used up after 65 seconds |
+| 60 s | Warning: the slot has 17.3 MB of WAL left, about 17 seconds, 612,612 rows read, about 2 minutes more. `sync_health.issues` of the job has `replication_slot_at_risk` |
+| 84 s | PostgreSQL invalidates the slot, after 92 MB of WAL |
+| 122 s | The full sync fails, 38 seconds after the slot was lost, with 1,245,448 of 2,000,000 rows read. The error names the slot, `wal_removed`, the rows and the time, `max_slot_wal_keep_size` and its value 64.0 MB, and what to change |
+| After the load stopped | The next full sync completes in 208 seconds, streaming starts, the index equals the table (1,998,000 rows) |
+
+All 14 checks pass. A first run with 600,000 rows completed in 67 seconds, before the slot was lost: the scenario needs a read of more than two minutes.
+
+`s12.py` changed with it: its full sync under 400 MB of extra WAL may now stop with "was invalidated" where it had to complete before. It was not rerun.
+
+Not run: PostgreSQL 13 to 16 and 18 (`safe_wal_size` exists from 13, `invalidation_reason` from 17, the unit tests cover a slot without it), a standby, a managed service.
