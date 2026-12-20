@@ -704,3 +704,53 @@ On the head with the fix of defect 46, `e76ccbba`, on the PostgreSQL 17 server t
 - `s12.py`, the soak, the topology and scale scenarios, and the rest of round three outside the core ladder.
 - A snapshot while a full sync is unfinished, a full sync that starts during a snapshot, and more than 1,000 markers on one stream: unit tests only.
 - Two services on one connector during a snapshot.
+
+## Round five: full stack regression pass (2026-12-20)
+
+Full regression pass on PostgreSQL 13, 17 and 18 on `poc/postgresql-snapshot-while-streaming` after adding the `SlotInUseError` scheduling fix (`4b532a2e`) and merging the SQL Server advanced-rule key-count test (`91d8128a`) across the stack. This round also ran `s12.py`, `s19.py`, the 60-minute soak `s13.py`, and six failover variants of `t1_failover.py` on PostgreSQL 17 with streaming-job snapshots enabled.
+
+In short: one low-severity framework defect fixed (`4b532a2e`), two harness fixes (`2b93bd5a`, `c8b3d098`). 65 passing scenario runs, 1,945 checks on the final code, 0 failed, 99 kills of the service.
+
+### Setup of round five
+
+| | |
+| --- | --- |
+| Code | `poc/postgresql-snapshot-while-streaming` at `5f0cdaee` (includes `4b532a2e` and `91d8128a`) for the 13, 17 and 18 passes; `10e5eda4` for the `s5a.py 3` rerun on 17; `40232930` for five `t1_failover.py` variants and `c8b3d098` for `t1_failover.py repoint` |
+| Elasticsearch | 9.6.0 in Docker, stock, security off, 1 GB heap, direct job writes (`ALLOW_ES_VERSION_MISMATCH=true`) |
+| PostgreSQL | 13.23, 17.12 and 18.7 in Docker (`max_slot_wal_keep_size=64MB` and `checkpoint_timeout=30s` for `s20.py wal`, `s19.py` and `s12.py`; `1GB` or `2GB` for the other runs) |
+| Load | Ran next to MongoDB or MySQL lanes on a second Elasticsearch node |
+
+### Results of round five
+
+| Scenarios | PostgreSQL | Runs | Checks | Failed | Result |
+| --- | --- | --- | --- | --- | --- |
+| Core ladder (`s1.py` `types`/`names`/`coll`, `s2.py`, `s3.py`, `s4.py`, `s6.py`) | 13, 17, 18 | 7 each | 356 each | 0 | pass (`s1.py types` with `PGH_DECONFLICTED=1`) |
+| Snapshot while streaming (`s20.py`: `churn`, `kill 8`, `add`, `existing`, `quiet`, `blocked`, `wal`) | 17 | 7 | 43 | 0 | pass. `churn`: 109 s, 13,278 tx, 474,465 rows; `kill 8`: 194 s, 8 kills, 638,055 rows; `add`: 55 s, median 0.8 s / max 1.4 s; `existing`: 14 s, 2,000 deleted; `quiet`: 35 s, 300,000 rows; `blocked`: 10 of 10; `wal`: 189 s, 392 MB WAL, max 18.8 MB retained, always `reserved` |
+| Snapshot while streaming (`s20.py`: `churn`, `kill 6`, `wal`) | 13, 18 | 3 each | 19 each | 0 | pass. 13: `churn` 85 s / 11,286 tx, `kill 6` 163 s, `wal` 179 s / 369 MB WAL / max 19.5 MB retained. 18: `churn` 80 s / 10,655 tx, `kill 6` 162 s, `wal` (with `vacuum`) 179 s / 433 MB WAL / max 20.7 MB retained |
+| Faults, discovery and job ladder (`s17.py`, `s16.py ladder 10`, `s5a.py 3`, `s7.py 3`, `s5b.py 2`, `s5d.py`) | 13, 17, 18 | 6 each | 186 / 185 / 187 | 0 | pass. 15 kills per version in `s5a.py 3`, 10 in `s16.py ladder 10`. On 17, `s5a.py 3` passed 51 of 51 on `10e5eda4` after `2b93bd5a` (first run failed 1 of 51) |
+| Job lifecycle (`s16.py`: `deleted`, `pause`, `changes`, `dead 3`) | 17 | 4 | 109 | 0 | pass. `deleted` (19 of 19) verified `4b532a2e`: `restart count None` on both rounds, slot dropped and recreated cleanly |
+| WAL-limit handover and invalidated slot (`s19.py`, `s12.py 2`) | 17 | 2 | 41 | 0 | pass. `s19.py` (13 of 13): slot lost at 95 s / 103 MB WAL, full sync failed at 122 s with 1,199,990 of 2,000,000 rows read, second full sync equal at 1,998,000 rows. `s12.py 2` (28 of 28): streaming job recovered from invalidated slot without a full sync |
+| Soak (`s13.py 60 7`) | 17 | 1 | 36 | 0 | pass, see below |
+| Failover (`t1_failover.py`: plain, `failover-slot`, `failover-slot lagging-standby write-past`, `held-back`, `held-back no-standby`, `repoint`) | 17 | 6 | 52 | 0 | pass: `held-back` (5 of 5) continued without a full sync in 0.2 s; `held-back no-standby` (7 of 7) reported lag 30.0 s then 70.0 s with `synchronized_standby_slots` warning and converged in 0.2 s once `pg_receivewal` attached; plain (9 of 9), `failover-slot` (11 of 11) and `lagging-standby write-past` (12 of 12) raised the resync error and converged after full sync; `repoint` (8 of 8 on `c8b3d098`) cleared the old position on `port changed` and read the tables on the new primary in place in 1.3 s |
+| **Total** | **13, 17, 18** | **65** | **1,945** | **0** | **17: 33 runs / 822 checks; 13: 16 / 561; 18: 16 / 562** |
+
+### Soak of round five
+
+`s13.py 60 7` on PostgreSQL 17.12 (`5f0cdaee`): 60 minutes, 70,173 write transactions, 15 DDL statements, 9 faults (2 Elasticsearch restarts, 1 PostgreSQL restart, 1 PostgreSQL pause, 1 WAL sender termination, 1 backend termination, 1 replication stall, 1 full stall, 1 service `SIGKILL`), 2 full and 11 incremental syncs completed next to streaming, 36 of 36 checks, 1,596,309 rows across all 7 tables equal after the final full sync, one streaming job (generation 6, write epoch 45), one replication slot.
+
+### Defect fixed in round five
+
+| # | Severity | Defect | Found by | Root cause | Fix |
+| --- | --- | --- | --- | --- | --- |
+| 47 | low | Deleting a streaming job document while its worker ran caused the recreated job on the same service to fail its first claim with `SlotInUseError` and wait for the restart delay before taking snapshots | `s16.py deleted` in round four (`8fefef21` noted the transient failure) | The recreated job keeps the same id, so the service claimed it immediately while its own previous run still read the replication slot for up to five seconds between checks | `4b532a2e` on `poc/streaming-framework`: the service waits for its own unfinished run of a job (up to the takeover timeout) before claiming it again. Unit tests in `tests/services/test_streaming_sync_job_execution.py`. Live: `s16.py deleted` 19 of 19 with `restart count None` on both rounds |
+
+### Harness changes in round five
+
+- `s5a.py` (`2b93bd5a`): read the saved snapshot checkpoint after the pause before restarting instead of immediately after `SIGKILL`, avoiding a race with an in-flight checkpoint save (first run on 17 failed 1 of 51; rerun passed 51 of 51).
+- `t1_failover.py` (`c8b3d098`): in `repoint`, expect the streaming job to clear its position on `port changed` and read the tables on the new primary in place (first run failed 1 of 9 on the old check that no streaming job runs without a position; rerun passed 8 of 8).
+
+### Not run in round five
+
+- PostgreSQL 14, 15 and 16.
+- `s5c.py`, `s8.py`, `s8b.py`, `s9.py`, `s10.py`, `s11.py`, `s14.py`, `s15.py`; `t2_standby.py` to `t7_conflict.py`; scale scenarios `x1.py` to `x8.py`; dead-letter suite; prototype Elasticsearch endpoints.
+

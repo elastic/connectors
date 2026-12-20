@@ -1170,3 +1170,41 @@ Kills: the 10 iterations of `s3_kill.py` (5 during a full sync, 2 while streamin
 - MongoDB 6.0 and 8.0.
 - The three commits that are on the branch after `e003eb63`. They change the harness for secured clusters and one line of `s9_job.py`, and no code of the connector.
 - The soak ran for 1 hour.
+
+## Eighth round: MongoDB 6.0 and 8.0 on the final stack (2026-12-20)
+
+The seventh round covered MongoDB 7.0 only. This round ran the job, fencing, single-server and `misc6` stages on MongoDB 6.0 and 8.0 after the framework fix that waits for an old in-process run of a deleted streaming job before claiming the recreated job (`4b532a2e`, `poc/streaming-framework`) and the SQL Server key-count unit test (`91d8128a`) were merged across the stack.
+
+In short: no product defect. One harness defect in `f2_health.py breaker`, fixed. 78 scenario runs, 490 checks on the final code, 0 failed.
+
+### Setup
+
+| | |
+| --- | --- |
+| Code | `poc/postgresql-snapshot-while-streaming` at `5f0cdaee` for both full passes; `10e5eda4` for the rerun of `f2_health.py breaker` on 8.0 |
+| Elasticsearch | 9.6.0 in Docker, one node, 1 GB heap, security off, jobs written directly (`MDBH_STOCK=1`, `ALLOW_ES_VERSION_MISMATCH=true`) |
+| MongoDB | 6.0.28 and 8.0.40 in Docker |
+| Lanes | One MongoDB lane next to one SQL lane on a separate Elasticsearch node |
+
+### Scenarios
+
+| Stage | Scripts | Runs | 6.0.28 | 8.0.40 |
+| --- | --- | --- | --- | --- |
+| `job` | `s9_job.py` (`ladder`, `two`, `pause`, `pause_lost`, `cancel`, `dead`, `deleted`, `changes`, `destination`, with and without `--select`) | 13 | 92 of 92 | 92 of 92 |
+| `fence` | `f1_fence.py` (`freeze`, `partition`, `partition --hold 90`), `f4_idle.py`, `f2_health.py` (`poison`, `breaker`, `blocked`, `lag`) | 8 | 38 of 38 | 38 of 38 (`breaker` rerun on `10e5eda4`) |
+| `single` (subset) | `s1_shapes.py`, `s3_compete.py 10`, `s6_es_faults.py 10`, `s7_scale.py load`, `r3_oplog.py`, `r6_rules.py`, `r4_security.py auth`, `r10_natural.py`, `r1_resume.py` (`mix`, `zoo`, `zoo --tail`), `r7_tail.py` | 12 | 87 of 87 | 87 of 87 |
+| `misc6` (without rollback) | `m6_idle.py`, `m6_tls.py`, `m6_blackhole.py` (3 runs), `m6_esblackhole.py` | 6 | 28 of 28 | 28 of 28 |
+| **Total** | | **39 each** | **245 of 245** | **245 of 245** |
+
+Kills per version: 18 in `s9_job.py ladder`, 6 in `s9_job.py two`, 4 in `s9_job.py dead`, 10 in `s3_compete.py`, 16 across the three `r1_resume.py` runs, and the kills and stops inside `f1_fence.py`, `r7_tail.py` and `r10_natural.py`. `s9_job.py deleted` and `deleted --select` passed on both 6.0 and 8.0 with `4b532a2e`.
+
+### Harness defect
+
+On MongoDB 8.0 (`5f0cdaee`), `f2_health.py breaker` timed out after 120 s waiting for the streaming job to fail on the error-rate breaker: the stream applied the 500 seeded documents again when it started inside the same 60 s error window, so 300 of 800 operations were rejected (below the 50% threshold). Fixed in `10e5eda4` by letting the 60 s window pass before writing the rejected documents. Rerun on 8.0 passed (`TooManyErrors: Elasticsearch rejected 51 of 51 operations in the last 60 seconds, more than 50 and more than 50%`).
+
+### Not run
+
+- MongoDB 7.0 (covered in the seventh round) and `soak3.py`.
+- `s2_semantics.py`, `s3_kill.py`, `s4_rs3.py`, `s5_sharded.py`, `s8_misc.py`, `r2_brackets.py`, `r4_security.py tls`, `r5_srv.py`, `r8_secondary.py`, `r11_resume_twice.py`, `m6_rollback.py`.
+- The stages `upgrade`, `typed`, `deadletter` and `nolongpoll`.
+
