@@ -38,6 +38,15 @@ DEFAULT_CATALOG_DISCOVERY_INTERVAL = 300
 DEFAULT_CATALOG_MISSING_STREAM_DISCOVERIES = 3
 DEFAULT_CHECKPOINT_INTERVAL = 30
 DEFAULT_CHECKPOINT_MAX_DOCS = 50000
+# Longer than a bulk request stays on its way: TCP gives up on a segment after about 15 minutes.
+DEFAULT_FENCE_GC_DELETES = 1800
+
+# --- Job liveness defaults -----------------------------------------------------------
+DEFAULT_STREAMING_TAKEOVER_TIMEOUT = 60
+DEFAULT_STREAMING_PAUSE_RETENTION = 24 * 60 * 60
+DEFAULT_IDLE_JOB_TIMEOUT = 300
+MIN_STREAMING_TAKEOVER_TIMEOUT = 5
+MIN_IDLE_JOB_TIMEOUT = 60
 
 # --- File handling defaults ----------------------------------------------------------
 DEFAULT_MAX_FILE_SIZE = 10485760  # 10MiB
@@ -91,6 +100,7 @@ def _default_config():
                     "error_window_size": 100,
                     "error_queue_size": 10,
                 },
+                "fence_gc_deletes": DEFAULT_FENCE_GC_DELETES,
                 "checkpoint": {
                     "interval": DEFAULT_CHECKPOINT_INTERVAL,
                     "max_docs": DEFAULT_CHECKPOINT_MAX_DOCS,
@@ -128,6 +138,9 @@ def _default_config():
             "max_concurrent_scheduling_tasks": 4,
             "max_file_download_size": DEFAULT_MAX_FILE_SIZE,
             "job_cleanup_interval": 300,
+            "idle_job_timeout": DEFAULT_IDLE_JOB_TIMEOUT,
+            "streaming_takeover_timeout": DEFAULT_STREAMING_TAKEOVER_TIMEOUT,
+            "streaming_pause_retention": DEFAULT_STREAMING_PAUSE_RETENTION,
             "log_level": "INFO",
             "fips_mode": False,
         },
@@ -211,3 +224,48 @@ def _merge_dicts(hsh1, hsh2):
             yield (k, hsh1[k])
         else:
             yield (k, hsh2[k])
+
+
+def streaming_takeover_timeout(service_config):
+    """Seconds without a report after which another service takes a streaming job over."""
+    return _at_least(
+        service_config,
+        "streaming_takeover_timeout",
+        DEFAULT_STREAMING_TAKEOVER_TIMEOUT,
+        MIN_STREAMING_TAKEOVER_TIMEOUT,
+    )
+
+
+def streaming_pause_retention(service_config, connector=None):
+    """Seconds a streaming sync that was turned off keeps its position and what the source holds for it."""
+    override = (
+        None
+        if connector is None
+        else connector.streaming_sync_scheduling.get("pause_retention")
+    )
+    if isinstance(override, (int, float)) and override >= 0:
+        return override
+    value = service_config.get("streaming_pause_retention")
+    return DEFAULT_STREAMING_PAUSE_RETENTION if value is None else value
+
+
+def idle_job_timeout(service_config):
+    """Seconds without a report after which the cleanup fails a job that is no streaming job."""
+    return _at_least(
+        service_config,
+        "idle_job_timeout",
+        DEFAULT_IDLE_JOB_TIMEOUT,
+        MIN_IDLE_JOB_TIMEOUT,
+    )
+
+
+def _at_least(service_config, key, default, minimum):
+    value = service_config.get(key)
+    if value is None:
+        return default
+    if value < minimum:
+        logger.warning(
+            f"service.{key} is {value}, using the minimum of {minimum} seconds"
+        )
+        return minimum
+    return value

@@ -208,6 +208,14 @@
 #elasticsearch.bulk.error_monitor.error_queue_size: 10
 #
 #
+##  Seconds that the content index of a connector that emits checkpoints keeps the version of
+##  a deleted document (`index.gc_deletes`, 60 seconds in Elasticsearch). For that long
+##  Elasticsearch rejects a late write of a worker that lost its sync job on a document that
+##  was deleted since. The setting is only raised, and each delete costs about 100 bytes of
+##  heap until it is forgotten. 0 leaves the index alone. See docs/cdc/operations.md.
+#elasticsearch.bulk.fence_gc_deletes: 1800
+#
+#
 ##  Connectors that emit checkpoints save their sync progress during a sync,
 ##  so that the next sync can continue an interrupted one.
 #
@@ -318,6 +326,19 @@
 #
 ##  The maximum number of concurrent streaming syncs.
 #service.max_concurrent_streaming_syncs: 10
+#
+#
+##  Seconds without a report after which another service takes over a streaming sync, which
+##    reports every sixth of it, at most every 10 seconds. A worker stops writing to
+##    Elasticsearch when its last report is half of it ago. Lower it to recover sooner after
+##    a crash, at the price of takeovers during shorter outages. At least 5.
+##    Use the same value in every service that serves a connector. See docs/cdc/operations.md.
+#service.streaming_takeover_timeout: 60
+#
+#
+##  Seconds without a report after which the job cleanup fails a sync that is no streaming sync.
+##    The cleanup runs every `service.job_cleanup_interval` seconds. At least 60.
+#service.idle_job_timeout: 300
 #
 #
 ##  The maximum number of concurrent access control syncs.

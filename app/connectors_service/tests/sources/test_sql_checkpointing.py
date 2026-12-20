@@ -20,7 +20,7 @@ from sqlalchemy.exc import ProgrammingError
 
 from connectors.catalog import NOT_DISCOVERED, CatalogPublisher
 from connectors.checkpoints import SNAPSHOT_FIELD
-from connectors.protocol import Connector, JobStatus, JobType, SyncJob
+from connectors.protocol import Connector, JobStatus, JobType
 from connectors.sources.mssql import MSSQLDataSource, MSSQLQueries
 from connectors.sources.mysql import MySqlDataSource
 from connectors.sources.mysql.queries import MySQLQueries
@@ -46,10 +46,14 @@ from tests.test_checkpointing import (
     FakeElasticsearch,
     FakeIndex,
     checkpoint_state,
+    connector_settings,
     crash,
     destination,
+    job_document,
     real_sleep,
     snapshot_streams,
+    streamed_states,
+    streaming_job,
     streams,
     until,
 )
@@ -330,23 +334,25 @@ class Sync:
         return config
 
     def create_job(self, job_type=JobType.FULL, filtering=None, **config):
-        job_index = FakeIndex(
-            {
-                "job_type": job_type.value,
-                "status": "pending",
-                "connector": {
-                    "id": "1",
-                    "index_name": INDEX,
-                    "service_type": self.dialect.name,
-                    "configuration": self.configuration(**config),
-                    "filtering": filtering or {},
-                    "pipeline": {"name": "pipeline"},
-                },
-            }
+        connector_settings(
+            self.connector_index, self.configuration(**config), filtering
         )
+        job_index, sync_job = job_document(
+            self.connector_index,
+            job_type,
+            {
+                "id": "1",
+                "index_name": INDEX,
+                "service_type": self.dialect.name,
+                "configuration": self.configuration(**config),
+                "filtering": filtering or {},
+                "pipeline": {"name": "pipeline"},
+            },
+        )
+        job_index.streaming_sync_running = AsyncMock(return_value=False)
         runner = SyncJobRunner(
             source_klass=self.dialect.source,
-            sync_job=SyncJob(job_index, {"_id": "job", "_source": job_index.source}),
+            sync_job=sync_job,
             connector=Connector(
                 self.connector_index,
                 {"_id": "1", "_source": self.connector_index.source},
@@ -385,7 +391,32 @@ class Sync:
         return self.dialect.field_format.format(table=table_name, column=column)
 
     def streams(self):
-        return streams(self.connector_index)
+        """The state of every stream as the next sync continues it: a streamed one at the position of the streaming job."""
+        stored = streams(self.connector_index)
+        states, position = streamed_states(self.connector_index)
+        key = "cdc" if self.dialect is MSSQL else "binlog"
+        for name in stored:
+            if name not in states or not self.streamed(name):
+                continue
+            state = states[name]
+            if state is not None:
+                # What a full or incremental sync keeps for the stream stays in the cursor of the connector.
+                state = stored[name]["state"] | (
+                    {key: state[key]} if key in state else {}
+                )
+                at = (
+                    position.get(name)
+                    if position and self.dialect is MSSQL
+                    else position
+                )
+                if at is not None:
+                    state = state | {key: at}
+            stored[name] = stored[name] | {"state": state}
+        return stored
+
+    def streamed(self, name):
+        job = streaming_job(self.connector_index) or {}
+        return name in (job.get("streams") or {})
 
 
 @pytest.fixture(autouse=True)
@@ -427,6 +458,7 @@ def connector(dialect):
                 "sync_rules": {"basic": {"enabled": True}},
             },
             "sync_cursor": None,
+            "scheduling": {"streaming": {"enabled": True}},
         }
     )
     with (
@@ -473,6 +505,7 @@ async def test_full_sync_reads_every_table_as_a_stream(es, sync, database):
     assert doc[sync.field("a", "name")] == "row 3"
     assert doc[STREAM_FIELD] == sync.stream("a")
     assert checkpoint_state(sync.connector_index) == {
+        "destination": destination(es),
         "streams": [
             {
                 "stream": sync.stream("a"),
@@ -485,7 +518,6 @@ async def test_full_sync_reads_every_table_as_a_stream(es, sync, database):
                 "complete": True,
             },
         ],
-        "destination": destination(es),
         "snapshot": None,
     }
 
@@ -1602,7 +1634,7 @@ async def test_ids_of_existing_connectors_are_the_released_ones(es, sync, databa
         sync.dialect.name, "xe_site_north_7_"
     )
     assert set(es.docs) == RELEASED_IDS[sync.dialect.name] | {site}
-    assert id_scheme(sync) is False
+    assert id_scheme(sync) is None
     assert all(
         "deconflicted_ids" not in stream["state"] for stream in sync.streams().values()
     )
@@ -1692,7 +1724,7 @@ async def test_full_sync_after_the_id_setting_changed_leaves_one_document_per_ro
     await sync.full(deconflicted_ids=after)
 
     assert set(es.docs) == ids[after][sync.dialect.name]
-    assert id_scheme(sync) is after
+    assert id_scheme(sync) == (after or None)
 
 
 @pytest.mark.parametrize("before, after", [(False, True), (True, False)])
@@ -1817,7 +1849,7 @@ async def test_interrupted_full_sync_after_the_id_setting_changed_is_continued(
     await crash(job, sync.connector_index, es)
 
     assert released < set(es.docs)
-    assert id_scheme(sync) is False
+    assert id_scheme(sync) is None
     job_index = await sync.run_job(job_type=JobType.INCREMENTAL, **ON)
     assert "Run a full sync." in job_index.source["error"]
 

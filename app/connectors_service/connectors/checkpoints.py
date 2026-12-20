@@ -10,6 +10,7 @@ The state is stored under `CHECKPOINT_KEY` of the connector's `sync_cursor`:
     {
         "destination": "...",
         "streams": [{"stream": "...", "state": ..., "complete": true}],
+        "completed_snapshot": "...",
         "snapshot": {
             "id": "...",
             "fingerprint": "...",
@@ -20,10 +21,15 @@ The state is stored under `CHECKPOINT_KEY` of the connector's `sync_cursor`:
         }
     }
 
-`streams` is where the next incremental sync starts. `snapshot` is the progress
-of an unfinished full sync and is `null` otherwise. Streams are lists because
+`streams` is where the next incremental sync starts. `completed_snapshot` is the id
+of the full sync that last completed, by which a streaming job tells that `streams`
+has new snapshots to start from. `snapshot` is the progress of an unfinished full
+sync and is `null` otherwise. Streams are lists because
 Elasticsearch merges objects on a partial update and replaces lists.
-`destination` identifies the index that `streams` and `snapshot` were saved for.
+`destination` identifies the index that `streams` and `snapshot` were saved for:
+`<index name>/<UUIDs>`, or the index name alone where Elasticsearch names no UUIDs.
+A full sync that completes on such an index adds `destination_documents`, the
+number of documents it left there.
 """
 
 import uuid
@@ -54,6 +60,47 @@ class Snapshot:
     written: bool = False
 
 
+def has_uuids(destination):
+    # An index name has no slash.
+    return destination is not None and "/" in destination
+
+
+def same_index(stored, current):
+    """Whether what was saved for the destination `stored` continues on `current`.
+
+    Destinations are compared by name when one of them has no UUIDs. One that was stored as `None` continues on any index without UUIDs.
+    """
+    if current is None:
+        return False
+    if stored is None:
+        return not has_uuids(current)
+    if has_uuids(stored) and has_uuids(current):
+        return stored == current
+    return stored.partition("/")[0] == current.partition("/")[0]
+
+
+def destination_documents(cursor, destination):
+    """The number of documents the last completed full sync left in `destination`, `None` if it stored none."""
+    stored = (cursor or {}).get(CHECKPOINT_KEY) or {}
+    if stored.get("destination") != destination:
+        return None
+    return stored.get("destination_documents")
+
+
+def unfinished_snapshot_id(cursor, destination):
+    """The id of the full sync that was interrupted while it wrote to `destination`, `None` if there is none.
+
+    A streaming sync that runs before that full sync continues stamps its documents with it, as the full sync does.
+    """
+    stored = (cursor or {}).get(CHECKPOINT_KEY) or {}
+    snapshot = stored.get("snapshot")
+    if not snapshot or destination is None:
+        return None
+    if stored.get("destination") != destination:
+        return None
+    return snapshot.get("id")
+
+
 def _load_streams(raw):
     return {
         stream["stream"]: Checkpoint(
@@ -74,24 +121,33 @@ class SyncCheckpoints:
     - `cursor` -- the connector's `sync_cursor` when the job starts
     - `job_type` -- a full sync is a snapshot, which resumes the unfinished snapshot in `cursor`
     - `fingerprint` -- identifies the job settings, a snapshot started with other settings is not resumed
-    - `destination` -- identifies the index the job writes to, `None` if it does not exist yet or cannot be identified.
+    - `destination` -- identifies the index the job writes to, `None` if it does not exist yet.
       Checkpoints saved for another destination are dropped, because the index does not hold what they say was synced.
+      So are checkpoints saved for an index without UUIDs, which may have been created again since.
     - `resume` -- when `False` a full sync always starts a new snapshot
     """
 
-    def __init__(self, cursor, job_type, fingerprint, destination, resume=True):
+    def __init__(
+        self, cursor, job_type, fingerprint, destination, resume=True, unfinished=None
+    ):
         cursor = dict(cursor or {})
         stored = cursor.pop(CHECKPOINT_KEY, None) or {}
         self.destination = destination
-        self.invalidated = bool(stored.get("streams") or stored.get("snapshot")) and (
-            destination is None or stored.get("destination") != destination
+        self.destination_documents = destination_documents(
+            {CHECKPOINT_KEY: stored}, destination
         )
+        self.invalidated = any(
+            stored.get(key) for key in ("streams", "snapshot", "completed_snapshot")
+        ) and (not has_uuids(destination) or stored.get("destination") != destination)
         if self.invalidated:
             stored = {}
         self._source_cursor = cursor
         self._full = job_type == JobType.FULL
         self._committed = _load_streams(stored.get("streams"))
+        self._completed_snapshot = stored.get("completed_snapshot")
         self._snapshot = None
+        # The id of the full sync a job without a cursor runs next to, see `unfinished_snapshot_id`.
+        self._unfinished = unfinished
         self.resumed = False
         self.acknowledged_operations = 0
         self.version = 0
@@ -116,6 +172,13 @@ class SyncCheckpoints:
             if not self.resumed:
                 self._snapshot = Snapshot(id=uuid.uuid4().hex, fingerprint=fingerprint)
 
+    def start_over(self):
+        """Gives up the unfinished snapshot: the full sync reads everything again."""
+        self._snapshot = Snapshot(
+            id=uuid.uuid4().hex, fingerprint=self._snapshot.fingerprint
+        )
+        self.resumed = False
+
     @property
     def is_snapshot(self):
         return self._full
@@ -131,12 +194,12 @@ class SyncCheckpoints:
 
     @property
     def snapshot_id(self):
-        return None if self._snapshot is None else self._snapshot.id
+        return self._unfinished if self._snapshot is None else self._snapshot.id
 
     @property
     def marker(self):
         """Stamped on every document, a full sync only deletes documents that have one."""
-        return NO_SNAPSHOT if self._snapshot is None else self._snapshot.id
+        return self.snapshot_id or NO_SNAPSHOT
 
     @property
     def unwritten_ids(self):
@@ -195,6 +258,7 @@ class SyncCheckpoints:
     def final_cursor(self, source_cursor):
         """The sync cursor of a job that completed, which ends a snapshot."""
         if self._full:
+            self._completed_snapshot = self._snapshot.id
             return self._cursor(source_cursor, self._snapshot.streams, None)
         return self._cursor(source_cursor, self._committed, self._snapshot)
 
@@ -211,10 +275,13 @@ class SyncCheckpoints:
                 "sweepable": snapshot.sweepable,
                 "written": snapshot.written,
             }
-        return (source_cursor or {}) | {
-            CHECKPOINT_KEY: {
-                "destination": self.destination,
-                "streams": _dump_streams(streams),
-                "snapshot": snapshot,
-            }
+        checkpoint = {
+            "destination": self.destination,
+            "streams": _dump_streams(streams),
+            "snapshot": snapshot,
         }
+        if self._completed_snapshot is not None:
+            checkpoint["completed_snapshot"] = self._completed_snapshot
+        if self.destination_documents is not None:
+            checkpoint["destination_documents"] = self.destination_documents
+        return (source_cursor or {}) | {CHECKPOINT_KEY: checkpoint}
