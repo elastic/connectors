@@ -37,6 +37,7 @@ STATUS_ACCOUNT_DISABLED = 3221225586
 STATUS_PASSWORD_MUST_CHANGE = 3221226020
 
 MAX_CHUNK_SIZE = 65536
+DEFAULT_SMB_TIMEOUT = 60
 
 WINDOWS = "windows"
 LINUX = "linux"
@@ -120,10 +121,11 @@ class NetworkDriveAdvancedRulesValidator(AdvancedRulesValidator):
 
 
 class SecurityInfo:
-    def __init__(self, user, password, server):
+    def __init__(self, user, password, server, timeout=DEFAULT_SMB_TIMEOUT):
         self.username = user
         self.server_ip = server
         self.password = password
+        self.timeout = timeout
 
     def get_descriptor(self, file_descriptor, info):
         """Get the Security Descriptor for the opened file."""
@@ -138,7 +140,7 @@ class SecurityInfo:
             sid=file_descriptor.tree_connect.session.session_id,
             tid=file_descriptor.tree_connect.tree_connect_id,
         )
-        response = file_descriptor.connection.receive(req)
+        response = file_descriptor.connection.receive(req, timeout=self.timeout)
         query_response = SMB2QueryInfoResponse()
         query_response.unpack(response["data"].get_value())
 
@@ -222,13 +224,22 @@ class SecurityInfo:
 class SMBSession:
     _connection = None
 
-    def __init__(self, server_ip, username, password, port, connection_cache):
+    def __init__(
+        self,
+        server_ip,
+        username,
+        password,
+        port,
+        connection_cache,
+        connection_timeout=DEFAULT_SMB_TIMEOUT,
+    ):
         self.server_ip = server_ip
         self.username = username
         self.password = password
         self.port = port
         self.session = None
         self._connection_cache = connection_cache
+        self.connection_timeout = connection_timeout
         self._logger = logger
 
     def create_connection(self):
@@ -239,6 +250,7 @@ class SMBSession:
                 username=self.username,
                 password=self.password,
                 port=self.port,
+                connection_timeout=self.connection_timeout,
                 connection_cache=self._connection_cache,
             )
         except SMBResponseException as exception:

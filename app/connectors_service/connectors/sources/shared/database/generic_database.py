@@ -5,10 +5,13 @@
 #
 import asyncio
 from abc import ABC, abstractmethod
+from functools import partial
 
 from asyncpg.exceptions._base import InternalClientError
+from connectors_sdk.logger import logger
 from sqlalchemy.exc import ProgrammingError
 
+from connectors.sources.shared.blocking import BlockingThread
 from connectors.utils import RetryStrategy, retryable
 
 WILDCARD = "*"
@@ -16,6 +19,8 @@ WILDCARD = "*"
 DEFAULT_FETCH_SIZE = 50
 DEFAULT_RETRY_COUNT = 3
 DEFAULT_WAIT_MULTIPLIER = 2
+DEFAULT_QUERY_TIMEOUT = 300
+DEFAULT_LOGIN_TIMEOUT = 30
 
 
 def configured_tables(tables):
@@ -92,12 +97,34 @@ def hash_id(tables, row, primary_key_columns):
     )
 
 
+def close_cursor(cursor):
+    close = getattr(cursor, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception as exception:
+            logger.debug(f"Failed to close database cursor: {exception}")
+
+
 async def fetch(
     cursor_func,
     fetch_columns=False,
     fetch_size=DEFAULT_FETCH_SIZE,
     retry_count=DEFAULT_RETRY_COUNT,
+    blocking=False,
+    worker: BlockingThread | None = None,
+    on_error=None,
 ):
+    owned_worker = (
+        BlockingThread("sql-fetch", max_outstanding=1)
+        if blocking and worker is None
+        else None
+    )
+    active_worker = worker or owned_worker
+
+    def _fetchmany(cursor):
+        return cursor.fetchmany(size=fetch_size)  # pyright: ignore
+
     @retryable(
         retries=retry_count,
         interval=DEFAULT_WAIT_MULTIPLIER,
@@ -106,27 +133,55 @@ async def fetch(
     )
     async def _execute():
         cursor = await cursor_func()
-        # sending back column names if required
-        if fetch_columns:
-            yield cursor.keys()
+        failed = False
+        try:
+            if fetch_columns:
+                if active_worker is not None:
+                    yield await active_worker.run(cursor.keys)
+                else:
+                    yield cursor.keys()
 
-        while True:
-            rows = cursor.fetchmany(size=fetch_size)  # pyright: ignore
-            rows_length = len(rows)
+            while True:
+                if active_worker is not None:
+                    rows = await active_worker.run(_fetchmany, cursor)
+                else:
+                    rows = _fetchmany(cursor)
+                rows_length = len(rows)
 
-            if not rows_length:
-                break
+                if not rows_length:
+                    break
 
-            for row in rows:
-                yield row
+                for row in rows:
+                    yield row
 
-            if rows_length < fetch_size:
-                break
+                rows = ()
 
-            await asyncio.sleep(0)
+                if rows_length < fetch_size:
+                    break
 
-    async for result in _execute():
-        yield result
+                await asyncio.sleep(0)
+        except Exception:
+            failed = True
+            if on_error is not None:
+                await on_error()
+            raise
+        finally:
+            if not failed or on_error is None:
+                if active_worker is not None:
+                    await active_worker.close_resource(partial(close_cursor, cursor))
+                else:
+                    close_cursor(cursor)
+
+    results = _execute()
+    try:
+        async for result in results:
+            yield result
+    finally:
+        try:
+            await results.aclose()
+        finally:
+            if owned_worker is not None:
+                await owned_worker.aclose()
 
 
 class Queries(ABC):

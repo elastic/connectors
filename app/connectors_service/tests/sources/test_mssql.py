@@ -5,8 +5,10 @@
 #
 """Tests the microsoft sql database source class methods"""
 
+import asyncio
 import os
-from contextlib import contextmanager
+import threading
+from contextlib import aclosing, contextmanager
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import pytest
@@ -19,7 +21,11 @@ from connectors.sources.mssql import (
     MSSQLDataSource,
     MSSQLQueries,
 )
-from connectors.sources.shared.database.generic_database import QueryIdColumnsError
+from connectors.sources.shared.database.generic_database import (
+    DEFAULT_LOGIN_TIMEOUT,
+    DEFAULT_QUERY_TIMEOUT,
+    QueryIdColumnsError,
+)
 from tests.sources.support import create_source
 from tests.sources.test_generic_database import ConnectionSync, mock_sync_db_engine
 
@@ -812,3 +818,325 @@ async def test_get_docs_with_advanced_rules_raises_when_a_query_fails():
                     ids.append(doc["_id"])
 
     assert ids == ["xe_dbo_emp_table_1", "xe_dbo_emp_table_2", "xe_dbo_customer_1"]
+
+
+@pytest.mark.asyncio
+async def test_mssql_engine_configures_driver_timeouts():
+    async with create_source(MSSQLDataSource, database="xe", schema="dbo") as source:
+        with patch(MSSQL_CREATE_ENGINE) as mock_create_engine:
+            _ = source.mssql_client.engine
+
+        _, kwargs = mock_create_engine.call_args
+        assert kwargs["connect_args"] == {
+            "timeout": DEFAULT_QUERY_TIMEOUT,
+            "login_timeout": DEFAULT_LOGIN_TIMEOUT,
+        }
+
+
+@pytest.mark.asyncio
+async def test_mssql_blocking_reads_keep_event_loop_responsive_and_respect_thread_affinity():
+    loop_thread_id = threading.get_ident()
+    thread_ops: list[tuple[str, int]] = []
+    exec_started = threading.Event()
+    exec_release = threading.Event()
+    fetch_started = threading.Event()
+    fetch_release = threading.Event()
+
+    class BlockingCursor:
+        def __init__(self):
+            self._batches = [[(1, "alice"), (2, "bob")], [(3, "carol")]]
+
+        def keys(self):
+            thread_ops.append(("keys", threading.get_ident()))
+            return ["ids", "names"]
+
+        def fetchmany(self, size):
+            thread_ops.append(("fetchmany", threading.get_ident()))
+            if not fetch_started.is_set():
+                fetch_started.set()
+                assert fetch_release.wait(timeout=2)
+            return self._batches.pop(0) if self._batches else []
+
+        def close(self):
+            thread_ops.append(("cursor.close", threading.get_ident()))
+
+    class BlockingConnection:
+        def execute(self, statement):
+            thread_ops.append(("execute", threading.get_ident()))
+            exec_started.set()
+            assert exec_release.wait(timeout=2)
+            return BlockingCursor()
+
+        def close(self):
+            thread_ops.append(("connection.close", threading.get_ident()))
+
+    class BlockingEngine:
+        def connect(self):
+            thread_ops.append(("connect", threading.get_ident()))
+            return BlockingConnection()
+
+        def dispose(self):
+            thread_ops.append(("dispose", threading.get_ident()))
+
+    async with create_source(
+        MSSQLDataSource, database="xe", schema="dbo", fetch_size=2
+    ) as source:
+        source.mssql_client.engine = BlockingEngine()
+
+        async def collect():
+            return [row async for row in source.mssql_client.data_streamer("emp_table")]
+
+        task = asyncio.create_task(collect())
+
+        await asyncio.to_thread(exec_started.wait, 2)
+        exec_ticks = 0
+        while exec_ticks < 4:
+            exec_ticks += 1
+            await asyncio.sleep(0.005)
+        assert not task.done()
+        exec_release.set()
+
+        await asyncio.to_thread(fetch_started.wait, 2)
+        fetch_ticks = 0
+        while fetch_ticks < 4:
+            fetch_ticks += 1
+            await asyncio.sleep(0.005)
+        assert not task.done()
+        fetch_release.set()
+
+        rows = await task
+
+    assert rows == [["ids", "names"], (1, "alice"), (2, "bob"), (3, "carol")]
+    assert [op for op, _ in thread_ops] == [
+        "connect",
+        "execute",
+        "keys",
+        "fetchmany",
+        "fetchmany",
+        "cursor.close",
+        "connection.close",
+        "dispose",
+    ]
+    tids = {tid for _, tid in thread_ops}
+    assert len(tids) == 1
+    assert next(iter(tids)) != loop_thread_id
+
+
+@pytest.mark.asyncio
+async def test_mssql_data_streamer_bounds_batches():
+    fetch_calls = 0
+
+    class PagedCursor:
+        def __init__(self):
+            self._batches = [[(1, "a"), (2, "b")], [(3, "c")]]
+
+        def keys(self):
+            return ["ids", "names"]
+
+        def fetchmany(self, size):
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return self._batches.pop(0) if self._batches else []
+
+        def close(self):
+            pass
+
+    class PagedConnection:
+        def execute(self, statement):
+            return PagedCursor()
+
+        def close(self):
+            pass
+
+    class PagedEngine:
+        def connect(self):
+            return PagedConnection()
+
+    async with create_source(
+        MSSQLDataSource, database="xe", schema="dbo", fetch_size=2
+    ) as source:
+        source.mssql_client.engine = PagedEngine()
+        async with aclosing(source.mssql_client.data_streamer("emp_table")) as streamer:
+            assert await anext(streamer) == ["ids", "names"]
+            assert fetch_calls == 0
+
+            assert await anext(streamer) == (1, "a")
+            for _ in range(5):
+                await asyncio.sleep(0.005)
+            assert fetch_calls == 1
+
+            assert await anext(streamer) == (2, "b")
+            assert fetch_calls == 1
+
+            assert await anext(streamer) == (3, "c")
+            assert fetch_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_mssql_cancellation_mid_read_releases_connection_without_blocking_close():
+    fetch_started = threading.Event()
+    fetch_release = threading.Event()
+    connection_closed = threading.Event()
+    cursor_closed = threading.Event()
+    thread_ids: list[int] = []
+
+    class StuckCursor:
+        def keys(self):
+            thread_ids.append(threading.get_ident())
+            return ["ids", "names"]
+
+        def fetchmany(self, size):
+            thread_ids.append(threading.get_ident())
+            fetch_started.set()
+            assert fetch_release.wait(timeout=2)
+            msg = "query timeout"
+            raise TimeoutError(msg)
+
+        def close(self):
+            thread_ids.append(threading.get_ident())
+            cursor_closed.set()
+
+    class StuckConnection:
+        def execute(self, statement):
+            thread_ids.append(threading.get_ident())
+            return StuckCursor()
+
+        def close(self):
+            thread_ids.append(threading.get_ident())
+            connection_closed.set()
+
+        def invalidate(self):
+            thread_ids.append(threading.get_ident())
+            connection_closed.set()
+
+    class StuckEngine:
+        def connect(self):
+            thread_ids.append(threading.get_ident())
+            return StuckConnection()
+
+    async with create_source(
+        MSSQLDataSource, database="xe", schema="dbo", retry_count=1
+    ) as source:
+        source.mssql_client.engine = StuckEngine()
+
+        async def consume():
+            async for _ in source.mssql_client.data_streamer("emp_table"):
+                pass
+
+        task = asyncio.create_task(consume())
+        await asyncio.to_thread(fetch_started.wait, 2)
+        worker_threads = (
+            list(source.mssql_client._worker._executor._threads)
+            if source.mssql_client._worker._executor is not None
+            else []
+        )
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        await source.close()
+        assert not connection_closed.is_set()
+
+        fetch_release.set()
+        assert await asyncio.to_thread(cursor_closed.wait, 2)
+        assert await asyncio.to_thread(connection_closed.wait, 2)
+
+        for thread in worker_threads:
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+
+    assert len(set(thread_ids)) == 1
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_mssql_fetchmany_error_resets_connection_and_retries():
+    connects = 0
+    invalidated = []
+
+    class FlakyCursor:
+        def __init__(self, should_fail):
+            self._should_fail = should_fail
+            self._done = False
+
+        def keys(self):
+            return ["ids", "names"]
+
+        def fetchmany(self, size):
+            if self._should_fail:
+                msg = "Invalid TDS marker: 0(0)"
+                raise RuntimeError(msg)
+            if self._done:
+                return []
+            self._done = True
+            return [("ok",)]
+
+        def close(self):
+            pass
+
+    class FlakyConnection:
+        def __init__(self, attempt):
+            self._attempt = attempt
+
+        def execute(self, statement):
+            return FlakyCursor(should_fail=(self._attempt == 1))
+
+        def invalidate(self):
+            invalidated.append(self._attempt)
+
+        def close(self):
+            pass
+
+    class FlakyEngine:
+        def connect(self):
+            nonlocal connects
+            connects += 1
+            return FlakyConnection(connects)
+
+    async with create_source(
+        MSSQLDataSource, database="xe", schema="dbo", retry_count=2
+    ) as source:
+        source.mssql_client.engine = FlakyEngine()
+        keys = await source.mssql_client.get_table_primary_key("emp_table")
+
+    assert keys == ["ok"]
+    assert connects == 2
+    assert invalidated == [1]
+
+
+@pytest.mark.asyncio
+async def test_mssql_early_aclosing_data_streamer_closes_cursor_immediately():
+    cursor_closed = False
+
+    class Cursor:
+        def keys(self):
+            return ["ids", "names"]
+
+        def fetchmany(self, size):
+            return [(1, "a"), (2, "b")]
+
+        def close(self):
+            nonlocal cursor_closed
+            cursor_closed = True
+
+    class Connection:
+        def execute(self, statement):
+            return Cursor()
+
+        def close(self):
+            pass
+
+    class Engine:
+        def connect(self):
+            return Connection()
+
+    async with create_source(
+        MSSQLDataSource, database="xe", schema="dbo", fetch_size=2
+    ) as source:
+        source.mssql_client.engine = Engine()
+        async with aclosing(source.mssql_client.data_streamer("emp_table")) as streamer:
+            assert await anext(streamer) == ["ids", "names"]
+            assert not cursor_closed
+
+        assert cursor_closed

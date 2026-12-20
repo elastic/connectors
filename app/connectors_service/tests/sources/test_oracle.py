@@ -5,7 +5,10 @@
 #
 """Tests the Oracle Database source class methods"""
 
-from contextlib import contextmanager
+import asyncio
+import threading
+from contextlib import aclosing, contextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -13,6 +16,7 @@ from asyncpg.exceptions._base import InternalClientError
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.sources.oracle import OracleClient, OracleDataSource, OracleQueries
+from connectors.sources.shared.database.generic_database import DEFAULT_QUERY_TIMEOUT
 from tests.sources.support import create_source
 from tests.sources.test_generic_database import mock_sync_db_engine
 
@@ -283,3 +287,258 @@ async def test_get_docs_reads_an_empty_table_without_error():
             ids = [doc["_id"] async for doc, _ in source.get_docs()]
 
     assert ids == ["xe_emp_table_1_", "xe_emp_table_2_"]
+
+
+@pytest.mark.asyncio
+async def test_oracle_connect_sets_call_timeout():
+    dbapi_conn = SimpleNamespace(call_timeout=0)
+
+    class Cursor:
+        def fetchmany(self, size):
+            return [(1,)]
+
+        def close(self):
+            pass
+
+    class Connection:
+        def __init__(self):
+            self.connection = SimpleNamespace(dbapi_connection=dbapi_conn)
+
+        def execute(self, statement):
+            return Cursor()
+
+        def close(self):
+            pass
+
+    class Engine:
+        def connect(self):
+            return Connection()
+
+    async with create_source(OracleDataSource, sid="xe") as source:
+        source.oracle_client.engine = Engine()
+        await source.ping()
+
+    assert dbapi_conn.call_timeout == DEFAULT_QUERY_TIMEOUT * 1000
+
+
+@pytest.mark.asyncio
+async def test_oracle_blocking_reads_keep_event_loop_responsive_and_respect_thread_affinity():
+    loop_thread_id = threading.get_ident()
+    thread_ops: list[tuple[str, int]] = []
+    exec_started = threading.Event()
+    exec_release = threading.Event()
+    fetch_started = threading.Event()
+    fetch_release = threading.Event()
+
+    class BlockingCursor:
+        def __init__(self):
+            self._batches = [[(1, "alice"), (2, "bob")], [(3, "carol")]]
+
+        def keys(self):
+            thread_ops.append(("keys", threading.get_ident()))
+            return ["ids", "names"]
+
+        def fetchmany(self, size):
+            thread_ops.append(("fetchmany", threading.get_ident()))
+            if not fetch_started.is_set():
+                fetch_started.set()
+                assert fetch_release.wait(timeout=2)
+            return self._batches.pop(0) if self._batches else []
+
+        def close(self):
+            thread_ops.append(("cursor.close", threading.get_ident()))
+
+    class BlockingConnection:
+        def execute(self, statement):
+            thread_ops.append(("execute", threading.get_ident()))
+            exec_started.set()
+            assert exec_release.wait(timeout=2)
+            return BlockingCursor()
+
+        def close(self):
+            thread_ops.append(("connection.close", threading.get_ident()))
+
+    class BlockingEngine:
+        def connect(self):
+            thread_ops.append(("connect", threading.get_ident()))
+            return BlockingConnection()
+
+        def dispose(self):
+            thread_ops.append(("dispose", threading.get_ident()))
+
+    async with create_source(OracleDataSource, sid="xe", fetch_size=2) as source:
+        source.oracle_client.engine = BlockingEngine()
+
+        async def collect():
+            return [
+                row async for row in source.oracle_client.data_streamer("emp_table")
+            ]
+
+        task = asyncio.create_task(collect())
+
+        await asyncio.to_thread(exec_started.wait, 2)
+        exec_ticks = 0
+        while exec_ticks < 4:
+            exec_ticks += 1
+            await asyncio.sleep(0.005)
+        assert not task.done()
+        exec_release.set()
+
+        await asyncio.to_thread(fetch_started.wait, 2)
+        fetch_ticks = 0
+        while fetch_ticks < 4:
+            fetch_ticks += 1
+            await asyncio.sleep(0.005)
+        assert not task.done()
+        fetch_release.set()
+
+        rows = await task
+
+    assert rows == [["ids", "names"], (1, "alice"), (2, "bob"), (3, "carol")]
+    assert [op for op, _ in thread_ops] == [
+        "connect",
+        "execute",
+        "keys",
+        "fetchmany",
+        "fetchmany",
+        "cursor.close",
+        "connection.close",
+        "dispose",
+    ]
+    tids = {tid for _, tid in thread_ops}
+    assert len(tids) == 1
+    assert next(iter(tids)) != loop_thread_id
+
+
+@pytest.mark.asyncio
+async def test_oracle_data_streamer_bounds_batches():
+    fetch_calls = 0
+
+    class PagedCursor:
+        def __init__(self):
+            self._batches = [[(1, "a"), (2, "b")], [(3, "c")]]
+
+        def keys(self):
+            return ["ids", "names"]
+
+        def fetchmany(self, size):
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return self._batches.pop(0) if self._batches else []
+
+        def close(self):
+            pass
+
+    class PagedConnection:
+        def execute(self, statement):
+            return PagedCursor()
+
+        def close(self):
+            pass
+
+    class PagedEngine:
+        def connect(self):
+            return PagedConnection()
+
+    async with create_source(OracleDataSource, sid="xe", fetch_size=2) as source:
+        source.oracle_client.engine = PagedEngine()
+        async with aclosing(
+            source.oracle_client.data_streamer("emp_table")
+        ) as streamer:
+            assert await anext(streamer) == ["ids", "names"]
+            assert fetch_calls == 0
+
+            assert await anext(streamer) == (1, "a")
+            for _ in range(5):
+                await asyncio.sleep(0.005)
+            assert fetch_calls == 1
+
+            assert await anext(streamer) == (2, "b")
+            assert fetch_calls == 1
+
+            assert await anext(streamer) == (3, "c")
+            assert fetch_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_oracle_cancellation_mid_read_cancels_dbapi_and_releases_connection():
+    fetch_started = threading.Event()
+    fetch_release = threading.Event()
+    connection_closed = threading.Event()
+    cursor_closed = threading.Event()
+    cancel_called = threading.Event()
+    thread_ids: list[int] = []
+
+    class FakeDbapiConnection:
+        def __init__(self):
+            self.call_timeout = 0
+
+        def cancel(self):
+            cancel_called.set()
+            fetch_release.set()
+
+    dbapi_conn = FakeDbapiConnection()
+
+    class StuckCursor:
+        def keys(self):
+            thread_ids.append(threading.get_ident())
+            return ["ids", "names"]
+
+        def fetchmany(self, size):
+            thread_ids.append(threading.get_ident())
+            fetch_started.set()
+            assert fetch_release.wait(timeout=2)
+            msg = "ORA-01013: user requested cancel of current operation"
+            raise RuntimeError(msg)
+
+        def close(self):
+            thread_ids.append(threading.get_ident())
+            cursor_closed.set()
+
+    class StuckConnection:
+        def __init__(self):
+            self.connection = SimpleNamespace(dbapi_connection=dbapi_conn)
+
+        def execute(self, statement):
+            thread_ids.append(threading.get_ident())
+            return StuckCursor()
+
+        def close(self):
+            thread_ids.append(threading.get_ident())
+            connection_closed.set()
+
+    class StuckEngine:
+        def connect(self):
+            thread_ids.append(threading.get_ident())
+            return StuckConnection()
+
+    async with create_source(OracleDataSource, sid="xe", retry_count=1) as source:
+        source.oracle_client.engine = StuckEngine()
+
+        async def consume():
+            async for _ in source.oracle_client.data_streamer("emp_table"):
+                pass
+
+        task = asyncio.create_task(consume())
+        await asyncio.to_thread(fetch_started.wait, 2)
+        worker_threads = (
+            list(source.oracle_client._worker._executor._threads)
+            if source.oracle_client._worker._executor is not None
+            else []
+        )
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        await source.close()
+
+        assert await asyncio.to_thread(cancel_called.wait, 2)
+        assert await asyncio.to_thread(cursor_closed.wait, 2)
+        assert await asyncio.to_thread(connection_closed.wait, 2)
+
+        for thread in worker_threads:
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+
+    assert len(set(thread_ids)) == 1

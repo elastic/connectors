@@ -9,6 +9,7 @@ import asyncio
 import csv
 import datetime
 import threading
+from contextlib import aclosing
 from unittest import mock
 from unittest.mock import ANY, MagicMock
 
@@ -40,6 +41,7 @@ from connectors.sources.network_drive.datasource import (
     ACCESS_MASK_ALLOWED_WRITE_PERMISSION,
     ACCESS_MASK_DENIED_WRITE_PERMISSION,
 )
+from connectors.sources.network_drive.netdrive import DEFAULT_SMB_TIMEOUT
 from tests.commons import AsyncIterator
 from tests.sources.support import create_source
 
@@ -1609,3 +1611,391 @@ async def test_cross_domain_deny_does_not_spill_to_same_rid_user(
 
     assert f"sid:{DOMAIN_A_USER_SID}" in document_permissions[ACCESS_CONTROL]
     assert f"sid:{DOMAIN_B_USER_SID}" not in document_permissions[ACCESS_CONTROL]
+
+
+@pytest.mark.asyncio
+async def test_fetch_file_content_keeps_event_loop_responsive_and_respects_thread_affinity():
+    loop_thread_id = threading.get_ident()
+    thread_ids: list[int] = []
+    open_started = threading.Event()
+    open_release = threading.Event()
+    read_started = threading.Event()
+    read_release = threading.Event()
+
+    class BlockingFile:
+        def __init__(self):
+            self._chunks = [b"chunk-1", b"chunk-2"]
+
+        def __enter__(self):
+            thread_ids.append(threading.get_ident())
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            thread_ids.append(threading.get_ident())
+
+        def read(self, size):
+            thread_ids.append(threading.get_ident())
+            if not read_started.is_set():
+                read_started.set()
+                assert read_release.wait(timeout=2)
+            return self._chunks.pop(0) if self._chunks else b""
+
+    def fake_register_session(**kwargs):
+        thread_ids.append(threading.get_ident())
+        return object()
+
+    def fake_open_file(**kwargs):
+        thread_ids.append(threading.get_ident())
+        open_started.set()
+        assert open_release.wait(timeout=2)
+        return BlockingFile()
+
+    def fake_delete_session(**kwargs):
+        thread_ids.append(threading.get_ident())
+
+    with (
+        mock.patch.object(
+            smbclient, "register_session", side_effect=fake_register_session
+        ),
+        mock.patch.object(smbclient, "open_file", side_effect=fake_open_file),
+        mock.patch.object(smbclient, "delete_session", side_effect=fake_delete_session),
+    ):
+        async with create_source(NASDataSource) as source:
+            await source.ping()
+
+            async def collect():
+                return [
+                    chunk
+                    async for chunk in source.fetch_file_content(
+                        path="\\1.2.3.4/share/file.bin"
+                    )
+                ]
+
+            task = asyncio.create_task(collect())
+
+            await asyncio.to_thread(open_started.wait, 2)
+            open_ticks = 0
+            while open_ticks < 4:
+                open_ticks += 1
+                await asyncio.sleep(0.005)
+            assert not task.done()
+            open_release.set()
+
+            await asyncio.to_thread(read_started.wait, 2)
+            read_ticks = 0
+            while read_ticks < 4:
+                read_ticks += 1
+                await asyncio.sleep(0.005)
+            assert not task.done()
+            read_release.set()
+
+            chunks = await task
+
+    assert chunks == [b"chunk-1", b"chunk-2"]
+    assert len(thread_ids) == 8
+    assert len(set(thread_ids)) == 1
+    assert thread_ids[0] != loop_thread_id
+
+
+@pytest.mark.asyncio
+async def test_fetch_file_content_bounds_reads_with_backpressure():
+    read_calls = 0
+    closed = False
+
+    class ChunkedFile:
+        def __init__(self):
+            self._chunks = [b"one", b"two", b"three"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            nonlocal closed
+            closed = True
+
+        def read(self, size):
+            nonlocal read_calls
+            read_calls += 1
+            return self._chunks.pop(0) if self._chunks else b""
+
+    with mock.patch.object(smbclient, "open_file", return_value=ChunkedFile()):
+        async with create_source(NASDataSource) as source:
+            async with aclosing(
+                source.fetch_file_content(path="\\1.2.3.4/share/file.bin")
+            ) as stream:
+                assert await anext(stream) == b"one"
+                for _ in range(5):
+                    await asyncio.sleep(0.005)
+                assert read_calls == 1
+
+                assert await anext(stream) == b"two"
+                assert read_calls == 2
+
+                assert [chunk async for chunk in stream] == [b"three"]
+                assert read_calls == 4
+
+    assert closed
+
+
+@pytest.mark.asyncio
+async def test_fetch_file_content_cancellation_mid_read_aborts_connection_and_closes_file():
+    read_started = threading.Event()
+    read_release = threading.Event()
+    file_closed = threading.Event()
+    session_deleted = threading.Event()
+    disconnected_with: list[bool] = []
+    thread_ids: list[int] = []
+
+    class FakeConnection:
+        def disconnect(self, close=True):
+            disconnected_with.append(close)
+            read_release.set()
+
+    class StuckFile:
+        def __enter__(self):
+            thread_ids.append(threading.get_ident())
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            thread_ids.append(threading.get_ident())
+            file_closed.set()
+
+        def read(self, size):
+            thread_ids.append(threading.get_ident())
+            read_started.set()
+            assert read_release.wait(timeout=2)
+            raise SMBConnectionClosed()
+
+    def fake_delete_session(**kwargs):
+        thread_ids.append(threading.get_ident())
+        session_deleted.set()
+
+    with (
+        mock.patch.object(smbclient, "open_file", return_value=StuckFile()),
+        mock.patch.object(smbclient, "delete_session", side_effect=fake_delete_session),
+    ):
+        async with create_source(NASDataSource) as source:
+            source._connection_cache["1.2.3.4:445"] = FakeConnection()
+
+            async def consume():
+                async for _ in source.fetch_file_content(
+                    path="\\1.2.3.4/share/stuck.bin"
+                ):
+                    pass
+
+            task = asyncio.create_task(consume())
+            await asyncio.to_thread(read_started.wait, 2)
+            worker_threads = (
+                list(source._worker._executor._threads)
+                if source._worker._executor is not None
+                else []
+            )
+
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            await source.close()
+
+            assert disconnected_with == [False]
+            assert await asyncio.to_thread(file_closed.wait, 2)
+            assert await asyncio.to_thread(session_deleted.wait, 2)
+
+            for thread in worker_threads:
+                thread.join(timeout=2)
+                assert not thread.is_alive()
+
+    assert len(set(thread_ids)) == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_file_content_cancellation_mid_open_closes_file_handle():
+    open_started = threading.Event()
+    open_release = threading.Event()
+    file_closed = threading.Event()
+
+    class SlowOpenFile:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            file_closed.set()
+
+        def read(self, size):
+            return b""
+
+    def slow_open(**kwargs):
+        open_started.set()
+        assert open_release.wait(timeout=2)
+        return SlowOpenFile()
+
+    with mock.patch.object(smbclient, "open_file", side_effect=slow_open):
+        async with create_source(NASDataSource) as source:
+
+            async def consume():
+                async for _ in source.fetch_file_content(
+                    path="\\1.2.3.4/share/slow.bin"
+                ):
+                    pass
+
+            task = asyncio.create_task(consume())
+            await asyncio.to_thread(open_started.wait, 2)
+
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert not file_closed.is_set()
+            open_release.set()
+            assert await asyncio.to_thread(file_closed.wait, 2)
+
+
+@pytest.mark.asyncio
+async def test_fetch_file_content_propagates_error_and_closes_file():
+    closed = False
+
+    class BrokenFile:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            nonlocal closed
+            closed = True
+
+        def read(self, size):
+            msg = "read failed"
+            raise RuntimeError(msg)
+
+    with mock.patch.object(smbclient, "open_file", return_value=BrokenFile()):
+        async with create_source(NASDataSource) as source:
+            with pytest.raises(RuntimeError, match="read failed"):
+                async for _ in source.fetch_file_content(
+                    path="\\1.2.3.4/share/broken.bin"
+                ):
+                    pass
+
+    assert closed
+
+
+@pytest.mark.asyncio
+async def test_network_drive_passes_driver_timeouts():
+    class EmptyFile:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            pass
+
+        def read(self, size):
+            return b""
+
+    with (
+        mock.patch.object(smbclient, "register_session", return_value=object()) as reg,
+        mock.patch.object(smbclient, "scandir", return_value=[]) as scandir,
+        mock.patch.object(
+            smbclient, "open_file", return_value=EmptyFile()
+        ) as open_file,
+        mock.patch.object(smbclient, "delete_session"),
+    ):
+        async with create_source(NASDataSource) as source:
+            await source.ping()
+            await source._scan_directory("some_path")
+            _ = [
+                chunk
+                async for chunk in source.fetch_file_content(
+                    path="\\1.2.3.4/share/a.txt"
+                )
+            ]
+
+    assert reg.call_args.kwargs["connection_timeout"] == DEFAULT_SMB_TIMEOUT
+    assert scandir.call_args.kwargs["connection_timeout"] == DEFAULT_SMB_TIMEOUT
+    assert open_file.call_args.kwargs["connection_timeout"] == DEFAULT_SMB_TIMEOUT
+
+
+def test_security_info_get_descriptor_passes_receive_timeout():
+    security_info = SecurityInfo("user", "password", "1.2.3.4", timeout=15)
+    descriptor = mock.Mock()
+    descriptor.file_id = b"\x00" * 16
+    descriptor.tree_connect.session.session_id = 1
+    descriptor.tree_connect.tree_connect_id = 2
+    descriptor.connection.send.return_value = "req"
+    descriptor.connection.receive.return_value = {"data": mock.Mock()}
+
+    with (
+        mock.patch("connectors.sources.network_drive.netdrive.SMB2QueryInfoResponse"),
+        mock.patch("connectors.sources.network_drive.netdrive.SMB2CreateSDBuffer"),
+    ):
+        security_info.get_descriptor(descriptor, info=0x4)
+
+    descriptor.connection.receive.assert_called_once_with("req", timeout=15)
+
+
+@pytest.mark.asyncio
+async def test_get_access_control_linux_reads_csv_off_event_loop():
+    loop_thread_id = threading.get_ident()
+    csv_thread_ids: list[int] = []
+
+    def fake_read_csv():
+        csv_thread_ids.append(threading.get_ident())
+        return [{"name": "user1", "user_sid": "S-1", "groups": ["S-11"]}]
+
+    async with create_source(NASDataSource) as source:
+        source._dls_enabled = MagicMock(return_value=True)
+        source.drive_type = LINUX
+        source.identity_mappings = "/a/b"
+        source.read_user_info_csv = fake_read_csv
+
+        docs = [doc async for doc in source.get_access_control()]
+
+    assert len(docs) == 1
+    assert csv_thread_ids and csv_thread_ids[0] != loop_thread_id
+
+
+@pytest.mark.asyncio
+async def test_close_while_ping_in_flight_deletes_session_once_connect_returns():
+    connect_started = threading.Event()
+    connect_release = threading.Event()
+    session_deleted = threading.Event()
+    thread_ids: list[int] = []
+
+    def slow_register_session(**kwargs):
+        thread_ids.append(threading.get_ident())
+        connect_started.set()
+        assert connect_release.wait(timeout=2)
+        return object()
+
+    def fake_delete_session(**kwargs):
+        thread_ids.append(threading.get_ident())
+        session_deleted.set()
+
+    with (
+        mock.patch.object(
+            smbclient, "register_session", side_effect=slow_register_session
+        ),
+        mock.patch.object(smbclient, "delete_session", side_effect=fake_delete_session),
+    ):
+        async with create_source(NASDataSource) as source:
+            task = asyncio.create_task(source.ping())
+            await asyncio.to_thread(connect_started.wait, 2)
+            worker_threads = (
+                list(source._worker._executor._threads)
+                if source._worker._executor is not None
+                else []
+            )
+
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            await source.close()
+            assert not session_deleted.is_set()
+
+            connect_release.set()
+            assert await asyncio.to_thread(session_deleted.wait, 2)
+
+            for thread in worker_threads:
+                thread.join(timeout=2)
+                assert not thread.is_alive()
+
+    assert len(thread_ids) == 2
+    assert len(set(thread_ids)) == 1

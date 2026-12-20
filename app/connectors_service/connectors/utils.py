@@ -471,8 +471,12 @@ def retryable_async_generator(func, retries, interval, strategy, skipped_excepti
         retry = 1
         while retry <= retries:
             try:
-                async for item in func(*args, **kwargs):
-                    yield item
+                items = func(*args, **kwargs)
+                try:
+                    async for item in items:
+                        yield item
+                finally:
+                    await items.aclose()
                 break
             except Exception as e:
                 if retry >= retries or e.__class__ in skipped_exceptions:

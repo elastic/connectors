@@ -7,6 +7,8 @@
 
 import asyncio
 import os
+import threading
+from contextlib import aclosing
 from functools import cached_property, partial
 from tempfile import NamedTemporaryFile
 
@@ -14,9 +16,13 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 
 from connectors.sources.mssql.queries import MSSQLQueries
+from connectors.sources.shared.blocking import BlockingThread
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
+    DEFAULT_LOGIN_TIMEOUT,
+    DEFAULT_QUERY_TIMEOUT,
     DEFAULT_RETRY_COUNT,
+    close_cursor,
     configured_tables,
     fetch,
     is_wildcard,
@@ -40,6 +46,8 @@ class MSSQLClient:
         logger_,
         retry_count=DEFAULT_RETRY_COUNT,
         fetch_size=DEFAULT_FETCH_SIZE,
+        query_timeout=DEFAULT_QUERY_TIMEOUT,
+        login_timeout=DEFAULT_LOGIN_TIMEOUT,
     ):
         self.host = host
         self.port = port
@@ -50,6 +58,8 @@ class MSSQLClient:
         self.schema = schema
         self.retry_count = retry_count
         self.fetch_size = fetch_size
+        self.query_timeout = query_timeout
+        self.login_timeout = login_timeout
         self.ssl_enabled = ssl_enabled
         self.ssl_ca = ssl_ca
         self.validate_host = validate_host
@@ -58,37 +68,61 @@ class MSSQLClient:
         self.certfile = ""
         self.queries = MSSQLQueries()
         self._logger = logger_
+        self._worker = BlockingThread("mssql", max_outstanding=1)
 
     def set_logger(self, logger_):
         self._logger = logger_
 
-    def close(self):
-        if os.path.exists(self.certfile):
+    def _remove_certfile(self):
+        if self.certfile and os.path.exists(self.certfile):
             try:
                 os.remove(self.certfile)
             except Exception as exception:
-                self._logger.warning(
-                    f"Something went wrong while removing temporary certificate file. Exception: {exception}"
-                )
-        if self.connection is not None:
-            try:
-                self.connection.close()
-            except Exception as exception:
-                # Closing a pytds connection that still has an interrupted result
-                # set triggers a rollback/cancel that reads a corrupted TDS stream
-                # ("Invalid TDS marker"). Fall back to invalidating the underlying
-                # connection so cleanup never crashes.
-                self._logger.warning(
-                    f"Something went wrong while closing the MSSQL connection. Exception: {exception}"
-                )
-                try:
-                    self.connection.invalidate()
-                except Exception as invalidate_exception:
-                    self._logger.debug(
-                        f"Something went wrong while invalidating the MSSQL connection. Exception: {invalidate_exception}"
+                if self._logger is not None:
+                    self._logger.warning(
+                        f"Something went wrong while removing temporary certificate file. Exception: {exception}"
                     )
             finally:
-                self.connection = None
+                self.certfile = ""
+
+    def _close_connection(self):
+        connection = self.connection
+        self.connection = None
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception as exception:
+                # Closing an interrupted pytds connection triggers a rollback on a corrupted TDS stream.
+                if self._logger is not None:
+                    self._logger.warning(
+                        f"Something went wrong while closing the MSSQL connection. Exception: {exception}"
+                    )
+                invalidate = getattr(connection, "invalidate", None)
+                if callable(invalidate):
+                    try:
+                        invalidate()
+                    except Exception as invalidate_exception:
+                        if self._logger is not None:
+                            self._logger.debug(
+                                f"Something went wrong while invalidating the MSSQL connection. Exception: {invalidate_exception}"
+                            )
+        engine = self.__dict__.get("engine")
+        dispose = getattr(engine, "dispose", None)
+        if callable(dispose):
+            try:
+                dispose()
+            except Exception as exception:
+                if self._logger is not None:
+                    self._logger.debug(
+                        f"Something went wrong while disposing the MSSQL engine. Exception: {exception}"
+                    )
+        self._remove_certfile()
+
+    def close(self):
+        self._worker.close(cleanup=self._close_connection)
+
+    async def aclose(self):
+        await self._worker.aclose(cleanup=self._close_connection)
 
     @cached_property
     def engine(self):
@@ -101,13 +135,14 @@ class MSSQLClient:
             port=self.port,
             database=self.database,
         )
-        connect_args = {}
+        connect_args: dict[str, object] = {
+            "timeout": self.query_timeout,
+            "login_timeout": self.login_timeout,
+        }
         if self.ssl_enabled:
             self.create_pem_file()
-            connect_args = {
-                "cafile": self.certfile,
-                "validate_host": self.validate_host,
-            }
+            connect_args["cafile"] = self.certfile
+            connect_args["validate_host"] = self.validate_host
         return create_engine(connection_string, connect_args=connect_args)
 
     def create_pem_file(self):
@@ -116,6 +151,25 @@ class MSSQLClient:
         with NamedTemporaryFile(mode="w", suffix=".pem", delete=False) as cert:
             cert.write(pem_certificates)
             self.certfile = cert.name
+
+    def _execute_query(self, query, cancelled):
+        if self.connection is None:
+            connection = self.engine.connect()  # pyright: ignore
+            if cancelled.is_set():
+                try:
+                    connection.close()
+                except Exception as exception:
+                    if self._logger is not None:
+                        self._logger.debug(
+                            f"Something went wrong while closing canceled MSSQL connection. Exception: {exception}"
+                        )
+                return None
+            self.connection = connection
+        cursor = self.connection.execute(statement=text(query))
+        if cancelled.is_set():
+            close_cursor(cursor)
+            return None
+        return cursor
 
     async def get_cursor(self, query):
         """Executes the passed query on the Non-Async supported Database server and return cursor.
@@ -126,56 +180,63 @@ class MSSQLClient:
         Returns:
             cursor: Synchronous cursor
         """
+        cancelled = threading.Event()
         try:
-            loop = asyncio.get_running_loop()
-            if self.connection is None:
-                self.connection = await loop.run_in_executor(
-                    executor=None,
-                    func=self.engine.connect,  # pyright: ignore
-                )
-            cursor = await loop.run_in_executor(
-                executor=None,
-                func=partial(self.connection.execute, statement=text(query)),
-            )
-            return cursor
+            return await self._worker.run(self._execute_query, query, cancelled)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
         except Exception as exception:
-            self._logger.warning(
-                f"Something went wrong while executing query. Exception: {exception}"
-            )
-            # The shared connection may be left with an interrupted result set
-            # (e.g. when a large streaming query is retried). Reusing it makes
-            # pytds cancel the pending request and read a corrupted stream,
-            # surfacing as "Invalid TDS marker". Drop it so the retry reconnects.
+            if self._logger is not None:
+                self._logger.warning(
+                    f"Something went wrong while executing query. Exception: {exception}"
+                )
+            # Reusing an interrupted pytds connection corrupts the TDS stream on retry.
             await self._reset_connection()
             raise
 
-    async def _reset_connection(self):
-        """Discard the current connection so the next query reconnects cleanly.
-
-        Uses ``invalidate`` rather than ``close`` because a poisoned pytds
-        connection cannot be gracefully closed: the implicit rollback/cancel
-        reads a corrupted TDS stream and raises again.
-        """
-        if self.connection is None:
-            return
+    def _invalidate_connection(self):
         connection = self.connection
         self.connection = None
+        if connection is None:
+            return
         try:
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(executor=None, func=connection.invalidate)
+            connection.invalidate()
         except Exception as exception:
-            self._logger.debug(
-                f"Something went wrong while resetting the MSSQL connection. Exception: {exception}"
-            )
+            if self._logger is not None:
+                self._logger.debug(
+                    f"Something went wrong while resetting the MSSQL connection. Exception: {exception}"
+                )
+
+    async def _reset_connection(self):
+        if self.connection is None:
+            return
+        await self._worker.close_resource(self._invalidate_connection)
+
+    def _fetch(
+        self,
+        cursor_func,
+        fetch_columns=False,
+        fetch_size=None,
+        retry_count=None,
+    ):
+        return fetch(
+            cursor_func=cursor_func,
+            fetch_columns=fetch_columns,
+            fetch_size=self.fetch_size if fetch_size is None else fetch_size,
+            retry_count=self.retry_count if retry_count is None else retry_count,
+            worker=self._worker,
+            on_error=self._reset_connection,
+        )
 
     async def ping(self):
-        return await anext(
-            fetch(
+        async with aclosing(
+            self._fetch(
                 cursor_func=partial(self.get_cursor, self.queries.ping()),
                 fetch_size=1,
-                retry_count=self.retry_count,
             )
-        )
+        ) as rows:
+            return await anext(rows)
 
     async def get_tables_to_fetch(self, is_filtering=False):
         tables = configured_tables(self.tables)
@@ -185,7 +246,7 @@ class MSSQLClient:
             else:
                 self._logger.info("Syncing all tables: 'tables' is set to '*'")
 
-            async for row in fetch(
+            rows = self._fetch(
                 cursor_func=partial(
                     self.get_cursor,
                     self.queries.all_tables(
@@ -193,18 +254,20 @@ class MSSQLClient:
                         schema=self.schema,
                     ),
                 ),
-                fetch_size=self.fetch_size,
-                retry_count=self.retry_count,
-            ):
-                yield row[0]
+            )
+            try:
+                async for row in rows:
+                    yield row[0]
+            finally:
+                await rows.aclose()
         else:
             self._logger.info(f"Fetching configured tables: {tables}")
             for table in tables:
                 yield table
 
     async def get_table_row_count(self, table):
-        [row_count] = await anext(
-            fetch(
+        async with aclosing(
+            self._fetch(
                 cursor_func=partial(
                     self.get_cursor,
                     self.queries.table_data_count(
@@ -213,16 +276,15 @@ class MSSQLClient:
                     ),
                 ),
                 fetch_size=1,
-                retry_count=self.retry_count,
             )
-        )
+        ) as rows:
+            [row_count] = await anext(rows)
         self._logger.info(f'Table "{table}" has {row_count} records')
         return row_count
 
     async def get_table_primary_key(self, table):
-        primary_keys = [
-            key
-            async for [key] in fetch(
+        async with aclosing(
+            self._fetch(
                 cursor_func=partial(
                     self.get_cursor,
                     self.queries.table_primary_key(
@@ -230,10 +292,9 @@ class MSSQLClient:
                         table=table,
                     ),
                 ),
-                fetch_size=self.fetch_size,
-                retry_count=self.retry_count,
             )
-        ]
+        ) as rows:
+            primary_keys = [key async for [key] in rows]
 
         self._logger.debug(f'Found primary keys for table "{table}": {primary_keys}')
 
@@ -241,15 +302,20 @@ class MSSQLClient:
 
     async def get_table_last_update_time(self, table):
         self._logger.debug(f"Fetching last updated time for table: {table}")
-        async for [last_update_time] in fetch(
-            cursor_func=partial(
-                self.get_cursor,
-                self.queries.table_last_update_time(schema=self.schema, table=table),
-            ),
-            fetch_size=1,
-            retry_count=self.retry_count,
-        ):
-            return last_update_time
+        async with aclosing(
+            self._fetch(
+                cursor_func=partial(
+                    self.get_cursor,
+                    self.queries.table_last_update_time(
+                        schema=self.schema, table=table
+                    ),
+                ),
+                fetch_size=1,
+            )
+        ) as rows:
+            async for [last_update_time] in rows:
+                return last_update_time
+        return None
 
     async def data_streamer(self, table=None, query=None):
         """Streaming data from a table
@@ -274,14 +340,16 @@ class MSSQLClient:
             )
             self._logger.debug(f'Streaming records from database for table "{table}"')
 
-        async for data in fetch(
+        rows = self._fetch(
             cursor_func=partial(
                 self.get_cursor,
                 cursor_query,
             ),
             fetch_columns=True,
-            fetch_size=self.fetch_size,
-            retry_count=self.retry_count,
-        ):
-            record_count += 1
-            yield data
+        )
+        try:
+            async for data in rows:
+                record_count += 1
+                yield data
+        finally:
+            await rows.aclose()
