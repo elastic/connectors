@@ -58,6 +58,9 @@ class JobCleanUpService(BaseService):
             async for job in self.sync_job_index.orphaned_idle_jobs(
                 connector_ids=connector_ids
             ):
+                if await self._connector_exists(job.connector_id):
+                    # The list of connectors is a search, which can miss one. Reading it by id can't.
+                    continue
                 try:
                     await job.fail(IDLE_JOB_ERROR)
                     marked_count += 1
@@ -77,6 +80,15 @@ class JobCleanUpService(BaseService):
         except Exception as e:
             self.logger.error(e, exc_info=True)
             self.raise_if_spurious(e)
+
+    async def _connector_exists(self, connector_id):
+        if not connector_id:
+            return False
+        try:
+            await self.connector_index.fetch_by_id(connector_id)
+        except DocumentNotFoundError:
+            return False
+        return True
 
     async def _process_idle_jobs(self):
         try:

@@ -3,6 +3,8 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+from datetime import timedelta
+
 import aiomysql
 from connectors_sdk.source import ConfigurableFieldValueError
 
@@ -16,20 +18,30 @@ from connectors.sources.mysql.common import (
 from connectors.sources.mysql.validator import MySQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
     QueryIdColumnsError,
+    check_fetch_size,
     configured_tables,
-    document_id_configuration,
     is_wildcard,
 )
 from connectors.sources.shared.database.sql_source import (
     TABLE_STREAM_PREFIX,
     CheckpointedSqlSource,
     cursor_configuration,
+    document_id_configuration,
 )
 from connectors.utils import (
     CancellableSleeps,
     RetryStrategy,
     retryable,
 )
+
+
+def time_text(value):
+    """A TIME value as MySQL writes it, it can be negative and longer than a day."""
+    sign = "-" if value < timedelta(0) else ""
+    value = abs(value)
+    seconds = value.days * 86400 + value.seconds
+    fraction = f".{value.microseconds:06d}" if value.microseconds else ""
+    return f"{sign}{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}{fraction}"
 
 
 class MySqlDataSource(CheckpointedSqlSource):
@@ -123,6 +135,12 @@ class MySqlDataSource(CheckpointedSqlSource):
             **document_id_configuration(order=14),
         }
 
+    def serialize(self, doc):
+        for key, value in doc.items():
+            if isinstance(value, timedelta):
+                doc[key] = time_text(value)
+        return super().serialize(doc)
+
     def mysql_client(self):
         return MySQLClient(
             host=self.configuration["host"],
@@ -151,16 +169,17 @@ class MySqlDataSource(CheckpointedSqlSource):
             ConfigurableFieldDependencyError: A inter-field dependency is not met
         """
         await super().validate_config()
+        check_fetch_size(self.configuration["fetch_size"], default=DEFAULT_FETCH_SIZE)
         self._table_cursor_columns()
-        await self._remote_validation(self.mysql_client())
+        await self._remote_validation()
 
     @retryable(
         retries=RETRIES,
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
-    async def _remote_validation(self, mysql_client):
-        async with mysql_client as client:
+    async def _remote_validation(self):
+        async with self.mysql_client() as client:
             async with client.connection.cursor() as cursor:
                 await self._validate_database_accessible(cursor)
                 await self._validate_tables_accessible(cursor)

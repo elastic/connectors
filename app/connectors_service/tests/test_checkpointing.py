@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from connectors_sdk.source import STREAM_FIELD, BaseDataSource, Checkpoint
+from elasticsearch import AuthorizationException
 
 from connectors.checkpoints import (
     CHECKPOINT_KEY,
@@ -1291,3 +1292,21 @@ def test_checkpoints_are_dropped_without_a_destination():
 
     assert checkpoints.invalidated
     assert not checkpoints.resumed
+
+
+async def test_sync_fails_and_keeps_its_checkpoints_when_the_index_may_not_be_read(
+    es, connector_index, source
+):
+    await interrupt_full_sync(es, connector_index, source)
+    saved = copy.deepcopy(connector_index.source["sync_cursor"])
+    es.get_index_uuids = AsyncMock(
+        side_effect=AuthorizationException("no", Mock(status=403), {})
+    )
+
+    runner, job_index = await run_job(connector_index)
+
+    assert runner.checkpoints is None
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "not authorized to access index" in job_index.source["error"]
+    assert connector_index.source["sync_cursor"] == saved
+    assert es.bulk_requests == []

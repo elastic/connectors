@@ -265,6 +265,8 @@ Explanation of possible validation rules, where `value` refers to validated valu
 - `included_in` - The constraint has to be of `list` type and include allowed values. The `value` has to be of list type. The validator checks if `value is subset of constraint`
 - `regex` - The constrain has to be a [valid regex expression](https://docs.python.org/3/library/re.html). The `value` has to be `str`. The validator checks if `value` matches the `constraint` regular expression.
 
+A field that is added to `get_default_configuration()` is also added to the configuration of the connectors that exist, with its `value`. When that value would change what such a connector already synced, list the field in `existing_connector_values()` with the value those connectors get. A connector whose configuration is empty and one that is created with the field get the `value` of the default configuration. The SQL connectors use this for `deconflicted_ids`, see [cdc/document-ids.md](./cdc/document-ids.md#which-connectors-get-it).
+
 ### Other considerations
 
 When creating a new connector, there are a number of topics to thoughtfully consider before you begin coding.

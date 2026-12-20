@@ -12,15 +12,13 @@ from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from functools import partial
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
-from connectors_sdk.source import DataSourceConfiguration
 
 from connectors.sources.mssql import MSSQLQueries
 from connectors.sources.shared.database.generic_database import (
-    DECONFLICTED_IDS,
     ID_ANY,
     ID_INTEGER,
     ID_NUMBER,
@@ -28,14 +26,12 @@ from connectors.sources.shared.database.generic_database import (
     ID_UUID,
     DocumentIdCollisionError,
     IdShape,
-    SqlDocumentIds,
     ambiguous_ids_warning,
     ambiguous_key,
     ambiguous_pairs,
     check_document_ids,
     configured_tables,
     deconflicted_id,
-    document_id_configuration,
     fetch,
     hash_id,
     id_text,
@@ -309,14 +305,6 @@ async def test_fetch_reads_a_blocking_cursor_in_a_thread(blocking):
 
     assert rows == [(1,)]
     assert (cursor.threads[0] is not threading.current_thread()) == blocking
-
-
-def test_rows_of_two_tables_can_get_the_same_id():
-    assert (
-        hash_id("orders", {"year": 2024, "number": 5}, ["year", "number"])
-        == hash_id("orders_2024", {"id": 5}, ["id"])
-        == "orders_2024_5"
-    )
 
 
 def shape(prefix, *key):
@@ -682,118 +670,3 @@ def test_ambiguous_pair_is_synced_and_named():
 
 def test_tables_of_two_schemas_whose_names_join_to_the_same_text_collide():
     assert collides(shape("db_a_b_c", ID_INTEGER), shape("db_a_b_c", ID_INTEGER))
-
-
-class IdSource(SqlDocumentIds):
-    name = "Ids"
-    service_type = "ids"
-
-    @classmethod
-    def get_default_configuration(cls):
-        return {}
-
-    def __init__(self, deconflicted_ids=False, stored=True):
-        configuration = (
-            document_id_configuration(order=1) if stored else {"host": {"value": "h"}}
-        )
-        if stored:
-            configuration[DECONFLICTED_IDS]["value"] = deconflicted_ids
-        super().__init__(configuration=DataSourceConfiguration(configuration))
-        self._logger = Mock()
-
-    def warnings(self):
-        return [call.args[0] for call in self._logger.warning.call_args_list]
-
-
-def keys_of(keys, asked=None):
-    async def key_values(table):
-        if asked is not None:
-            asked.append(table)
-        return keys[table]
-
-    return key_values
-
-
-ORDERS = {"orders": "orders", "orders_2024": "orders_2024", "users": "users"}
-
-
-@pytest.mark.asyncio
-async def test_source_refuses_tables_whose_rows_get_the_same_id_and_reads_the_keys_of_related_tables_only():
-    asked = []
-    keys = {"orders": [ID_INTEGER, ID_INTEGER], "orders_2024": [ID_INTEGER]}
-
-    with pytest.raises(DocumentIdCollisionError) as error:
-        await IdSource()._check_table_ids(ORDERS, keys_of(keys, asked))
-
-    assert asked == ["orders", "orders_2024"]
-    assert "table 'orders' and table 'orders_2024'" in str(error.value)
-    assert "'orders_2024_1'" in str(error.value)
-    assert "separate connectors into separate indices" in str(error.value)
-    assert "turn on 'Deconflicted document ids'" in str(error.value)
-
-
-@pytest.mark.asyncio
-async def test_source_ignores_tables_without_a_key():
-    source = IdSource()
-
-    await source._check_table_ids(
-        ORDERS, keys_of({"orders": [], "orders_2024": [ID_INTEGER]})
-    )
-
-    assert source.warnings() == []
-
-
-@pytest.mark.asyncio
-async def test_source_syncs_tables_whose_rows_share_an_id_for_some_values_with_one_warning():
-    source = IdSource()
-    keys = {"orders": [ID_ANY], "orders_2024": [ID_INTEGER]}
-
-    await source._check_table_ids(ORDERS, keys_of(keys))
-    await source._check_table_ids(ORDERS, keys_of(keys))
-
-    [warning] = source.warnings()
-    assert "table 'orders' and table 'orders_2024'" in warning
-    assert "Turn on 'Deconflicted document ids'" in warning
-
-
-@pytest.mark.asyncio
-async def test_source_warns_about_a_key_whose_values_can_read_as_each_other():
-    source = IdSource()
-
-    await source._warn_ambiguous_key("pair", keys_of({"pair": [ID_ANY, ID_ANY]}))
-    await source._warn_ambiguous_key("plain", keys_of({"plain": [ID_ANY, ID_INTEGER]}))
-
-    [warning] = source.warnings()
-    assert "table 'pair'" in warning
-
-
-def test_source_refuses_queries_whose_rows_get_the_same_id():
-    source = IdSource()
-    source._check_query_ids([(["a"], "a", 2), (["a"], "a", 2), (["a", "b"], "a_b", 2)])
-
-    with pytest.raises(DocumentIdCollisionError) as error:
-        source._check_query_ids([(["a"], "a", 2), (["a", "b"], "a_b", 1)])
-
-    assert "the query on a and the query on a, b" in str(error.value)
-
-
-@pytest.mark.asyncio
-async def test_source_with_deconflicted_ids_checks_nothing():
-    source = IdSource(deconflicted_ids=True)
-    asked = []
-    keys = {"orders": [ID_INTEGER, ID_INTEGER], "orders_2024": [ID_INTEGER]}
-
-    await source._check_table_ids(ORDERS, keys_of(keys, asked))
-    await source._warn_ambiguous_key("pair", keys_of({"pair": [ID_ANY, ID_ANY]}, asked))
-    source._check_query_ids([(["a"], "a", 2), (["a", "b"], "a_b", 1)])
-
-    assert asked == []
-    assert source.warnings() == []
-
-
-def test_configuration_stored_before_the_setting_existed_has_it_off():
-    assert IdSource(stored=False)._deconflicted_ids is False
-    assert IdSource(deconflicted_ids=False)._deconflicted_ids is False
-    assert IdSource(deconflicted_ids=True)._deconflicted_ids is True
-    assert SqlDocumentIds.existing_connector_values() == {DECONFLICTED_IDS: False}
-    assert document_id_configuration(order=1)[DECONFLICTED_IDS]["value"] is True

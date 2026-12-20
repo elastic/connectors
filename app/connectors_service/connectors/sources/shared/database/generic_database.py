@@ -11,7 +11,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from asyncpg.exceptions._base import InternalClientError
-from connectors_sdk.source import BaseDataSource, ConfigurableFieldValueError
+from connectors_sdk.source import ConfigurableFieldValueError
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.utils import RetryStrategy, retryable
@@ -21,26 +21,9 @@ WILDCARD = "*"
 DEFAULT_FETCH_SIZE = 50
 DEFAULT_RETRY_COUNT = 3
 DEFAULT_WAIT_MULTIPLIER = 2
-DECONFLICTED_IDS = "deconflicted_ids"
 DECONFLICTED_IDS_LABEL = "Deconflicted document ids"
 # The most bytes Elasticsearch takes as a document id.
 ID_SIZE_LIMIT = 512
-# State of a stream whose documents a full sync deleted, the next one forgets the stream.
-RETIRED = {"retired": True}
-
-
-def document_id_configuration(order):
-    return {
-        DECONFLICTED_IDS: {
-            "display": "toggle",
-            "label": DECONFLICTED_IDS_LABEL,
-            "order": order,
-            "tooltip": "Gives every row an id that no other row can have, so tables such as user and user_role can be synced into one index. Changing this setting changes document ids and costs a full reindex: incremental syncs fail until a full sync has indexed every row again, which also deletes the documents with the old ids.",
-            "type": "bool",
-            "ui_restrictions": ["advanced"],
-            "value": True,
-        }
-    }
 
 
 def configured_tables(tables):
@@ -68,10 +51,10 @@ def configured_tables(tables):
     )
 
 
-def check_fetch_size(fetch_size):
+def check_fetch_size(fetch_size, default=DEFAULT_FETCH_SIZE):
     """A read with a fetch size of 0 returns no rows without an error, and the sync then deletes every document."""
     if fetch_size is not None and fetch_size <= 0:
-        msg = f"'Rows fetched per request' (fetch_size) is {fetch_size} and must be greater than 0. Set it to a positive number, or clear it to use the default of {DEFAULT_FETCH_SIZE}."
+        msg = f"'Rows fetched per request' (fetch_size) is {fetch_size} and must be greater than 0. Set it to a positive number, or clear it to use the default of {default}."
         raise ConfigurableFieldValueError(msg)
 
 
@@ -379,125 +362,6 @@ def check_document_ids(shapes):
             f"or turn on '{DECONFLICTED_IDS_LABEL}'."
         )
         raise DocumentIdCollisionError(msg)
-
-
-class DocumentIdsChangedError(Exception):
-    """The index holds documents with ids of the other scheme, which only a full sync replaces."""
-
-
-class SqlDocumentIds(BaseDataSource):
-    """Builds the document ids of a SQL source and keeps the two schemes out of one index."""
-
-    _id_suffix = ""
-
-    @classmethod
-    def existing_connector_values(cls):
-        return {DECONFLICTED_IDS: False}
-
-    @property
-    def _deconflicted_ids(self):
-        # A configuration without the field was stored before the field existed, and reading it would return the default of new connectors.
-        return self.configuration.has_field(DECONFLICTED_IDS) and bool(
-            self.configuration[DECONFLICTED_IDS]
-        )
-
-    def _id_names(self):
-        """The names a deconflicted id starts with, the ones the released ids start with."""
-        raise NotImplementedError
-
-    def _deconflicted_id(self, tables, row, key_names, key_columns=None):
-        """`key_columns` are the key columns by the names of the database, for a `Row`."""
-        if key_columns is not None:
-            row, key_names = row.columns, key_columns
-        return deconflicted_id(
-            self._id_names(),
-            tables,
-            [row.get(name) for name in key_names],
-            self._id_suffix,
-        )
-
-    def _warn_ambiguous_ids(self, names):
-        """Logs once per sync for the tables in `names`, whose rows share a released id for some key values."""
-        seen = self.__dict__.setdefault("_ambiguous_ids", set())
-        names = [name for name in names if name not in seen]
-        if names:
-            seen.update(names)
-            self._logger.warning(ambiguous_ids_warning(names))
-
-    def _id_state(self):
-        """What the stored state of a sync says about the ids of its documents."""
-        return {DECONFLICTED_IDS: True} if self._deconflicted_ids else {}
-
-    def _full_sync_writes_ids(self):
-        # The cursor is saved with a partial update, which can't remove a key, so off is written out.
-        self._sync_cursor = {DECONFLICTED_IDS: self._deconflicted_ids}
-        if any(
-            isinstance(checkpoint.state, dict)
-            and checkpoint.state != RETIRED
-            and bool(checkpoint.state.get(DECONFLICTED_IDS)) != self._deconflicted_ids
-            for checkpoint in self.synced_streams().values()
-        ):
-            self._logger.warning(
-                f"'{DECONFLICTED_IDS_LABEL}' was turned {'on' if self._deconflicted_ids else 'off'} since the last full sync. "
-                "This sync indexes every row under its new id and deletes the documents with the old ids when it completes, until then the index has both."
-            )
-
-    def _incremental_sync_keeps_ids(self, sync_cursor):
-        """Raises `DocumentIdsChangedError` unless the last completed full sync wrote the ids this sync would write."""
-        if bool((sync_cursor or {}).get(DECONFLICTED_IDS)) != self._deconflicted_ids:
-            msg = (
-                f"'{DECONFLICTED_IDS_LABEL}' is {'on' if self._deconflicted_ids else 'off'} and no full sync has completed with that setting. "
-                "An incremental sync would index rows under new ids next to the documents they already have, so nothing is synced. Run a full sync."
-            )
-            raise DocumentIdsChangedError(msg)
-        self._sync_cursor = {DECONFLICTED_IDS: self._deconflicted_ids}
-
-    async def _check_table_ids(self, prefixes, key_values):
-        """Raises `DocumentIdCollisionError` if rows of two tables can get the same document id.
-
-        `prefixes` maps a table to the text of its ids before the key values.
-        `key_values` returns the `IdValues` of the key columns of a table, in the order an id has them.
-        """
-        if self._deconflicted_ids:
-            return
-        shapes = []
-        for table in sorted(related_id_prefixes(prefixes)):
-            key = await key_values(table)
-            if key:
-                shapes.append(IdShape(f"table '{table}'", prefixes[table], tuple(key)))
-        check_document_ids(shapes)
-        self._warn_ambiguous_ids(
-            f"{first} and {second}" for first, second in ambiguous_pairs(shapes)
-        )
-
-    async def _warn_ambiguous_key(self, table, key_values, key_columns=()):
-        """Logs if two rows of the table can get the same document id. Only a key of several columns can do that."""
-        if self._deconflicted_ids:
-            return
-        same_field = same_field_columns(key_columns)
-        warned = self.__dict__.setdefault("_same_field_keys", set())
-        if same_field and table not in warned:
-            warned.add(table)
-            self._logger.warning(same_field_key_warning(table, same_field))
-        shape = IdShape(f"table '{table}'", "", tuple(await key_values(table)))
-        if ambiguous_key(shape):
-            self._warn_ambiguous_ids([shape.name])
-
-    def _check_query_ids(self, queries):
-        """Raises `DocumentIdCollisionError` if rows of two advanced rule queries can get the same document id.
-
-        `queries` are triples of the tables of a rule, their id prefix and the number of id columns. Queries on the same tables share ids.
-        """
-        if self._deconflicted_ids:
-            return
-        shapes = {}
-        for tables, prefix, id_columns in queries:
-            shapes[tuple(sorted(tables)), id_columns] = IdShape(
-                f"the query on {', '.join(sorted(tables))}",
-                prefix,
-                (ID_ANY,) * id_columns,
-            )
-        check_document_ids(list(shapes.values()))
 
 
 async def fetch(

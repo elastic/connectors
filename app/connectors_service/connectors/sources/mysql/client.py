@@ -7,7 +7,6 @@ import re
 from functools import partial
 
 import aiomysql
-from connectors_sdk.source import ConfigurableFieldValueError
 from connectors_sdk.utils import iso_utc
 
 from connectors.sources.mysql.common import (
@@ -54,9 +53,6 @@ class MySQLClient:
         self.database = database
         self.max_pool_size = max_pool_size
         self.fetch_size = DEFAULT_FETCH_SIZE if fetch_size is None else fetch_size
-        if self.fetch_size <= 0:
-            msg = f"'Rows fetched per request' (fetch_size) is {self.fetch_size} and must be greater than 0. Set it to a positive number, or clear it to use the default of {DEFAULT_FETCH_SIZE}."
-            raise ConfigurableFieldValueError(msg)
         self.ssl_enabled = ssl_enabled
         self.ssl_certificate = ssl_certificate
         self.connection_pool = None

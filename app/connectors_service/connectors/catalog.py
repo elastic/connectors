@@ -120,9 +120,11 @@ class CatalogPublisher:
         ).hexdigest()
 
     def _due(self, connector, fingerprint):
-        if connector.catalog is None or connector.id not in self._discovered:
+        if connector.id not in self._discovered:
             return True
-        last_fingerprint, discovered_at = self._discovered[connector.id]
+        last_fingerprint, discovered_at, failed = self._discovered[connector.id]
+        if connector.catalog is None and not failed:
+            return True
         return (
             last_fingerprint != fingerprint
             or time.monotonic() - discovered_at >= self.interval
@@ -142,7 +144,7 @@ class CatalogPublisher:
             last = self._discovered.get(connector.id)
             reconfigured = last is not None and last[0] != fingerprint
             # A failed discovery waits for the next interval too.
-            self._discovered[connector.id] = (fingerprint, time.monotonic())
+            self._discovered[connector.id] = (fingerprint, time.monotonic(), True)
             discovered = await data_source.discover()
             catalog = discovered.to_dict(discovered_at=iso_utc())
             missing = keep_missing_streams(
@@ -152,6 +154,7 @@ class CatalogPublisher:
                 self.missing_stream_discoveries,
             )
             await self._write(connector, catalog)
+            self._discovered[connector.id] = (fingerprint, time.monotonic(), False)
             connector.log_info(
                 f"Published a catalog of {len(discovered.streams)} streams"
             )

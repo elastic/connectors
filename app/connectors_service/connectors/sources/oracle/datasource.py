@@ -12,12 +12,12 @@ from connectors.sources.shared.database.generic_database import (
     DEFAULT_RETRY_COUNT,
     Row,
     check_fetch_size,
-    document_id_configuration,
     map_column_names,
 )
 from connectors.sources.shared.database.sql_source import (
     CheckpointedSqlSource,
     cursor_configuration,
+    document_id_configuration,
     primary_key,
 )
 

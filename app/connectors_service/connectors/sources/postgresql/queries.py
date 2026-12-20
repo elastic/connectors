@@ -3,14 +3,101 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+import re
+
+from connectors.sources.postgresql.replication import quote_identifier, quote_literal
 from connectors.sources.shared.database.generic_database import Queries
 
 POSITION_COLUMN = "_sync_position"
-# Types with a NaN and an infinity, which sort above every number.
+OVERSIZED_COLUMN = "_sync_oversized"
+# Types with a NaN, which sorts above every number.
 NAN_TYPES = ("real", "double precision", "numeric")
 # pg_type.typcategory
 DATETIME_CATEGORY = "D"
 NUMERIC_CATEGORY = "N"
+# Categories and types whose values are small whatever they hold: numbers, dates, booleans, time spans, network addresses and enums.
+SMALL_CATEGORIES = ("N", "D", "B", "T", "I", "E")
+SMALL_TYPES = (
+    "uuid",
+    "name",
+    '"char"',
+    "oid",
+    "pg_lsn",
+    "point",
+    "line",
+    "lseg",
+    "box",
+    "circle",
+    "macaddr",
+    "macaddr8",
+)
+# Text of these types is cut at the limit, values of other types above it are left out.
+CUT_TYPES = ("text", "citext")
+# pg_column_size is the stored size, which compression can make this much smaller than the value.
+COMPRESSION_GUARD = 100
+CHARACTER_LENGTH = re.compile(r"character(?: varying)?\((\d+)\)")
+
+
+def escape_colons(sql):
+    """SQLAlchemy reads `:name` as a parameter, also inside a quoted name."""
+    return sql.replace(":", "\\:")
+
+
+def ident(name):
+    return escape_colons(quote_identifier(name))
+
+
+def literal(value):
+    return escape_colons(quote_literal(value))
+
+
+def relation(schema, table):
+    """A table without the rows of the tables that inherit from it, which are streams of their own."""
+    return f"ONLY {ident(schema)}.{ident(table)}"
+
+
+def regclass(schema, table):
+    return f"CAST({literal(quote_identifier(schema) + '.' + quote_identifier(table))} AS regclass)"
+
+
+def _python_limits(type_):
+    """Condition for the values of a date or time type that `datetime` can hold, `None` for other types."""
+    if type_ == "date":
+        return (
+            "{c} BETWEEN DATE '0001-01-01' AND DATE '9999-12-31' OR NOT isfinite({c})"
+        )
+    if type_.startswith("timestamp") and type_.endswith("without time zone"):
+        return "{c} BETWEEN TIMESTAMP '0001-01-01' AND TIMESTAMP '9999-12-31 23\\:59\\:59.999999' OR NOT isfinite({c})"
+    if type_.startswith("timestamp") and type_.endswith("with time zone"):
+        return "{c} BETWEEN TIMESTAMPTZ '0001-01-01 00\\:00\\:00+00' AND TIMESTAMPTZ '9999-12-31 23\\:59\\:59.999999+00' OR NOT isfinite({c})"
+    if type_.startswith("time") and type_.endswith("without time zone"):
+        return "{c} < TIME '24\\:00\\:00'"
+    if type_.startswith("time") and type_.endswith("with time zone"):
+        return "CAST({c} AS time) < TIME '24\\:00\\:00'"
+    return None
+
+
+def _fits(type_, limit):
+    """Whether a character type with a length can't hold more than `limit` bytes."""
+    length = CHARACTER_LENGTH.fullmatch(type_)
+    return length is not None and int(length.group(1)) * 4 <= limit
+
+
+def _oversized(type_, name, limit):
+    """Condition for a value of more than `limit` bytes, and the expression for what is indexed of such a value."""
+    if type_ in CUT_TYPES or type_.startswith("character varying"):
+        return (
+            f"octet_length({name}) > {limit}",
+            f"left(CAST({name} AS text), {limit})",
+        )
+    if type_ == "bytea":
+        return f"octet_length({name}) > {limit}", "NULL"
+    # The text is only built for a value whose stored size leaves a doubt.
+    stored = f"pg_column_size({name})"
+    return (
+        f"({stored} > {limit} OR ({stored} > {limit // COMPRESSION_GUARD} AND octet_length(CAST({name} AS text)) > {limit}))",
+        "NULL",
+    )
 
 
 def _cursor_ceiling(type_):
@@ -38,7 +125,7 @@ class PostgreSQLQueries(Queries):
 
     def all_tables(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get all tables"""
-        return f"SELECT table_name FROM information_schema.tables WHERE table_catalog = '{kwargs['database']}' and table_schema = '{kwargs['schema']}'"
+        return f"SELECT table_name FROM information_schema.tables WHERE table_catalog = {literal(kwargs['database'])} and table_schema = {literal(kwargs['schema'])}"
 
     def table_primary_key(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get the primary key"""
@@ -48,7 +135,7 @@ class PostgreSQLQueries(Queries):
             f"JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
             f"JOIN pg_class t ON t.oid = i.indrelid "
             f"JOIN pg_constraint c ON c.conindid = i.indexrelid "
-            f"""WHERE i.indrelid = '"{kwargs["schema"]}"."{kwargs["table"]}"'::regclass """
+            f"WHERE i.indrelid = {regclass(kwargs['schema'], kwargs['table'])} "
             f"AND t.relkind = 'r' "
             f"AND c.contype = 'p' "
             f"ORDER BY array_position(i.indkey, a.attnum)"
@@ -59,7 +146,16 @@ class PostgreSQLQueries(Queries):
         return (
             f"SELECT c.relname FROM pg_catalog.pg_class c "
             f"JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-            f"WHERE n.nspname = '{kwargs['schema']}'"
+            f"WHERE n.nspname = {literal(kwargs['schema'])}"
+        )
+
+    def unreadable_tables(self, **kwargs):
+        """Query to get the tables of the schema the user may not read completely"""
+        return (
+            f"SELECT c.relname FROM pg_catalog.pg_class c "
+            f"JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            f"WHERE n.nspname = {literal(kwargs['schema'])} AND c.relkind = 'r' "
+            f"AND NOT has_table_privilege(c.oid, 'SELECT')"
         )
 
     def table_columns(self, **kwargs):
@@ -70,7 +166,7 @@ class PostgreSQLQueries(Queries):
             f"JOIN pg_type t ON t.oid = a.atttypid "
             f"JOIN pg_class c ON c.oid = a.attrelid "
             f"LEFT JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY(i.indkey) AND c.relkind = 'r' "
-            f"""WHERE a.attrelid = '"{kwargs["schema"]}"."{kwargs["table"]}"'::regclass """
+            f"WHERE a.attrelid = {regclass(kwargs['schema'], kwargs['table'])} "
             f"AND a.attnum > 0 AND NOT a.attisdropped "
             f"ORDER BY a.attnum"
         )
@@ -84,7 +180,7 @@ class PostgreSQLQueries(Queries):
             f"JOIN pg_attribute a ON a.attrelid = c.oid "
             f"JOIN pg_type t ON t.oid = a.atttypid "
             f"LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey) "
-            f"WHERE n.nspname = '{kwargs['schema']}' AND c.relkind = 'r' "
+            f"WHERE n.nspname = {literal(kwargs['schema'])} AND c.relkind = 'r' "
             f"AND has_table_privilege(c.oid, 'SELECT') "
             f"AND a.attnum > 0 AND NOT a.attisdropped "
             f"ORDER BY c.relname, a.attnum"
@@ -95,20 +191,60 @@ class PostgreSQLQueries(Queries):
 
         The last column of the result is the position of the row: its `order_by` values as text.
         """
-        columns = ", ".join(f'"{column.name}"' for column in kwargs["order_by"])
+        columns = ", ".join(ident(column.name) for column in kwargs["order_by"])
         position = ", ".join(
-            f'CAST("{column.name}" AS text)' for column in kwargs["order_by"]
+            f"CAST({ident(column.name)} AS text)" for column in kwargs["order_by"]
         )
         where = f" WHERE {kwargs['where']}" if kwargs.get("where") else ""
         return (
-            f'SELECT *, ARRAY[{position}] AS "{POSITION_COLUMN}" '
-            f'FROM "{kwargs["schema"]}"."{kwargs["table"]}"{where} '
+            f'SELECT {kwargs.get("select") or "*"}, ARRAY[{position}] AS "{POSITION_COLUMN}" '
+            f"FROM {relation(kwargs['schema'], kwargs['table'])}{where} "
             f"ORDER BY {columns} LIMIT {kwargs['limit']}"
         )
 
+    def row_values(self, columns, keep, alias=None, limit=0, in_range=False):
+        """Select list for the rows of a table, `None` when every column is selected as it is.
+
+        With `limit`, a value of more than that many bytes is cut or left out, and the last column of the list
+        names the columns of the row this was done to. With `in_range`, date and time values outside the range
+        of Python are `NULL`. The columns in `keep` are selected as they are.
+        """
+        prefix = f"{alias}." if alias else ""
+        selected, oversized = [], []
+        for column in columns:
+            name = prefix + ident(column.name)
+            small = (
+                column in keep
+                or column.category in SMALL_CATEGORIES
+                or column.type in SMALL_TYPES
+                or _fits(column.type, limit)
+            )
+            limits = (
+                _python_limits(column.type) if in_range and column not in keep else None
+            )
+            if limits is not None:
+                selected.append(
+                    f"CASE WHEN {limits.format(c=name)} THEN {name} END AS {ident(column.name)}"
+                )
+            elif limit and not small:
+                over, kept = _oversized(column.type, name, int(limit))
+                selected.append(
+                    f"CASE WHEN {over} THEN {kept} ELSE {name} END AS {ident(column.name)}"
+                )
+                oversized.append(f"CASE WHEN {over} THEN {literal(column.name)} END")
+            else:
+                selected.append(name)
+        if oversized:
+            selected.append(
+                f'array_remove(ARRAY[{", ".join(oversized)}], NULL) AS "{OVERSIZED_COLUMN}"'
+            )
+        elif not in_range:
+            return None
+        return ", ".join(selected)
+
     def after(self, columns):
         """Condition for the rows after a position"""
-        names = ", ".join(f'"{column.name}"' for column in columns)
+        names = ", ".join(ident(column.name) for column in columns)
         values = ", ".join(
             self._position_value(column, index) for index, column in enumerate(columns)
         )
@@ -121,15 +257,15 @@ class PostgreSQLQueries(Queries):
             value += f" - make_interval(secs => {int(overlap)})"
         elif overlap and column.category == NUMERIC_CATEGORY:
             value += f" - {int(overlap)}"
-        return f'"{column.name}" >= {value}'
+        return f"{ident(column.name)} >= {value}"
 
     def has_cursor(self, column):
-        return f'"{column.name}" IS NOT NULL'
+        return f"{ident(column.name)} IS NOT NULL"
 
     def cursor_high_water(self, **kwargs):
         """Query to get the highest value of a column as text, at most its ceiling"""
         column = kwargs["column"]
-        name = f'"{column.name}"'
+        name = ident(column.name)
         where = f"{name} IS NOT NULL"
         ceiling = _cursor_ceiling(column.type)
         if ceiling:
@@ -139,7 +275,7 @@ class PostgreSQLQueries(Queries):
             where += f" AND CAST({name} AS text) NOT IN ('NaN', 'Infinity')"
         return (
             # Unnamed, the text would get the name of the column and ORDER BY would sort by it.
-            f'SELECT CAST({name} AS text) AS "{POSITION_COLUMN}" FROM "{kwargs["schema"]}"."{kwargs["table"]}" '
+            f'SELECT CAST({name} AS text) AS "{POSITION_COLUMN}" FROM {relation(kwargs["schema"], kwargs["table"])} '
             f"WHERE {where} ORDER BY {name} DESC LIMIT 1"
         )
 
@@ -155,7 +291,7 @@ class PostgreSQLQueries(Queries):
 
     def _position_value(self, column, index):
         # The driver wants a parameter in the Python type of its SQL type, and a position is stored as text.
-        return f"CAST(CAST(:key_{index} AS text) AS {column.type})"
+        return f"CAST(CAST(:key_{index} AS text) AS {escape_colons(column.type)})"
 
     def all_schemas(self):
         """Query to get all schemas of database"""
