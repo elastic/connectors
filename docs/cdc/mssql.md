@@ -2,7 +2,7 @@
 
 A [streaming sync](../STREAMING.md) of the Microsoft SQL Server connector applies inserts, updates and deletes to the index a few seconds after they are committed. It reads them from the change tables that SQL Server change data capture (CDC) fills from the transaction log. It needs no driver or dependency beyond the SQL connection the connector already has.
 
-Tested against SQL Server 2022 Developer Edition on Linux. See [Known limits](#known-limits) for what was not tested.
+Tested against SQL Server 2019 and 2022 Developer Edition on Linux. See [Known limits](#known-limits) for what was not tested, and [mssql-test-report.md](mssql-test-report.md) for the hardening campaign through the service.
 
 ## Design
 
@@ -296,10 +296,26 @@ The streaming job (`GET .elastic-connectors-sync-jobs/_doc/<connector id>-stream
 
 **Reconcile.** Keep a full sync schedule. It is the only thing that repairs a lost position, columns that were not captured and fields of dropped columns.
 
+## Smoke run through the service
+
+A smoke run, not a hardening campaign: SQL Server 2022 (amd64 image under emulation) with change data capture enabled in Docker, the connector service of `poc/hardening-harnesses` at `56f64263` and a stock Elasticsearch 9.6.0 with jobs written directly, on 18 December 2026. The scenario is [`f5_sql_smoke.py`](../../app/connectors_service/tests/sources/fixtures/streaming/hardening/f5_sql_smoke.py) of the streaming harness, which compares every row of the table with the documents of the index after each step.
+
+| Step | Result |
+| --- | --- |
+| Full sync of 2,000 rows with the table selected as `streaming` | equal |
+| Three rounds of 60 inserts, 20 updates, 10 deletes, an update across the table and a transaction that is rolled back (an insert, an update and a delete) while the job streams | equal at 2,150 rows, nothing of the rolled-back transaction in the index |
+| The same changes while the service is stopped with `SIGINT`, then a restart | equal at 2,200 rows |
+| The same changes before and after a `SIGKILL` of the service, then a restart | equal at 2,300 rows, about 60 seconds after the restart |
+| Whole run | one full sync, no failed streaming job |
+
+6 of 6 checks. `f3_sql_lag.py mssql` of the same harness, which reads `sync_health` while the table is idle, written to and with the server frozen, passed 4 of 4.
+
+The campaign that followed on 19 December, with kills at chosen points, schema changes, large transactions and SQL Server 2019, is in [mssql-test-report.md](mssql-test-report.md).
+
 ## Known limits
 
 - At-least-once. After a crash the changes since the last saved position are applied again, in order.
-- Tested with SQL Server 2022 Developer Edition on Linux only. Not tested: earlier versions, Azure SQL Database and Managed Instance (where a scheduler runs the capture instead of the Agent), availability groups and failover, case-sensitive database collations.
+- Tested with SQL Server 2019 and 2022 Developer Edition on Linux only. Not tested: versions before 2019, Azure SQL Database and Managed Instance (where a scheduler runs the capture instead of the Agent), availability groups and failover, case-sensitive database collations.
 - One schema per connector, as for full syncs.
 - Computed columns are `null` in documents written by the stream and have their value in documents written by a full sync.
 - A capture instance created with a column list makes the stream write `null` for the other columns, which a full sync then fills in again. Capture all columns.
