@@ -12,7 +12,11 @@ import aiomysql
 import pytest
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
 from connectors_sdk.logger import logger
-from connectors_sdk.source import ConfigurableFieldValueError
+from connectors_sdk.source import (
+    STREAM_FIELD,
+    Checkpoint,
+    ConfigurableFieldValueError,
+)
 from freezegun import freeze_time
 
 from connectors.sources.mysql import (
@@ -22,10 +26,16 @@ from connectors.sources.mysql import (
     generate_id,
     row2doc,
 )
-from connectors.sources.mysql.client import keyset_condition
+from connectors.sources.mysql.queries import MySQLQueries
 from connectors.sources.shared.database.generic_database import (
-    DocumentIdCollisionError,
     QueryIdColumnsError,
+)
+from connectors.sources.shared.database.sql_source import (
+    DATETIME,
+    NUMERIC,
+    OTHER,
+    Column,
+    primary_key,
 )
 from connectors.utils import iso_utc
 from tests.commons import AsyncIterator
@@ -468,24 +478,65 @@ async def test_client_get_last_update_time(patch_connection_pool):
 
 
 @pytest.mark.asyncio
-async def test_client_yield_rows_for_table(patch_connection_pool):
-    expected_rows = [
-        (1, "some text 1"),  # Expected row data as tuples
-        (2, "some text 2"),
-    ]
-    mock_cursor = mock_cursor_async_iter()
-    patch_connection_pool.acquire.return_value = await mock_connection(mock_cursor)
-
+async def test_client_table_pages_reads_a_table_in_key_order():
     client = await setup_mysql_client()
-    client.fetch_size = 3
+    client.database = "db"
+    client.fetch_size = 2
+    client._sleeps = Mock(sleep=AsyncMock())
+    client.connection = FakeTableServer([], [], []).connection
+    key = [Column("tenant", None, OTHER, 1), Column("id", "SIGNED", NUMERIC, 2)]
+    names = ["tenant", "id", "text", "_sync_position_0", "_sync_position_1"]
+    client._page = AsyncMock(
+        side_effect=[
+            (names, [("a", 1, "one", "a", "1"), ("a", 2, "two", "a", "2")]),
+            (names, [("b", 1, "three", "b", "1")]),
+        ]
+    )
 
-    async with client:
-        yielded_docs = []
+    pages = [page async for page in client.table_pages("table", key)]
 
-        async for doc in client.yield_rows_for_table("table", primary_keys=["id"]):
-            yielded_docs.append(doc)
+    assert pages == [
+        (
+            ["tenant", "id", "text"],
+            [("a", 1, "one", ["a", "1"]), ("a", 2, "two", ["a", "2"])],
+        ),
+        (["tenant", "id", "text"], [("b", 1, "three", ["b", "1"])]),
+    ]
+    select = (
+        "SELECT t.*, CAST(`tenant` AS CHAR) AS `_sync_position_0`, CAST(`id` AS CHAR) AS `_sync_position_1` "
+        "FROM `db`.`table` t"
+    )
+    order = " ORDER BY `tenant`, `id` LIMIT 2"
+    after = (
+        " WHERE `tenant` >= %(key_0)s AND (`tenant` > %(key_0)s OR "
+        "(`tenant` = %(key_0)s AND (`id` > CAST(%(key_1)s AS SIGNED))))"
+    )
+    assert [call.args for call in client._page.await_args_list] == [
+        (select + order, None),
+        (select + after + order, {"key_0": "a", "key_1": "2"}),
+    ]
 
-        assert len(yielded_docs) == len(expected_rows)
+
+@pytest.mark.parametrize(
+    "row, expected",
+    [
+        (("c", "bigint", "bigint unsigned", 20, 0, 1), ("UNSIGNED", NUMERIC, 1)),
+        (("c", "int", "int", 10, 0, None), ("SIGNED", NUMERIC, None)),
+        (
+            ("c", "decimal", "decimal(12,4)", 12, 4, None),
+            ("DECIMAL(12,4)", NUMERIC, None),
+        ),
+        (
+            ("c", "timestamp", "timestamp(3)", None, None, None),
+            ("DATETIME(6)", DATETIME, None),
+        ),
+        (("c", "date", "date", None, None, None), ("DATE", DATETIME, None)),
+        (("c", "varbinary", "varbinary(16)", None, None, 1), ("BINARY", OTHER, 1)),
+        (("c", "varchar", "varchar(20)", None, None, 1), (None, OTHER, 1)),
+    ],
+)
+def test_queries_column_knows_how_to_read_a_position_back(row, expected):
+    assert MySQLQueries().column(*row) == Column("c", *expected)
 
 
 TIED_ROWS = [(1, "a"), (2, "a"), (3, "a"), (4, "a")]
@@ -753,31 +804,6 @@ async def test_client_ping_negative(patch_logger):
             await client.ping()
 
 
-@freeze_time(TIME)
-@pytest.mark.asyncio
-async def test_fetch_documents(patch_connection_pool):
-    primary_key_col = "pk"
-    column = "column"
-    document = ["table1"]
-
-    async with create_source(MySqlDataSource) as source:
-        await setup_mysql_source(source, DATABASE)
-        source.mysql_client = as_async_context_manager_mock(
-            mocked_mysql_client(
-                pk_cols=[[primary_key_col]],
-                table_cols=[column],
-                last_update_times=[TIME],
-                documents=[document],
-            )
-        )
-
-        document_list = []
-        async for document in source.fetch_documents(tables=[TABLE_ONE]):
-            document_list.append(document)
-
-        assert document in document_list
-
-
 async def custom_query_documents(last_update_time):
     async with create_source(MySqlDataSource) as source:
         await setup_mysql_source(source, DATABASE)
@@ -880,8 +906,9 @@ async def test_get_docs_fails_when_an_advanced_rule_query_has_no_id_columns():
 
         ids = []
         with pytest.raises(QueryIdColumnsError, match="SELECT name FROM table2"):
-            async for doc, _ in source.get_docs(filtering=filtering):
-                ids.append(doc["_id"])
+            async for item in source.get_docs(filtering=filtering):
+                if not isinstance(item, Checkpoint):
+                    ids.append(item[0]["_id"])
 
     assert ids == [f"{TABLE_ONE}_1", f"{TABLE_ONE}_2"]
 
@@ -909,19 +936,6 @@ async def test_fetch_documents_fails_on_duplicate_column_names_before_reading_ro
                 pass
 
         client.yield_rows_for_query.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_get_docs(patch_connection_pool):
-    async with create_source(MySqlDataSource) as source:
-        await setup_mysql_source(source, DATABASE)
-        source.mysql_client = MagicMock()
-
-        source.get_tables_to_fetch = AsyncMock(return_value=["table"])
-        source.fetch_documents = AsyncIterator([{"a": 1, "b": 2}])
-
-        async for doc, _ in source.get_docs():
-            assert doc == {"a": 1, "b": 2}
 
 
 async def setup_mysql_client():
@@ -1010,11 +1024,13 @@ async def test_get_docs_with_advanced_rules(filtering, expected_docs):
     async with create_source(MySqlDataSource) as source:
         await setup_mysql_source(source)
         docs_in_db = setup_available_docs(filtering.get_advanced_rules())
-        source.fetch_documents = AsyncIterator(docs_in_db)
+        source.fetch_documents = AsyncIterator([dict(doc) for doc in docs_in_db])
 
         yielded_docs = set()
-        async for doc, _ in source.get_docs(filtering):
-            yielded_docs.add(doc)
+        async for item in source.get_docs(filtering):
+            if not isinstance(item, Checkpoint):
+                assert item[0].pop(STREAM_FIELD).startswith("query:")
+                yielded_docs.add(immutable_doc(**item[0]))
 
         assert yielded_docs == expected_docs
 
@@ -1616,115 +1632,28 @@ async def test_get_primary_key_column_names(patch_connection_pool):
         assert primary_keys == ["id1", "id2"]
 
 
-def mocked_mysql_client_with_keys(keys):
-    """`keys` maps a table to the name and type of its key columns."""
-    client = MagicMock()
-    client.get_primary_key_column_names = AsyncMock(
-        side_effect=lambda table: list(keys[table])
-    )
-    client.get_primary_key_column_types = AsyncMock(
-        side_effect=lambda table: dict(keys[table])
-    )
-    client.get_last_update_time = AsyncMock(return_value=None)
-    client.get_column_names_for_table = AsyncMock(return_value=["id"])
-    client.yield_rows_for_table = Mock(side_effect=lambda *_: AsyncIterator([(1,)]))
-    return client
+INFORMATION_SCHEMA_TYPES = {
+    int: ("int", "int", 10, 0),
+    str: ("varchar", "varchar(255)", None, None),
+    bytes: ("varbinary", "varbinary(16)", None, None),
+}
 
 
-@pytest.mark.asyncio
-async def test_fetch_documents_refuses_tables_whose_rows_can_get_the_same_id():
-    client = mocked_mysql_client_with_keys(
-        {
-            "orders": {"year": "year", "number": "int"},
-            "orders_2024": {"id": "bigint"},
-        }
-    )
-    async with create_source(MySqlDataSource) as source:
-        source.mysql_client = as_async_context_manager_mock(client)
-
-        with pytest.raises(DocumentIdCollisionError) as error:
-            async for _ in source.fetch_documents(["orders", "orders_2024", "users"]):
-                pass
-
-    assert "table 'orders' and table 'orders_2024'" in str(error.value)
-    assert "'orders_2024_1'" in str(error.value)
-    client.yield_rows_for_table.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "keys, collide",
-    [
-        (
-            {"orders": {"year": "int", "number": "int"}, "orders_old": {"id": "int"}},
-            False,
-        ),
-        (
-            {
-                "orders": {"code": "varchar", "number": "int"},
-                "orders_old": {"id": "int"},
-            },
-            True,
-        ),
-        ({"orders": {}, "orders_2024": {"id": "int"}}, False),
-    ],
-)
-async def test_fetch_documents_compares_table_names_with_key_column_types(
-    keys, collide
-):
-    client = mocked_mysql_client_with_keys(keys)
-    async with create_source(MySqlDataSource) as source:
-        source.mysql_client = as_async_context_manager_mock(client)
-
-        if collide:
-            with pytest.raises(DocumentIdCollisionError):
-                async for _ in source.fetch_documents(list(keys)):
-                    pass
-        else:
-            docs = [doc async for doc in source.fetch_documents(list(keys))]
-            assert [doc["Table"] for doc in docs] == [
-                table for table in keys if keys[table]
-            ]
-
-
-@pytest.mark.asyncio
-async def test_get_docs_refuses_queries_whose_rows_can_get_the_same_id():
-    client = mocked_mysql_client_with_keys({"orders": {"year": "int", "number": "int"}})
-    filtering = Filter(
-        {
-            ADVANCED_SNIPPET: {
-                "value": [
-                    {"tables": ["orders"], "query": "SELECT * FROM orders"},
-                    {
-                        "tables": ["orders", "shipments"],
-                        "query": "SELECT * FROM orders, shipments",
-                        "id_columns": ["id"],
-                    },
-                ]
-            }
-        }
-    )
-    async with create_source(MySqlDataSource) as source:
-        source.mysql_client = as_async_context_manager_mock(client)
-        source.fetch_documents = Mock()
-
-        with pytest.raises(DocumentIdCollisionError) as error:
-            async for _ in source.get_docs(filtering):
-                pass
-
-    assert "the query on orders and the query on orders, shipments" in str(error.value)
-    assert "'orders_shipments_1'" in str(error.value)
-    source.fetch_documents.assert_not_called()
+def position_text(value):
+    return value.hex().upper() if isinstance(value, bytes) else str(value)
 
 
 class FakeTableServer:
-    """A server holding one table. It answers the primary key index query and the
-    page statements, comparing keys with `collate` as the column's collation would."""
+    """A server holding one table. It answers the column query and the page
+    statements, comparing keys with `collate` as the column's collation would."""
 
     def __init__(self, columns, index_columns, rows, collate=lambda value: value):
         self.columns = columns
         self.index_columns = index_columns
         self.rows = list(rows)
+        self.types = (
+            [type(value) for value in rows[0]] if rows else [int] * len(columns)
+        )
         self.collate = collate
         self.statements = []
         self.page_statements = []
@@ -1737,7 +1666,6 @@ class FakeTableServer:
         self.cursor.execute = AsyncMock(side_effect=self._execute)
         self.cursor.fetchall = AsyncMock(side_effect=self._fetchall)
         self.cursor.__aenter__.return_value = self.cursor
-        self.cursor.__aiter__ = lambda cursor: self._iterate()
 
         self.connection = MagicMock(spec=aiomysql.Connection)
         self.connection.closed = False
@@ -1747,9 +1675,16 @@ class FakeTableServer:
         self.connection.commit = AsyncMock(side_effect=self._commit)
         self.connection.rollback = AsyncMock(side_effect=self._rollback)
 
+    def _values(self, row, key_columns):
+        return [row[self.columns.index(column)] for column in key_columns]
+
     def _key(self, row, key_columns):
-        return tuple(
-            self.collate(row[self.columns.index(column)]) for column in key_columns
+        return tuple(self.collate(value) for value in self._values(row, key_columns))
+
+    def _value_at(self, column, position):
+        values = [row[self.columns.index(column)] for row in self.rows]
+        return next(
+            self.collate(value) for value in values if position_text(value) == position
         )
 
     async def _commit(self):
@@ -1762,8 +1697,18 @@ class FakeTableServer:
 
     async def _execute(self, query, params=None):
         query = " ".join(query.split())
-        if "INFORMATION_SCHEMA.STATISTICS" in query:
-            self._result = [(column,) for column in self.index_columns]
+        if "INFORMATION_SCHEMA.COLUMNS" in query:
+            self.cursor.description = [("COLUMN_NAME",)]
+            self._result = [
+                (
+                    column,
+                    *INFORMATION_SCHEMA_TYPES[type_],
+                    self.index_columns.index(column) + 1
+                    if column in self.index_columns
+                    else None,
+                )
+                for column, type_ in zip(self.columns, self.types, strict=True)
+            ]
             return
         self.statements.append(query)
         if not query.startswith("SELECT"):
@@ -1775,49 +1720,75 @@ class FakeTableServer:
         if self.before_page:
             self.before_page(len(self.page_statements))
         key_columns = re.findall(r"`(\w+)`", query.split("ORDER BY")[1])
-        self.cursor.description = [(column,) for column in self.columns]
+        self.cursor.description = [
+            *((column,) for column in self.columns),
+            *((f"_sync_position_{index}",) for index in range(len(key_columns))),
+        ]
         rows = sorted(self.rows, key=lambda row: self._key(row, key_columns))
         if params:
-            last = tuple(self.collate(value) for value in params[-len(key_columns) :])
+            last = tuple(
+                self._value_at(column, params[f"key_{index}"])
+                for index, column in enumerate(key_columns)
+            )
             rows = [row for row in rows if self._key(row, key_columns) > last]
         limit = int(re.search(r"LIMIT (\d+)", query).group(1))
-        self._result = rows[:limit]
+        self._result = [
+            (*row, *(position_text(value) for value in self._values(row, key_columns)))
+            for row in rows[:limit]
+        ]
 
     async def _fetchall(self):
         return self._result
 
-    async def _iterate(self):
-        for row in self._result:
-            yield row
 
-
-async def read_table(patch_connection_pool, server, primary_keys, fetch_size=2):
+async def read_table(patch_connection_pool, server, fetch_size=2):
     patch_connection_pool.acquire.return_value = server.connection
     client = await setup_mysql_client()
+    client.database = "db"
     client.fetch_size = fetch_size
     async with client:
         with patch("connectors.utils.time_to_sleep_between_retries", return_value=0):
+            key = primary_key(await client.table_columns("table"))
             return [
-                row
-                async for row in client.yield_rows_for_table(
-                    "table", primary_keys=primary_keys
-                )
+                tuple(values)
+                async for _, rows in client.table_pages("table", key)
+                for *values, _ in rows
             ]
 
 
+def select_page(*position_columns):
+    positions = ", ".join(
+        f"{expression} AS `_sync_position_{index}`"
+        for index, expression in enumerate(position_columns)
+    )
+    return f"SELECT t.*, {positions} FROM `db`.`table` t"
+
+
+def integer_key(*names):
+    return [
+        Column(name, "SIGNED", NUMERIC, position)
+        for position, name in enumerate(names, start=1)
+    ]
+
+
 @pytest.mark.parametrize(
-    "primary_keys, condition",
+    "key, condition",
     [
-        (["id"], "`id` > %s"),
-        (["a", "b"], "(`a` > %s) OR (`a` = %s AND `b` > %s)"),
+        (integer_key("id"), "`id` > {0}"),
         (
-            ["a", "b", "c"],
-            "(`a` > %s) OR (`a` = %s AND `b` > %s) OR (`a` = %s AND `b` = %s AND `c` > %s)",
+            integer_key("a", "b"),
+            "`a` >= {0} AND (`a` > {0} OR (`a` = {0} AND (`b` > {1})))",
+        ),
+        (
+            integer_key("a", "b", "c"),
+            "`a` >= {0} AND (`a` > {0} OR (`a` = {0} AND (`b` > {1} OR (`b` = {1} AND (`c` > {2})))))",
         ),
     ],
 )
-def test_keyset_condition(primary_keys, condition):
-    assert keyset_condition(primary_keys) == condition
+def test_keyset_condition(key, condition):
+    values = [f"CAST(%(key_{index})s AS SIGNED)" for index in range(len(key))]
+
+    assert MySQLQueries().after(key) == condition.format(*values)
 
 
 @pytest.mark.asyncio
@@ -1825,11 +1796,13 @@ async def test_table_pages_by_single_primary_key(patch_connection_pool):
     rows = [(i, f"row {i}") for i in range(1, 6)]
     server = FakeTableServer(["id", "text"], ["id"], rows)
 
-    assert await read_table(patch_connection_pool, server, ["id"]) == rows
+    assert await read_table(patch_connection_pool, server) == rows
+    select = select_page("CAST(`id` AS CHAR)")
+    paged = f"{select} WHERE `id` > CAST(%(key_0)s AS SIGNED) ORDER BY `id` LIMIT 2"
     assert server.page_statements == [
-        ("SELECT * FROM `None`.`table` ORDER BY `id` LIMIT 2", None),
-        ("SELECT * FROM `None`.`table` WHERE `id` > %s ORDER BY `id` LIMIT 2", [2]),
-        ("SELECT * FROM `None`.`table` WHERE `id` > %s ORDER BY `id` LIMIT 2", [4]),
+        (f"{select} ORDER BY `id` LIMIT 2", None),
+        (paged, {"key_0": "2"}),
+        (paged, {"key_0": "4"}),
     ]
 
 
@@ -1838,11 +1811,16 @@ async def test_table_pages_by_composite_primary_key(patch_connection_pool):
     rows = [(1, "x", 0), (1, "y", 0), (2, "x", 0), (2, "y", 0), (3, "x", 0)]
     server = FakeTableServer(["a", "b", "v"], ["a", "b"], rows)
 
-    assert await read_table(patch_connection_pool, server, ["a", "b"]) == rows
-    paged = "SELECT * FROM `None`.`table` WHERE (`a` > %s) OR (`a` = %s AND `b` > %s) ORDER BY `a`, `b` LIMIT 2"
+    assert await read_table(patch_connection_pool, server) == rows
+    a = "CAST(%(key_0)s AS SIGNED)"
+    paged = (
+        f"{select_page('CAST(`a` AS CHAR)', 'CAST(`b` AS CHAR)')} "
+        f"WHERE `a` >= {a} AND (`a` > {a} OR (`a` = {a} AND (`b` > %(key_1)s))) "
+        "ORDER BY `a`, `b` LIMIT 2"
+    )
     assert server.page_statements[1:] == [
-        (paged, [1, 1, "y"]),
-        (paged, [2, 2, "y"]),
+        (paged, {"key_0": "1", "key_1": "y"}),
+        (paged, {"key_0": "2", "key_1": "y"}),
     ]
 
 
@@ -1856,7 +1834,7 @@ async def test_table_read_ends_on_a_short_page(
     rows = [(i, "text") for i in range(row_count)]
     server = FakeTableServer(["id", "text"], ["id"], rows)
 
-    assert await read_table(patch_connection_pool, server, ["id"]) == rows
+    assert await read_table(patch_connection_pool, server) == rows
     assert len(server.page_statements) == statements
 
 
@@ -1865,7 +1843,7 @@ async def test_table_read_has_no_offset_and_no_count(patch_connection_pool):
     rows = [(i, i % 2, "text") for i in range(7)]
     server = FakeTableServer(["a", "b", "text"], ["a", "b"], rows)
 
-    await read_table(patch_connection_pool, server, ["a", "b"])
+    await read_table(patch_connection_pool, server)
 
     for statement in server.statements:
         assert "OFFSET" not in statement.upper()
@@ -1885,7 +1863,7 @@ async def test_table_read_returns_rows_added_ahead_of_the_reader(
 
     server.before_page = add_rows
 
-    assert await read_table(patch_connection_pool, server, ["id"]) == [
+    assert await read_table(patch_connection_pool, server) == [
         *rows,
         (5, "new"),
         (6, "new"),
@@ -1898,22 +1876,14 @@ async def test_table_read_orders_by_the_primary_key_index(patch_connection_pool)
     rows = [(1, 1, "v"), (2, 1, "v"), (1, 2, "v"), (2, 2, "v"), (1, 3, "v")]
     server = FakeTableServer(["a", "b", "v"], ["b", "a"], rows)
 
-    assert await read_table(patch_connection_pool, server, ["a", "b"]) == rows
-    assert server.page_statements[1] == (
-        "SELECT * FROM `None`.`table` WHERE (`b` > %s) OR (`b` = %s AND `a` > %s) ORDER BY `b`, `a` LIMIT 2",
-        [1, 1, 2],
+    assert await read_table(patch_connection_pool, server) == rows
+    b = "CAST(%(key_0)s AS SIGNED)"
+    paged = (
+        f"{select_page('CAST(`b` AS CHAR)', 'CAST(`a` AS CHAR)')} "
+        f"WHERE `b` >= {b} AND (`b` > {b} OR (`b` = {b} AND (`a` > CAST(%(key_1)s AS SIGNED)))) "
+        "ORDER BY `b`, `a` LIMIT 2"
     )
-
-
-@pytest.mark.asyncio
-async def test_table_read_keeps_given_key_order_when_index_columns_differ(
-    patch_connection_pool,
-):
-    rows = [(1, 1), (1, 2), (2, 1)]
-    server = FakeTableServer(["a", "b"], ["a"], rows)
-
-    assert await read_table(patch_connection_pool, server, ["a", "b"]) == rows
-    assert "ORDER BY `a`, `b`" in server.page_statements[0][0]
+    assert server.page_statements[1] == (paged, {"key_0": "1", "key_1": "2"})
 
 
 @pytest.mark.asyncio
@@ -1921,8 +1891,12 @@ async def test_table_read_with_case_insensitive_key(patch_connection_pool):
     rows = [("a", 1), ("B", 2), ("c", 3), ("D", 4), ("e", 5)]
     server = FakeTableServer(["k", "v"], ["k"], rows, collate=str.casefold)
 
-    assert await read_table(patch_connection_pool, server, ["k"]) == rows
-    assert [params for _, params in server.page_statements] == [None, ["B"], ["D"]]
+    assert await read_table(patch_connection_pool, server) == rows
+    assert [params for _, params in server.page_statements] == [
+        None,
+        {"key_0": "B"},
+        {"key_0": "D"},
+    ]
 
 
 @pytest.mark.asyncio
@@ -1930,8 +1904,11 @@ async def test_table_read_with_binary_key(patch_connection_pool):
     rows = [(b"\x00\x01", 1), (b"\x00\xff", 2), (b"\xfe", 3)]
     server = FakeTableServer(["k", "v"], ["k"], rows)
 
-    assert await read_table(patch_connection_pool, server, ["k"], fetch_size=1) == rows
-    assert server.page_statements[1][1] == [b"\x00\x01"]
+    assert await read_table(patch_connection_pool, server, fetch_size=1) == rows
+    assert server.page_statements[1] == (
+        f"{select_page('HEX(`k`)')} WHERE `k` > UNHEX(%(key_0)s) ORDER BY `k` LIMIT 1",
+        {"key_0": "0001"},
+    )
 
 
 @pytest.mark.asyncio
@@ -1939,13 +1916,14 @@ async def test_table_is_read_in_one_snapshot(patch_connection_pool):
     rows = [(i, "text") for i in range(3)]
     server = FakeTableServer(["id", "text"], ["id"], rows)
 
-    await read_table(patch_connection_pool, server, ["id"])
+    await read_table(patch_connection_pool, server)
 
     assert server.statements[:3] == [
         "COMMIT",
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
         "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
     ]
+    assert len(server.statements) == 6
     assert all(statement.startswith("SELECT") for statement in server.statements[3:-1])
     assert server.statements[-1] == "ROLLBACK"
 
@@ -1956,16 +1934,17 @@ async def test_table_snapshot_ends_when_the_read_is_abandoned(patch_connection_p
     server = FakeTableServer(["id", "text"], ["id"], rows)
     patch_connection_pool.acquire.return_value = server.connection
     client = await setup_mysql_client()
+    client.database = "db"
     client.fetch_size = 2
 
     async with client:
-        reader = client.yield_rows_for_table("table", primary_keys=["id"])
-        assert await anext(reader) == (0, "text")
+        key = primary_key(await client.table_columns("table"))
+        reader = client.table_pages("table", key)
+        assert await anext(reader) == (
+            ["id", "text"],
+            [(0, "text", ["0"]), (1, "text", ["1"])],
+        )
         await reader.aclose()
-        del reader
-        # The retry wrapper leaves the read to the event loop's generator finalizer.
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
 
         assert server.statements[-1] == "ROLLBACK"
 
@@ -1977,7 +1956,7 @@ async def test_table_snapshot_is_not_ended_on_a_closed_connection(
     server = FakeTableServer(["id", "text"], ["id"], [(1, "text")])
     server.connection.closed = True
 
-    await read_table(patch_connection_pool, server, ["id"])
+    await read_table(patch_connection_pool, server)
 
     assert "ROLLBACK" not in server.statements
 
@@ -1991,7 +1970,7 @@ async def test_table_is_read_without_snapshot_when_it_cannot_be_opened(
     server.fail_snapshot = True
 
     with patch.object(logger, "warning") as warning:
-        assert await read_table(patch_connection_pool, server, ["id"]) == rows
+        assert await read_table(patch_connection_pool, server) == rows
 
     assert "Could not open a consistent snapshot for table 'table'" in str(
         warning.call_args_list
@@ -2007,7 +1986,7 @@ async def test_table_read_succeeds_when_ending_the_snapshot_fails(
     server.fail_rollback = True
 
     with patch.object(logger, "warning") as warning:
-        assert await read_table(patch_connection_pool, server, ["id"]) == rows
+        assert await read_table(patch_connection_pool, server) == rows
 
     assert "Could not end the transaction that read table 'table'" in str(
         warning.call_args_list
@@ -2017,13 +1996,14 @@ async def test_table_read_succeeds_when_ending_the_snapshot_fails(
 @pytest.mark.asyncio
 async def test_table_without_primary_key_is_skipped():
     async with create_source(MySqlDataSource) as source:
-        client = mocked_mysql_client(pk_cols=[[]])
+        client = MagicMock()
+        client.table_columns = AsyncMock(
+            return_value=[Column("id", "SIGNED", NUMERIC, None)]
+        )
 
         with patch.object(source._logger, "warning") as warning:
-            docs = [
-                doc async for doc in source._yield_all_docs_from_tables(client, ["t"])
-            ]
+            docs = [doc async for doc in source._snapshot_table(client, "t")]
 
         assert docs == []
         assert "no primary key" in warning.call_args.args[0]
-        client.yield_rows_for_table.assert_not_called()
+        client.table_pages.assert_not_called()

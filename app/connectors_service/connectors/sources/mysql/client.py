@@ -4,6 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 import re
+from functools import partial
 
 import aiomysql
 from connectors_sdk.source import ConfigurableFieldValueError
@@ -16,6 +17,8 @@ from connectors.sources.mysql.common import (
     RETRIES,
     RETRY_INTERVAL,
 )
+from connectors.sources.mysql.queries import MySQLQueries
+from connectors.sources.shared.database.sql_source import keyset_pages
 from connectors.utils import (
     CancellableSleeps,
     RetryStrategy,
@@ -28,23 +31,6 @@ def strip_trailing_semicolons(query):
     """Drop the statement terminator, and any whitespace around it, from a custom
     query so that it can be wrapped in a subquery or extended with ORDER BY/LIMIT."""
     return re.sub(r"[\s;]+$", "", query)
-
-
-def keyset_condition(primary_keys):
-    """Rows after the last one read, in primary key order.
-
-    MySQL scans the index from its start for a row comparison like (a, b) > (x, y),
-    so it is written as a > x OR (a = x AND b > y).
-    """
-    if len(primary_keys) == 1:
-        return f"`{primary_keys[0]}` > %s"
-
-    branches = []
-    for position, primary_key in enumerate(primary_keys):
-        terms = [f"`{column}` = %s" for column in primary_keys[:position]]
-        terms.append(f"`{primary_key}` > %s")
-        branches.append(f"({' AND '.join(terms)})")
-    return " OR ".join(branches)
 
 
 class MySQLClient:
@@ -75,6 +61,7 @@ class MySQLClient:
         self.ssl_certificate = ssl_certificate
         self.connection_pool = None
         self.connection = None
+        self.queries = MySQLQueries()
         self._logger = logger_
 
     async def __aenter__(self):
@@ -160,19 +147,6 @@ class MySQLClient:
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
-    async def get_primary_key_column_types(self, table):
-        async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-            await cursor.execute(
-                f"SELECT COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = '{self.database}' AND TABLE_NAME = '{table}' AND COLUMN_KEY = 'PRI'"
-            )
-
-            return {name: type_.lower() for name, type_ in await cursor.fetchall()}
-
-    @retryable(
-        retries=RETRIES,
-        interval=RETRY_INTERVAL,
-        strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
-    )
     async def get_last_update_time(self, table):
         async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
             await cursor.execute(
@@ -186,21 +160,24 @@ class MySQLClient:
 
             return None
 
-    @retryable(
-        retries=RETRIES,
-        interval=RETRY_INTERVAL,
-        strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
-    )
-    async def _in_primary_key_index_order(self, table, primary_keys):
-        async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-            await cursor.execute(
-                f"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = '{self.database}' AND TABLE_NAME = '{table}' AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX"
-            )
-            index_columns = [f"{column[0]}" for column in await cursor.fetchall()]
+    async def existing_tables(self):
+        _, rows = await self._page(
+            self.queries.can_select_every_table(), [self.database]
+        )
+        if not rows:
+            # INFORMATION_SCHEMA leaves out the tables this user has no privilege on.
+            return None
+        return set(await self.get_all_table_names())
 
-        if sorted(index_columns) != sorted(primary_keys):
-            return primary_keys
-        return index_columns
+    async def table_columns(self, table):
+        _, rows = await self._page(self.queries.table_columns(), [self.database, table])
+        return [self.queries.column(*row) for row in rows]
+
+    async def cursor_high_water(self, table, column):
+        _, rows = await self._page(
+            self.queries.cursor_high_water(self.database, table, column)
+        )
+        return rows[0][0] if rows else None
 
     async def _start_table_snapshot(self, table):
         try:
@@ -226,62 +203,42 @@ class MySQLClient:
                 f"Could not end the transaction that read table '{table}': {error}"
             )
 
+    async def table_pages(self, table, order_by, where=None, parameters=None):
+        record_count = 0
+        await self._start_table_snapshot(table)
+        try:
+            async for column_names, rows in keyset_pages(
+                queries=self.queries,
+                run=self._page,
+                select=partial(
+                    self.queries.table_data,
+                    database=self.database,
+                    table=table,
+                    order_by=order_by,
+                    limit=self.fetch_size,
+                ),
+                order_by=order_by,
+                fetch_size=self.fetch_size,
+                where=where,
+                parameters=parameters,
+            ):
+                record_count += len(rows)
+                yield column_names, rows
+                await self._sleeps.sleep(0)
+        finally:
+            await self._end_table_snapshot(table)
+        self._logger.info(f"Found {record_count} records from table '{table}'")
+
     @retryable(
         retries=RETRIES,
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
-    async def yield_rows_for_table(self, table, primary_keys):
-        # ORDER BY has to follow the primary key index, otherwise every page sorts the whole table.
-        primary_keys = await self._in_primary_key_index_order(table, primary_keys)
-        last_primary_key_values = None
-        primary_keys_str = ", ".join(f"`{pk}`" for pk in primary_keys)
-
-        await self._start_table_snapshot(table)
-        try:
-            while True:
-                where_clause = ""
-                params = []
-
-                if last_primary_key_values:
-                    where_clause = f"WHERE {keyset_condition(primary_keys)}"
-                    params = [
-                        value
-                        for position in range(len(primary_keys))
-                        for value in last_primary_key_values[: position + 1]
-                    ]
-
-                query = f"""
-                    SELECT * FROM `{self.database}`.`{table}`
-                    {where_clause}
-                    ORDER BY {primary_keys_str}
-                    LIMIT {self.fetch_size}
-                """
-                self._logger.debug(f"Running query: {query}")
-
-                batch_count = 0
-                async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-                    if params:
-                        self._logger.debug(f"Params: {params}")
-                        await cursor.execute(query, params)
-                    else:
-                        await cursor.execute(query)
-
-                    column_names = [desc[0] for desc in cursor.description]
-                    pk_positions = [column_names.index(pk) for pk in primary_keys]
-
-                    async for row in cursor:
-                        yield row  # noqa: ASYNC119
-                        last_primary_key_values = [row[pos] for pos in pk_positions]
-                        batch_count += 1
-
-                if batch_count < self.fetch_size:
-                    self._logger.debug(
-                        f"Fetched final batch of {batch_count} rows. Fetch size: {self.fetch_size}."
-                    )
-                    break
-        finally:
-            await self._end_table_snapshot(table)
+    async def _page(self, query, parameters=None):
+        self._logger.debug(f"Running query: {query} with {parameters}")
+        async with self.connection.cursor() as cursor:
+            await cursor.execute(query, parameters or None)
+            return [column[0] for column in cursor.description], await cursor.fetchall()
 
     @retryable(
         retries=RETRIES,
