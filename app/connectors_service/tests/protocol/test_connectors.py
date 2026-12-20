@@ -39,9 +39,11 @@ from connectors.protocol import (
     Status,
     SyncJob,
     SyncJobIndex,
+    content_execution_wake_up,
     is_supported_connector,
     job_execution_wake_up,
     scheduling_wake_up,
+    streaming_execution_wake_up,
 )
 from connectors.protocol.connectors import ProtocolError
 from connectors.utils import ACCESS_CONTROL_INDEX_PREFIX, iso_utc
@@ -2322,7 +2324,8 @@ async def test_idle_jobs(get_all_docs, set_env):
                     }
                 },
                 {"range": {"last_seen": {"lte": f"now-{IDLE_JOBS_THRESHOLD}s"}}},
-            ]
+            ],
+            "must_not": [{"term": {"job_type": "streaming"}}],
         }
     }
 
@@ -2569,6 +2572,109 @@ def test_property_as_datetime(indexed_timestamp, expected_datetime):
     assert connector.last_access_control_sync_scheduled_at == expected_datetime
 
 
+@pytest.mark.asyncio
+@patch("connectors.protocol.SyncJobIndex.index")
+async def test_create_streaming_job_writes_the_document_when_the_api_rejects_the_type(
+    index_method, set_env
+):
+    index_method.return_value = {"_id": "job-id"}
+    connector = Mock()
+    connector.id = "id"
+    connector.index_name = "index_name"
+    connector.filtering.get_active_filter.transform_filtering.return_value = Filter()
+    connector.pipeline = Pipeline({})
+    sync_job_index = SyncJobIndex(elastic_config=load_config(CONFIG)["elasticsearch"])
+    sync_job_index.feature_use_connectors_api = True
+    unknown_type = ApiError("Unknown ConnectorSyncJobType", Mock(status=400), {})
+    sync_job_index.api.connector_sync_job_create = AsyncMock(side_effect=unknown_type)
+
+    job_id = await sync_job_index.create(
+        connector=connector,
+        trigger_method=JobTriggerMethod.ON_DEMAND,
+        job_type=JobType.STREAMING,
+    )
+
+    assert job_id == "job-id"
+    assert index_method.call_args.args[0]["job_type"] == "streaming"
+
+    with pytest.raises(ApiError):
+        await sync_job_index.create(
+            connector=connector,
+            trigger_method=JobTriggerMethod.ON_DEMAND,
+            job_type=JobType.FULL,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (None, True),
+        (ApiError("no handler found for uri", Mock(status=400), {}), False),
+    ],
+)
+async def test_update_stream_checkpoint(error, expected):
+    index = Mock()
+    index.api.connector_sync_job_checkpoint = AsyncMock(side_effect=error)
+    sync_job = SyncJob(elastic_index=index, doc_source={"_id": "job", "_source": {}})
+
+    assert (
+        await sync_job.update_stream_checkpoint("s", cursor={"position": 1}) is expected
+    )
+    index.api.connector_sync_job_checkpoint.assert_awaited_once_with(
+        sync_job_id="job", checkpoint={"stream": "s", "cursor": {"position": 1}}
+    )
+
+
+@pytest.mark.asyncio
+async def test_update_stream_checkpoint_raises_other_errors():
+    index = Mock()
+    index.api.connector_sync_job_checkpoint = AsyncMock(
+        side_effect=ApiError("conflict", Mock(status=409), {})
+    )
+    sync_job = SyncJob(elastic_index=index, doc_source={"_id": "job", "_source": {}})
+
+    with pytest.raises(ProtocolError):
+        await sync_job.update_stream_checkpoint("s")
+
+
+@pytest.mark.asyncio
+@patch("connectors.protocol.SyncJobIndex.get_all_docs")
+async def test_streaming_job_queries(get_all_docs, set_env):
+    sync_job_index = SyncJobIndex(elastic_config=load_config(CONFIG)["elasticsearch"])
+    sync_job_index.client = Mock()
+    sync_job_index.client.indices.refresh = AsyncMock()
+
+    get_all_docs.return_value = AsyncIterator([Mock()])
+    assert await sync_job_index.content_sync_waiting_or_running("1")
+    filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
+    assert {"terms": {"job_type": ["full", "incremental"]}} in filters
+    assert {
+        "terms": {"status": ["pending", "suspended", "in_progress", "canceling"]}
+    } in filters
+
+    get_all_docs.return_value = AsyncIterator([])
+    assert not await sync_job_index.streaming_sync_running("1")
+    filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
+    assert {"range": {"last_seen": {"gt": "now-60s"}}} in filters
+
+    get_all_docs.return_value = AsyncIterator([])
+    assert not await sync_job_index.streaming_sync_exists("1")
+
+    stale = Mock()
+    get_all_docs.return_value = AsyncIterator([stale])
+    assert [job async for job in sync_job_index.stale_streaming_jobs(["1"])] == [stale]
+    filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
+    assert {"range": {"last_seen": {"lte": "now-60s"}}} in filters
+    assert {"terms": {"connector.id": ["1"]}} in filters
+
+    get_all_docs.return_value = AsyncIterator([stale])
+    assert [job async for job in sync_job_index.stale_streaming_jobs(None)] == [stale]
+    filters = get_all_docs.call_args.kwargs["query"]["bool"]["filter"]
+    assert {"range": {"last_seen": {"lte": "now-60s"}}} in filters
+    assert not any("connector.id" in clause.get("terms", {}) for clause in filters)
+
+
 @pytest.mark.parametrize(
     "connector, supported",
     [
@@ -2628,3 +2734,57 @@ def test_scheduling_wake_up(connector, wakes_up):
 )
 def test_job_execution_wake_up(job, wakes_up):
     assert job_execution_wake_up(job, ["full", "incremental"]) is wakes_up
+
+
+@pytest.mark.parametrize(
+    "job_type, status, wakes_up",
+    [
+        ("streaming", "pending", True),
+        ("streaming", "suspended", True),
+        ("streaming", "in_progress", False),
+        ("streaming", "canceling", False),
+        ("streaming", "canceled", False),
+        ("streaming", "error", False),
+        ("full", "completed", True),
+        ("incremental", "completed", True),
+        ("full", "canceled", True),
+        ("full", "error", True),
+        ("full", "pending", False),
+        ("full", "suspended", False),
+        ("full", "in_progress", False),
+        ("full", "canceling", False),
+        ("access_control", "completed", False),
+        ("access_control", "pending", False),
+    ],
+)
+def test_streaming_execution_wakes_up_for_its_jobs_and_ended_content_jobs(
+    job_type, status, wakes_up
+):
+    job = {"job_type": job_type, "status": status}
+
+    assert streaming_execution_wake_up(job) is wakes_up
+
+
+@pytest.mark.parametrize(
+    "job_type, status, wakes_up",
+    [
+        ("full", "pending", True),
+        ("incremental", "suspended", True),
+        ("full", "completed", True),
+        ("full", "in_progress", False),
+        ("full", "canceling", False),
+        ("streaming", "suspended", True),
+        ("streaming", "canceled", True),
+        ("streaming", "error", True),
+        ("streaming", "pending", False),
+        ("streaming", "in_progress", False),
+        ("streaming", "canceling", False),
+        ("access_control", "pending", False),
+    ],
+)
+def test_content_execution_wakes_up_for_a_streaming_job_that_stopped(
+    job_type, status, wakes_up
+):
+    job = {"job_type": job_type, "status": status}
+
+    assert content_execution_wake_up(job) is wakes_up

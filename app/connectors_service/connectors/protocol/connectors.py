@@ -70,9 +70,11 @@ __all__ = [
     "Sort",
     "SyncJob",
     "CONNECTORS_ACCESS_CONTROL_INDEX_PREFIX",
+    "content_execution_wake_up",
     "is_supported_connector",
     "job_execution_wake_up",
     "scheduling_wake_up",
+    "streaming_execution_wake_up",
 ]
 
 
@@ -121,6 +123,7 @@ class JobType(Enum):
     FULL = "full"
     INCREMENTAL = "incremental"
     ACCESS_CONTROL = "access_control"
+    STREAMING = "streaming"
     UNSET = None
 
 
@@ -185,6 +188,34 @@ def job_execution_wake_up(job, job_types):
     return job.get("job_type") in job_types and job.get("status") not in (
         JobStatus.IN_PROGRESS.value,
         JobStatus.CANCELING.value,
+    )
+
+
+def _job_in(job, job_types, statuses):
+    return job.get("job_type") in [job_type.value for job_type in job_types] and (
+        job.get("status") in [status.value for status in statuses]
+    )
+
+
+def content_execution_wake_up(job):
+    """Adds the streaming jobs that stopped, which lets a waiting content sync of their connector start."""
+    return job_execution_wake_up(
+        job, [JobType.FULL.value, JobType.INCREMENTAL.value]
+    ) or _job_in(
+        job,
+        [JobType.STREAMING],
+        [JobStatus.SUSPENDED, JobStatus.CANCELED, JobStatus.ERROR],
+    )
+
+
+def streaming_execution_wake_up(job):
+    """Tells whether a streaming job can be started, or a content job ended, which a streaming job waits for."""
+    return _job_in(
+        job, [JobType.STREAMING], [JobStatus.PENDING, JobStatus.SUSPENDED]
+    ) or _job_in(
+        job,
+        [JobType.FULL, JobType.INCREMENTAL],
+        [JobStatus.COMPLETED, JobStatus.CANCELED, JobStatus.ERROR],
     )
 
 
@@ -395,7 +426,7 @@ class SyncJob(ESDocument):
         return JobType(self.get("job_type"))
 
     def is_content_sync(self):
-        return self.job_type in (JobType.FULL, JobType.INCREMENTAL)
+        return self.job_type in (JobType.FULL, JobType.INCREMENTAL, JobType.STREAMING)
 
     async def validate_filtering(self, validator):
         validation_result = await validator.validate_filtering(self.filtering)
@@ -457,6 +488,18 @@ class SyncJob(ESDocument):
                 await self.index.update(doc_id=self.id, doc=doc)
         except Exception as e:
             self._wrap_errors("update metadata and stats", e)
+
+    async def update_stream_checkpoint(self, stream, **fields):
+        """Stores the state of one stream on the job, returns `False` if Elasticsearch has no checkpoint endpoint."""
+        try:
+            await self.index.api.connector_sync_job_checkpoint(
+                sync_job_id=self.id, checkpoint={"stream": stream} | fields
+            )
+        except ApiError as e:
+            if e.status_code in (400, 404, 405) and "no handler found" in str(e):
+                return False
+            self._wrap_errors("update stream checkpoint", e)
+        return True
 
     async def done(self, ingestion_stats=None, connector_metadata=None):
         try:
@@ -605,6 +648,10 @@ class Connector(ESDocument):
     @property
     def access_control_sync_scheduling(self):
         return self.get("scheduling", "access_control", default={})
+
+    @property
+    def streaming_sync_scheduling(self):
+        return self.get("scheduling", "streaming", default={})
 
     @property
     def configuration(self):
@@ -1045,6 +1092,8 @@ class Connector(ESDocument):
 
 
 IDLE_JOBS_THRESHOLD = 60 * 5  # 5 minutes
+# A streaming job reports every few seconds, after this long without a report its worker is gone.
+STALE_STREAMING_JOB_THRESHOLD = 60
 
 
 class SyncJobIndex(ESIndex):
@@ -1071,14 +1120,22 @@ class SyncJobIndex(ESIndex):
         )
 
     async def create(self, connector, trigger_method, job_type):
-        if self.feature_use_connectors_api:
-            response = await self.api.connector_sync_job_create(
-                connector_id=connector.id,
-                trigger_method=trigger_method.value,
-                job_type=job_type.value,
-            )
-            return response["id"]
-        else:
+        use_api = self.feature_use_connectors_api
+        if use_api:
+            try:
+                response = await self.api.connector_sync_job_create(
+                    connector_id=connector.id,
+                    trigger_method=trigger_method.value,
+                    job_type=job_type.value,
+                )
+                return response["id"]
+            except ApiError as e:
+                if job_type != JobType.STREAMING or e.status_code != 400:
+                    raise
+                # An Elasticsearch without the streaming job type rejects it in the API and accepts the document.
+                use_api = False
+
+        if not use_api:
             filtering = connector.filtering.get_active_filter().transform_filtering()
             index_name = connector.index_name
 
@@ -1183,9 +1240,87 @@ class SyncJobIndex(ESIndex):
                         }
                     },
                     {"range": {"last_seen": {"lte": f"now-{IDLE_JOBS_THRESHOLD}s"}}},
-                ]
+                ],
+                # A streaming job without a worker is taken over, see `stale_streaming_jobs`.
+                "must_not": [{"term": {"job_type": JobType.STREAMING.value}}],
             }
         }
 
         async for job in self.get_all_docs(query=query):
             yield job
+
+    async def stale_streaming_jobs(self, connector_ids):
+        """Yields the streaming jobs of `connector_ids` that stopped reporting, of every connector when it is None."""
+        query = {
+            "bool": {
+                "filter": [
+                    *(
+                        [{"terms": {"connector.id": connector_ids}}]
+                        if connector_ids is not None
+                        else []
+                    ),
+                    {"term": {"job_type": JobType.STREAMING.value}},
+                    {"term": {"status": JobStatus.IN_PROGRESS.value}},
+                    {
+                        "range": {
+                            "last_seen": {
+                                "lte": f"now-{STALE_STREAMING_JOB_THRESHOLD}s"
+                            }
+                        }
+                    },
+                ]
+            }
+        }
+        async for job in self.get_all_docs(query=query):
+            yield job
+
+    async def _has_jobs(self, connector_id, job_types, statuses, extra_filters=()):
+        # The answer decides whether two jobs may write at the same time, so it can't come from a stale search.
+        await self.client.indices.refresh(
+            index=self.index_name, expand_wildcards="hidden"
+        )
+        query = {
+            "bool": {
+                "filter": [
+                    {"term": {"connector.id": connector_id}},
+                    {"terms": {"job_type": [t.value for t in job_types]}},
+                    {"terms": {"status": [s.value for s in statuses]}},
+                    *extra_filters,
+                ]
+            }
+        }
+        async for _ in self.get_all_docs(query=query, page_size=1):
+            return True
+        return False
+
+    async def content_sync_waiting_or_running(self, connector_id):
+        return await self._has_jobs(
+            connector_id,
+            (JobType.FULL, JobType.INCREMENTAL),
+            (
+                JobStatus.PENDING,
+                JobStatus.SUSPENDED,
+                JobStatus.IN_PROGRESS,
+                JobStatus.CANCELING,
+            ),
+        )
+
+    async def streaming_sync_running(self, connector_id):
+        return await self._has_jobs(
+            connector_id,
+            (JobType.STREAMING,),
+            (JobStatus.IN_PROGRESS, JobStatus.CANCELING),
+            [{"range": {"last_seen": {"gt": f"now-{STALE_STREAMING_JOB_THRESHOLD}s"}}}],
+        )
+
+    async def streaming_sync_exists(self, connector_id):
+        return await self._has_jobs(
+            connector_id,
+            (JobType.STREAMING,),
+            (
+                JobStatus.PENDING,
+                JobStatus.SUSPENDED,
+                JobStatus.IN_PROGRESS,
+                JobStatus.CANCELING,
+            ),
+        )

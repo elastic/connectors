@@ -67,6 +67,9 @@ class JobExecutionService(BaseService):
         job_types = self.job_types
         return job_types if isinstance(job_types, list) else [str(job_types)]
 
+    def _job_wakes_up(self, job):
+        return job_execution_wake_up(job, self._watched_job_types)
+
     def _wake_up(self, native_service_types, connector_ids, connectors, sync_jobs):
         # A job only names its connector, so we keep the ids of the connectors we handle and of the ones we don't.
         for connector in connectors:
@@ -75,9 +78,7 @@ class JobExecutionService(BaseService):
                 is_supported_connector(connector, native_service_types, connector_ids),
             )
         connector_ids_of_jobs = {
-            job.get("connector_id")
-            for job in sync_jobs
-            if job_execution_wake_up(job, self._watched_job_types)
+            job.get("connector_id") for job in sync_jobs if self._job_wakes_up(job)
         }
         # A poll without a pending job reads no connectors, so we find out about the connector of a job when we first see it.
         self._unseen_connector_ids = (
@@ -121,6 +122,13 @@ class JobExecutionService(BaseService):
             known, other = other, known
         known.add(connector_id)
         other.discard(connector_id)
+
+    async def _jobs_to_run(self, connector_ids):
+        async for sync_job in self.sync_job_index.pending_jobs(
+            connector_ids=connector_ids,
+            job_types=self.job_types,
+        ):
+            yield sync_job
 
     async def _sync(self, sync_job):
         if sync_job.service_type not in self.source_list:
@@ -193,10 +201,7 @@ class JobExecutionService(BaseService):
                 f"There's no supported connectors found with native service types [{', '.join(native_service_types)}] or connector ids [{', '.join(connector_ids)}]"
             )
             return
-        async for sync_job in self.sync_job_index.pending_jobs(
-            connector_ids=supported_connector_ids,
-            job_types=self.job_types,
-        ):
+        async for sync_job in self._jobs_to_run(supported_connector_ids):
             await self._sync(sync_job)
 
     async def _run(self):

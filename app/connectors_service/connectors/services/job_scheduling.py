@@ -28,6 +28,7 @@ from connectors.es.index_watcher import IndexWatcher, Watch
 from connectors.protocol import (
     ConnectorIndex,
     DataSourceError,
+    JobStatus,
     JobTriggerMethod,
     JobType,
     ServiceTypeNotConfiguredError,
@@ -39,6 +40,11 @@ from connectors.protocol import (
 )
 from connectors.services.base import BaseService, RecentFailures
 from connectors.utils import ConcurrentTasks, get_source_klass
+
+
+def streaming_settings(streaming_scheduling):
+    """What a user changes about streaming and expects the scheduler to act on at once."""
+    return (streaming_scheduling.get("enabled", False) is True,)
 
 
 class JobSchedulingService(BaseService):
@@ -60,6 +66,8 @@ class JobSchedulingService(BaseService):
         self.heartbeat_interval = self.service_config["heartbeat"]
         self.source_list = config["sources"]
         self.first_run = True
+        # The streaming settings of each connector as the scheduler last acted on them.
+        self._streaming_settings = {}
         self.last_wake_up_time = datetime.now(timezone.utc)
         self.max_concurrency = self.service_config.get(
             "max_concurrent_scheduling_tasks"
@@ -79,10 +87,20 @@ class JobSchedulingService(BaseService):
         super().stop()
         self.schedule_tasks_pool.cancel()
 
+    def _streaming_settings_changed(self, connector):
+        """`connector` is a connector as `_connector/_wait` returns it."""
+        streaming = (connector.get("scheduling") or {}).get("streaming") or {}
+        return streaming_settings(streaming) != self._streaming_settings.get(
+            connector["id"], streaming_settings({})
+        )
+
     async def _schedule(self, connector):
         # To do some first-time stuff
         just_started = self.first_run
         self.first_run = False
+        self._streaming_settings[connector.id] = streaming_settings(
+            connector.streaming_sync_scheduling
+        )
 
         if self.running is False:
             connector.log_debug("Skipping run because service is terminating")
@@ -169,6 +187,42 @@ class JobSchedulingService(BaseService):
 
         await self._try_schedule_sync(connector, JobType.FULL)
 
+        if getattr(source_klass, "streaming_sync_enabled", False) and (
+            connector.streaming_sync_scheduling.get("enabled", False)
+        ):
+            await self._keep_streaming_sync_alive(connector)
+
+    async def _keep_streaming_sync_alive(self, connector):
+        """Creates a streaming job if the connector has none and a full sync left a position to start from."""
+        try:
+            await connector.reload()
+        except DocumentNotFoundError:
+            return
+
+        checkpoint = (connector.sync_cursor or {}).get("checkpoint") or {}
+        positions = [
+            stream
+            for stream in checkpoint.get("streams") or []
+            if stream.get("state") is not None
+        ]
+        if connector.last_sync_status != JobStatus.COMPLETED or not positions:
+            connector.log_debug("Streaming sync waits for a completed full sync")
+            return
+
+        if await self.sync_job_index.streaming_sync_exists(  # pyright: ignore
+            connector.id
+        ) or await self.sync_job_index.content_sync_waiting_or_running(  # pyright: ignore
+            connector.id
+        ):
+            return
+
+        connector.log_info("Creating a streaming sync...")
+        await self.sync_job_index.create(  # pyright: ignore
+            connector=connector,
+            trigger_method=JobTriggerMethod.SCHEDULED,
+            job_type=JobType.STREAMING,
+        )
+
     def _log_waiting_for_setup(self, connector, message):
         now = time.monotonic()
         logged_at = self._waiting_for_setup_logged_at.get(connector.id)
@@ -186,6 +240,7 @@ class JobSchedulingService(BaseService):
         for state in (
             self._data_source_checks,
             self._waiting_for_setup_logged_at,
+            self._streaming_settings,
             self._unscheduled_since,
         ):
             for connector_id in state.keys() - connector_ids:
@@ -260,7 +315,10 @@ class JobSchedulingService(BaseService):
         def _wake_up(connectors, _sync_jobs):
             return any(
                 is_supported_connector(connector, native_service_types, connector_ids)
-                and scheduling_wake_up(connector)
+                and (
+                    scheduling_wake_up(connector)
+                    or self._streaming_settings_changed(connector)
+                )
                 for connector in connectors
             )
 

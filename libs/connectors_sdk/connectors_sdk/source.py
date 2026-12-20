@@ -401,6 +401,16 @@ class Checkpoint:
     complete: bool = False
 
 
+class StreamingResyncRequired(Exception):
+    """Raised by `get_docs_streaming` when the stored position of `stream` can't be continued and a full sync is needed."""
+
+    def __init__(self, stream, reason):
+        super().__init__(
+            f"Stream '{stream}' can't continue from its stored position: {reason}. Run a full sync."
+        )
+        self.stream = stream
+
+
 class BaseDataSource:
     """Base class, defines a loose contract."""
 
@@ -411,6 +421,7 @@ class BaseDataSource:
     dls_enabled = False
     incremental_sync_enabled = False
     checkpointing_enabled = False
+    streaming_sync_enabled = False
     native_connector_api_keys_enabled = False
 
     def __init__(self, configuration):
@@ -516,7 +527,7 @@ class BaseDataSource:
     @classmethod
     def features(cls):
         """Returns features available for the data source"""
-        return {
+        features = {
             "sync_rules": {
                 "basic": {
                     "enabled": cls.basic_rules_enabled,
@@ -535,6 +546,9 @@ class BaseDataSource:
                 "enabled": cls.native_connector_api_keys_enabled,
             },
         }
+        if cls.streaming_sync_enabled:
+            features["streaming_sync"] = {"enabled": True}
+        return features
 
     def set_features(self, features):
         if self._features is not None:
@@ -722,6 +736,22 @@ class BaseDataSource:
             doc[key] = _serialize(value)
 
         return doc
+
+    async def get_docs_streaming(self, filtering=None):
+        """Yields the changes of the backend as they happen, until it is cancelled.
+
+        Items are `(document, lazy download, operation)` tuples as in `get_docs_incrementally`,
+        and `Checkpoint`s. It continues every stream from `self.checkpoint(stream)`, which a
+        full sync or an earlier streaming sync left behind, and raises `StreamingResyncRequired`
+        when that is not possible.
+
+        A checkpoint must be yielded every few seconds, also when nothing changed:
+        operations are sent to Elasticsearch at the latest when a checkpoint follows them,
+        and the job can only be stopped cleanly at a checkpoint.
+
+        Requires `streaming_sync_enabled` and `checkpointing_enabled`.
+        """
+        raise NotImplementedError
 
     def sync_cursor(self):
         """Returns the sync cursor of the current sync"""

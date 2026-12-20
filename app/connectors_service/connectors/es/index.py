@@ -136,6 +136,14 @@ class ESApi(ESClient):
             )
         )
 
+    async def connector_sync_job_checkpoint(self, sync_job_id, checkpoint):
+        return await self.client.perform_request(
+            "PUT",
+            f"/_connector/_sync_job/{sync_job_id}/_checkpoint",
+            headers={"accept": "application/json", "content-type": "application/json"},
+            body=checkpoint,
+        )
+
     async def connector_sync_job_update_stats(
         self, sync_job_id, ingestion_stats, metadata
     ):

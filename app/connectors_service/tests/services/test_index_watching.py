@@ -30,7 +30,7 @@ SERVICES = [
     pytest.param(
         ContentSyncJobExecutionService,
         EXECUTION,
-        ("full", "incremental"),
+        ("full", "incremental", "streaming"),
         id="sync_content",
     ),
     pytest.param(
