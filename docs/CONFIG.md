@@ -77,7 +77,7 @@ The service polls Elasticsearch for connectors and sync jobs every `service.idli
 | `service.data_source_check_interval` | `30` | Seconds between two checks of a connector's data source: configuration validation and ping |
 | `service.data_source_check_timeout` | `60` | Seconds after which a check of a connector's data source fails. The connector gets the `error` status until a later check passes |
 
-The data source is checked on its own interval, so a shorter `service.idling` only adds requests to Elasticsearch. An idle service process sends about 105 requests per minute to Elasticsearch with one connector and about 495 with ten, where it sent about 20 and 95 with `service.idling: 30`. Set `service.idling` to a higher value to poll less often.
+The data source is checked on its own interval, so a shorter `service.idling` only adds requests to Elasticsearch. With sync scheduling disabled, an idle service process sends about 85 requests per minute to Elasticsearch with one connector and about 300 with ten (about 500 with ten connectors when full sync scheduling is enabled), compared to about 13 and 70 with `service.idling: 30`. Set `service.idling` to a higher value to poll less often.
 
 ## Connector service on Elastic Cloud
 
