@@ -107,7 +107,7 @@ class PostgreSQLDataSource(BaseDataSource):
             "schema": {
                 "label": "Schema",
                 "order": 6,
-                "tooltip": "The schema the tables are in. Tables created without a schema are in 'public'.",
+                "tooltip": "Tables created without a schema are in 'public'.",
                 "type": "str",
                 "value": "public",
             },
