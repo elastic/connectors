@@ -17,10 +17,11 @@ from unittest.mock import patch
 from uuid import UUID
 
 import pytest
-from connectors_sdk.source import DataSourceConfiguration
+from connectors_sdk.source import STREAM_FIELD, DataSourceConfiguration
 from connectors_sdk.utils import hash_id as framework_hash_id
 
 from connectors.es.sink import OP_DELETE, OP_INDEX
+from connectors.sources.mysql.binlog import DELETE, UPDATE, RowChange, RowChanges
 from connectors.sources.postgresql import PostgreSQLDataSource
 from connectors.sources.postgresql.cdc import StreamedTable
 from connectors.sources.shared.database.generic_database import (
@@ -201,6 +202,31 @@ async def test_postgresql_queries_get_the_released_ids(es):
         await postgresql.full_sync(connector_index, filtering=rules(), **NAMES)
 
     assert sorted(es.docs) == sorted(set(RELEASED["postgresql"]["queries"]))
+
+
+def test_mysql_streaming_gets_the_released_ids():
+    with sql.connector(sql.MYSQL) as sync:
+        source = sql.MySqlDataSource(DataSourceConfiguration(sync.configuration()))
+    ids = []
+    for table in TABLES:
+        for row in rows(table):
+            changes = RowChanges(
+                table.name,
+                list(table.key),
+                [RowChange(UPDATE, row, row), RowChange(DELETE, row, None)],
+                1_700_000_000,
+            )
+            (updated, _, index), (deleted, _, delete) = source._change_operations(
+                changes
+            )
+            assert (index, delete) == (OP_INDEX, OP_DELETE)
+            assert deleted == {
+                "_id": updated["_id"],
+                STREAM_FIELD: f"table:{table.name}",
+            }
+            ids.append(updated["_id"])
+
+    assert ids == RELEASED["mysql"]["tables"]
 
 
 TWIN_KEY = ("Code", "code")

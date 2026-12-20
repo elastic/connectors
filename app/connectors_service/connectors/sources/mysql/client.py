@@ -8,6 +8,7 @@ from functools import partial
 
 import aiomysql
 from connectors_sdk.utils import iso_utc
+from pymysql.constants import ER
 
 from connectors.sources.mysql.common import (
     DEFAULT_FETCH_SIZE,
@@ -235,6 +236,62 @@ class MySQLClient:
         async with self.connection.cursor() as cursor:
             await cursor.execute(query, parameters or None)
             return [column[0] for column in cursor.description], await cursor.fetchall()
+
+    async def _query(self, query, parameters=None):
+        async with self.connection.cursor() as cursor:
+            await cursor.execute(query, parameters)
+            return await cursor.fetchall()
+
+    async def global_variables(self, names):
+        placeholders = ", ".join(["%s"] * len(names))
+        rows = await self._query(
+            f"SHOW GLOBAL VARIABLES WHERE Variable_name IN ({placeholders})",
+            list(names),
+        )
+        return {name.lower(): value for name, value in rows}
+
+    async def binary_log_status(self):
+        """The file and offset the binary log is at, `None` when the user may not see it or there is none."""
+        # SHOW MASTER STATUS was removed in MySQL 8.4, its replacement exists since 8.2.
+        for statement in ("SHOW BINARY LOG STATUS", "SHOW MASTER STATUS"):
+            try:
+                rows = await self._query(statement)
+            except aiomysql.Error as e:
+                code = e.args[0] if e.args else None
+                if code == ER.PARSE_ERROR:
+                    continue
+                if code == ER.SPECIFIC_ACCESS_DENIED_ERROR:
+                    return None
+                raise
+            return (rows[0][0], rows[0][1]) if rows else None
+        return None
+
+    async def binary_logs(self):
+        """The names of the binary log files, `None` when the user may not list them."""
+        try:
+            rows = await self._query("SHOW BINARY LOGS")
+        except aiomysql.Error as e:
+            if e.args and e.args[0] == ER.SPECIFIC_ACCESS_DENIED_ERROR:
+                return None
+            raise
+        return {row[0] for row in rows}
+
+    async def grants(self):
+        return [row[0] for row in await self._query("SHOW GRANTS")]
+
+    async def gtid_subsets(self, gtid_set):
+        """Whether everything the server purged is in `gtid_set`, and whether the server executed all of `gtid_set`."""
+        rows = await self._query(
+            "SELECT GTID_SUBSET(@@global.gtid_purged, %s), GTID_SUBSET(%s, @@global.gtid_executed)",
+            [gtid_set, gtid_set],
+        )
+        return bool(rows[0][0]), bool(rows[0][1])
+
+    async def gtid_intersection(self, first, second):
+        rows = await self._query(
+            "SELECT GTID_SUBTRACT(%s, GTID_SUBTRACT(%s, %s))", [first, first, second]
+        )
+        return rows[0][0].replace("\n", "")
 
     @retryable(
         retries=RETRIES,
