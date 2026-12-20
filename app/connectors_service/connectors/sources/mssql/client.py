@@ -14,6 +14,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import ProgrammingError
 
+from connectors.sources.mssql.cdc import CaptureInstance, ChangeRow, Position
 from connectors.sources.mssql.queries import MSSQLQueries
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
@@ -213,6 +214,12 @@ class MSSQLClient:
             for table in tables:
                 yield table
 
+    async def get_all_table_names(self):
+        _, rows = await self._page(
+            self.queries.all_tables(database=self.database, schema=self.schema)
+        )
+        return [table for [table] in rows]
+
     async def get_table_primary_key(self, table):
         primary_keys = [
             key
@@ -303,6 +310,94 @@ class MSSQLClient:
             record_count += len(rows)
             yield column_names, rows
         self._logger.info(f"Found {record_count} records from table '{table}'")
+
+    async def cdc_access(self):
+        """Whether the database has change data capture, the user may read the change tables, and it may see the capture job."""
+        _, [[enabled, readable, sees_capture_job]] = await self._page(
+            self.queries.cdc_access()
+        )
+        return bool(enabled), bool(readable), bool(sees_capture_job)
+
+    async def capture_instances(self):
+        """The capture instances of every table of the schema, in the order they were created."""
+        _, rows = await self._page(self.queries.capture_instances(self.schema))
+        instances = {}
+        for table, name, start_lsn, modified in rows:
+            instances.setdefault(table, []).append(
+                CaptureInstance(name, bytes(start_lsn), modified)
+            )
+        return instances
+
+    async def captured_columns(self, capture_instance):
+        _, rows = await self._page(self.queries.captured_columns(capture_instance))
+        return [column for [column] in rows]
+
+    async def capture_instance_start_lsn(self, capture_instance):
+        _, rows = await self._page(
+            self.queries.capture_instance_start_lsn(capture_instance)
+        )
+        return bytes(rows[0][0]) if rows else None
+
+    async def cdc_max_lsn(self):
+        """The commit LSN of the last captured transaction, its commit time in UTC and the seconds since then.
+
+        The LSN is `None` until the capture job has captured a transaction.
+        """
+        _, [[lsn, committed_at, seconds_ago]] = await self._page(
+            self.queries.cdc_max_lsn()
+        )
+        if lsn is None:
+            return None, None, None
+        return (
+            bytes(lsn),
+            committed_at,
+            float(seconds_ago) if seconds_ago is not None else None,
+        )
+
+    async def seconds_since_capture_scan(self):
+        _, [[seconds]] = await self._page(self.queries.seconds_since_capture_scan())
+        return seconds
+
+    async def capture_scans(self):
+        """The seconds since the capture job last ended a log scan, and since it last ended one that found nothing to capture.
+
+        Both are `None` when there was none since the server started.
+        """
+        _, [[scanned, found_nothing]] = await self._page(self.queries.capture_scans())
+        return (
+            None if scanned is None else scanned / 1000,
+            None if found_nothing is None else found_nothing / 1000,
+        )
+
+    async def cdc_change_pages(
+        self, capture_instance, columns, position, to_lsn, limit
+    ):
+        """Yields the rows of a change table after `position` up to the commit LSN `to_lsn`, `limit` rows at a time.
+
+        A row is the commit LSN, command id, sequence value and operation of a change, then the values of `columns`.
+        """
+        while True:
+            in_transaction = position.row is not None
+            _, rows = await self._page(
+                self.queries.cdc_changes(
+                    capture_instance, columns, limit, position, to_lsn
+                )
+            )
+            if rows:
+                lsn, command_id, seqval, operation = rows[-1][:4]
+                if command_id is None:
+                    msg = f"The change table of capture instance '{capture_instance}' has rows without a command id, which this connector needs to order the changes of a transaction."
+                    raise ValueError(msg)
+                position = Position(
+                    bytes(lsn), ChangeRow(command_id, bytes(seqval), operation)
+                )
+                yield [(bytes(row[0]), row[1], bytes(row[2]), *row[3:]) for row in rows]
+            if len(rows) == limit:
+                continue
+            if not in_transaction:
+                return
+            # The rest of that transaction was read, the transactions after it follow.
+            position = Position(position.lsn)
 
     async def _page(self, query, parameters=None):
         """Runs a statement and fetches its whole result in a thread."""
