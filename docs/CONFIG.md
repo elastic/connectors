@@ -31,6 +31,10 @@ You'll need to carry out the following steps:
     make run
     ```
 
+### How fast the service reacts
+
+The service polls Elasticsearch every `service.idling` seconds (3 by default, see [Polling intervals](#polling-intervals)). When Elasticsearch has the `POST _connector/_wait` endpoint, the service also wakes up as soon as a sync is requested or a connector is created or reconfigured. This needs the `monitor_connector` cluster privilege, which `manage_connector` includes. Set `service.wait_for_changes: false` to turn it off. See [Waiting for changes in the connector indices](WAIT_FOR_CHANGES.md).
+
 ### ℹ️ **NOTE: API keys for self-managed connectors**
 
 As of `v8.10.0` you can configure multiple connectors in your `config.yml` file.
@@ -69,6 +73,8 @@ connectors:
 ### Polling intervals
 
 The service polls Elasticsearch for connectors and sync jobs every `service.idling` seconds (3 by default). A requested sync starts within that time, and so does the validation of a changed configuration or of edited sync rules.
+
+When the service waits for changes through `POST _connector/_wait`, `service.idling` is the longest time between two polls, and an idle interval is one held request in place of a sleep. After a poll that failed the service waits `service.idling_after_error` seconds without asking for changes, whether or not Elasticsearch has the endpoint.
 
 | Setting | Default | Meaning |
 |---|---|---|

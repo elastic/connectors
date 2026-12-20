@@ -39,6 +39,9 @@ from connectors.protocol import (
     Status,
     SyncJob,
     SyncJobIndex,
+    is_supported_connector,
+    job_execution_wake_up,
+    scheduling_wake_up,
 )
 from connectors.protocol.connectors import ProtocolError
 from connectors.utils import ACCESS_CONTROL_INDEX_PREFIX, iso_utc
@@ -2564,3 +2567,64 @@ def test_property_as_datetime(indexed_timestamp, expected_datetime):
     assert connector.last_sync_scheduled_at == expected_datetime
     assert connector.last_incremental_sync_scheduled_at == expected_datetime
     assert connector.last_access_control_sync_scheduled_at == expected_datetime
+
+
+@pytest.mark.parametrize(
+    "connector, supported",
+    [
+        ({"id": "1", "service_type": "mysql", "is_native": True}, True),
+        ({"id": "1", "deleted": True}, False),
+        ({"id": "2", "service_type": "mongodb", "is_native": False}, True),
+        ({"id": "2", "service_type": "mongodb", "is_native": True}, False),
+        ({"id": "2", "service_type": "mongodb"}, False),
+        ({"id": "2", "service_type": "mysql", "is_native": False}, False),
+        (
+            {"id": "2", "service_type": "mongodb", "is_native": False, "deleted": True},
+            False,
+        ),
+    ],
+)
+def test_is_supported_connector(connector, supported):
+    assert is_supported_connector(connector, ["mongodb"], ["1"]) is supported
+
+
+def test_is_supported_connector_without_supported_connectors():
+    connector = {"id": "1", "service_type": "mongodb", "is_native": False}
+
+    assert is_supported_connector(connector) is False
+    assert is_supported_connector(connector, [], []) is False
+
+
+@pytest.mark.parametrize(
+    "connector, wakes_up",
+    [
+        ({"status": "created"}, True),
+        ({"status": "configured"}, True),
+        ({"status": "connected", "filtering_draft_state": "edited"}, True),
+        ({"status": "connected", "filtering_draft_state": "valid"}, False),
+        ({"status": "needs_configuration"}, False),
+        ({"status": "error", "filtering_draft_state": "invalid"}, False),
+        ({"status": "connected", "last_seen": "2026-01-01T00:00:00Z"}, False),
+        ({}, False),
+    ],
+)
+def test_scheduling_wake_up(connector, wakes_up):
+    assert scheduling_wake_up(connector) is wakes_up
+
+
+@pytest.mark.parametrize(
+    "job, wakes_up",
+    [
+        ({"job_type": "full", "status": "pending"}, True),
+        ({"job_type": "incremental", "status": "suspended"}, True),
+        ({"job_type": "full", "status": "completed"}, True),
+        ({"job_type": "full", "status": "canceled"}, True),
+        ({"job_type": "full", "status": "error"}, True),
+        ({"job_type": "full", "status": "in_progress"}, False),
+        ({"job_type": "full", "status": "canceling"}, False),
+        ({"job_type": "access_control", "status": "pending"}, False),
+        ({}, False),
+    ],
+)
+def test_job_execution_wake_up(job, wakes_up):
+    assert job_execution_wake_up(job, ["full", "incremental"]) is wakes_up

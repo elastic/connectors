@@ -504,6 +504,13 @@ def test_config_changed_when_connectors_did_not_change():
     assert config_wrapper.config_changed(new_config) is False
 
 
+def test_agent_config_waits_for_changes_by_default():
+    config_wrapper = prepare_config_wrapper()
+
+    assert config_wrapper.get()["service"]["wait_for_changes"] is True
+    assert config_wrapper.get()["service"]["wait_for_changes_min_interval"] == 1
+
+
 def test_agent_config_uses_the_service_polling_defaults():
     service = prepare_config_wrapper().get()["service"]
     defaults = add_defaults({})["service"]

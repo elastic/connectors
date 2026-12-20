@@ -11,6 +11,7 @@ import pytest
 
 from connectors.es.client import License
 from connectors.es.index import DocumentNotFoundError
+from connectors.es.index_watcher import IndexWatcher
 from connectors.protocol import JobStatus, JobType
 from connectors.services.access_control_sync_job_execution import (
     AccessControlSyncJobExecutionService,
@@ -27,6 +28,24 @@ from tests.services.test_base import (
     create_service,
     run_service_with_stop_after,
 )
+
+
+def end(service):
+    # `stop()` in a wait cancels the service the way a signal does, these tests look at a run that ends by itself.
+    service.running = False
+
+
+@pytest.fixture(autouse=True)
+def sleep_between_polls():
+    """The tests here are about the polls. `test_index_watching.py` has the waiting in between."""
+
+    def _watcher(es_config, service_config, *args, **kwargs):
+        return IndexWatcher(
+            es_config, service_config | {"wait_for_changes": False}, *args, **kwargs
+        )
+
+    with patch("connectors.services.job_execution.IndexWatcher", _watcher):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -408,7 +427,7 @@ async def test_successful_poll_waits_for_idling(
     service = create_service(service_klass, config_file=CONFIG_FILE)
     service.idling = 3
     service.idling_after_error = 30
-    service._sleeps.sleep = AsyncMock(side_effect=lambda _: service.stop())
+    service._sleeps.sleep = AsyncMock(side_effect=lambda _: end(service))
 
     await service.run()
 

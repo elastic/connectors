@@ -171,6 +171,19 @@ def test_service_lifecycle_intervals_are_consistent():
     assert 0 < service["max_file_download_size"] <= 1024**3
 
 
+def test_waiting_for_changes_is_on_by_default():
+    service = add_defaults({})["service"]
+
+    assert service["wait_for_changes"] is True
+    assert 0 < service["wait_for_changes_min_interval"] < service["idling"]
+
+
+def test_waiting_for_changes_can_be_turned_off():
+    service = add_defaults({"service": {"wait_for_changes": False}})["service"]
+
+    assert service["wait_for_changes"] is False
+
+
 def test_service_polls_every_few_seconds_by_default():
     service = add_defaults({})["service"]
 
