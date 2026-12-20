@@ -1458,11 +1458,13 @@ async def run_full_sync(source, indexed_ids):
         )
         await extractor.run(docs(), JobType.FULL)
 
-    queued = [put.args[0] for put in queue.put.call_args_list]
+    batches = [put.args[0] for put in queue.put.call_args_list]
     deleted_ids = [
         operation.doc_id
-        for operation in queued
-        if not isinstance(operation, str) and operation.op_type == OP_DELETE
+        for batch in batches
+        if not isinstance(batch, str)
+        for operation in batch
+        if operation.op_type == OP_DELETE
     ]
     return extractor, deleted_ids
 

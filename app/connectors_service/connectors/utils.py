@@ -160,24 +160,33 @@ class MemQueue(asyncio.Queue):
         self.maxmemsize = maxmemsize
         self.refresh_interval = refresh_interval
         self._current_memsize = 0
+        self._current_count = 0
         self.refresh_timeout = refresh_timeout
 
     def qmemsize(self):
         return self._current_memsize
 
+    def qcount(self):
+        """The sum of the `item_count` of the queued items."""
+        return self._current_count
+
     def _get(self):
-        item_size, item = self._queue.popleft()  # pyright: ignore
+        item_size, item_count, item = self._queue.popleft()  # pyright: ignore
         self._current_memsize -= item_size
+        self._current_count -= item_count
         return item_size, item
 
     def _put(self, item):
         self._current_memsize += item[0]  # pyright: ignore
+        self._current_count += item[1]  # pyright: ignore
         self._queue.append(item)  # pyright: ignore
 
-    def full(self, next_item_size=0):
-        full_by_numbers = super().full()
+    def full(self, next_item_size=0, next_item_count=1):
+        # An empty queue takes an item that is over the limits by itself.
+        if self.empty():
+            return False
 
-        if full_by_numbers:
+        if self._maxsize > 0 and self._current_count + next_item_count > self._maxsize:  # pyright: ignore
             return True
 
         # Fun stuff here: if we don't have anything in-memory
@@ -203,9 +212,13 @@ class MemQueue(asyncio.Queue):
             logger.debug("Queue Full")
             await asyncio.sleep(self.refresh_interval)
 
-    async def put(self, item, item_size=None):
-        """Adds an item, waiting while the queue is full. `item_size` is the
-        size in bytes to account for it, measured when it isn't given."""
+    async def put(self, item, item_size=None, item_count=1):
+        """Adds an item, waiting while the queue is full.
+
+        `item_size` is the size in bytes to account for it, measured when it
+        isn't given. `item_count` is what it counts for against `maxsize`: a
+        batch counts for the documents in it.
+        """
         if item_size is None:
             item_size = get_size(item)
 
@@ -217,7 +230,7 @@ class MemQueue(asyncio.Queue):
         #
         # 2/ when the putter is done, we check if the result is QueueFull.
         #    if it's the case, we re-raise it here
-        while self.full(item_size):
+        while self.full(item_size, item_count):
             #
             # self._putter is a deque used as a FIFO queue by asyncio.Queue.
             #
@@ -255,7 +268,7 @@ class MemQueue(asyncio.Queue):
                 # refresh interval, so we don't wait for it to notice.
                 putter_timeout.cancel()
 
-        super().put_nowait((item_size, item))
+        super().put_nowait((item_size, item_count, item))
 
     def clear(self):
         while not self.empty():
@@ -264,13 +277,13 @@ class MemQueue(asyncio.Queue):
             self.get_nowait()
             self.task_done()
 
-    def put_nowait(self, item, item_size=None):
+    def put_nowait(self, item, item_size=None, item_count=1):
         if item_size is None:
             item_size = get_size(item)
-        if self.full(item_size):
+        if self.full(item_size, item_count):
             msg = f"Queue is full: attempting to add item of size {item_size} bytes while {self.maxmemsize - self._current_memsize} free bytes left."
             raise asyncio.QueueFull(msg)
-        super().put_nowait((item_size, item))
+        super().put_nowait((item_size, item_count, item))
 
 
 class NonBlockingBoundedSemaphore(asyncio.BoundedSemaphore):

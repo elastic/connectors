@@ -105,7 +105,9 @@
 #elasticsearch.bulk.display_every: 100
 #
 #
-##  The max size of the bulk queue
+##  The max number of documents in the bulk queue. Documents are queued in
+##    batches of up to 256 documents or 512 KiB, and a batch waits until
+##    the queue has room for all of it.
 #elasticsearch.bulk.queue_max_size: 1024
 #
 #
