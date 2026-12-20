@@ -2742,6 +2742,17 @@ async def test_update_sync_cursor_of_a_write_epoch(result, saved):
     assert script["params"] == {"epoch": 3, "cursor": SYNC_CURSOR}
 
 
+@pytest.mark.asyncio
+async def test_job_ends_with_extra_fields():
+    index = Mock()
+    index.update = AsyncMock()
+    sync_job = SyncJob(elastic_index=index, doc_source={"_id": "1"})
+
+    await sync_job.suspend(fields={"rejected_document_count": 2})
+
+    assert index.update.await_args.kwargs["doc"]["rejected_document_count"] == 2
+
+
 def streaming_job(job_id, **source):
     return SyncJob(elastic_index=Mock(), doc_source={"_id": job_id, "_source": source})
 

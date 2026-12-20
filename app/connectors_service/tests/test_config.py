@@ -189,6 +189,18 @@ def test_job_timeouts_have_defaults_and_a_minimum():
     assert idle_job_timeout({"idle_job_timeout": 10}) == 60
 
 
+def test_job_timeout_defaults_are_consistent():
+    service = add_defaults({})["service"]
+
+    assert service["streaming_takeover_timeout"] == streaming_takeover_timeout({})
+    assert service["idle_job_timeout"] == idle_job_timeout({})
+    assert service["idle_job_timeout"] > service["streaming_takeover_timeout"]
+    assert (
+        service["streaming_lag_warning_threshold"]
+        > service["streaming_takeover_timeout"]
+    )
+
+
 def test_pause_retention_of_a_connector_overrides_the_service_setting():
     def connector(**streaming):
         return Mock(streaming_sync_scheduling=streaming)

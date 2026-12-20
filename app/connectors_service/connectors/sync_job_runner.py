@@ -9,6 +9,7 @@ import json
 import socket
 import time
 import uuid
+from datetime import datetime, timezone
 
 import elasticsearch
 from connectors_sdk.catalog import SYNC_MODE_STREAMING
@@ -41,7 +42,9 @@ from connectors.checkpoints import (
 from connectors.config import (
     DEFAULT_CHECKPOINT_INTERVAL,
     DEFAULT_CHECKPOINT_MAX_DOCS,
+    DEFAULT_ERROR_WINDOW_SECONDS,
     DEFAULT_FENCE_GC_DELETES,
+    DEFAULT_STREAMING_LAG_WARNING_THRESHOLD,
     idle_job_timeout,
     streaming_pause_retention,
     streaming_takeover_timeout,
@@ -76,6 +79,11 @@ from connectors.protocol.connectors import (
     ProtocolError,
     error_message,
 )
+from connectors.rejections import (
+    REJECTED_DOCUMENT_COUNT,
+    REJECTED_DOCUMENTS,
+    RejectedDocuments,
+)
 from connectors.streaming_state import (
     JOB_COUNTERS,
     MAX_COUNTER,
@@ -105,6 +113,10 @@ STREAMING_STOP_TIMEOUT = 30
 JOB_REPORTING_INTERVAL = 10
 JOB_CHECK_INTERVAL = 5
 ES_ID_SIZE_LIMIT = 512
+SYNC_HEALTH = "sync_health"
+HEALTH_LOG_INTERVAL = 60
+
+LAG_WARNING_INTERVAL = 300
 
 _RETRIABLE_INGESTION_STATS_ERRORS = (
     ApiError,
@@ -165,6 +177,12 @@ class ConnectorJobNotRunningError(Exception):
         )
 
 
+def _iso(epoch_seconds):
+    if epoch_seconds is None:
+        return None
+    return iso_utc(datetime.fromtimestamp(epoch_seconds, tz=timezone.utc))
+
+
 class SyncJobRunner:
     """The class to run a sync job.
 
@@ -216,6 +234,11 @@ class SyncJobRunner:
         self._worker_id = uuid.uuid4().hex
         self._fence = None
         self._rejected = None
+        self._rejected_reported = 0
+        self._health_logged_at = time.monotonic()
+        self._lag_warned_at = None
+        # The last position the source yielded, `None` once it yielded something after it.
+        self._newest_position = None
         self.running = False
         self._enable_bulk_operations_logging = self.bulk_options.get(
             "enable_operations_logging"
@@ -421,6 +444,18 @@ class SyncJobRunner:
             continues = streaming
             if continues:
                 self._job_streams.continue_counts()
+            self._rejected = RejectedDocuments(
+                self.sync_job.logger,
+                stored={
+                    key: self.sync_job.get(key)
+                    for key in (REJECTED_DOCUMENT_COUNT, REJECTED_DOCUMENTS)
+                }
+                if continues
+                else None,
+                window=self.bulk_options.get("error_monitor", {}).get(
+                    "error_window_seconds", DEFAULT_ERROR_WINDOW_SECONDS
+                ),
+            )
 
     async def _require_snapshots_of_destination(self):
         """The position follows snapshots that a full sync wrote to one index, so another index does not hold what it continues."""
@@ -588,6 +623,12 @@ class SyncJobRunner:
             )
         return {key: saturate(value) for key, value in counters.items()}
 
+    def _rejected_record(self):
+        record = self._rejected.to_doc()
+        return record | self._saturated(
+            {REJECTED_DOCUMENT_COUNT: record[REJECTED_DOCUMENT_COUNT]}
+        )
+
     def _changed_stream_counts(self, status=None, error=None):
         """The counters of the streams that counted since the last report, and with `status` every stream that is read."""
         changes = {}
@@ -608,7 +649,12 @@ class SyncJobRunner:
 
     async def _report_streaming_job(self):
         mark = WriteFence.mark()
-        doc = {} | self._streaming_counters()
+        doc = self._streaming_counters() | {SYNC_HEALTH: self._sync_health()}
+        rejected_version = None
+        if self._rejected is not None:
+            if self._rejected.version != self._rejected_reported:
+                rejected_version = self._rejected.version
+                doc.update(self._rejected_record())
         restart = self.sync_job.restart
         if (
             restart.get("count")
@@ -623,6 +669,8 @@ class SyncJobRunner:
             lease_timeout=self._lease_timeout(),
         )
         self._reported_stream_counts.update(streams)
+        if rejected_version is not None:
+            self._rejected_reported = rejected_version
         return mark
 
     async def _report_job(self):
@@ -639,11 +687,124 @@ class SyncJobRunner:
             INDEXED_DOCUMENT_COUNT: stats.get(INDEXED_DOCUMENT_COUNT, 0),
             INDEXED_DOCUMENT_VOLUME: stats.get(INDEXED_DOCUMENT_VOLUME, 0),
             DELETED_DOCUMENT_COUNT: stats.get(DELETED_DOCUMENT_COUNT, 0),
+            SYNC_HEALTH: self._sync_health(),
         }
+        rejected_version = None
+        if (
+            self._rejected is not None
+            and self._rejected.version != self._rejected_reported
+        ):
+            rejected_version = self._rejected.version
+            doc.update(self._rejected.to_doc())
         if not await self.sync_job.report(self._worker_id, doc):
             msg = "Another worker took the sync job over or another process ended it."
             raise StaleWorkerError(msg)
+        if rejected_version is not None:
+            self._rejected_reported = rejected_version
         return mark
+
+    async def _record_rejections(self):
+        """A position only moves past a rejected document once the job document has its record,
+        and its dead letter entry is written or the job document has counted it as failed."""
+        if self._fence is None or self._rejected is None:
+            return
+        if self._rejected.version != self._rejected_reported:
+            await self._fence.renew()
+
+    def _sync_health(self, job_status=JobStatus.IN_PROGRESS):
+        now = time.time()
+        threshold = self.service_config.get(
+            "streaming_lag_warning_threshold", DEFAULT_STREAMING_LAG_WARNING_THRESHOLD
+        )
+        streaming = self.sync_job.job_type == JobType.STREAMING
+        source_time = lag = checkpoint_at = checkpoint_age = None
+        if self.checkpoints is not None:
+            source_time = self.checkpoints.applied_source_time() if streaming else None
+            checkpoint_at = self.checkpoints.acknowledged_at
+        caught_up = False
+        if source_time is not None:
+            lag = round(max(now - source_time, 0), 3)
+            # A source that says it read everything and then goes silent is behind by an unknown amount.
+            caught_up = self._caught_up() and not (threshold and lag > threshold)
+            if caught_up:
+                lag = 0
+        if checkpoint_at is not None:
+            checkpoint_age = round(max(now - checkpoint_at, 0), 3)
+
+        issues = []
+        if job_status == JobStatus.IN_PROGRESS and streaming and threshold:
+            if lag is not None and lag > threshold:
+                issues.append("lagging")
+            # A source yields checkpoints while it is idle, so none for this long means it is stuck or Elasticsearch does not answer.
+            stalled_for = (
+                checkpoint_age
+                if checkpoint_age is not None
+                else now - (self._start_time or now)
+            )
+            if stalled_for > threshold:
+                issues.append("stalled")
+        recently_rejected = (
+            0 if self._rejected is None else self._rejected.recent_count()
+        )
+        if recently_rejected:
+            issues.append("rejected_documents")
+
+        if job_status != JobStatus.IN_PROGRESS:
+            status = "stopped"
+        else:
+            status = "degraded" if issues else "healthy"
+        return {
+            "status": status,
+            "issues": issues,
+            "job_id": self.sync_job.id,
+            "job_type": self.sync_job.job_type.value,
+            "job_status": job_status.value,
+            "updated_at": iso_utc(),
+            "lag_seconds": lag,
+            "caught_up": caught_up,
+            "source_time": _iso(source_time),
+            "last_checkpoint_at": _iso(checkpoint_at),
+            "last_checkpoint_age_seconds": checkpoint_age,
+            REJECTED_DOCUMENT_COUNT: 0
+            if self._rejected is None
+            else self._rejected.count,
+            "recently_rejected_document_count": recently_rejected,
+            "write_epoch": self._write_epoch(),
+        }
+
+    def _caught_up(self):
+        """Whether the source had nothing newer than its last position and everything up to it is acknowledged."""
+        newest = self._newest_position
+        return (
+            newest is not None
+            and newest.caught_up
+            and self.checkpoints.streams.get(POSITION_STREAM) is newest
+        )
+
+    def _log_health(self, health):
+        now = time.monotonic()
+        lag = health["lag_seconds"]
+        summary = (
+            f"lag {'unknown' if lag is None else f'{lag:.1f} seconds'}, "
+            f"last checkpoint {'none yet' if health['last_checkpoint_age_seconds'] is None else str(round(health['last_checkpoint_age_seconds'], 1)) + ' seconds ago'}, "
+            f"rejected documents {health[REJECTED_DOCUMENT_COUNT]} ({health['recently_rejected_document_count']} recently)"
+        )
+        if "lagging" in health["issues"] or "stalled" in health["issues"]:
+            if (
+                self._lag_warned_at is None
+                or now - self._lag_warned_at >= LAG_WARNING_INTERVAL
+            ):
+                self._lag_warned_at = now
+                self.sync_job.log_warning(
+                    f"Streaming sync is behind ({', '.join(health['issues'])}): {summary}"
+                )
+            return
+        if self._lag_warned_at is not None:
+            self._lag_warned_at = None
+            self.sync_job.log_info(f"Streaming sync caught up: {summary}")
+        if now - self._health_logged_at >= HEALTH_LOG_INTERVAL:
+            self._health_logged_at = now
+            self.sync_job.log_info(f"Streaming sync health: {summary}")
 
     async def _load_checkpoints(self):
         if not self._checkpointing_source():
@@ -725,6 +886,7 @@ class SyncJobRunner:
             )
 
     async def _save_cursor(self, cursor):
+        await self._record_rejections()
         if not await self.connector.update_sync_cursor(
             cursor, write_epoch=self._write_epoch()
         ):
@@ -942,10 +1104,15 @@ class SyncJobRunner:
         )
         mark = WriteFence.mark()
         doc = {"position": position, "checkpointed_at": iso_utc()}
+        rejected_version = self._rejected.version
+        if rejected_version != self._rejected_reported:
+            # The position only moves past a rejected document together with its record.
+            doc.update(self._rejected_record())
         await self.sync_job.owner_write(
             self._owner(), doc=doc, lease_timeout=self._lease_timeout()
         )
         self._fence.renewed(mark)
+        self._rejected_reported = rejected_version
         self._saved_position = position
         self._persisted_checkpoints = persisting
         await self._position_saved()
@@ -958,7 +1125,10 @@ class SyncJobRunner:
         doc = {
             "status": sync_status.value,
             "error": None if sync_error is None else error_message(sync_error),
+            SYNC_HEALTH: self._sync_health(sync_status),
         } | self._streaming_counters()
+        if self._rejected is not None:
+            doc.update(self._rejected_record())
         streams = self._changed_stream_counts(
             sync_status, doc["error"] if sync_status == JobStatus.ERROR else None
         )
@@ -1199,6 +1369,7 @@ class SyncJobRunner:
             enable_bulk_operations_logging=self._enable_bulk_operations_logging,
             checkpoints=self.checkpoints,
             fence=self._fence,
+            rejected=self._rejected,
         )
 
     async def _stop_tasks(self):
@@ -1256,6 +1427,12 @@ class SyncJobRunner:
             DELETED_DOCUMENT_COUNT: ingestion_stats.get(DELETED_DOCUMENT_COUNT, 0),
         }
 
+        final = {}
+        if self._rejected is not None:
+            final["fields"] = self._rejected.to_doc() | {
+                SYNC_HEALTH: self._sync_health(sync_status)
+            }
+
         if (
             self.checkpoints is not None
             and sync_status == JobStatus.COMPLETED
@@ -1292,13 +1469,15 @@ class SyncJobRunner:
                 ] = await self.connector.document_count()
 
             if sync_status == JobStatus.ERROR:
-                await self.sync_job.fail(sync_error, ingestion_stats=persisted_stats)
+                await self.sync_job.fail(
+                    sync_error, ingestion_stats=persisted_stats, **final
+                )
             elif sync_status == JobStatus.SUSPENDED:
-                await self.sync_job.suspend(ingestion_stats=persisted_stats)
+                await self.sync_job.suspend(ingestion_stats=persisted_stats, **final)
             elif sync_status == JobStatus.CANCELED:
-                await self.sync_job.cancel(ingestion_stats=persisted_stats)
+                await self.sync_job.cancel(ingestion_stats=persisted_stats, **final)
             else:
-                await self.sync_job.done(ingestion_stats=persisted_stats)
+                await self.sync_job.done(ingestion_stats=persisted_stats, **final)
 
         if await self.reload_connector():
             sync_cursor = (
@@ -1462,16 +1641,20 @@ class SyncJobRunner:
         try:
             async for item in docs:
                 if isinstance(item, StreamPosition):
-                    yield Checkpoint(
+                    self._newest_position = Checkpoint(
                         POSITION_STREAM,
                         item.state,
                         complete=True,
+                        source_time=item.source_time,
+                        caught_up=item.caught_up,
                     )
+                    yield self._newest_position
                     # Everything yielded so far is covered by this position, so the job can end here.
                     if self._stopping:
                         return
                     continue
 
+                self._newest_position = None
                 self._job_streams.count(item)
                 yield item
         finally:
@@ -1540,6 +1723,8 @@ class SyncJobRunner:
             try:
                 if self._fence is not None:
                     await self._fence.renew()
+                    if self.sync_job.job_type == JobType.STREAMING:
+                        self._log_health(self._sync_health())
                     continue
 
                 if not await self.reload_sync_job() or self._owned_by_another_worker():

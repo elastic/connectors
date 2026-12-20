@@ -23,6 +23,12 @@ from connectors.protocol.streaming_store import (
     StreamingJobMissingError,
     streaming_job_store,
 )
+from connectors.rejections import (
+    MAX_RECORDED,
+    REJECTED_DOCUMENT_COUNT,
+    REJECTED_DOCUMENTS,
+    RejectedDocuments,
+)
 from connectors.streaming_state import (
     MAX_COUNTER,
     MAX_EVENTS,
@@ -459,6 +465,7 @@ async def test_api_store_uses_the_endpoints_of_the_streaming_job():
             "indexed_document_count": 2,
             "indexed_document_volume": 20,
             "deleted_document_count": 0,
+            "rejected_document_count": 0,
             "rejected_documents": [],
         },
         streams={"t": {"indexed_document_count": 2, "status": "in_progress"}},
@@ -505,6 +512,8 @@ async def test_api_store_uses_the_endpoints_of_the_streaming_job():
                 "indexed_document_count": 2,
                 "deleted_document_count": 0,
                 "indexed_document_volume": 20,
+                "rejected_document_count": 0,
+                "rejected_documents": [],
                 "streams": {
                     "t": {"indexed_document_count": 2, "status": "in_progress"}
                 },
@@ -620,6 +629,77 @@ async def test_error_and_release_time_are_removed_while_the_status_stays(jobs):
     assert await job.manage("scheduler", doc={"release_at": None})
     assert stored(jobs).get("release_at") is None
     assert (await read(jobs)).release_at is None
+
+
+def rejections(count):
+    rejected = RejectedDocuments(Mock())
+    for number in range(count):
+        rejected.add(
+            # The longest id Elasticsearch takes, and a reason that is cut to its limit.
+            f"{number:0512d}",
+            "index",
+            "t",
+            {
+                "type": "document_parsing_exception",
+                "reason": "\u00e9" * 2000,
+                "caused_by": {"reason": "bad value"},
+            },
+            status=400,
+        )
+    return rejected
+
+
+async def test_position_is_saved_with_the_record_of_the_documents_it_skips(jobs):
+    job, owner = await claimed(jobs)
+    rejected = rejections(MAX_RECORDED + 20)
+    requests = len(jobs.requests)
+
+    await job.owner_write(
+        owner, doc={"position": {"lsn": 7}} | rejected.to_doc(), lease_timeout=LEASE
+    )
+
+    assert stored(jobs)["position"] == {"lsn": 7}
+    assert stored(jobs)[REJECTED_DOCUMENT_COUNT] == MAX_RECORDED + 20
+    assert stored(jobs)[REJECTED_DOCUMENTS] == rejected.to_doc()[REJECTED_DOCUMENTS]
+    assert len(stored(jobs)[REJECTED_DOCUMENTS]) == MAX_RECORDED
+    if jobs.api:
+        # One request, so Elasticsearch stores the position and the record or neither.
+        (request,) = jobs.requests[requests:]
+        assert request[2]["position"] == {"lsn": 7}
+        assert request[2][REJECTED_DOCUMENT_COUNT] == MAX_RECORDED + 20
+        assert len(request[2][REJECTED_DOCUMENTS]) == MAX_RECORDED
+
+    # A worker that starts after a restart of the service continues the record.
+    restarted = RejectedDocuments(Mock(), stored=(await read(jobs))._source)
+    assert restarted.count == MAX_RECORDED + 20
+    assert restarted.to_doc() == rejected.to_doc()
+
+
+async def test_worker_that_lost_the_job_saves_no_record_of_rejected_documents(jobs):
+    stale, first = await claimed(jobs, "A")
+    lease_runs_out(jobs)
+    await claimed(jobs, "B")
+
+    with pytest.raises(StaleWorkerError):
+        await stale.owner_write(
+            first, doc={"position": {"lsn": 7}} | rejections(1).to_doc()
+        )
+
+    assert stored(jobs)["position"] is None
+    assert not stored(jobs).get(REJECTED_DOCUMENT_COUNT)
+    assert not stored(jobs).get(REJECTED_DOCUMENTS)
+
+
+async def test_new_generation_starts_the_record_of_rejected_documents_again(jobs):
+    job, owner = await claimed(jobs)
+    await job.owner_write(owner, doc=rejections(3).to_doc())
+
+    await job.owner_write(
+        owner, doc={REJECTED_DOCUMENT_COUNT: 0, REJECTED_DOCUMENTS: []}
+    )
+
+    assert stored(jobs)[REJECTED_DOCUMENT_COUNT] == 0
+    assert stored(jobs)[REJECTED_DOCUMENTS] == []
 
 
 async def test_api_store_keeps_expected_answers_from_the_retries():
@@ -916,7 +996,7 @@ async def test_store_follows_what_elasticsearch_offers(use_api, capabilities, ex
             {
                 "method": "PUT",
                 "path": "/_connector/_sync_job/j/_checkpoint",
-                "capabilities": "streaming_job_checkpoint,if_seq_no,lease_duration,null_clears,job_fields,event",
+                "capabilities": "streaming_job_checkpoint,if_seq_no,lease_duration,null_clears,job_fields,event,rejected_documents",
             },
         ][: len(capabilities)]
     )

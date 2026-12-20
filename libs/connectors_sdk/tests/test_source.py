@@ -976,3 +976,14 @@ def test_stream_position_source_time_is_not_part_of_its_identity():
 
     assert position.source_time == 1_700_000_000
     assert position == StreamPosition({"lsn": "0/1"})
+
+
+def test_checkpoint_source_time_is_not_part_of_its_identity():
+    """The time is a measurement, two checkpoints with the same position are the same checkpoint."""
+    checkpoint = Checkpoint(
+        "table", {"key": 1}, complete=True, source_time=1_700_000_000
+    )
+
+    assert checkpoint.source_time == 1_700_000_000
+    assert checkpoint == Checkpoint("table", {"key": 1}, complete=True)
+    assert Checkpoint("table", {"key": 1}).source_time is None

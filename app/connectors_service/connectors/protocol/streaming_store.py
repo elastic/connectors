@@ -58,7 +58,7 @@ CAPABILITIES = (
     (
         "PUT",
         "/_connector/_sync_job/j/_checkpoint",
-        "streaming_job_checkpoint,if_seq_no,lease_duration,null_clears,job_fields,event",
+        "streaming_job_checkpoint,if_seq_no,lease_duration,null_clears,job_fields,event,rejected_documents",
     ),
 )
 # The fields the job level checkpoint of the connector API takes, the others are only stored by the bridge.
@@ -76,6 +76,9 @@ CHECKPOINT_FIELDS = (
     "deleted_document_count",
     "indexed_document_volume",
     "total_document_count",
+    # Sent with the position, so Elasticsearch stores the position past a rejected document and its record or neither.
+    "rejected_document_count",
+    "rejected_documents",
     "worker_hostname",
     "started_at",
     "completed_at",

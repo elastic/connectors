@@ -129,11 +129,13 @@ class FakeElasticsearch:
         self.searchable = {}
         self.bulk_requests = []
         self.rejected = set()
+        self.rejected_status = 400
         self.transient_failures = {}
         self.removed_fields = ()
         self.mappings = {}
         self.versions = {}
         self.before_bulk = None
+        self.item_error = None
         self.gc_deletes = 60
         self.unmarked_ids = set()
         self._held = {}
@@ -185,6 +187,8 @@ class FakeElasticsearch:
     def _apply(self, action):
         op, doc_id, body, version = action
         item = {"_id": doc_id, "_index": INDEX}
+        if self.item_error is not None:
+            return item | self.item_error
         if version is not None:
             current = self.versions.get(doc_id, 0)
             if current > version:
@@ -209,7 +213,7 @@ class FakeElasticsearch:
             }
         if doc_id in self.rejected:
             return item | {
-                "status": 400,
+                "status": self.rejected_status,
                 "error": {"type": "document_parsing_exception", "reason": "no"},
             }
 
@@ -1034,6 +1038,24 @@ async def test_checkpoint_is_not_saved_past_an_unresolved_bulk_request(
     }
 
 
+@pytest.mark.parametrize("status", [409, 413, 507])
+async def test_full_sync_fails_on_an_item_error_that_is_no_400(
+    es, connector_index, source, status
+):
+    source.tables = {"t": rows(1, 2, 3)}
+    es.seed(previously_synced("t", 9))
+    es.rejected = {"t-2"}
+    es.rejected_status = status
+
+    runner, job_index = await run_job(connector_index, max_retries=2)
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert f"status {status}" in job_index.source["error"]
+    assert job_index.source["rejected_document_count"] == 0
+    assert es.written_ids().count("t-2") == 3
+    assert "t-9" in es.docs
+
+
 async def test_rejected_update_keeps_the_previous_copy(es, connector_index, source):
     source.tables = {"t": rows(1, 2, 3)}
     es.seed(previously_synced("t", 2, 9))
@@ -1641,6 +1663,23 @@ async def test_full_sync_does_not_delete_filtered_documents_one_by_one(
 
     assert set(es.docs) == ids("t", 1)
     assert es.bulk_requests == [[(OP_INDEX, "t-1")], [(OP_DELETE, "t-2")]]
+
+
+async def test_full_sync_fails_when_its_last_bulk_request_fails(
+    es, connector_index, source
+):
+    """The sweep waits for every write to settle, which a failed request never does."""
+    source.tables = {"t": rows(*range(1, 16))}
+    es.seed(previously_synced("t", 99))
+    es.rejected = ids("t", *range(1, 16))
+
+    _, job_index = await asyncio.wait_for(
+        run_job(connector_index, error_monitor={"max_total_errors": 5}), timeout=10
+    )
+
+    assert job_index.source["status"] == JobStatus.ERROR.value
+    assert "Elasticsearch rejected" in job_index.source["error"]
+    assert set(es.docs) == ids("t", 99)
 
 
 async def test_full_sync_starts_over_when_the_source_cannot_continue(
