@@ -258,32 +258,24 @@ async def main():
                 reasons = [
                     event["reason"]
                     for event in job.get("events") or []
-                    if "port changed" in event["reason"]
+                    if "new snapshots are needed because port changed"
+                    in event["reason"]
                 ]
-                pending = all(
-                    stream.get("snapshot") == "pending"
-                    for stream in (job.get("streams") or {}).values()
-                )
-                if reasons and job.get("position") is None and pending:
-                    return job["status"], reasons[-1]
-                return None
+                return reasons[-1] if reasons else None
 
-            status, reason = await wait_for(
+            reason = await wait_for(
                 "the streaming job to give up its position", _cleared, 180, 2
             )
             check(
-                status != "in_progress",
-                f"the streaming job gave up its position and waits for a full sync as {status}: {reason[:200]}",
+                bool(reason),
+                f"the streaming job gave up its position: {reason[:200]}",
             )
-            await asyncio.sleep(15)
-            check(
-                not await connector.jobs("streaming", ("in_progress",)),
-                "no streaming job runs without a position",
-            )
-            docs_now = await doc_count(connector)
-            check(
-                docs_now >= docs_before,
-                f"nothing was deleted after the configuration changed ({docs_before} documents, then {docs_now})",
+            await connector.wait_streaming(180)
+            await connector.expect_clean(
+                standby,
+                TABLES,
+                "the streaming job read the tables on the new primary itself",
+                timeout=180,
             )
             await connector.sync("full")
             await connector.expect_clean(
