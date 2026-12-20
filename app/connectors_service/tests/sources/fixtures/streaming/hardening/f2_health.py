@@ -194,6 +194,8 @@ def scenario_breaker():
     topology, conn, svc = setup("f2b", bulk=bulk)
     try:
         job_id = running_job(conn)
+        # The stream can apply the 500 seeded documents again when it starts, and they count in the error rate of the window.
+        time.sleep(bulk["error_monitor"]["error_window_seconds"] + 5)
         failures = failure_count(conn)
         poison(conn, 300)
         job = conn_wait_failed(conn, failures)
