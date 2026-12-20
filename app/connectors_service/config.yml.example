@@ -67,6 +67,11 @@
 #elasticsearch.retry_on_timeout: true
 #
 #
+##  Whether to gzip-compress HTTP requests and accept gzip responses from Elasticsearch.
+##    Falls back to uncompressed requests automatically if Elasticsearch or a proxy rejects gzip.
+#elasticsearch.http_compress: true
+#
+#
 ##  The request timeout to be passed to transport in options.
 #elasticsearch.request_timeout: 240
 #

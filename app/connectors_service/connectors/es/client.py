@@ -3,6 +3,7 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+import asyncio
 import functools
 import logging
 import time
@@ -26,6 +27,7 @@ from connectors import __version__
 from connectors.config import (
     DEFAULT_ELASTICSEARCH_BACKOFF_MULTIPLIER,
     DEFAULT_ELASTICSEARCH_HOST,
+    DEFAULT_ELASTICSEARCH_HTTP_COMPRESS,
     DEFAULT_ELASTICSEARCH_INITIAL_BACKOFF_DURATION,
     DEFAULT_ELASTICSEARCH_MAX_RETRIES,
     DEFAULT_ELASTICSEARCH_MAX_WAIT_DURATION,
@@ -53,6 +55,56 @@ class License(Enum):
 
 USER_AGENT_BASE = f"elastic-connectors-{__version__}"
 
+_COMPRESSION_REJECTED_STATUS_CODES = frozenset({415, 501})
+_COMPRESSION_ERROR_MARKERS = (
+    "content-encoding",
+    "gzip",
+    "compression",
+    "code 31",
+    "0x1f",
+)
+
+
+def _extract_es_error_types(body):
+    types = set()
+    if not isinstance(body, dict):
+        return types
+    err = body.get("error")
+    if not isinstance(err, dict):
+        return types
+    if isinstance(err.get("type"), str):
+        types.add(err["type"])
+    for root in err.get("root_cause") or ():
+        if isinstance(root, dict) and isinstance(root.get("type"), str):
+            types.add(root["type"])
+    caused_by = err.get("caused_by")
+    while isinstance(caused_by, dict):
+        if isinstance(caused_by.get("type"), str):
+            types.add(caused_by["type"])
+        caused_by = caused_by.get("caused_by")
+    return types
+
+
+def _is_compression_rejected(error):
+    status = error.status_code
+    if status in _COMPRESSION_REJECTED_STATUS_CODES:
+        return True
+    if status != 400:
+        return False
+
+    if "mapper_parsing_exception" in _extract_es_error_types(error.body):
+        return False
+
+    parts = [str(error)]
+    if error.message:
+        parts.append(str(error.message))
+    if isinstance(error.body, bytes):
+        parts.append(error.body.decode("utf-8", errors="ignore"))
+    elif error.body is not None:
+        parts.append(str(error.body))
+    details = " ".join(parts).lower()
+    return any(marker in details for marker in _COMPRESSION_ERROR_MARKERS)
+
 
 class ESClient:
     user_agent = f"{USER_AGENT_BASE}/service"
@@ -72,6 +124,10 @@ class ESClient:
             config.get("retry_interval", DEFAULT_ELASTICSEARCH_RETRY_INTERVAL),
         )
 
+        http_compress = config.get("http_compress", DEFAULT_ELASTICSEARCH_HTTP_COMPRESS)
+        if http_compress is None:
+            http_compress = DEFAULT_ELASTICSEARCH_HTTP_COMPRESS
+
         options = {
             "hosts": [self.host],
             "request_timeout": config.get(
@@ -80,6 +136,7 @@ class ESClient:
             "retry_on_timeout": config.get(
                 "retry_on_timeout", DEFAULT_ELASTICSEARCH_RETRY_ON_TIMEOUT
             ),
+            "http_compress": bool(http_compress),
         }
         logger.debug(f"Initial Elasticsearch node configuration is {self.host}")
 
@@ -133,8 +190,46 @@ class ESClient:
         options["headers"]["user-agent"] = self.__class__.user_agent
         options["headers"]["X-elastic-product-origin"] = "connectors"
 
+        self._client_options = dict(options)
+        self._http_compress = bool(options["http_compress"])
+        self._compress_lock = asyncio.Lock()
+        self._retired_clients = []
         self.client = AsyncElasticsearch(**options)
         self._keep_waiting = True
+
+    async def _disable_http_compress(self, error):
+        async with self._compress_lock:
+            if not self._http_compress:
+                return
+            logger.warning(
+                "Elasticsearch rejected gzip-compressed HTTP request "
+                f"(status {error.status_code}); falling back to uncompressed HTTP requests"
+            )
+            new_client = AsyncElasticsearch(
+                **{
+                    **self._client_options,
+                    "headers": dict(self._client_options["headers"]),
+                    "http_compress": False,
+                }
+            )
+            self._http_compress = False
+            self._retired_clients.append(self.client)
+            self.client = new_client
+
+    async def _execute_with_retry(self, func, name=None):
+        async def _run():
+            client = self.client
+            used_compression = self._http_compress
+            try:
+                return await func(client)
+            except ApiError as e:
+                if used_compression and _is_compression_rejected(e):
+                    await self._disable_http_compress(e)
+                    return await func(self.client)
+                raise
+
+        _run.__name__ = name or func_human_readable_name(func)
+        return await self._retrier.execute_with_retry(_run)
 
     def stop_waiting(self):
         self._keep_waiting = False
@@ -147,8 +242,8 @@ class ESClient:
             Tuple: (boolean if `license_` is enabled and not expired, actual license Elasticsearch is using)
         """
 
-        license_response = await self._retrier.execute_with_retry(
-            self.client.license.get
+        license_response = await self._execute_with_retry(
+            lambda client: client.license.get(), name="get"
         )
         license_info = license_response.get("license", {})
         is_expired = license_info.get("status", "").lower() == "expired"
@@ -175,7 +270,16 @@ class ESClient:
 
     async def close(self):
         await self._retrier.close()
-        await self.client.close()
+        clients = [*self._retired_clients, self.client]
+        self._retired_clients.clear()
+        errors = []
+        for client in clients:
+            try:
+                await client.close()
+            except Exception as e:
+                errors.append(e)
+        if errors:
+            raise errors[0]
 
     async def wait(self):
         backoff = self.initial_backoff_duration
