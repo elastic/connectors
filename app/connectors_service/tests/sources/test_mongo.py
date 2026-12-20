@@ -24,6 +24,8 @@ from bson import (
 from bson.codec_options import CodecOptions
 from bson.decimal128 import Decimal128
 from bson.errors import InvalidBSON
+from bson.int64 import Int64
+from connectors_sdk.catalog import Field, Stream
 from connectors_sdk.filtering.validation import Filter, InvalidFilteringError
 from connectors_sdk.source import (
     Checkpoint,
@@ -38,7 +40,13 @@ from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import ConfigurationError, OperationFailure
 from pymongo.read_preferences import ReadPreference
 
+from connectors.catalog import CatalogPublisher
 from connectors.sources.mongo import MongoAdvancedRulesValidator, MongoDataSource
+from connectors.sources.mongo.datasource import (
+    DISCOVER_SAMPLE_DOCUMENTS,
+    StreamNotSelectedError,
+    bson_type_name,
+)
 from tests.commons import AsyncIterator
 from tests.sources.support import create_source
 
@@ -424,13 +432,17 @@ async def test_mongo_data_source_get_docs_when_advanced_rules_aggregate_present(
             assert cursor_mock.closed
 
 
-def mongo_client(ping_response=None):
+def mongo_client(ping_response=None, collection_type="collection"):
     """A client with the methods of `AsyncMongoClient`, so awaiting one that is no coroutine fails and so does a missing `await`."""
     client = MagicMock(spec=AsyncMongoClient)
     client.admin = MagicMock(spec=AsyncDatabase)
     client.admin.command.return_value = ping_response or {}
     database = client.__getitem__.return_value = MagicMock(spec=AsyncDatabase)
     database.__getitem__.return_value = MagicMock(spec=AsyncCollection)
+    database.list_collections.return_value = AsyncCursorMock(
+        items=[{"name": DEFAULT_COLLECTION, "type": collection_type}],
+        reusable=True,
+    )
     database.get_collection.return_value = database.__getitem__.return_value
     client.start_session.return_value = MagicMock(spec=AsyncClientSession)
     return client
@@ -886,10 +898,10 @@ def change(operation_type, key, document=None, position=None):
 
 
 @asynccontextmanager
-async def streaming_source(polls, state, error=None):
+async def streaming_source(polls, state, error=None, collection_type="collection"):
     changes = FakeChangeStream(polls, error)
     changes.close = AsyncMock()
-    client = mongo_client()
+    client = mongo_client(collection_type=collection_type)
     collection = client.__getitem__.return_value.__getitem__.return_value
     collection.watch.return_value = changes
 
@@ -1069,6 +1081,189 @@ async def test_full_sync_ends_with_the_position_it_started_at(ping_response, pos
     assert collection.find.closed
     session.end_session.assert_awaited_once()
     assert MongoDataSource.features()["streaming_sync"] == {"enabled": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ping_response, modes",
+    [
+        ({"operationTime": Timestamp(1700000000, 7)}, ["full", "streaming"]),
+        ({"ok": 1}, ["full"]),
+    ],
+)
+async def test_discover_returns_the_collection_as_one_stream(ping_response, modes):
+    client = mongo_client(ping_response)
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.find = AsyncCursorMock(
+        items=[
+            {"_id": ObjectId(), "title": "a", "views": 1, "tags": ["x"]},
+            {"_id": ObjectId(), "title": None, "views": 1.5, "meta": {"a": True}},
+        ]
+    )
+
+    async with create_mongo_source() as source:
+        source.client = client
+        catalog = await source.discover()
+
+    assert catalog.streams == [
+        Stream(
+            name=STREAM,
+            fields=[
+                Field("_id", "objectId"),
+                Field("title", "null | string"),
+                Field("views", "double | int"),
+                Field("tags", "array"),
+                Field("meta", "object"),
+            ],
+            primary_key=["_id"],
+            supported_sync_modes=modes,
+        )
+    ]
+    assert collection.find.call_kwargs == [{"limit": DISCOVER_SAMPLE_DOCUMENTS}]
+
+
+@pytest.mark.asyncio
+async def test_collection_that_cannot_be_read_keeps_its_published_catalog():
+    client = mongo_client({"operationTime": Timestamp(1700000000, 7)})
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.with_options.return_value = collection
+    collection.find = Mock(side_effect=OperationFailure("not authorized", code=13))
+    stream = {"name": STREAM, "primary_key": ["_id"]}
+    connector = Mock()
+    connector.id = "1"
+    connector.catalog = {"discovered_at": "earlier", "streams": [stream]}
+    connector.selected_streams = [{"name": STREAM, "sync_mode": "streaming"}]
+    connector.index.api.connector_update_catalog = AsyncMock()
+    connector.index.update = AsyncMock()
+
+    async with create_mongo_source() as source:
+        source.client = client
+        connector.configuration = source.configuration
+        assert not await CatalogPublisher(interval=0).publish(connector, source)
+
+    collection.find.assert_called_once()
+    connector.index.api.connector_update_catalog.assert_not_awaited()
+    connector.index.update.assert_not_awaited()
+    assert connector.catalog["streams"] == [stream]
+
+
+@pytest.mark.parametrize(
+    "value, name",
+    [
+        (True, "bool"),
+        (Int64(1), "long"),
+        (datetime(2026, 1, 1), "date"),
+        (Decimal128("1.5"), "decimal"),
+        (b"raw", "binData"),
+        (DBRef("col", 1), "DBRef"),
+    ],
+)
+def test_bson_type_name(value, name):
+    assert bson_type_name(value) == name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selected, streamed",
+    [
+        (None, True),
+        ([], False),
+        ([{"name": STREAM, "sync_mode": "streaming"}], True),
+        ([{"name": STREAM, "sync_mode": "full"}], False),
+        ([{"name": "other.col", "sync_mode": "streaming"}], False),
+    ],
+)
+async def test_selection_decides_whether_the_collection_is_streamed(selected, streamed):
+    polls = [change("insert", 1, {"a": 1})]
+    async with streaming_source(polls, {"resume_token": {"_data": "start"}}) as (
+        source,
+        collection,
+        _,
+    ):
+        source.set_selected_streams(selected)
+        if streamed:
+            docs = source.get_docs_streaming()
+            assert (await anext(docs))[2] == "index"
+            await docs.aclose()
+        else:
+            with pytest.raises(StreamNotSelectedError):
+                async for _ in source.get_docs_streaming():
+                    pass
+            collection.watch.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collection_type", ["view", "timeseries"])
+async def test_change_stream_is_not_opened_on_a_view_or_time_series_collection(
+    collection_type,
+):
+    async with streaming_source(
+        [], {"cluster_time": [1700000000, 7]}, collection_type=collection_type
+    ) as (source, collection, _):
+        with pytest.raises(StreamingResyncRequired, match="opens no change stream"):
+            async for _ in source.get_docs_streaming():
+                pass
+
+    collection.watch.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "database, collection_name",
+    [
+        (DEFAULT_DATABASE, "system.views"),
+        (DEFAULT_DATABASE, "system.buckets.col"),
+        ("admin", DEFAULT_COLLECTION),
+        ("config", DEFAULT_COLLECTION),
+        ("local", "oplog.rs"),
+    ],
+)
+async def test_internal_collections_are_not_streamed(database, collection_name):
+    client = mongo_client({"operationTime": Timestamp(1700000000, 7)})
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.with_options.return_value = collection
+    collection.find = AsyncCursorMock(items=[{"_id": 1}], reusable=True)
+
+    async with create_mongo_source(
+        database=database, collection=collection_name
+    ) as source:
+        source.client = client
+        source.set_checkpoints(
+            {
+                f"{database}.{collection_name}": Checkpoint(
+                    f"{database}.{collection_name}",
+                    {"cluster_time": [1700000000, 7]},
+                    complete=True,
+                )
+            }
+        )
+        with pytest.raises(StreamingResyncRequired, match="opens no change stream"):
+            async for _ in source.get_docs_streaming():
+                pass
+        source.set_checkpoints({})
+        items = [item async for item in source.get_docs()]
+        catalog = await source.discover()
+
+    assert items[-1] == Checkpoint(f"{database}.{collection_name}", None, complete=True)
+    assert catalog.streams[0].supported_sync_modes == ["full"]
+    collection.watch.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collection_type", ["view", "timeseries"])
+async def test_views_and_time_series_collections_are_not_streamed(collection_type):
+    client = mongo_client({"operationTime": Timestamp(1700000000, 7)}, collection_type)
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.with_options.return_value = collection
+    collection.find = AsyncCursorMock(items=[{"_id": 1}], reusable=True)
+
+    async with create_mongo_source() as source:
+        source.client = client
+        items = [item async for item in source.get_docs()]
+        catalog = await source.discover()
+
+    assert items[-1] == Checkpoint(STREAM, None, complete=True)
+    assert catalog.streams[0].supported_sync_modes == ["full"]
 
 
 TYPE_BITS_TOKEN = {"_data": "8269000000000000012B", "_typeBits": b"\x82\x80\x00"}

@@ -153,16 +153,30 @@ async def test_scheduler_wakes_up_when_streaming_is_turned_on_or_off(
         assert after - polls == wakes_up, fields
         polls = after
 
+    def seen(enabled, selected=None):
+        service._streaming_settings["1"] = (enabled, selected)
+
     await write(0)
     await write(1, **streaming(True))
-    service._streaming_settings["1"] = (True,)
+    seen(True)
     # Heartbeats and sync bookkeeping of a connector that streams.
     await write(0, **streaming(True), last_seen="later")
     await write(0, **streaming(True), last_synced="later")
     await write(1, **streaming(False))
-    service._streaming_settings["1"] = (False,)
+    seen(False)
     await write(0, **streaming(False), last_seen="later")
     await write(0, last_seen="even later")
+
+    orders = {"name": "orders", "sync_mode": "streaming"}
+    users = {"name": "users", "sync_mode": "full"}
+    await write(1, selected_streams=[orders])
+    seen(False, [("orders", "")])
+    await write(0, selected_streams=[orders], last_seen="x")
+    # Only the streams that are streamed matter to the streaming job.
+    await write(0, selected_streams=[users, orders])
+    await write(1, selected_streams=[users])
+    seen(False, [])
+    await write(0, selected_streams=[users | {"cursor_field": "at"}])
 
     await stop(service, running)
 
@@ -175,7 +189,7 @@ def test_scheduler_remembers_the_streaming_settings_it_acted_on(set_env):
     assert service._streaming_settings_changed(on)
     assert not service._streaming_settings_changed(off)
 
-    service._streaming_settings["1"] = (True,)
+    service._streaming_settings["1"] = (True, None)
 
     assert not service._streaming_settings_changed(on)
     assert service._streaming_settings_changed(off)

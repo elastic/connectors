@@ -78,7 +78,7 @@ The catalog is written with `PUT _connector/{id}/_catalog`. If Elasticsearch doe
 | `selected_streams` | Meaning |
 | --- | --- |
 | Absent or `null` | No selection. The configuration of the source decides what to sync, as before stream selection existed |
-| `[]` | A selection of no stream. PostgreSQL reads nothing, and the next full sync deletes the documents of every stream that was synced before, exactly as for one deselected stream |
+| `[]` | A selection of no stream. PostgreSQL and MySQL read nothing, and the next full sync deletes the documents of every stream that was synced before, exactly as for one deselected stream MongoDB keeps reading its collection in full syncs. No streaming sync is created |
 | A list of streams | Only these streams are synced |
 
 To go back to the configuration, remove the field or set it to `null`.
@@ -108,3 +108,18 @@ With a selection:
 - Advanced sync rules ignore the selection.
 - An empty selection (`[]`) selects no table. A full sync reads nothing and deletes the documents of every table that a completed sync read before, and an incremental sync reads nothing and deletes nothing. If no sync completed before, the full sync deletes nothing and logs that. Without a selection (the field is absent or `null`) the `tables` field decides.
 - Columns of selected tables are mapped before the sync: `smallint`, `integer`, `bigint` as `long`, `real`, `double precision`, `numeric` as `double`, `boolean` as `boolean`, `date` and `timestamp` as `date`, `uuid` as `keyword`. Other types are mapped dynamically.
+
+## MySQL
+
+Every table of the configured database that the user may read and that has a primary key is a stream named `table:<table>`. `incremental` is offered when the table has a date, time stamp or numeric column, and `default_cursor_field` is chosen as for PostgreSQL.
+
+A selection is followed as for PostgreSQL, also an empty one, with these differences:
+
+- A user who cannot see every table of the database gets a failed full sync when a selected table disappears, because a dropped table and a hidden one look the same. Deselecting a table always works.
+- No field mappings are added for the selected streams.
+
+## MongoDB
+
+The configured collection is one stream named `<database>.<collection>`, with `_id` as primary key. Its fields are the top-level fields of the first 100 documents with their BSON types. `streaming` is offered when the deployment is a replica set.
+
+Full syncs read the collection whatever is selected. The selection only decides about streaming: with a selection, a streaming sync runs and is kept alive only if the stream is selected with the sync mode `streaming`.

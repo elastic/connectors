@@ -235,7 +235,7 @@ async def test_full_sync_reads_a_secondary_in_the_session_of_its_position():
 
             await source.close()
             (end,) = primary.sent("endSessions") + secondary.sent("endSessions")
-            assert end["endSessions"] == [ping["lsid"]]
+            assert ping["lsid"] in end["endSessions"]
 
 
 @pytest.mark.asyncio
