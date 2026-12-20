@@ -466,11 +466,14 @@ def apply_write(source, params, now):
         )
 
 
-async def release_resources(source_klass, configuration, connector_id, logger_):
+async def release_resources(
+    source_klass, configuration, connector_id, cluster_uuid, logger_
+):
     """Lets the source remove what streaming left on the backend that `configuration` points at."""
     source = source_klass(configuration=configuration)
     source.set_logger(logger_)
     source.set_connector_id(connector_id)
+    source.set_cluster_uuid(cluster_uuid)
     try:
         await source.release_streaming_resources()
         return True

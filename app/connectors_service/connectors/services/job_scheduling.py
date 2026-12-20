@@ -264,6 +264,7 @@ class JobSchedulingService(BaseService):
             source_klass,
             configuration or connector.configuration,
             connector.id,
+            await self.sync_job_index.cluster_uuid(),  # pyright: ignore
             connector.logger,
         )
 

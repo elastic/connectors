@@ -16,12 +16,17 @@ from unittest.mock import patch
 from uuid import UUID
 
 import pytest
+from connectors_sdk.source import DataSourceConfiguration
 from connectors_sdk.utils import hash_id as framework_hash_id
 
+from connectors.es.sink import OP_DELETE, OP_INDEX
+from connectors.sources.postgresql import PostgreSQLDataSource
+from connectors.sources.postgresql.cdc import StreamedTable
 from connectors.sources.shared.database.generic_database import (
     same_field_key_warning,
 )
 from tests.sources import test_postgresql_checkpointing as postgresql
+from tests.sources import test_postgresql_streaming as postgresql_streaming
 from tests.sources import test_sql_checkpointing as sql
 from tests.sources.fixtures.released_document_ids.cases import QUERIES, TABLES
 from tests.test_checkpointing import FakeElasticsearch
@@ -366,3 +371,36 @@ async def test_postgresql_query_row_has_its_id_columns_by_the_names_of_the_query
         )
 
     assert list(es.docs) == ["xe_public_t_7_3"]
+
+
+@pytest.mark.parametrize(
+    "setting, indexed_ids, deleted_id",
+    [
+        ({}, ["xe_public_t_7_7"] * 2, "xe_public_t_7_7"),
+        (ON, ["xe_public_t_1_7", "xe_public_t_2_7"], "xe_public_t_3_7"),
+    ],
+)
+async def test_postgresql_streaming_of_key_columns_with_the_same_field_name(
+    setting, indexed_ids, deleted_id
+):
+    database = postgresql_streaming.FakeReplicatedDatabase()
+    database.data = {"t": twins(postgresql.FakeTable, postgresql.COLUMNS, "integer")}
+    with patch(
+        "connectors.sources.postgresql.datasource.PostgreSQLClient", database.client
+    ):
+        source = PostgreSQLDataSource(
+            DataSourceConfiguration(postgresql.configuration(**setting))
+        )
+    streamed = StreamedTable("t", "table:public.t", 1, database.key("t"), {})
+
+    operations = [
+        (doc["_id"], operation)
+        async for doc, _, operation in source._current_rows(
+            streamed, [("1", "7"), ("2", "7"), ("3", "7")]
+        )
+    ]
+
+    assert operations == [
+        *((doc_id, OP_INDEX) for doc_id in indexed_ids),
+        (deleted_id, OP_DELETE),
+    ]

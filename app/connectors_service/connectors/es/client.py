@@ -66,6 +66,7 @@ class ESClient:
             use_default_ports_for_scheme=True,
         )
         self._sleeps = CancellableSleeps()
+        self._cluster_uuid = None
         self._retrier = TransientElasticsearchRetrier(
             logger,
             config.get("max_retries", DEFAULT_ELASTICSEARCH_MAX_RETRIES),
@@ -139,6 +140,22 @@ class ESClient:
     def stop_waiting(self):
         self._keep_waiting = False
         self._sleeps.cancel()
+
+    async def cluster_uuid(self):
+        """The UUID of the cluster as `GET /` reports it, `None` if it reports none or refuses the request."""
+        if self._cluster_uuid is None:
+            try:
+                info = await self._retrier.execute_with_retry(self.client.info)
+            except ApiError as e:
+                logger.warning(
+                    f"Could not read the cluster UUID from Elasticsearch: {e}"
+                )
+                return None
+            cluster_uuid = info.get("cluster_uuid")
+            # A node that has not joined a cluster yet reports `_na_`.
+            if cluster_uuid and cluster_uuid != "_na_":
+                self._cluster_uuid = cluster_uuid
+        return self._cluster_uuid
 
     async def has_active_license_enabled(self, license_):
         """This method checks, whether an active license or a more powerful active license is enabled.

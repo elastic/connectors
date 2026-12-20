@@ -457,3 +457,31 @@ class TestTransientElasticsearchRetrier:
 
         assert e is not None
         assert patch_sleep.not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "info, cluster_uuid",
+    [
+        ({"cluster_uuid": "Zt2nsaeoQ_qY3MvIzVPo8w"}, "Zt2nsaeoQ_qY3MvIzVPo8w"),
+        ({"cluster_uuid": "_na_"}, None),
+        ({"version": {"number": "9.6.0"}}, None),
+    ],
+)
+async def test_cluster_uuid_is_what_the_root_endpoint_reports(info, cluster_uuid):
+    es_client = ESClient(BASIC_CONFIG)
+    es_client.client = Mock(info=AsyncMock(return_value=info))
+
+    assert await es_client.cluster_uuid() == cluster_uuid
+    assert await es_client.cluster_uuid() == cluster_uuid
+    # A UUID does not change, a missing one is asked for again.
+    assert es_client.client.info.await_count == (1 if cluster_uuid else 2)
+
+
+@pytest.mark.asyncio
+async def test_cluster_uuid_is_unknown_when_the_request_is_refused():
+    es_client = ESClient(BASIC_CONFIG)
+    refused = elasticsearch.ApiError("forbidden", Mock(status=403), {})
+    es_client.client = Mock(info=AsyncMock(side_effect=refused))
+
+    assert await es_client.cluster_uuid() is None

@@ -274,6 +274,10 @@ class SyncJobRunner:
             )
             self.data_provider.set_logger(self.sync_job.logger)
             self.data_provider.set_connector_id(self.connector.id)
+            if getattr(self.source_klass, "streaming_sync_enabled", False) is True:
+                self.data_provider.set_cluster_uuid(
+                    await self.sync_job.index.cluster_uuid()
+                )
             self.data_provider.set_framework_config(
                 self._data_source_framework_config()
             )
@@ -762,6 +766,8 @@ class SyncJobRunner:
         )
         if recently_rejected:
             issues.append("rejected_documents")
+        if job_status == JobStatus.IN_PROGRESS and self.data_provider is not None:
+            issues.extend(self.data_provider.health_issues())
 
         if job_status != JobStatus.IN_PROGRESS:
             status = "stopped"
@@ -944,6 +950,7 @@ class SyncJobRunner:
             self.source_klass,
             self.sync_job.configuration,
             self.connector.id,
+            await self.sync_job.index.cluster_uuid(),
             self.sync_job.logger,
         )
 
