@@ -475,6 +475,8 @@ class BaseDataSource:
     incremental_sync_enabled = False
     checkpointing_enabled = False
     streaming_sync_enabled = False
+    # `get_docs_streaming` takes the snapshot of a stream no full sync has read, next to the changes it applies.
+    streaming_snapshot_enabled = False
     native_connector_api_keys_enabled = False
     # Configuration fields that can change without making the position of a streaming sync invalid. A change of any other field asks for new snapshots.
     position_safe_fields = ()
@@ -810,6 +812,16 @@ class BaseDataSource:
         the positions so the lag of the sync can be reported.
 
         Requires `streaming_sync_enabled` and `checkpointing_enabled`.
+
+        With `streaming_snapshot_enabled` the source also gets the streams whose snapshot is pending:
+        `self.checkpoint(stream)` is then a checkpoint with `complete=False`, with the state `None`
+        for a stream it has not started and otherwise the last state the source yielded for it.
+        The source reads such a stream itself and yields its documents as index operations in one
+        order with the changes, so that a later operation on a document is never older than an
+        earlier one. It yields `Checkpoint(stream, state)` to save how far it read, and
+        `Checkpoint(stream, state, complete=True)` when it read all of it: the framework then
+        deletes the documents of the stream that were in the index before and were not written
+        since, and treats the stream like one a full sync read, with `state` as its start position.
         """
         raise NotImplementedError
 
@@ -824,6 +836,15 @@ class BaseDataSource:
         after the connector id and this UUID: two deployments can have a connector with the same id.
         """
         self.cluster_uuid = cluster_uuid
+
+    @classmethod
+    def can_stream_from(cls, state) -> bool:
+        """Whether a streaming sync can start a stream from the state a full sync completed it with.
+
+        A source with `streaming_snapshot_enabled` says no for a stream the full sync read without preparing
+        the backend for streaming it, and then takes the snapshot of the stream itself.
+        """
+        return True
 
     def set_streaming_position(self, position):
         """Receives the state of the last saved `StreamPosition` of the connector before a content sync starts, `None` if there is none."""

@@ -55,7 +55,7 @@ A full sync of a checkpointing source is a snapshot. It writes every document it
 
 The next full sync resumes an unfinished snapshot when the job has the same configuration, sync rules and pipeline settings, and writes to the same [destination index](#destination-index). Otherwise it starts a new snapshot and rewrites everything. Set `elasticsearch.bulk.checkpoint.resume: false` to always start a new one, for example after changing the ingest pipeline itself.
 
-Documents written by an incremental sync while a snapshot is unfinished get its snapshot id too. Without an unfinished snapshot an incremental or streaming sync sets `_sync_snapshot` to `none`, so every document a checkpointing source writes has the field.
+Documents written by an incremental sync while a snapshot is unfinished get its snapshot id too. Without an unfinished snapshot an incremental or streaming sync sets `_sync_snapshot` to `none`, so every document a checkpointing source writes has the field. A streaming job that takes the snapshot of a stream itself stamps the documents of that stream with the marker of that snapshot instead, and deletes at its end the documents of the stream that still carry a marker from before it ([STREAMING.md](STREAMING.md#snapshots-the-streaming-job-takes)). It takes none while a full sync is unfinished.
 
 ## Destination index
 

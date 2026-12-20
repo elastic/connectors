@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from connectors.config import streaming_takeover_timeout
 from connectors.protocol import JobStatus
 from connectors.services.job_execution import JobExecutionService
 from connectors.services.streaming_sync_job_execution import (
@@ -275,3 +276,62 @@ async def test_claim_that_another_worker_won_is_not_delayed(service, clock):
     attempts = await poll_every_second(service, clock, 5, [None] * 5)
 
     assert attempts == [0, 1, 2, 3, 4]
+
+
+async def start_run(service, sync_job, task):
+    async def _sync(self, sync_job):
+        service.sync_job_pool.tasks = {task}
+
+    with patch.object(JobExecutionService, "_sync", _sync):
+        await service._sync(sync_job)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["pending", "suspended"])
+async def test_waits_for_its_own_run_of_a_job_that_can_be_claimed_again(
+    service, clock, status
+):
+    # A job document that was deleted comes back under the same id while the run of the old one still reads the source.
+    old_run = Mock(done=Mock(return_value=False))
+    await start_run(service, job("in_progress"), old_run)
+    again = job(status)
+    service.sync_job_index.streaming_jobs = AsyncIterator([again], reusable=True)
+
+    assert [found async for found in service._jobs_to_run(["1"])] == []
+
+    old_run.done.return_value = True
+    assert [found async for found in service._jobs_to_run(["1"])] == [again]
+
+
+@pytest.mark.asyncio
+async def test_claims_a_job_whose_old_run_does_not_end_after_the_takeover_timeout(
+    service, clock
+):
+    old_run = Mock(done=Mock(return_value=False))
+    await start_run(service, job("in_progress"), old_run)
+    again = job("pending")
+    service.sync_job_index.streaming_jobs = AsyncIterator([again], reusable=True)
+    timeout = streaming_takeover_timeout(service.service_config)
+
+    assert [found async for found in service._jobs_to_run(["1"])] == []
+    clock.now += timeout - 1
+    assert [found async for found in service._jobs_to_run(["1"])] == []
+    clock.now += 1
+    assert [found async for found in service._jobs_to_run(["1"])] == [again]
+
+
+@pytest.mark.asyncio
+async def test_wait_for_an_old_run_starts_again_with_the_next_run(service, clock):
+    first_run = Mock(done=Mock(return_value=False))
+    await start_run(service, job("in_progress"), first_run)
+    again = job("pending")
+    service.sync_job_index.streaming_jobs = AsyncIterator([again], reusable=True)
+    assert [found async for found in service._jobs_to_run(["1"])] == []
+    first_run.done.return_value = True
+    assert [found async for found in service._jobs_to_run(["1"])] == [again]
+
+    clock.now += 10 * streaming_takeover_timeout(service.service_config)
+    second_run = Mock(done=Mock(return_value=False))
+    await start_run(service, again, second_run)
+
+    assert [found async for found in service._jobs_to_run(["1"])] == []

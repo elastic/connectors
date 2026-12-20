@@ -8,13 +8,14 @@ import re
 from functools import partial
 
 from connectors_sdk.logger import logger
+from connectors_sdk.source import STREAM_FIELD
 from elasticsearch import ApiError
 from elasticsearch import (
     NotFoundError as ElasticNotFoundError,
 )
 from elasticsearch.helpers import async_scan
 
-from connectors.checkpoints import CHECKPOINT_FIELDS_MAPPING
+from connectors.checkpoints import CHECKPOINT_FIELDS_MAPPING, SNAPSHOT_FIELD
 from connectors.es import TIMESTAMP_FIELD
 from connectors.es.client import ESClient
 from connectors.es.content_index_mappings import (
@@ -359,6 +360,23 @@ class ESManagementClient(ESClient):
             partial(self.client.count, index=index, query=query)
         )
         return response["count"]
+
+    async def stream_markers(self, index, stream, limit=1000):
+        """The snapshot markers of the documents of a stream, `None` if there are more than `limit`."""
+        response = await self._retrier.execute_with_retry(
+            partial(
+                self.client.search,
+                index=index,
+                size=0,
+                query={"term": {STREAM_FIELD: stream}},
+                aggs={"markers": {"terms": {"field": SNAPSHOT_FIELD, "size": limit}}},
+                ignore_unavailable=True,
+            )
+        )
+        markers = (response.get("aggregations") or {}).get("markers") or {}
+        if markers.get("sum_other_doc_count"):
+            return None
+        return sorted(bucket["key"] for bucket in markers.get("buckets") or [])
 
     async def yield_document_ids(self, index, query):
         async for doc in async_scan(

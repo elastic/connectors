@@ -29,7 +29,7 @@ Environment: `MSH_ES` (Elasticsearch URL, `http://localhost:19700`), `MSH_ES_CON
 
 ## Scenarios
 
-`s5.py`, `s6.py`, `s8.py` and `s9.py` one at a time per server: they change global settings and privileges, stop and freeze the server and restart Elasticsearch. The others can run next to each other.
+`s5.py`, `s6.py`, `s8.py` and `s9.py` one at a time per server: they change global settings and privileges, stop and freeze the server and restart Elasticsearch. The others can run next to each other, and `s10.py held` reads the history list of the whole server.
 
 | Command | What it runs | Minutes |
 | --- | --- | --- |
@@ -43,6 +43,7 @@ Environment: `MSH_ES` (Elasticsearch URL, `http://localhost:19700`), `MSH_ES_CON
 | `$PY s7.py` | The streaming job: turned off and on, canceled, three full syncs under load, a second service and four takeovers, the job document deleted | 15 |
 | `$PY s8.py` | `sync_health`: idle, written to, server frozen, an open transaction, writes to another database | 6 |
 | `$PY s8.py replica` | The source is a replica that stops applying (`MSH_MYSQL_SOURCE_PORT` is its source) | 4 |
+| `$PY s10.py [held] [kill] [between] [incremental]` | The transaction a sync reads a table in: the transactions of the connector and the history list of InnoDB during a full sync under writers, what a killed, stopped or frozen service leaves open, changes committed between the binlog position of a full sync and the transaction of their table, incremental syncs next to writers and the stream | 12 |
 | `$PY s9.py 90 4` | Soak: minutes of three writers through the fault proxy, a fault every 4 minutes, a schema change every 4, a full sync every 30, the oracle every 5 | 95 |
 
 A scenario prints `ok` or `FAIL` per check, the failed checks again at its end, and `RESULT <name>: PASS|FAIL {"checks": .., "failed": .., "kills": .., "minutes": ..}`, which it also appends to `results.jsonl`. A killed full sync is marked as failed by the harness (`Rig.abandon_content_jobs`), which is what the job cleanup of the service does after five minutes.

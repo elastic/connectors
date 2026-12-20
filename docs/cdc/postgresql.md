@@ -1,6 +1,6 @@
 # PostgreSQL change data capture
 
-The PostgreSQL connector streams the changes of selected tables with logical replication. A full sync reads the tables in a snapshot taken at the start of a replication slot, and a streaming sync then applies what the slot delivers: inserts, updates, deletes and truncates, a few hundred milliseconds after they commit.
+The PostgreSQL connector streams the changes of selected tables with logical replication. The streaming job reads the tables itself when it starts, in chunks between the changes ([postgresql-snapshot-while-streaming.md](postgresql-snapshot-while-streaming.md)). A full sync can do it too: it reads the tables in a snapshot taken at the start of a replication slot, and a streaming sync then applies what the slot delivers: inserts, updates, deletes and truncates, a few hundred milliseconds after they commit.
 
 The framework side is described in [README.md](README.md).
 
@@ -29,9 +29,11 @@ A table that does not meet the requirements is not offered with the sync mode `s
 
 1. Select the tables with the sync mode `streaming` (see [DISCOVERY.md](../DISCOVERY.md)). Tables with other sync modes are synced by full and incremental syncs as before.
 2. Set `scheduling.streaming.enabled` on the connector. The scheduler creates the streaming job of the connector, `<connector id>-streaming`.
-3. Run a full sync. It creates the publication and the slot, reads the tables and leaves their snapshots on the streaming job. The streaming service then claims the job. The full sync can also run before the flag is set.
+3. The streaming service claims the job. It creates the publication and the slot and reads the tables itself, in chunks, between the changes it applies ([postgresql-snapshot-while-streaming.md](postgresql-snapshot-while-streaming.md)). No full sync is needed, and none should be run for a large table: a full sync keeps its slot unread until it completed.
 
-Streaming needs selected streams. A connector without a selection does not stream, because nothing else tells a full sync to create a slot.
+A full sync still works: it creates the other slot, reads the tables in its snapshot and leaves their snapshots to the streaming job, as described below. It can also run before the flag is set.
+
+Streaming needs selected streams. A connector without a selection does not stream, because nothing else says which tables to publish.
 
 ## Design
 
@@ -63,6 +65,8 @@ The slot of the last completed full sync stays until the new start positions are
 The cost: the snapshot holds back vacuum for as long as the full sync reads, and the slot retains the WAL written since it was created until the first streaming job confirms it. Both are the cost of an initial snapshot in any change data capture. Schedule full syncs of large databases rarely when streaming is on.
 
 ### A full sync that outlasts the WAL the server keeps
+
+Start streaming without a full sync, as in "Turning it on": the streaming job reads the slot while it takes the snapshot, so the slot never has to keep more than about a minute of WAL. What follows is for a full sync that runs anyway.
 
 Nothing reads the new slot until the full sync completed, so the slot has to keep every byte of WAL the whole server writes meanwhile, other databases included. When that is more than `max_slot_wal_keep_size`, PostgreSQL invalidates the slot and streaming can't start from the full sync. A first full sync of 100 million rows ran 8 hours 16 minutes this way and was worth nothing at the end.
 
@@ -214,7 +218,7 @@ PostgreSQL describes a table before its first change on a connection and again a
 
 A drop, a new table under an old name and a table that leaves the publication send no change. The job checks its tables against the catalog once a minute.
 
-A resync error names the affected tables and sets only their streams back to `snapshot: pending`. The other tables continue to stream from `position` when the scheduler starts the job again, the affected ones after the next full sync. When every table is affected, `position` is cleared. The scheduler only starts the job again while a table has a snapshot.
+A resync error names the affected tables and sets only their streams back to `snapshot: pending`. The other tables continue to stream from `position` when the scheduler starts the job again, the affected ones after the next full sync. When every table is affected, `position` is cleared. The scheduler only starts the job again while a table has a snapshot. Where this page says that a resync error is repaired by the next full sync, the next attempt of the streaming job now reads the affected tables itself ([postgresql-snapshot-while-streaming.md](postgresql-snapshot-while-streaming.md)), unless a full sync is unfinished.
 
 ### Connection loss
 
@@ -271,7 +275,7 @@ The values still cross the network once per change, from the slot. A publication
 | The service is killed | The slot keeps everything after the last saved position. Another service takes the job over after 60 seconds without a report and continues from that position. Changes since then are applied again |
 | The service is stopped | The job is suspended at its last acknowledged position and continues on start |
 | Elasticsearch is slow or down | Nothing is acknowledged, the slot does not advance, WAL accumulates. Status updates keep the replication connection alive while nothing is read, and the job continues when Elasticsearch answers again. With several services, another one can try to take the job over after 60 seconds: it fails on the active slot and the job ends in `error` |
-| The slot falls more than `max_slot_wal_keep_size` behind | PostgreSQL invalidates it (`wal_status = lost`). The job fails with `StreamingResyncRequired`, `position` is cleared and every stream waits for a snapshot, the next full sync creates a new slot |
+| The slot falls more than `max_slot_wal_keep_size` behind | PostgreSQL invalidates it (`wal_status = lost`). The job fails with `StreamingResyncRequired`, `position` is cleared and every stream goes back to `pending`. The next attempt of the streaming job, 15 seconds to 15 minutes later, creates a new slot and reads every table again in place. The index keeps its documents meanwhile, and documents of rows that were deleted are removed when the table was read |
 | The slot is dropped by someone | The same |
 | The slot of a running full sync is invalidated or dropped | The full sync fails within a minute and names `max_slot_wal_keep_size`, see "A full sync that outlasts the WAL the server keeps" |
 | The publication is changed so that it no longer publishes inserts, updates, deletes or truncates (`ALTER PUBLICATION ... SET (publish = ...)`) | Noticed when a job starts and once a minute while it runs: the job fails with `StreamingResyncRequired`, names the missing operations and the statement that publishes them again, and `position` is cleared, because changes of that kind made meanwhile were not streamed. The next full sync runs the statement itself. A change that is reverted between two checks is not noticed |
@@ -332,6 +336,7 @@ DROP PUBLICATION "elastic_my_connector_9f8e7d6c_1a2b3c4d";
 - At-least-once: after a crash, changes since the last saved position are applied again.
 - Views, materialized views, foreign tables, partitioned parents, unlogged tables, tables without a primary key and tables whose primary key has a generated column are not streamed. Partitions and tables that inherit from another are streamed as the tables they are.
 - A dropped table keeps its documents until the next full sync.
+- A stream that fails with `StreamingResyncRequired` (lost slot, changed primary key, table created again, publication changed) is read again by the next attempt of the streaming job, without a full sync. The error stays in `restart.last_error` and in the events of the job.
 - Row-level security applies: the connector reads rows as its user, so a change of a row the user can't see deletes its document.
 - Changes that are not in the WAL of the published tables are not seen: rows changed while the table was out of the publication, and `ALTER TABLE` rewrites, which change no row.
 - A publication someone else created must not have a row filter and must not use `publish_via_partition_root`: the full sync and the streaming job fail with the reason. A column list has to contain the primary key.

@@ -419,6 +419,31 @@ class PostgreSQLClient:
             await asyncio.sleep(0)
         self._logger.info(f"Found {record_count} records from table '{table}'")
 
+    async def table_chunk(self, table, key, after=None):
+        """Reads the next `fetch_size` rows of a table in the order of its key `key`, as they are now.
+
+        `after` is the position of the last row that was read before. Returns the column names and
+        the rows, the last value of a row is its position.
+        """
+        where = parameters = None
+        if after is not None:
+            where = self.queries.after(key)
+            parameters = self.queries.position_parameters(after)
+
+        async def _read(select):
+            query = self.queries.table_data(
+                schema=self.schema,
+                table=table,
+                order_by=key,
+                limit=self.fetch_size,
+                where=where,
+                select=select,
+            )
+            return await self._page(query, parameters)
+
+        column_names, rows = await self._rows_of(table, key, _read)
+        return column_names[:-1], rows
+
     def forget_columns(self, table):
         """The definition of the table changed, its columns are read again before its next rows."""
         self._columns.pop(table, None)

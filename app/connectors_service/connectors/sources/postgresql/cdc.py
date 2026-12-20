@@ -48,6 +48,8 @@ STATUS_INTERVAL = 10
 SENDER_STALL_SECONDS = 20
 RETRY_INTERVAL = 2
 MAX_RETRY_INTERVAL = 30
+# How long a reader that takes a snapshot next to the stream waits for a message before it reads rows of the snapshot.
+SNAPSHOT_POLL_SECONDS = 0.02
 # How often a full sync looks at the replication slot it reads next to.
 SLOT_CHECK_SECONDS = 60
 # How long the WAL of the server is watched to tell how fast it grows.
@@ -262,6 +264,66 @@ class Position:
     caught_up: bool = field(default=False, compare=False)
 
 
+@dataclass(frozen=True)
+class Idle:
+    """The server had nothing to deliver. Only yielded to a reader that asked for it with `idle_events`."""
+
+
+class OpenTransactions:
+    """The transactions that were open when tables joined the publication of a stream that runs.
+
+    What such a transaction changed in a table before that is not published, and no read sees it before
+    the transaction commits. So no row of the tables is read before every one of them ended.
+    """
+
+    def __init__(self, replication, tables, barrier, logger_):
+        self._replication = replication
+        self._tables = ", ".join(sorted(tables))
+        self._barrier = barrier
+        self._logger = logger_
+        self._started = time.monotonic()
+        self._polled = None
+        self._noticed = None
+        self.ended = False
+
+    async def wait(self):
+        """Returns whether they all ended. Says which are open after a while, and raises `StreamingSetupError` after the time a slot waits for them."""
+        if self.ended:
+            return True
+        now = time.monotonic()
+        if self._polled is not None and now - self._polled < SLOT_WAIT_POLL_SECONDS:
+            return False
+        self._polled = now
+        replication = self._replication
+        if await replication.transactions_ended(self._barrier):
+            self.ended = True
+            return True
+        waited = now - self._started
+        timeout = replication.slot_creation_timeout
+        if waited >= timeout:
+            blockers = await replication.transactions_below(self._barrier)
+            msg = (
+                f"The snapshot of {self._tables} could not start within {timeout} seconds. "
+                f"It waits for every transaction that was writing when the tables were added to publication '{replication.name}'"
+                f"{f', and these are still open: {blockers}' if blockers else ', look for a long-running or prepared transaction in pg_stat_activity and pg_prepared_xacts'}. "
+                "End them, or raise the time a sync waits for them. The streaming job tries again and streams the other tables meanwhile."
+            )
+            raise StreamingSetupError(msg)
+        due = (
+            SLOT_WAIT_NOTICE_SECONDS
+            if self._noticed is None
+            else SLOT_WAIT_REPEAT_SECONDS
+        )
+        if waited - (self._noticed or 0) >= due:
+            self._noticed = waited
+            blockers = await replication.transactions_below(self._barrier)
+            self._logger.warning(
+                f"The snapshot of {self._tables} has been waiting {int(waited)} seconds for transactions that were writing when the tables were added to the publication"
+                f"{f': {blockers}' if blockers else ''}. No row is read until they end, and the streaming job fails after {timeout} seconds."
+            )
+        return False
+
+
 class LogicalReplication:
     """The replication slot and the publication of one connector."""
 
@@ -275,7 +337,7 @@ class LogicalReplication:
     ):
         self._client = client
         self._logger = logger_
-        self._slot_creation_timeout = (
+        self._slot_creation_timeout = self.slot_creation_timeout = (
             slot_creation_timeout or DEFAULT_SLOT_CREATION_TIMEOUT
         )
         self.unnamed = None
@@ -532,6 +594,26 @@ class LogicalReplication:
             rows += estimated if estimated >= 0 else table_bytes // ASSUMED_ROW_BYTES
         return rows, size
 
+    async def open_transactions(self, tables):
+        """The transactions that are open now, to wait for before rows of `tables` are read."""
+        ((barrier,),) = await self._rows(self._client.queries.snapshot_xmax())
+        return OpenTransactions(self, tables, int(barrier), self._logger)
+
+    async def transactions_ended(self, barrier):
+        """Whether every transaction with an id below `barrier` ended."""
+        ((oldest,),) = await self._rows(self._client.queries.snapshot_xmin())
+        return int(oldest) >= barrier
+
+    async def transactions_below(self, xid):
+        """The open transactions with an id below `xid`, as text. Empty when they can't be told."""
+        try:
+            return describe_blockers(
+                await self._rows(self._client.queries.transactions_below(xid=xid))
+            )
+        except Exception as e:
+            self._logger.debug(f"Could not look up the open transactions: {e}")
+            return ""
+
     async def standby_slots(self):
         """The value of synchronized_standby_slots, empty before PostgreSQL 17."""
         ((standby_slots,),) = await self._rows(
@@ -660,9 +742,10 @@ class LogicalReplication:
                 f"Could not end backend {pid}, which still waits to create a replication slot: {e}"
             )
 
-    async def _wait_for_slot(self, connection, name, creation):
+    async def _wait_for_slot(self, connection, name, creation, streaming=False):
         """Waits until PostgreSQL created the slot, and says what it waits for meanwhile."""
         timeout = self._slot_creation_timeout
+        sync = "streaming job" if streaming else "full sync"
         started = time.monotonic()
         noticed = None
         while True:
@@ -677,8 +760,12 @@ class LogicalReplication:
                     f"PostgreSQL did not create replication slot '{name}' within {timeout} seconds. "
                     "A new slot waits for every transaction that was writing when it was requested"
                     f"{f', and these are still open: {blockers}' if blockers else ', look for a long-running or prepared transaction in pg_stat_activity and pg_prepared_xacts'}. "
-                    "End them and run the full sync again, or raise the time a full sync waits for them. "
-                    "Streaming continues from the last completed full sync meanwhile."
+                    + (
+                        "End them, or raise the time a sync waits for them. The streaming job tries again."
+                        if streaming
+                        else "End them and run the full sync again, or raise the time a full sync waits for them. "
+                        "Streaming continues from the last completed full sync meanwhile."
+                    )
                 )
                 raise StreamingSetupError(msg)
             due = (
@@ -691,14 +778,15 @@ class LogicalReplication:
                 blockers = await self._slot_blockers(connection.backend_pid)
                 self._logger.warning(
                     f"Replication slot '{name}' has been waiting {int(waited)} seconds for transactions that were writing when it was requested"
-                    f"{f': {blockers}' if blockers else ''}. The full sync reads nothing until they end and fails after {timeout} seconds."
+                    f"{f': {blockers}' if blockers else ''}. The {sync} reads nothing until they end and fails after {timeout} seconds."
                 )
 
-    async def create_slot(self, name):
+    async def create_slot(self, name, streaming=False):
         """Creates the slot and returns an open replication connection, the consistent point of the slot,
         the name of a snapshot of the database at that point, and the cluster and timeline the point is on.
 
-        The snapshot can be imported until the connection is closed.
+        The snapshot can be imported until the connection is closed. `streaming` says that a streaming job
+        asks, which words what is logged while the slot waits.
         """
         await self.drop_slot(name)
         self._logger.info(f"Creating replication slot '{name}'")
@@ -720,7 +808,7 @@ class LogicalReplication:
                     f"CREATE_REPLICATION_SLOT {quote_identifier(name)} LOGICAL pgoutput"
                 )
             )
-            rows = await self._wait_for_slot(connection, name, creation)
+            rows = await self._wait_for_slot(connection, name, creation, streaming)
         except ReplicationServerError as e:
             connection.close()
             if e.sqlstate == CONFIGURATION_LIMIT_EXCEEDED:
@@ -1015,6 +1103,8 @@ class ChangeStream:
         self._silence_limit = network_timeout
         self._opened = False
         self._backend_pid = None
+        # Whoever reads rows between the changes sets it, and gets an `Idle` whenever the server has nothing to deliver.
+        self.idle_events = False
         # Where the WAL sender was when the server had more WAL: (lsn, monotonic time, clock of the server, warned).
         self._behind = None
         state = tables[0].state
@@ -1193,14 +1283,19 @@ class ChangeStream:
         caught_up = False
         last_position = time.monotonic()
         silent = 0.0
+        # How long the reader was away after the last `Idle`, when the connection was not listened to.
+        away = 0.0
 
         while True:
             waiting = changes or received > self._position
             wait = FLUSH_DELAY if waiting else IDLE_POSITION_SECONDS
+            if self.idle_events:
+                wait = min(wait, SNAPSHOT_POLL_SECONDS)
             message = await connection.receive(wait)  # pyright: ignore
 
             if message is None:
-                silent += wait
+                silent += wait + away
+                away = 0.0
                 if self._silence_limit and silent >= self._silence_limit:
                     # The server answers the status updates, so a connection without any message was dropped without a word.
                     msg = f"PostgreSQL sent nothing for {int(silent)} seconds"
@@ -1215,9 +1310,14 @@ class ChangeStream:
                     self._position = received
                     last_position = time.monotonic()
                     yield Position(received, source_time, caught_up)
+                if self.idle_events:
+                    left = time.monotonic()
+                    yield Idle()
+                    away = time.monotonic() - left
                 continue
 
             silent = 0.0
+            away = 0.0
             self._received = max(self._received, message.wal_end)
             if isinstance(message, Keepalive):
                 # Nothing that commits before the end of the WAL the server has read is still to come.

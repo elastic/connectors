@@ -165,3 +165,48 @@ $PY s1.py; $PY s2.py 3; $PY s3.py; $PY s4.py; $PY s5.py; $PY s6.py; $PY s7.py; $
 ```
 
 The containers and the environment are in the [README](../../app/connectors_service/tests/sources/fixtures/mssql/hardening/README.md) of the harness.
+
+## Round two: stack regression pass (2026-12-20)
+
+Full scenario ladder on SQL Server 2022 after `main` was merged into the stack, the PostgreSQL streaming-snapshot hooks landed in the framework, the `SlotInUseError` scheduling fix (`4b532a2e`) was added, and a unit test for advanced-rule key counting (`91d8128a`) was added on `fix/sql-collision-free-document-ids`.
+
+In short: no product defect. One harness defect in `s3.py`, fixed. 9 passing scenario runs with 335 checks on the final code, 0 failed, 45 kills of the service.
+
+### Setup
+
+| | |
+| --- | --- |
+| Code | `poc/postgresql-snapshot-while-streaming` at `06d40dfc` for `s1.py` to `s8.py`; `5f0cdaee` (which includes `91d8128a`, `4b532a2e` and the `s3.py` harness fix) for the `s3.py` and `s7.py` reruns |
+| Elasticsearch | 9.6.0 in Docker, stock, security off, 1 GB heap, direct job writes (`ALLOW_ES_VERSION_MISMATCH=true`) |
+| SQL Server | 2022 Developer Edition (`16.0.4335.5`, amd64 under emulation on arm64) |
+| Load | Ran next to a MySQL lane on a second Elasticsearch node |
+
+### Results
+
+| Scenario | Code | Checks | Failed | Kills | Minutes | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| Column types and key types (`s1.py`) | `06d40dfc` | 18 | 0 | 0 | 3.4 | pass |
+| Kill ladder (`s2.py 3`) | `06d40dfc` | 105 | 0 | 36 | 56.1 | pass |
+| Transactions and the capture job (`s3.py`) | `5f0cdaee` | 31 | 0 | 1 | 9.8 | pass (initial run on `06d40dfc` failed 1 of 31 for the harness, see below) |
+| Schema changes (`s4.py`) | `06d40dfc` | 36 | 0 | 0 | 5.2 | pass |
+| Server failures (`s5.py`) | `06d40dfc` | 24 | 0 | 0 | 8.7 | pass |
+| Elasticsearch failures (`s6.py`) | `06d40dfc` | 31 | 0 | 0 | 11.3 | pass |
+| The streaming job (`s7.py`) | `06d40dfc` | 36 | 0 | 4 | 12.5 | pass |
+| The streaming job (`s7.py`, after `4b532a2e`) | `5f0cdaee` | 36 | 0 | 4 | 12.6 | pass |
+| Health (`s8.py`) | `06d40dfc` | 18 | 0 | 0 | 9.0 | pass |
+| **9 passing runs** | | **335** | **0** | **45** | **128.6** | |
+
+### Fixes and unit tests
+
+- **`91d8128a` (`fix/sql-collision-free-document-ids`, merged across the stack):** added unit tests in `tests/sources/test_mssql.py` verifying that the advanced-rule collision check counts the actual primary-key columns of a table without `id_columns`, covering a 3-column key colliding with a 2-column rule and a 1-column key not colliding with a 1-column rule.
+- **`4b532a2e` (`poc/streaming-framework`, merged across upper branches):** wait for a service's previous run of a deleted streaming job to exit before claiming the recreated job document. Verified on SQL Server by `s7.py` on `5f0cdaee` (36 of 36).
+
+### Harness defect
+
+In `s3.py` on `06d40dfc`, the second-capture-instance step failed 1 of 31 checks because writers from earlier steps could delete the `items` rows it updated before checking the new column's values. Fixed in `5f0cdaee` by giving that step rows of its own; rerun passed 31 of 31.
+
+### Not run in round two
+
+- SQL Server 2019, `s5.py agent_off` and `s9.py` (covered in round one).
+- The items listed under "Not run" of round one.
+

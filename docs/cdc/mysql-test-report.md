@@ -187,3 +187,76 @@ $PY s1.py; $PY s2.py 3; $PY s3.py; $PY s4.py; $PY s5.py; $PY s6.py; $PY s7.py; $
 ```
 
 The containers and the environment are in the [README](../../app/connectors_service/tests/sources/fixtures/mysql/hardening/README.md) of the harness.
+
+## Round two: stack regression pass and snapshot-transaction scenario (2026-12-20)
+
+Regression pass on MySQL 8.4 (GTIDs, `binlog_row_metadata=FULL`) and MySQL 8.0 (file positions, `gtid_mode=OFF`, `binlog_row_metadata=MINIMAL`) after `main` was merged into the stack, the streaming-snapshot hooks landed in the framework, the `SlotInUseError` scheduling fix (`4b532a2e`) was added, and the new transaction scenario `s10.py` (`e41d80da`) was added.
+
+In short: no product defect in the MySQL source. Three harness defects in `s10.py` and `s5.py`, all fixed. 14 passing runs with 618 checks on the final code, 0 failed, 80 kills of the service, and a 60-minute soak that ended equal.
+
+### Setup
+
+| | |
+| --- | --- |
+| Code | `poc/postgresql-snapshot-while-streaming` at `06d40dfc` for 8.4 `s1.py` to `s9.py`; `5f0cdaee` (with `4b532a2e`) for 8.4 `s7.py` and 8.0 `s2.py`, `s3.py`; `10e5eda4` for 8.4 `s10.py`; `40232930` for 8.0 `s5.py` |
+| Elasticsearch | 9.6.0 in Docker, stock, security off, 1 GB heap, direct job writes (`ALLOW_ES_VERSION_MISMATCH=true`) |
+| MySQL | 8.4.13 (`gtid_mode=ON`, `binlog_row_metadata=FULL`) and 8.0.46 (`gtid_mode=OFF`, `binlog_row_metadata=MINIMAL`) |
+| Load | Ran next to SQL Server or MongoDB lanes on a second Elasticsearch node |
+
+### Results
+
+#### MySQL 8.4.13 with GTIDs
+
+| Scenario | Code | Checks | Failed | Kills | Minutes | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| Column types and key types (`s1.py`) | `06d40dfc` | 18 | 0 | 0 | 1.8 | pass |
+| Kill ladder (`s2.py 3`) | `06d40dfc` | 99 | 0 | 33 | 38.0 | pass |
+| Transactions (`s3.py`) | `06d40dfc` | 26 | 0 | 1 | 2.3 | pass |
+| Schema changes (`s4.py`) | `06d40dfc` | 45 | 0 | 0 | 8.2 | pass |
+| Server failures (`s5.py`) | `06d40dfc` | 38 | 0 | 0 | 13.6 | pass |
+| Elasticsearch failures (`s6.py`) | `06d40dfc` | 31 | 0 | 0 | 10.5 | pass |
+| The streaming job (`s7.py`) | `06d40dfc` | 36 | 0 | 4 | 9.4 | pass |
+| The streaming job (`s7.py`, after `4b532a2e`) | `5f0cdaee` | 36 | 0 | 4 | 9.4 | pass |
+| Health (`s8.py`) | `06d40dfc` | 14 | 0 | 0 | 5.0 | pass |
+| Soak (`s9.py 60 4`) | `06d40dfc` | 31 | 0 | 0 | 61.2 | pass, see below |
+| Snapshot transactions (`s10.py`) | `10e5eda4` | 73 | 0 | 1 | 15.2 | pass, see below (first run on `5f0cdaee` failed 10 of 73 for the harness) |
+| **11 passing runs** | | **447** | **0** | **43** | **174.6** | |
+
+#### MySQL 8.0.46 with file positions and `MINIMAL` metadata
+
+| Scenario | Code | Checks | Failed | Kills | Minutes | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| Kill ladder (`s2.py 3`) | `5f0cdaee` | 105 | 0 | 36 | 47.2 | pass |
+| Transactions (`s3.py`) | `5f0cdaee` | 27 | 0 | 1 | 3.1 | pass |
+| Server failures (`s5.py`) | `40232930` | 39 | 0 | 0 | 21.8 | pass (earlier runs on `5f0cdaee` and `10e5eda4` failed for the harness, see below) |
+| **3 passing runs** | | **171** | **0** | **37** | **72.1** | |
+
+### Soak of round two
+
+`s9.py 60 4` on MySQL 8.4.13 (`06d40dfc`), checkpoint interval 30 seconds: 60.0 minutes of writes, 87,686 write transactions, 15 schema changes, 15 faults (2 database pauses, 5 binary log rotations and purges, 1 prepared XA transaction with 20 rollbacks, 2 connector connection kills, 2 database restarts, 2 Elasticsearch restarts, 1 transaction of 30,000 changes), 2 full syncs under load (3 total), 12 oracle checks, 1,232,110 rows at the end (1,231,610 streamed plus 500 unchanged), one streaming job (generation 5, write epoch 7, restart `None`, 0 rejected), 103 MB RSS at the end, 31 of 31 checks.
+
+### Snapshot-transaction observations (`s10.py`)
+
+New scenario `s10.py` (`e41d80da`, corrected in `b958b1ce`) inspects `information_schema.innodb_trx` and InnoDB `trx_rseg_history_len` on MySQL 8.4.13 during streaming, full syncs, kills, commits between position and snapshot, and incremental syncs:
+
+- **Stream alone:** 0 open connector transactions (`oldest 0.0 s, 0 seen`).
+- **Held transaction and InnoDB history list (`held`):** a 400,000-row full sync (`429,351` documents in `73 s`) under 3 writers used 3 connector transactions, at most 1 open at a time, oldest open `35.5 s`, every transaction longer than `1 s` was `read only` and `REPEATABLE READ`. `trx_rseg_history_len` was `92` before, peaked at `976` during the full sync, and purged to `9` afterwards; 0 transactions remained open after completion (`0.00066 s`); index equal at `437,928` rows (converged in `16.1 s`).
+- **Kill, stop and freeze (`kill`):**
+  - `SIGKILL` mid-full-sync (tx `87`): server ended the abandoned transaction in `0.2 s`; resumed sync read in new tx `96`; 0 open transactions after completion; index equal at `317,738` rows (`8.0 s`).
+  - `SIGINT` mid-full-sync (tx `115`): stopped service left 0 open transactions (`0.0 s`); resumed in new tx `123`; 0 open after; index equal at `332,172` rows (`8.4 s`).
+  - `SIGSTOP` mid-full-sync (tx `142`): frozen service held the transaction open while stopped (`26 s`); after `SIGCONT`, completed with 0 open transactions after; index equal at `352,077` rows (`13.7 s`).
+- **Commits between position and snapshot (`between`):** full sync waited on the first page of `items` while inserts, updates, deletes and key moves committed on `orders`, `tags`, `blobs` and `items`; completed cleanly after unlock; index equal at `10,036` rows (`0.1 s`), every `'between'`, `'between updated'` and `'between moved'` row present with 1 document each; post-window writes converged in `1.3 s` (`10,066` rows).
+- **Incremental syncs (`incremental`):** 3 rounds of 3 incremental syncs plus a full sync under writes and a final incremental sync (10 incremental syncs total) on `events` next to active writers (`7,523` writer rounds) and 4 streamed tables: 4, 3 and 3 connector transactions per round (max open ages `5.4 s`, `5.7 s`, `5.9 s`), all read-only `REPEATABLE READ`, 0 open afterwards; `events` (up to `77,768` rows) and the 4 streamed tables (up to `78,511` rows) converged equal after every round with 0 unchanged-table deletes.
+
+### Framework fix and harness fixes
+
+- **`4b532a2e` (`poc/streaming-framework`):** wait for a service's previous run of a deleted streaming job before claiming the recreated job; verified on MySQL by `s7.py` (`36 of 36` on `5f0cdaee`).
+- **`b958b1ce` (`s10.py`):** fixed three harness defects from the first run (`63 of 73`): told transactions apart by session and start time rather than InnoDB's synthetic `trx_id` (which is reused across read-only transactions), excluded short catalog-query transactions from the read-only snapshot check, and filtered the incremental-table oracle to `events` so documents of the streamed tables are not counted as unknown. Rerun passed `73 of 73`.
+- **`a7dd8616` (`s5.py`):** on file positions (`gtid_mode=OFF`), the `session` step (`binlog_row_image=MINIMAL`) re-read the partial row transaction on restart until the binary log rotated; added `FLUSH BINARY LOGS` before the recovery full sync.
+- **`40232930` (`s5.py`):** file positions run the extra `REPLICATION CLIENT` revocation step, making `purge` the sixth consecutive injected failure (restart backoff `480 s`, exceeding the default `300 s` wait in `streaming_recovers`); raised the post-full-sync recovery waits in `s5.py` to `1000 s` to match `fails_and_continues`. Rerun on 8.0 passed `39 of 39`.
+
+### Not run in round two
+
+- `s8.py replica`, MariaDB, 8.4 with file positions, 8.0 with GTIDs, and 8.0 `s1.py`, `s4.py`, `s6.py`, `s7.py`, `s8.py`, `s9.py`.
+- The items listed under "Not run" of round one.
+

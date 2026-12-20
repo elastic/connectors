@@ -264,9 +264,12 @@ async def main():
                 error is not None and pending == [be.stream("tags")],
                 f"the job asks for a full sync of that table (waiting: {pending}, error: {str(error)[:300]})",
             )
+            if await db.fetchval("SELECT @@GLOBAL.gtid_mode") != "ON":
+                # With file positions the stream reads the last transactions before a full sync again, and fails on this one until the binary log moved on.
+                await db.execute("FLUSH BINARY LOGS")
             full_syncs += 1
             await connector.sync("full", timeout=1800)
-            await rig.streaming_recovers("after the full sync")
+            await rig.streaming_recovers("after the full sync", timeout=1000)
             await rig.write(rounds=5)
             await rig.clean(
                 "after a row without all columns and a full sync", timeout=300
@@ -380,7 +383,9 @@ async def main():
             )
             full_syncs += 1
             await connector.sync("full", timeout=1800)
-            await rig.streaming_recovers("after the purge and a full sync")
+            await rig.streaming_recovers(
+                "after the purge and a full sync", timeout=1000
+            )
             await rig.write(rounds=5)
             await rig.clean("after purged binary logs and a full sync", timeout=300)
 
