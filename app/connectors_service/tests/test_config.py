@@ -183,3 +183,34 @@ def test_explicit_idling_is_kept():
     service = add_defaults({"service": {"idling": 30}})["service"]
 
     assert service["idling"] == 30
+
+
+def test_bulk_ingest_defaults():
+    bulk = add_defaults({})["elasticsearch"]["bulk"]
+
+    assert bulk["chunk_size"] == 4000
+    assert bulk["chunk_max_mem_size"] == 5
+    assert bulk["max_concurrency"] == 10
+    assert bulk["queue_max_size"] == 4096
+    assert bulk["queue_max_mem_size"] == 25
+
+
+def test_explicit_bulk_settings_are_kept():
+    bulk = add_defaults(
+        {
+            "elasticsearch": {
+                "bulk": {
+                    "chunk_size": 500,
+                    "chunk_max_mem_size": 3,
+                    "max_concurrency": 5,
+                    "queue_max_size": 1024,
+                }
+            }
+        }
+    )["elasticsearch"]["bulk"]
+
+    assert bulk["chunk_size"] == 500
+    assert bulk["chunk_max_mem_size"] == 3
+    assert bulk["max_concurrency"] == 5
+    assert bulk["queue_max_size"] == 1024
+    assert bulk["queue_max_mem_size"] == 25

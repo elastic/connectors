@@ -78,6 +78,18 @@ The service polls Elasticsearch for connectors and sync jobs every `service.idli
 
 The data source is checked on its own interval, so a shorter `service.idling` only adds requests to Elasticsearch. An idle service process sends about 105 requests per minute to Elasticsearch with one connector and about 495 with ten, where it sent about 20 and 95 with `service.idling: 30`. Set `service.idling` to a higher value to poll less often.
 
+### Bulk ingest
+
+Sync jobs stream documents through an in-memory queue and flush batches to the Elasticsearch `_bulk` API when either the entry count or byte size limit is reached.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `elasticsearch.bulk.chunk_size` | `4000` | Maximum number of bulk entries (NDJSON lines) per bulk request: 2 per index or update document (up to 2,000 documents), 1 per delete |
+| `elasticsearch.bulk.chunk_max_mem_size` | `5` | Maximum size in MiB of a single bulk request before flushing, even if `chunk_size` is not reached |
+| `elasticsearch.bulk.max_concurrency` | `10` | Maximum number of concurrent in-flight bulk requests |
+| `elasticsearch.bulk.queue_max_size` | `4096` | Maximum number of documents buffered in the in-memory bulk queue |
+| `elasticsearch.bulk.queue_max_mem_size` | `25` | Maximum memory size in MiB of the in-memory bulk queue |
+
 ## Connector service on Elastic Cloud
 
 When you have an Enterprise Search deployment on Elastic Cloud (post 8.5.0), the connector service is **automatically deployed**.

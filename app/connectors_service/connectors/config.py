@@ -19,7 +19,7 @@ DEFAULT_ELASTICSEARCH_INITIAL_BACKOFF_DURATION = 1
 DEFAULT_ELASTICSEARCH_BACKOFF_MULTIPLIER = 2
 
 # --- Elasticsearch bulk-ingest defaults ----------------------------------------------
-DEFAULT_QUEUE_MAX_SIZE = 1024
+DEFAULT_QUEUE_MAX_SIZE = 4096
 DEFAULT_QUEUE_MAX_MEM_SIZE = 25
 DEFAULT_QUEUE_REFRESH_INTERVAL = 1
 # Sized for the default `elasticsearch.request_timeout` (240s) and the default
@@ -28,11 +28,11 @@ DEFAULT_QUEUE_REFRESH_INTERVAL = 1
 # this value must change too -- otherwise the mem-queue circuit breaker can fire
 # before the retry layer has exhausted its budget.
 DEFAULT_QUEUE_REFRESH_TIMEOUT = 1300
-DEFAULT_CHUNK_SIZE = 500
-DEFAULT_CHUNK_MAX_MEM_SIZE = 3
+DEFAULT_CHUNK_SIZE = 4000
+DEFAULT_CHUNK_MAX_MEM_SIZE = 5
 DEFAULT_MAX_TEXT_DOCUMENT_SIZE = 3
 DEFAULT_DISPLAY_EVERY = 100
-DEFAULT_MAX_CONCURRENCY = 5
+DEFAULT_MAX_CONCURRENCY = 10
 DEFAULT_CONCURRENT_DOWNLOADS = 10
 
 # --- File handling defaults ----------------------------------------------------------
