@@ -35,7 +35,21 @@ from datetime import datetime, timedelta, timezone
 from connectors_sdk.catalog import SYNC_MODE_STREAMING
 from connectors_sdk.utils import iso_utc
 
-DEAD_LETTER_SETTINGS = ()
+from connectors.dead_letter import (
+    DEAD_LETTER_COUNTERS,
+    DEAD_LETTER_DATA_STREAM,
+    DEAD_LETTER_ENABLED,
+    DEAD_LETTER_MAX_DOCUMENT_SIZE,
+    DEAD_LETTER_RETENTION,
+)
+
+# Where rejected documents go does not change what the source reads.
+DEAD_LETTER_SETTINGS = (
+    DEAD_LETTER_ENABLED,
+    DEAD_LETTER_DATA_STREAM,
+    DEAD_LETTER_RETENTION,
+    DEAD_LETTER_MAX_DOCUMENT_SIZE,
+)
 
 STREAMING_JOB_SUFFIX = "-streaming"
 # The name the position of the reader has among the checkpoints the sink acknowledges.
@@ -248,6 +262,8 @@ class Refresh:
     invalidated: bool = False
     # The streams as they are after the refresh.
     result: dict = field(default_factory=dict)
+    # The dead letter counters the job has, which follow the rejected documents they are a part of.
+    dead_letter_counters: tuple = ()
 
     @property
     def changed(self):
@@ -276,6 +292,7 @@ class Refresh:
         self.doc.update(
             {"generation": generation}
             | empty_counters(JOB_COUNTERS)
+            | empty_counters(self.dead_letter_counters)
             | {REJECTED_DOCUMENTS: []}
         )
         for name in self.result:
@@ -291,7 +308,12 @@ def plan_refresh(job, connector, source_klass, forget=False):
     The streaming job takes the snapshots over from the cursor of the connector, where the full
     sync left them. With `forget` it starts from none of them, for a job that lost its position.
     """
-    refresh = Refresh(result=copy.deepcopy(job.streams))
+    refresh = Refresh(
+        result=copy.deepcopy(job.streams),
+        dead_letter_counters=tuple(
+            key for key in DEAD_LETTER_COUNTERS if job.get(key) is not None
+        ),
+    )
     snapshot_id, states, destination = completed_snapshot(connector)
 
     stored = _settings(job.configuration, job.filtering, job.pipeline)

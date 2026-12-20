@@ -205,6 +205,271 @@ Measured with MongoDB documents whose field has another type than the mapping. T
 | 300 rejected documents and nothing else, with `max_total_errors` 50, `max_error_rate` 0.5 and a window of 60 seconds | | The job fails: "Elasticsearch rejected 51 of 52 operations in the last 60 seconds, more than 50 and more than 50%" |
 | `index.blocks.write` on the content index while 50 documents are written | | The job fails with "Index ... can't be written", nothing is recorded as rejected. After the block is removed the next job applies the 50 documents |
 
+### Dead letter data stream
+
+Off by default. When a connector turns it on, every rejected document is also appended to a data stream, with the document itself. The count and the last 100 on the job stay as they are, whatever happens to the data stream.
+
+#### Settings
+
+They are configuration fields of the connector, added by the framework to every source that records rejected documents (the sources that save checkpoints). The connector API sets them, and Kibana renders the configuration fields it finds on a connector (they are marked as advanced; this was not tried in Kibana):
+
+```
+PUT _connector/<connector id>/_configuration
+{ "values": { "dead_letter_enabled": true, "dead_letter_retention": "30d" } }
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `dead_letter_enabled` | `false` | Append rejected documents to the data stream |
+| `dead_letter_data_stream` | empty | Name of the data stream. Empty means the name of the content index followed by `-dlq`: the connector of `orders` writes to `orders-dlq` |
+| `dead_letter_retention` | `7d` | How long entries are kept, an Elasticsearch time value. Applied as `data_retention` of the data stream lifecycle |
+| `dead_letter_max_document_size` | `100000` | Bytes of a rejected document that are stored. A larger one is cut |
+
+They are configuration fields because that is the one place Kibana and the connector API can write today for any source, and a job gets a copy of the configuration when it is created. A change restarts the reader of the streaming job, like every other configuration change. A dedicated object on the connector document can't be set through the connector API, and a setting of the service can't be set by someone who only has Kibana.
+
+A connector that existed before gets the fields the next time its service starts, with the log line "missing configuration" that every new field causes.
+
+The service has `elasticsearch.dead_letter` for the queue itself: `queue_max_mem_size` (10 MiB waiting to be written), `batch_size` (500 entries per request), `batch_max_mem_size` (5 MiB per request), `max_retries` (3), `retry_interval` (2 seconds, doubled per retry), `request_timeout` (10 seconds) and `close_timeout` (30 seconds to write what is left when a job ends).
+
+#### The name
+
+- The default follows the content index: `<index name>-dlq`. If the connector gets another content index, the default follows it, and the old data stream stays until someone removes it.
+- A configured name has to be a valid data stream name (lower case, none of `\ / * ? " < > | , # :` or space, not starting with `-`, `_` or `+`), must not be the content index, and must not start with a dot. That keeps it out of `.elastic-connectors*`, `.search-acl-filter-*` and every other system or hidden pattern, so nothing is stored where the key of every connector can read.
+- A name that an index or an alias already has can't become a data stream. Elasticsearch refuses it and the job reports it.
+- Two connectors may be configured with the same name. Entries carry `connector_id` and `index_name`, so they can be told apart, and one stream for a group of connectors is a reasonable thing to want. Refusing it would need every job to read the configuration of all other connectors. Whoever can read the stream reads the rejected documents of both, and each job sets its own retention on it, so give them the same `dead_letter_retention`.
+
+A name that fails these rules does not fail the sync: the job reports it in `dead_letter_error` and counts the entries it could not write.
+
+#### What the framework creates
+
+When a job needs a data stream that does not exist, it:
+
+1. Installs the composable index template `connectors-dlq-<data stream name>`. Its `index_patterns` is exactly the one name, without a wildcard, so it never decides how any other index or data stream is created. No pattern template is installed. Priority 1000, `data_stream: {"hidden": true}`, `allow_auto_create: false`, `dynamic: false` mappings and a lifecycle with 7 days.
+2. Creates the data stream with `PUT _data_stream/<name>`. A document that is written never creates it: the template refuses that, and every bulk request has `require_data_stream`.
+3. Sets `dead_letter_retention` with `PUT _data_stream/<name>/_lifecycle` if it differs.
+
+The data stream is a regular, visible data stream. A search over a pattern that matches its name, such as `search-*` for `search-orders-dlq`, returns rejected documents next to the content. Configure another name when searches use such a pattern.
+
+The template has to stay while the data stream exists: Elasticsearch creates every new backing index from it at rollover, and refuses to delete it ("unable to remove composable templates [connectors-dlq-search-w-dlq] as they are in use by a data streams [search-w-dlq]", on 8.19.14). A job that finds the template with an older version, other patterns or another priority installs it again, if it may. If another template matches the name with a higher priority, the job reports that and creates nothing. A data stream of the name that was created from another template is left alone and reported.
+
+Turning the feature off, or deleting the connector, removes nothing: the framework has no hook for either, and the entries are what an operator still wants to read. The data stream keeps expiring its entries. To remove it:
+
+```
+DELETE _data_stream/orders-dlq
+DELETE _index_template/connectors-dlq-orders-dlq
+```
+
+Installing the template from the template registry of the Elasticsearch plugin instead would take the cluster privilege out of the picture. It would have to be a pattern, which the names of content indices do not allow, so it is not what was built.
+
+#### Privileges
+
+The API key Kibana and the connectors CLI create for a connector has this role descriptor, and nothing in it covers the data stream:
+
+```json
+{
+  "cluster": ["monitor", "manage_connector"],
+  "index": [
+    { "names": ["orders", ".search-acl-filter-orders", ".elastic-connectors*"], "privileges": ["all"] }
+  ]
+}
+```
+
+The names are exact, so `orders-dlq` is not `orders`. Checked on 8.19.14 with `_security/user/_has_privileges`: such a key has none of `create_doc`, `create_index`, `auto_configure`, `view_index_metadata`, `manage_data_stream_lifecycle`, `read` on `orders-dlq`, and not `manage_index_templates`. `PUT _data_stream/orders-dlq` and `PUT _index_template/...` answer 403.
+
+The framework does not widen anything. An operator who turns the feature on adds this to the role descriptor of the connector's API key (a new key, or `PUT _security/api_key/<id>` with the full role descriptor):
+
+```json
+{
+  "cluster": ["monitor", "manage_connector"],
+  "index": [
+    { "names": ["orders", ".search-acl-filter-orders", ".elastic-connectors*"], "privileges": ["all"] },
+    { "names": ["orders-dlq"], "privileges": ["create_doc", "view_index_metadata", "create_index", "manage_data_stream_lifecycle"] }
+  ]
+}
+```
+
+| Privilege on the data stream | Needed for | Without it |
+| --- | --- | --- |
+| `create_doc` | Appending entries | Nothing is written, reported |
+| `view_index_metadata` | Seeing whether the data stream exists, and its template and retention | Nothing is written, reported |
+| `create_index` | `PUT _data_stream`, once | Nothing is written until someone creates the data stream, reported |
+| `manage_data_stream_lifecycle` | Setting `dead_letter_retention` | Entries are written, the retention stays what it is, reported |
+
+The template needs the cluster privilege `manage_index_templates`, which covers every index template of the cluster. Two ways, the operator chooses:
+
+- An administrator installs the template once per data stream, and the key stays as above. This is the narrower way. The body is in `index_template()` in `connectors/dead_letter.py`:
+
+```
+PUT _index_template/connectors-dlq-orders-dlq
+{
+  "index_patterns": ["orders-dlq"],
+  "priority": 1000,
+  "version": 2,
+  "data_stream": {},
+  "allow_auto_create": false,
+  "template": {
+    "settings": { "number_of_shards": 1, "auto_expand_replicas": "0-1" },
+    "lifecycle": { "data_retention": "7d" },
+    "mappings": {
+      "dynamic": false,
+      "properties": {
+        "@timestamp": { "type": "date" },
+        "connector_id": { "type": "keyword" },
+        "sync_job_id": { "type": "keyword" },
+        "index_name": { "type": "keyword" },
+        "stream": { "type": "keyword" },
+        "document_id": { "type": "keyword" },
+        "operation": { "type": "keyword" },
+        "status": { "type": "short" },
+        "reason_type": { "type": "keyword" },
+        "reason": { "type": "text" },
+        "write_epoch": { "type": "long" },
+        "dedupe_key": { "type": "keyword" },
+        "document_size": { "type": "long" },
+        "document_truncated": { "type": "boolean" },
+        "document_withheld": { "type": "keyword" },
+        "_allow_access_control": { "type": "keyword", "fields": { "keyword": { "type": "keyword" } } },
+        "document": { "type": "object", "enabled": false }
+      }
+    }
+  }
+}
+```
+
+- Or `"manage_index_templates"` is added to `"cluster"` of the key, and the job installs the template itself.
+
+The `fleet-server` service account of Elasticsearch 9 has `read`, `write`, `monitor`, `create_index`, `auto_configure`, `maintenance` and `view_index_metadata` on `content-*`, so it covers `content-<name>-dlq`. It can't install the template and can't set the retention: with the template installed by an administrator it writes entries that are kept for the 7 days of the template. The account of 8.19.14 has no privileges for connectors at all.
+
+A job checks its privileges with `_security/user/_has_privileges` when it starts, before any document is rejected, and again whenever a write is refused. What is missing is in `dead_letter_error` on the job document and in the log, with the lines to add:
+
+```
+The dead letter data stream 'orders-dlq' can't be used: The credentials of the connector lack 'create_doc', 'view_index_metadata' on it. Add to the role descriptor of its API key: "index": [{"names": ["orders-dlq"], "privileges": ["create_doc", "view_index_metadata", "create_index", "manage_data_stream_lifecycle"]}]
+```
+
+#### Who can read it
+
+| | Content index `orders` | Dead letter data stream `orders-dlq` |
+| --- | --- | --- |
+| API key of the connector | Reads and writes | Appends only. It can't search, overwrite or delete entries |
+| API key of another connector | No access | No access |
+| A role with `read` on the exact name `orders` | Reads | No access, until `orders-dlq` is granted too |
+| A role with `read` on a pattern such as `orders*` or `search-*` | Reads | Reads, also through a search over the pattern |
+| `kibana_system`, the `fleet-server` account | As before | Only what their patterns cover: `content-*` for `fleet-server` on Elasticsearch 9 |
+
+So an entry is readable by whoever was granted the name, which for pattern grants is who reads the content index, and never by another connector. To let the readers of an exactly named content index read its rejected documents, add `{"names": ["orders-dlq"], "privileges": ["read"]}` to their role.
+
+Document level security. The rule: an entry is readable by an identity only if that identity could read the rejected document, and when that is not known it is readable only by readers without document level security.
+
+- `_allow_access_control` is the one access control field of the framework: the query that restricts a role or API key on the content index shows a document when the field is missing or one of its values is an identity of the reader. No source has a deny list. An entry has the field of the rejected document as an indexed field, so the same query gives the same answer on the data stream. Give roles that are restricted on the content index the same query on the data stream.
+- The identities are never cut and never counted against `dead_letter_max_document_size`. They are stored whole, on the entry and in `document`, or the document is not stored at all.
+- They can't be stored whole when one identity is longer than 32,766 bytes (Elasticsearch refuses a longer keyword value, and the whole entry with it), when they add up to more than 1 MiB (a fifth of a bulk request of the queue), or when the field is not a string or a list of strings. Then the entry fails closed: no `document`, no `reason`, `document_withheld` is `access_control_too_large` or `access_control_invalid`, and `_allow_access_control` is the one value `dead_letter:withheld`, which no source uses as an identity. The job counts it in `dead_letter_withheld_count` and logs a warning.
+- An entry without a document (a rejected delete, or an `update`) has no access control to take over. It is stored the same way, with `document_withheld: no_document`: id, stream, operation, status and `reason_type`, for readers without document level security only.
+- A withheld entry has no `reason`: the text of Elasticsearch can quote values of the document ("Preview of field's value"). `reason_type` and `status` stay. An entry that has its document keeps the reason, up to 2000 characters: whoever reads it may read the document.
+- A document without `_allow_access_control`, or with an empty list, is shown to every reader of the data stream, as it is on the content index.
+- `connector_id`, `sync_job_id`, `index_name`, `stream`, `document_id` and `dedupe_key` are never cut. In `document`, a string value that crosses the size limit is cut and the fields after it are left out. A field name is never cut.
+
+The record on the job document is not part of this: it has the first 500 characters of the reason for every rejection, as before, and is readable by whoever reads `.elastic-connectors-sync-jobs`.
+
+#### An entry
+
+```json
+{
+  "@timestamp": "2026-12-16T15:24:17.513+00:00",
+  "connector_id": "dlq-main",
+  "sync_job_id": "ryV0f6IBMeSr-UmD3U0n",
+  "index_name": "search-dlq-main",
+  "stream": "table:public.items",
+  "document_id": "dlqmain_public_items_1",
+  "operation": "index",
+  "status": 400,
+  "reason_type": "document_parsing_exception",
+  "reason": "[1:218] failed to parse field [public_items_n] of type [integer] in document with id 'dlqmain_public_items_1'. Preview of field's value: 'bad-1': For input string: \"bad-1\"",
+  "write_epoch": 3,
+  "dedupe_key": "4fefcbdcc06129ebcfae5ff8226722870fe70d79cc7697f7a53e742667605dec",
+  "document_size": 312,
+  "document_truncated": false,
+  "document": { "public_items_id": 1, "public_items_n": "bad-1", "_sync_stream": "table:public.items", "id": "dlqmain_public_items_1" }
+}
+```
+
+- `operation` is `index`, `update` or `delete`. `status` is empty and `reason_type` is `document_too_large` for a document the sync did not send.
+- `document` is stored and not indexed. It is missing when `document_withheld` says why: `no_document` for a rejected delete or `update`, `access_control_too_large` or `access_control_invalid` when the identities could not be stored whole.
+- `document_size` is the number of characters of the keys and values of the whole document. `document_truncated` says that `document` is not all of it: the document is copied field by field until `dead_letter_max_document_size` bytes are used, the string that crosses the limit is cut and the fields after it are left out. A 1.5 MB row was stored as 95,007 bytes with the default.
+- `write_epoch` is the claim of the job that wrote the entry. The framework has no position of a single document, so there is none.
+- `dedupe_key` is a hash of the job id, the operation, the document id and the stored document without `_timestamp`. The same change read again gets the same key.
+
+```
+GET orders-dlq/_search
+{
+  "query": { "bool": { "filter": [
+    { "term": { "sync_job_id": "<job id>" } },
+    { "range": { "@timestamp": { "gte": "now-1d" } } }
+  ] } },
+  "collapse": { "field": "dedupe_key" },
+  "sort": [{ "@timestamp": "desc" }]
+}
+
+GET orders-dlq/_search
+{ "size": 0, "aggs": { "reasons": { "terms": { "field": "reason_type" } }, "streams": { "terms": { "field": "stream" } } } }
+```
+
+#### Delivery
+
+Entries are serialized when the document is rejected, kept in a queue of at most 10 MiB, and written by one background task per job in bulk requests of up to 500 entries, one request at a time, over a connection pool of its own. The sink never waits for it: the bulk requests of the sync, their order and the positions are the same with the feature on and off.
+
+At least once, with gaps that are counted:
+
+- **The order.** A rejection is recorded on the job, its entry is put in the queue, the entry is settled, and only then a position that covers the document is saved. Settled means Elasticsearch acknowledged the entry, or the entry was given up and the job document has it in `dead_letter_failed_count`. In code: `_record_rejections` in `sync_job_runner.py` writes the record, waits for the queue (`DeadLetterQueue.drain`), and writes the counters again before the cursor is saved. If the job document can't be written the position is not saved, as with any other failed report.
+- **No time limit, and still bounded.** The wait ends when the entries offered before it are settled. An entry is given up after the retries of its request, and after a request was given up the queue fails every entry at once for 60 seconds before it tries the data stream again. Measured with the defaults (`s7_hold.py`): a position waited 57.6 seconds for a data stream that accepts connections and never answers (four attempts of 10 seconds and 2, 4 and 8 seconds between them), 14.0 seconds for one that answers 503, and less than 0.01 seconds for one that refuses the write (403) and for every position in the minute after a request was given up. Setting the data stream up at the start of a job can add its own requests of at most 10 seconds each.
+- **What waits.** Only the saving of positions, and the checks that run in the same loop (a canceled job, changed settings) by the same time. The bulk requests of the sync go on, the job keeps reporting from a task of its own, which is what renews the lease of a streaming job and keeps the job cleanup away. A position that is saved later means more changes are read again after a crash, nothing else. Memory does not grow: the queue holds 10 MiB and counts what does not fit, and positions are one per stream.
+- **Duplicates.** A job that is killed after an entry was written and before the position behind it was saved reads the change again, and writes the entry again with the same `dedupe_key`. The job counter counts it twice as well. Collapse on `dedupe_key` when reading.
+- **Missing entries.** None without a count. Everything that could not be written is in `dead_letter_failed_count` on the job document before a position moves past it. A service that is killed before that reads the changes again.
+- Two rejections of the same document with the same content in one job have one `dedupe_key`.
+
+#### When the data stream can't be written
+
+| What happens | The sync | The entry |
+| --- | --- | --- |
+| Missing privilege, missing template, invalid or taken name, a template of someone else wins | Continues. `dead_letter_error` on the job says what to do, an error is logged. Checked again every 60 seconds | Counted in `dead_letter_failed_count`, recorded on the job as always |
+| 401, 403 or 404 for a write (write block, privilege removed, data stream deleted) | Continues | Not retried, counted. The next write sets the data stream up again, and creates it again if it is gone |
+| 429, 500, 502, 503, 504, timeout, connection error | Continues, positions wait for the retries | Retried `max_retries` (3) times with 2, 4 and 8 seconds between, then counted. The entries after it are counted at once for 60 seconds |
+| Entries arrive faster than they are written, more than 10 MiB wait | Continues | New entries are counted and dropped |
+| The job ends | Waits up to `close_timeout` (30 seconds) for the queue | What is left is counted |
+
+The job document has `dead_letter_data_stream`, `dead_letter_document_count`, `dead_letter_failed_count`, `dead_letter_withheld_count` and `dead_letter_error`. `rejected_document_count` is `dead_letter_document_count` plus `dead_letter_failed_count` once the queue is empty. The ids of entries that failed are among the last 100 rejected documents on the job, not marked as such. The log has one warning per minute with the number of entries that could not be written and why. A streaming job has no state per document: the queue, four counters and one message.
+
+#### Measured
+
+PostgreSQL 17 and Elasticsearch 8.19.14 with security, the service with an API key that has the role descriptor above. The scenarios are in the harness directory, see [Rerun](#rerun).
+
+| Run | Result |
+| --- | --- |
+| Feature off: full sync of 300 rows, 31 rejected (10 mapping conflicts, 10 immense terms, 10 failures of a `convert` processor, 1 row of 1.5 MB above `max_text_document_size`) | 31 on the job, no data stream, no template, no `dead_letter` field |
+| Feature on, key as Kibana creates it | The sync completes with the same counts. `dead_letter_failed_count` 31, `dead_letter_error` names `create_doc` and `view_index_metadata` and the lines to add. No data stream, no index |
+| Feature on, key with the four index privileges, no template | The same, `dead_letter_error` names the template and `manage_index_templates` |
+| Template installed by an administrator | 31 entries, `dead_letter_document_count` 31, 31 different `dedupe_key`, lifecycle `data_retention: 7d`. Indexed and rejected counts equal to the run with the feature off |
+| `dead_letter_retention: 3d` and `dead_letter_max_document_size: 2000` through the connector API | `GET _data_stream` shows `data_retention: 3d`. The 11 large documents are stored with at most 2000 bytes and their first fields |
+| Streaming: 20 rejected inserts, then a rejected update of one of them and of an indexed row | 22 on the job, 22 entries, both versions of the row that was rejected twice, the indexed row keeps its previous version |
+| Write block on the data stream while streaming, 15 rejected and 15 good rows | The job stays `in_progress`, the 15 good rows are indexed, `rejected_document_count` rises by 15, `dead_letter_failed_count` is 15, one warning. After the block is removed the next 5 are written |
+| Feature turned off while streaming | The next job writes no entry and has no `dead_letter` field. The data stream stays |
+| Full sync of 80,000 rows of which every eighth is rejected (10,000), three times with the feature off and on in turn | Job duration 11.11, 11.10, 11.11 seconds off and 11.13, 11.11, 11.15 seconds on, with positions waiting for the queue. Seen from the client that started the job: median 13.90 and 14.02 seconds. 10,000 entries per run, `dead_letter_failed_count` 0 |
+| Full sync of 10,000 rows that are all rejected, error monitor off, three times each | Job duration 6.08, 6.13, 6.08 seconds off and 6.11, 6.10, 6.08 seconds on. 10,000 entries per run, none failed. 30,000 entries take 10.1 MB in the data stream |
+| Streaming, 3,000 rejected rows written in 2 seconds, the service killed with `SIGKILL` once 800 entries are in the data stream, then started again. Twice | After the first kill: 3,000 on the job, 4,000 entries, 3,000 different `dedupe_key`, 1,000 of them twice. After the second: 6,000 on the job, 7,000 entries, 1,000 keys twice. No rejected row without an entry. Before positions waited for the queue the same run left 1,050 of 3,000 rows without an entry and without a count |
+| The same with a write block on the data stream for 20 seconds before the kill, three times (`s6_kill_blocked.py 3 block`) | After each kill every rejected row has an entry or is in `dead_letter_failed_count` on the job: 600 entries and 2,400 counted of 3,000, 1,200 and 4,800 of 6,000, 1,800 and 7,200 of 9,000. No row without both |
+| The same with Elasticsearch paused for 20 seconds and the service killed 8 seconds into the pause, three times (`s6_kill_blocked.py 3 pause`) | Every rejected row has an entry: 3,000 of 3,000, 6,000 of 6,000, 9,000 of 9,000, none counted as failed. 600, 1,100 and 1,700 rows have a second entry with the same `dedupe_key`, from changes read again |
+| How long a position waits with the defaults, 2,000 entries queued (`s7_hold.py`) | 57.6 seconds for a data stream that never answers, 14.0 seconds for one that answers 503, 0.0 seconds for one that answers 403. The next position within the minute after: under 0.01 seconds. All entries counted as failed |
+| The ingest pipeline of the connector does not exist, full sync over an index with 50 documents of which 10 are gone from the source | The job fails: "Index 'search-dlq-pipe' can't be written ... pipeline with id [dlq-missing] does not exist". Nothing recorded as rejected, nothing deleted, the positions of the last completed sync unchanged. With the pipeline back the next full sync leaves 40 documents |
+| The same while streaming, 10 rows inserted | The streaming job fails with the same error, no document written. With the pipeline back the next job applies the 10 rows |
+| Two API keys, each with what its connector needs: A on the data stream of B | Search, count, `GET _data_stream`, append and delete answer 403. Searches over `search-*-dlq`, `.ds-search-b-dlq-*` and `*` with hidden indices expanded return no entry of B. A can't search or delete its own data stream either |
+| A user with `read` on `search-*`, and one with `read` on `search-a` | The first reads `search-a-dlq` by name and gets its entries in a search over `search-*`, the second gets 403 |
+| A key that also has `manage_index_templates` | Installs the template (pattern `["search-w-dlq"]`, priority 1000), creates the data stream, sets the retention |
+| The data stream is deleted while a job writes | The write that finds it gone fails and is counted, no write creates it, the queue creates it again for the next one |
+| A template of a user with priority 2000 matches the name | Reported ("another index template matches the name with a higher priority"), no data stream created |
+| The name is an index, an alias, the content index, starts with a dot | Reported, nothing written, the sync is not affected |
+| Two connectors with the same `dead_letter_data_stream` | Both append, a terms aggregation on `connector_id` tells them apart |
+| Seven entries written with a 20 byte size limit: for `user:alice` with a 500 KB body, for a 44 character identity and a group, for `user:bob`, one with an identity of 40,000 characters, one with 1,101 identities of 1.1 MB, one without access control, one rejected delete. Read by keys restricted to 8 identities with the access control query of the content index, among them `user:al`, `user:alice-with` and `group:engineering-`, which are the starts of stored identities | Identities stored whole. Each key sees the entries of its identity and the one without access control. None sees the two entries withheld for their access control or the delete, by search or by `document_id`. A reader without document level security sees all seven, the three withheld ones without document and without reason |
+| A key with the privileges of the `fleet-server` account of Elasticsearch 9, template installed by an administrator | Appends to `content-x-dlq`. `dead_letter_error` says the retention stays at 7d |
+
 Defects and limits found on the way:
 
 - A document that a `fail` processor of the ingest pipeline refuses is answered with status 500. By the policy above that is "Elasticsearch is overloaded": the job retries and fails, and the document never reaches the record or the data stream. A pipeline failure with status 400, such as a `convert` processor that can't convert, is recorded.
@@ -288,6 +553,7 @@ For MongoDB, PostgreSQL and MySQL the lag is an upper bound. It moves when a pos
 | `service.streaming_lag_warning_threshold` | 300 | | Seconds of lag, or without a position, before a streaming job is `degraded`. 0 turns it off |
 | `elasticsearch.bulk.error_monitor.error_window_seconds` | 300 | | The time the thresholds for rejected documents count over |
 | `elasticsearch.bulk.error_monitor.max_total_errors`, `max_error_rate` | 1000, 0.15 | | See [Rejected documents](#rejected-documents) |
+| `dead_letter_enabled`, `dead_letter_data_stream`, `dead_letter_retention`, `dead_letter_max_document_size` in the configuration of a connector | `false`, `<index>-dlq`, `7d`, 100000 | | See [Dead letter data stream](#dead-letter-data-stream) |
 | `elasticsearch.bulk.fence_gc_deletes` | 1800 | | Seconds the content index keeps the version of a deleted document (`index.gc_deletes`), which is how long Elasticsearch rejects an old index operation on it. Only raised. 0 leaves the index alone |
 
 ### Lowering the timeouts
@@ -311,6 +577,7 @@ A lower `streaming_takeover_timeout` recovers sooner after a crash. The fence ma
 | `sync_health.issues` has `lagging` | Elasticsearch takes writes slower than the source produces them, or the stream is catching up after a pause | Look at `lag_seconds` over time. If it falls, wait. If it grows, look at bulk latency and rejections in Elasticsearch, and at `elasticsearch.bulk.*` |
 | `stalled` | No position for the threshold: the source does not answer, or Elasticsearch does not acknowledge writes | Check the log of the job for the source's retries and for "Holding back writes" |
 | `rejected_documents`, a growing `rejected_document_count` | Documents are skipped | Read `rejected_documents` on the job. Fix the mapping or the data, then run a full sync to index what was skipped |
+| `dead_letter_error` on a job, a growing `dead_letter_failed_count` | Rejected documents are not kept in the data stream | Do what the message says: grant the privileges, install the template or change the name. The sync is not affected |
 | A streaming job in `error` with "Elasticsearch rejected ... operations" | Most documents were rejected | The same. The scheduler tries again with a growing delay |
 | `error` with "can't be written" | Write block, privileges, index deleted | Fix the index. The next attempt continues from the same position |
 | `error` with "a later claim of the connector wrote it" once | The epoch counter was lost: the streaming job document was deleted, or the connector was created again on an index it wrote before | Nothing. The job raised its counter, the next attempt has a higher epoch |
@@ -362,7 +629,9 @@ Decided on 16 December 2026 and not done on this branch:
 
 ## Not covered
 
+- Kibana does not show the dead letter data stream, its counters or `dead_letter_error`. It shows the settings as configuration fields.
 - Sources without checkpoints have no record of rejected documents and no dead letter data stream.
+- Nothing removes a dead letter data stream or its template.
 - An alert. `sync_health` is a field to build one on.
 - `update` operations and sources without checkpoints are not fenced.
 - The document that comes back after 30 minutes, described in [What remains](#what-remains).
@@ -370,6 +639,8 @@ Decided on 16 December 2026 and not done on this branch:
 ## Rerun
 
 The harness is in [`app/connectors_service/tests/sources/fixtures/streaming/hardening`](../../app/connectors_service/tests/sources/fixtures/streaming/hardening/README.md): the scenarios `f1_fence.py`, `f2_health.py`, `f3_sql_lag.py` and `f4_idle.py`, on `harness.py` and `esproxy.py` of the [MongoDB hardening](../../app/connectors_service/tests/sources/fixtures/mongodb/hardening/README.md). It needs Docker, the `mongo:7` image, an Elasticsearch on `localhost:19551` (`MDBH_ES_URL`) and the virtual environment of this repository. Containers are named `sfen-*` (`MDBH_PREFIX`) and use ports 19550 to 19599 (`MDBH_PORT_BASE`).
+
+The scenarios of the dead letter data stream are in [`app/connectors_service/tests/sources/fixtures/dead_letter/hardening`](../../app/connectors_service/tests/sources/fixtures/dead_letter/hardening/README.md). They need an Elasticsearch 8.19.14 with security and a PostgreSQL 17.
 
 ```sh
 cd app/connectors_service/tests/sources/fixtures/streaming/hardening

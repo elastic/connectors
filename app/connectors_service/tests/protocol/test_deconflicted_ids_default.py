@@ -8,10 +8,15 @@
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from connectors_sdk.source import BaseDataSource, DataSourceConfiguration
+from connectors_sdk.source import (
+    DEFAULT_CONFIGURATION,
+    BaseDataSource,
+    DataSourceConfiguration,
+)
 
 from connectors.cli.connector import Connector as CLIConnector
 from connectors.config import _default_config
+from connectors.dead_letter import framework_configuration
 from connectors.protocol import Connector
 from connectors.utils import get_source_klass
 
@@ -28,7 +33,11 @@ SYNCED = {
 
 
 def defaults(service_type):
-    return get_source_klass(SOURCES[service_type]).get_simple_configuration()
+    source_klass = get_source_klass(SOURCES[service_type])
+    configuration = source_klass.get_simple_configuration()
+    for name, field in framework_configuration(source_klass).items():
+        configuration.setdefault(name, DEFAULT_CONFIGURATION | field)
+    return configuration
 
 
 def configuration_before_the_field(service_type):
@@ -184,3 +193,48 @@ async def test_missing_field_gets_the_value_for_connectors_that_exist():
 
 def test_sources_change_no_value_for_connectors_that_exist_by_default():
     assert BaseDataSource.existing_connector_values() == {}
+
+
+@pytest.mark.parametrize("service_type", SQL_SERVICE_TYPES)
+async def test_configuration_with_only_framework_fields_is_a_new_connector(
+    service_type,
+):
+    source_klass = get_source_klass(SOURCES[service_type])
+    stored = {
+        name: DEFAULT_CONFIGURATION | field
+        for name, field in framework_configuration(source_klass).items()
+    }
+    assert stored
+
+    connector = await prepared(service_type, stored, status="created")
+
+    assert connector["configuration"] == defaults(service_type)
+    assert connector["configuration"][FIELD]["value"] is True
+
+
+@pytest.mark.parametrize("service_type", SQL_SERVICE_TYPES)
+@pytest.mark.parametrize("value", [True, False])
+async def test_connector_that_gains_the_framework_fields_keeps_its_value(
+    service_type, value
+):
+    source_klass = get_source_klass(SOURCES[service_type])
+    stored = source_klass.get_simple_configuration()
+    stored[FIELD]["value"] = value
+
+    connector = await prepared(service_type, stored, **SYNCED)
+
+    configuration = connector["configuration"]
+    assert configuration.keys() == defaults(service_type).keys()
+    assert configuration[FIELD]["value"] is value
+
+
+@pytest.mark.parametrize("service_type", SQL_SERVICE_TYPES)
+async def test_connector_from_before_both_gets_the_released_ids(service_type):
+    stored = get_source_klass(SOURCES[service_type]).get_simple_configuration()
+    del stored[FIELD]
+
+    connector = await prepared(service_type, stored, **SYNCED)
+
+    configuration = connector["configuration"]
+    assert configuration.keys() == defaults(service_type).keys()
+    assert configuration[FIELD]["value"] is False
