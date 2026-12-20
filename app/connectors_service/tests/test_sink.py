@@ -305,7 +305,8 @@ def set_responses(mock_responses, ts=None):
     )
 
     mock_responses.put(
-        "http://nowhere.com:9200/_bulk?pipeline=search-default-ingestion",
+        "http://nowhere.com:9200/_bulk?pipeline=search-default-ingestion"
+        "&filter_path=errors,items.*._id,items.*.result,items.*.status,items.*.error",
         payload={
             "took": 7,
             "errors": False,
@@ -1582,27 +1583,32 @@ async def test_batch_bulk_fails_when_total_fields_limit_is_exceeded(error):
         retry_interval=10,
     )
 
-    items = [{OP_INDEX: {"_id": f"ok_{i}", "result": "created"}} for i in range(9)]
-    items.append(
-        {OP_INDEX: {"_index": INDEX, "_id": "too_many_fields", "error": error}}
-    )
+    # a delete is one request line and an index is two
+    operations = [{OP_DELETE: {"_index": "another-index", "_id": "ok_0"}}]
+    items = [{OP_DELETE: {"_id": "ok_0", "result": "deleted"}}]
+    for i in range(1, 9):
+        operations += [{OP_INDEX: {"_index": "another-index", "_id": f"ok_{i}"}}, {}]
+        items.append({OP_INDEX: {"_id": f"ok_{i}", "result": "created"}})
+    operations += [{OP_INDEX: {"_index": INDEX, "_id": "too_many_fields"}}, {}]
+    items.append({OP_INDEX: {"_id": "too_many_fields", "error": error}})
     client.bulk_insert = AsyncMock(return_value={"items": items, "errors": True})
 
     stats = {
-        OP_INDEX: {f"ok_{i}": 50 for i in range(9)},
+        OP_INDEX: {f"ok_{i}": 50 for i in range(1, 9)},
         OP_UPDATE: {},
-        OP_DELETE: {},
+        OP_DELETE: {"ok_0": 0},
     }
     stats[OP_INDEX]["too_many_fields"] = 100
 
     with pytest.raises(IndexFieldLimitExceededError) as e:
-        await sink._batch_bulk([], stats)
+        await sink._batch_bulk(bulk_operations(operations), stats)
 
     assert INDEX in str(e.value)
     assert "too_many_fields" in str(e.value)
     assert "index.mapping.total_fields.limit" in str(e.value)
     # docs accepted in the same batch are still counted
-    assert sink.counters.get(INDEXED_DOCUMENT_COUNT) == 9
+    assert sink.counters.get(INDEXED_DOCUMENT_COUNT) == 8
+    assert sink.counters.get(DELETED_DOCUMENT_COUNT) == 1
     assert sink.counters.get(f"{BULK_RESPONSES}.{RESULT_ERROR}") == 1
 
 
@@ -1759,6 +1765,106 @@ async def test_batch_bulk_with_errors(patch_logger):
         client.client.bulk = AsyncMock(return_value=mock_result)
         await sink._batch_bulk([], {OP_INDEX: {"1": 20}, OP_UPDATE: {}, OP_DELETE: {}})
         patch_logger.assert_present(f"operation index failed for doc 1, {error}")
+
+
+def _response_sink(error_monitor=None):
+    client = ESManagementClient(
+        {"username": "elastic", "password": "changeme", "host": "http://nowhere:9200"}
+    )
+    client.client = AsyncMock()
+    return Sink(
+        client=client,
+        queue=None,
+        error_monitor=error_monitor or Mock(),
+        chunk_size=0,
+        pipeline={"name": "pipeline"},
+        chunk_mem_size=0,
+        max_concurrency=0,
+        max_retries=3,
+        retry_interval=0.01,
+    )
+
+
+@pytest.mark.asyncio
+async def test_batch_bulk_inspects_items_when_response_has_no_errors_field(
+    patch_logger,
+):
+    sink = _response_sink()
+    error = {"type": "document_parsing_exception", "reason": "failed to parse"}
+    sink.client.bulk_insert = AsyncMock(
+        return_value={
+            "items": [
+                {OP_INDEX: {"_id": "1", "status": 201, "result": "created"}},
+                {OP_INDEX: {"_id": "2", "status": 400, "error": error}},
+            ]
+        }
+    )
+    operations = [
+        {OP_INDEX: {"_index": INDEX, "_id": "1"}},
+        {},
+        {OP_INDEX: {"_index": INDEX, "_id": "2"}},
+        {},
+    ]
+
+    await sink._batch_bulk(
+        bulk_operations(operations),
+        {OP_INDEX: {"1": 10, "2": 20}, OP_UPDATE: {}, OP_DELETE: {}},
+    )
+
+    patch_logger.assert_present(f"operation index failed for doc 2, {error}")
+    sink.error_monitor.track_error.assert_called_once()
+    assert sink.counters.get(INDEXED_DOCUMENT_COUNT) == 1
+    assert sink.counters.get(INDEXED_DOCUMENT_VOLUME) == 10
+    assert sink.counters.get(f"{BULK_RESPONSES}.{RESULT_ERROR}") == 1
+
+
+@pytest.mark.asyncio
+async def test_bulk_insert_retries_transient_items_when_response_has_no_errors_field():
+    sink = _response_sink()
+    operations = [{OP_INDEX: {"_index": INDEX, "_id": "1"}}, {}]
+    sink.client.bulk_insert = AsyncMock(
+        side_effect=[
+            {"items": [{OP_INDEX: {"_id": "1", "status": 429, "error": {}}}]},
+            {"items": [{OP_INDEX: {"_id": "1", "status": 201, "result": "created"}}]},
+        ]
+    )
+
+    with mock.patch.object(asyncio, "sleep"):
+        merged = await sink._bulk_insert_with_transient_item_retries(
+            bulk_operations(operations), "pipeline"
+        )
+
+    assert sink.client.bulk_insert.await_count == 2
+    assert merged["errors"] is False
+
+
+@pytest.mark.asyncio
+async def test_batch_bulk_skips_the_failure_scan_when_errors_is_false():
+    sink = _response_sink()
+    items = [
+        {OP_INDEX: {"_id": "1", "status": 201, "result": "created"}},
+        {OP_DELETE: {"_id": "2", "status": 200, "result": "deleted"}},
+    ]
+    sink.client.bulk_insert = AsyncMock(return_value={"errors": False, "items": items})
+    operations = [
+        {OP_INDEX: {"_index": INDEX, "_id": "1"}},
+        {},
+        {OP_DELETE: {"_index": INDEX, "_id": "2"}},
+    ]
+
+    with patch.object(sink, "_is_transient_item_failure") as transient:
+        res = await sink._batch_bulk(
+            bulk_operations(operations),
+            {OP_INDEX: {"1": 10}, OP_UPDATE: {}, OP_DELETE: {"2": 0}},
+        )
+
+    transient.assert_not_called()
+    assert res == {"errors": False, "items": items}
+    assert sink.counters.get(INDEXED_DOCUMENT_COUNT) == 1
+    assert sink.counters.get(DELETED_DOCUMENT_COUNT) == 1
+    assert sink.counters.get(RESULT_SUCCESS) == 2
+    assert sink.counters.get(f"{BULK_RESPONSES}.{OP_INDEX}") == 1
+    assert sink.counters.get(f"{BULK_RESPONSES}.{OP_DELETE}") == 1
 
 
 @patch("connectors.es.sink.CANCELATION_TIMEOUT", -1)

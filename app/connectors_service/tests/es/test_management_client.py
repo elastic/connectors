@@ -214,6 +214,20 @@ class TestESManagementClient:
         )
 
     @pytest.mark.asyncio
+    async def test_bulk_insert_asks_only_for_the_fields_the_sink_reads(
+        self, es_management_client
+    ):
+        operations = [{"delete": {"_index": "search-mongo", "_id": "1"}}]
+
+        await es_management_client.bulk_insert(operations, "pipeline")
+
+        es_management_client.client.bulk.assert_awaited_once_with(
+            operations=operations,
+            pipeline="pipeline",
+            filter_path="errors,items.*._id,items.*.result,items.*.status,items.*.error",
+        )
+
+    @pytest.mark.asyncio
     async def test_yield_existing_documents_metadata_when_index_does_not_exist(
         self, es_management_client, mock_responses
     ):

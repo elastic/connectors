@@ -20,6 +20,11 @@ from connectors.es.content_index_mappings import (
     CONTENT_INDEX_DOCUMENT_ID_MAPPING,
 )
 
+# The sink reads nothing else from a bulk response.
+BULK_RESPONSE_FILTER_PATH = (
+    "errors,items.*._id,items.*.result,items.*.status,items.*.error"
+)
+
 
 class ESManagementClient(ESClient):
     """
@@ -221,6 +226,7 @@ class ESManagementClient(ESClient):
                 self.client.bulk,
                 operations=operations,
                 pipeline=pipeline,
+                filter_path=BULK_RESPONSE_FILTER_PATH,
             )
         )
 
