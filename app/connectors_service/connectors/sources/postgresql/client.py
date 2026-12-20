@@ -280,6 +280,19 @@ class PostgreSQLClient:
             )
         ]
 
+    async def schema_columns(self):
+        """The columns of every table of the schema the user may read, by table."""
+        tables = {}
+        async for table, *column in fetch(
+            cursor_func=partial(
+                self.get_cursor, self.queries.schema_columns(schema=self.schema)
+            ),
+            fetch_size=self.fetch_size,
+            retry_count=self.retry_count,
+        ):
+            tables.setdefault(table, []).append(Column(*column))
+        return tables
+
     async def cursor_high_water(self, table, column, snapshot=None):
         query = self.queries.cursor_high_water(
             schema=self.schema, table=table, column=column

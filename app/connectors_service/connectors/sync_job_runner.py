@@ -20,6 +20,7 @@ from elasticsearch import (
     AuthorizationException as ElasticAuthorizationException,
 )
 
+from connectors.catalog import selection_fingerprint
 from connectors.checkpoints import SyncCheckpoints
 from connectors.config import (
     DEFAULT_CHECKPOINT_INTERVAL,
@@ -37,6 +38,7 @@ from connectors.es.sink import (
     SyncOrchestrator,
     UnsupportedJobType,
 )
+from connectors.job_streams import JobStreamReporter
 from connectors.protocol import JobStatus, JobType
 from connectors.protocol.connectors import (
     DELETED_DOCUMENT_COUNT,
@@ -128,6 +130,7 @@ class SyncJobRunner:
         self.bulk_options = self.es_config.get("bulk", {})
         self.checkpoints = None
         self._persisted_checkpoints = (0, 0, time.monotonic())
+        self._job_streams = JobStreamReporter(sync_job)
         self._start_time = None
         self.running = False
         self._enable_bulk_operations_logging = self.bulk_options.get(
@@ -167,6 +170,9 @@ class SyncJobRunner:
             )
 
             self.sync_job.log_debug("Instantiated data provider for the sync job.")
+
+            if self.sync_job.is_content_sync():
+                self.data_provider.set_selected_streams(self.connector.selected_streams)
 
             self.checkpoints = await self._load_checkpoints()
             if self.checkpoints is not None:
@@ -302,6 +308,9 @@ class SyncJobRunner:
             dict(self.sync_job.filtering),
             dict(self.sync_job.pipeline),
         ]
+        selected_streams = self.data_provider.selected_streams()
+        if selected_streams is not None:
+            settings.append(selection_fingerprint(selected_streams))
         return hashlib.sha256(
             json.dumps(settings, sort_keys=True, default=str).encode(UTF_8)
         ).hexdigest()
@@ -329,6 +338,7 @@ class SyncJobRunner:
         try:
             await self.connector.update_sync_cursor(self.checkpoints.cursor())
             self._persisted_checkpoints = persisting
+            await self._report_job_streams(JobStatus.IN_PROGRESS)
         except _RETRIABLE_INGESTION_STATS_ERRORS as e:
             self.sync_job.log_warning(
                 f"Failed to save checkpoints; will retry. Error: {e}", exc_info=True
@@ -338,6 +348,32 @@ class SyncJobRunner:
         return DataSourceFrameworkConfig(
             self.service_config.get("max_file_download_size")
         )
+
+    async def _report_job_streams(self, status, error=None):
+        if self.checkpoints is not None:
+            await self._job_streams.report(
+                list(self.checkpoints.streams.values()), status, error
+            )
+
+    async def _prepare_stream_mappings(self):
+        mappings = await self.data_provider.stream_mappings()
+        if not mappings:
+            return
+        try:
+            added = (
+                await self.sync_orchestrator.es_management_client.ensure_field_mappings(
+                    self.sync_job.index_name, mappings
+                )
+            )
+        except ApiError as e:
+            self.sync_job.log_warning(
+                f"Could not add the field mappings of the selected streams, they are mapped dynamically: {e}"
+            )
+            return
+        if added:
+            self.sync_job.log_info(
+                f"Mapped {len(added)} fields of the selected streams: {', '.join(added)}"
+            )
 
     async def _execute_access_control_sync_job(self, job_type, bulk_options):
         if requires_platinum_license(self.sync_job, self.connector, self.source_klass):
@@ -410,6 +446,7 @@ class SyncJobRunner:
             await self.sync_orchestrator.prepare_checkpoint_fields(
                 self.sync_job.index_name
             )
+        await self._prepare_stream_mappings()
 
         await self.sync_orchestrator.async_bulk(
             self.sync_job.index_name,
@@ -446,6 +483,8 @@ class SyncJobRunner:
             if self.sync_orchestrator is None
             else self.sync_orchestrator.ingestion_stats()
         )
+        # Elasticsearch only accepts stream state while the job is running.
+        await self._report_job_streams(sync_status, sync_error)
         persisted_stats = {
             INDEXED_DOCUMENT_COUNT: ingestion_stats.get(INDEXED_DOCUMENT_COUNT, 0),
             INDEXED_DOCUMENT_VOLUME: ingestion_stats.get(INDEXED_DOCUMENT_VOLUME, 0),
@@ -606,12 +645,15 @@ class SyncJobRunner:
             async for item in self.data_provider.get_docs(
                 filtering=self.sync_job.filtering
             ):
-                yield item if isinstance(item, Checkpoint) else (*item, OP_INDEX)
+                item = item if isinstance(item, Checkpoint) else (*item, OP_INDEX)
+                self._job_streams.count(item)
+                yield item
         else:
             async for item in self.data_provider.get_docs_incrementally(
                 sync_cursor=self.connector.sync_cursor,
                 filtering=self.sync_job.filtering,
             ):
+                self._job_streams.count(item)
                 yield item
 
     async def generator(self):

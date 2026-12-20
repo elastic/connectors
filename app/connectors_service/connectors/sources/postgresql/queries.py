@@ -75,6 +75,21 @@ class PostgreSQLQueries(Queries):
             f"ORDER BY a.attnum"
         )
 
+    def schema_columns(self, **kwargs):
+        """Query to get the columns of every table of the schema the user may read, as in `table_columns` after the table name"""
+        return (
+            f"SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), CAST(t.typcategory AS text), array_position(i.indkey, a.attnum) "
+            f"FROM pg_class c "
+            f"JOIN pg_namespace n ON n.oid = c.relnamespace "
+            f"JOIN pg_attribute a ON a.attrelid = c.oid "
+            f"JOIN pg_type t ON t.oid = a.atttypid "
+            f"LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey) "
+            f"WHERE n.nspname = '{kwargs['schema']}' AND c.relkind = 'r' "
+            f"AND has_table_privilege(c.oid, 'SELECT') "
+            f"AND a.attnum > 0 AND NOT a.attisdropped "
+            f"ORDER BY c.relname, a.attnum"
+        )
+
     def table_data(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get one page of the table in the order of `order_by`.
 
