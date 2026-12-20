@@ -501,7 +501,7 @@ It may say so when it read everything it was sent and the backend's own position
 
 | Source | Commit time | Nothing left to read |
 | --- | --- | --- |
-| MongoDB | The cluster time in the resume token of the last event | The resume token of an empty batch, which is the newest oplog entry the server scanned. A replica set writes one at least every 10 seconds |
+| MongoDB | The cluster time in the resume token of the last event | The resume token of an empty batch, which is the newest oplog entry the server scanned. A replica set writes one at least every 10 seconds. Such a position has `caught_up` |
 
 ### What the framework publishes
 
