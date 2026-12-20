@@ -47,6 +47,12 @@ async def main():
                 status = (await connector.job(job_id))["status"]
                 service.kill()
                 deleted = (await connector.job(job_id))["deleted_document_count"]
+                check(
+                    not deleted,
+                    f"kill {i}: the killed full sync deleted nothing ({deleted})",
+                )
+                # Elasticsearch can still apply a save the service sent right before it was killed.
+                await asyncio.sleep(1 + rng.uniform(0, 3))
                 snapshot = (
                     ((await connector.doc()).get("sync_cursor") or {})
                     .get("checkpoint", {})
@@ -55,11 +61,6 @@ async def main():
                 log(
                     f"kill {i}: {delay:.1f}s into the full sync (job was {status}), unfinished snapshot saved: {bool(snapshot)}, streams with a checkpoint: {len((snapshot or {}).get('streams', []))}"
                 )
-                check(
-                    not deleted,
-                    f"kill {i}: the killed full sync deleted nothing ({deleted})",
-                )
-                await asyncio.sleep(rng.uniform(0, 3))
                 since, doc = await restart_full(f"kill {i}")
                 resumed = bool(service.grep("Resuming the unfinished full sync", since))
                 kept = bool(service.grep("Continuing with replication slot", since))
