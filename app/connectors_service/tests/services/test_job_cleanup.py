@@ -170,3 +170,18 @@ async def test_idle_job_sync_done_when_job_reload_fails(
     )
 
     connector.sync_done.assert_called_once_with(job=None)
+
+
+def test_stop_ends_the_retries_of_its_requests():
+    service = JobCleanUpService(CONFIG)
+    service.connector_index = Mock()
+    service.sync_job_index = Mock()
+
+    service.stop()
+
+    service.connector_index.stop_waiting.assert_called_once()
+    service.sync_job_index.stop_waiting.assert_called_once()
+
+
+def test_stop_before_the_service_ran():
+    JobCleanUpService(CONFIG).stop()
