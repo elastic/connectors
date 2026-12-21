@@ -583,6 +583,35 @@ async def test_prepare_docs_when_original_id_and_hashed_id_too_long_then_skip_do
     assert len(docs) == 0
 
 
+@pytest.mark.asyncio
+async def test_prepare_docs_adds_the_pipeline_settings():
+    sync_job_runner = create_runner_yielding_docs(docs=[({"_id": "1"}, None)])
+    sync_job_runner.sync_job.pipeline = Pipeline(
+        {"name": "my-pipeline", "extract_binary_content": False}
+    )
+
+    docs = [doc async for doc, _, _ in sync_job_runner.prepare_docs()]
+
+    assert docs == [
+        {
+            "_id": "1",
+            "_extract_binary_content": False,
+            "_reduce_whitespace": True,
+            "_run_ml_inference": True,
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_prepare_docs_without_a_pipeline_leaves_the_pipeline_settings_out():
+    sync_job_runner = create_runner_yielding_docs(docs=[({"_id": "1"}, None)])
+    sync_job_runner.sync_job.pipeline = Pipeline({"name": "_none"})
+
+    docs = [doc async for doc, _, _ in sync_job_runner.prepare_docs()]
+
+    assert docs == [{"_id": "1"}]
+
+
 @patch("connectors.sync_job_runner.ES_ID_SIZE_LIMIT", 10)
 @pytest.mark.parametrize("_id", ["ab", 1, 1.5])
 @pytest.mark.asyncio
@@ -1047,6 +1076,12 @@ async def test_unsupported_job_type():
             {"extract_binary_content": True},
             True,
             "Binary content extraction via pipelines is enabled for",
+        ),
+        (
+            {"use_text_extraction_service": False},
+            {"extract_binary_content": True, "name": "_none"},
+            False,
+            "Binary content extraction is disabled for",
         ),
         (
             {"use_text_extraction_service": False},
