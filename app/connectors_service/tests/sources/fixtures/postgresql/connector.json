@@ -101,6 +101,36 @@
                 "advanced"
             ],
             "value": null
+        },
+        "cursor_column": {
+            "label": "Cursor column for incremental syncs",
+            "order": 13,
+            "required": false,
+            "tooltip": "Name of a column that increases whenever a row is inserted or updated, such as updated_at. An incremental sync reads the rows above the last synced value in every table that has this column. Tables without it are only read by full syncs.",
+            "type": "str",
+            "value": ""
+        },
+        "table_cursor_columns": {
+            "display": "textarea",
+            "label": "Cursor columns per table",
+            "order": 14,
+            "required": false,
+            "tooltip": "Comma-separated list of table:column entries for tables whose cursor column has another name.",
+            "type": "list",
+            "value": ""
+        },
+        "cursor_overlap": {
+            "default_value": 300,
+            "display": "numeric",
+            "label": "Cursor overlap",
+            "order": 15,
+            "required": false,
+            "tooltip": "An incremental sync reads again from this far below the last synced cursor value, to find rows that were committed late. In seconds for date and time columns, in units of the column for numeric columns.",
+            "type": "int",
+            "ui_restrictions": [
+                "advanced"
+            ],
+            "value": null
         }
     }
 }

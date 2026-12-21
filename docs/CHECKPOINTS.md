@@ -33,6 +33,7 @@ class MyDataSource(BaseDataSource):
 - `self.checkpoint(stream)` returns the last acknowledged checkpoint of a stream or `None`. A full sync gets the checkpoints of the interrupted full sync it resumes, so it gets none when it starts from scratch. An incremental sync gets the checkpoints of the last sync, full or incremental.
 - Set `STREAM_FIELD` (`_sync_stream`) on every document to the stream it belongs to, in full and incremental syncs. Documents without it are only deleted when every stream is complete.
 - An incremental sync must implement `get_docs_incrementally` and yields checkpoints the same way.
+- `self.synced_streams()` returns the checkpoints of the last sync by stream. A full sync uses it to decide about a stream it no longer reads: a complete checkpoint has its documents deleted, an incomplete one keeps them.
 - `self._sync_cursor` still works and is written when a sync completes.
 
 A checkpoint covers everything yielded before it, in all streams. Yield one per page, not per document.
@@ -87,6 +88,8 @@ Nothing is deleted when the sync fails or is interrupted. The resumed sync delet
 
 Documents that are deleted in the source while a snapshot runs can stay in the index until the next full sync.
 
+An incremental sync deletes one kind of document: when the source yields a document that the basic sync rules exclude, the copy that was indexed before it stopped matching is deleted by id.
+
 ## Rejected writes
 
 If Elasticsearch finally rejects a write, and the sync stays below the `error_monitor` thresholds, the checkpoint moves past it. One bad document can't block a sync forever, but an incremental sync does not try it again until it changes or a full sync runs. The rejection is logged and counted in `bulk_item_responses.result_errors`.
@@ -96,3 +99,93 @@ The previous copy of that document is never deleted by the snapshot. The same go
 ## Stored state
 
 Everything is stored under the `checkpoint` key of `sync_cursor`. See [checkpoints.py](../app/connectors_service/connectors/checkpoints.py).
+
+## PostgreSQL
+
+Every table is a stream named `table:<schema>.<table>`. With advanced sync rules every query is a stream named `query:<hash of the rule>`.
+
+### Full sync
+
+A table is read in primary key order, `fetch_size` rows per statement. Every 1000 rows a checkpoint saves the primary key of the last row as text. An interrupted full sync does not read complete tables again. A table it did not finish is read again from its start, in a new transaction: continued after the saved key, a row whose key moved from behind that key to in front of it while no sync ran would be in neither part, and its document would be deleted. A query of an advanced sync rule cannot be continued: it is complete or it is run again.
+
+Every table is read in one `REPEATABLE READ`, `READ ONLY` transaction of its own, so all its pages see the table as it was when the transaction started. Read in separate statements, a row whose primary key moved from in front of the reader to behind it was in no page: the sync missed it and deleted its document, and a row that moved the other way was indexed twice. Changes made after the transaction started are not in the documents until the next sync.
+
+What the transaction costs: it holds back vacuum in the whole database for as long as the table is read, like `pg_dump` of that table, and it keeps one more connection open. It turns `idle_in_transaction_session_timeout` off for itself, because it is idle while Elasticsearch indexes a page.
+
+When the snapshot is not there for all of a table, the rows are read as they are at the time of each statement:
+
+| Case | What is read without the snapshot |
+| --- | --- |
+| The transaction can't be opened, for example behind a pooler in statement mode | The whole table, with a warning |
+| The transaction is lost, because the connection dropped or a standby cancelled it for a recovery conflict | The rest of the table, with a warning |
+
+In these cases a row whose key moves across the position of the reader is missed and its document deleted, or it is indexed under both keys. The next full sync repairs both, and an incremental sync indexes a missed row if the change also moved its cursor column. Tables whose primary keys are never updated are not affected.
+
+A continued full sync leaves one thing to the next full sync: the document of a row that the interrupted sync wrote and that was deleted, or got another key, before the table was read again.
+
+Measured on PostgreSQL 17 with a table of 300,000 rows, while two writers moved about 150 keys per second to the front of the table and as many to its end, deleted 80 rows per second and updated 1,500:
+
+| Full sync | Rows without a document after the sync | Rows with two documents |
+| --- | --- | --- |
+| Every page in its own statement, as before, 2 runs | 1,892 and 2,696 | 1,924 and 2,691 |
+| One transaction per table, 4 runs | 0 | 0 |
+
+The transaction was open for 24 to 27 seconds per sync and the table collected up to 68,000 dead tuples in that time, against 27,000 without it. Autovacuum removed them afterwards.
+
+What a full sync does with the documents of a table:
+
+| Table | Documents |
+| --- | --- |
+| Read to its end, also when it is empty | Those of rows that are gone are deleted |
+| A read fails, for example a table named in `tables` that the user may not read | The sync fails and deletes nothing |
+| Has no primary key | Kept if the table was synced before, with a warning on every sync. A table that never had one is skipped |
+| `tables` is `*` and the user lost all privileges on the table, so `information_schema.tables` no longer lists it while `pg_class` does | Kept if the table was synced before, with a warning on every sync |
+| Dropped, or removed from `tables` | Deleted |
+| Query of an advanced sync rule that does not return its id columns, or whose tables have no primary key while the rule has no `id_columns` | The sync fails and deletes nothing. The error names the query and the columns |
+| Query of an advanced sync rule that runs and returns no rows | Its documents are deleted |
+| Two tables of the sync are certain to give rows the same document id, with "Deconflicted document ids" off | The sync fails before it reads and deletes nothing |
+
+While the documents of a table are kept, a full sync only deletes in the streams it read completely. Documents from before PostgreSQL saved checkpoints have no `_sync_snapshot` and are [never deleted by a full sync](#deleting-documents). To delete kept documents, drop the table or list the tables to sync in `tables`.
+
+### Document ids
+
+The setting "Deconflicted document ids" (`deconflicted_ids`) chooses between the ids of the last release and ids that no two rows share. It is on for new connectors and off for connectors that exist. Changing it changes document ids and costs one full sync:
+
+- An interrupted full sync from before the change is not continued, because the configuration is part of what a snapshot is resumed for.
+- Incremental syncs fail with `'Deconflicted document ids' is on and no full sync has completed with that setting` and index nothing. A completed full sync stores the setting in `sync_cursor`, and an incremental sync compares it.
+- The next full sync indexes every row under its new id and deletes the documents with the old ids when it completes. Until then the index has both. A table whose documents it keeps, because it can't read the table, keeps the old ids. Documents from before PostgreSQL saved checkpoints keep their old ids too, because they have no `_sync_snapshot`: delete them by hand, or run one full sync before changing the setting so every document has the field.
+
+### Incremental sync
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `cursor_column` | empty | Column that increases whenever a row is inserted or updated, such as `updated_at` or an id from a sequence. Used for every table that has it |
+| `table_cursor_columns` | empty | `table:column` entries, separated by commas, for tables whose cursor column has another name |
+| `cursor_overlap` | 300 | How far below the last synced cursor value an incremental sync starts. Seconds for date and time columns, units of the column for numeric columns, ignored for other types |
+
+A table is read with `WHERE (cursor, key) > (last cursor, last key) ORDER BY cursor, key LIMIT fetch_size` and checkpoints the cursor value and primary key of the last row. Rows that share a cursor value are neither skipped nor read twice. An index on the cursor column and the primary key avoids scanning the table.
+
+A full sync saves the highest cursor value of a table that later rows can pass, before it reads the table. The first incremental sync starts at that value, so it sees the rows that changed while the full sync ran.
+
+Late commits: a transaction can commit a cursor value that is lower than a value an earlier sync already read. With `cursor_overlap` every incremental sync starts that far below the highest value it read. A row is found if it commits while its cursor value is less than `cursor_overlap` below the highest synced value of its table. For a column that is set from the clock this means within `cursor_overlap` seconds after the value was set. Transactions that stay open longer are found by the next full sync. The cost: the rows inside the overlap are read and indexed again by every incremental sync, and with `cursor_overlap: 0` nothing is read twice.
+
+An incremental sync does not see:
+
+- deleted rows, the next full sync deletes their documents
+- rows whose cursor column is `NULL` or did not change with the row
+- changes below a `timestamp` or `date` cursor value that is in the future and at most 14 hours ahead of UTC, until the clock of the writers has passed it, see below
+- tables without a primary key or without a cursor column, which are skipped with a log message
+- advanced sync rules, an incremental sync with advanced rules reads nothing
+
+A cursor value that is saved must be one that later rows pass. A value of a `timestamptz` column is saved if it is at most `now()`. A value of a `timestamp` or `date` column is saved if it is at most the wall clock 14 hours ahead of UTC, because without a time zone the values can be the local time of any place. `NaN` and `Infinity` of a `real`, `double precision` or `numeric` column are never saved. The saved value is the highest one below these limits, in full and incremental syncs. Without this, one row from a clock that runs fast, or with `infinity`, hides every later change of its table.
+
+| Cursor value of a row | Saved as cursor | The row |
+| --- | --- | --- |
+| `infinity` or a date above the limit | Never | Indexed by the full sync, read and indexed again by every incremental sync until the limit has passed it |
+| `NaN`, `Infinity` | Never | Read again by every incremental sync |
+| `-infinity`, `-Infinity` | While the table has no higher value | Indexed by the full sync. A row that gets the value later is not seen by incremental syncs, like every row whose cursor value goes down |
+| `NULL` | Never | Indexed by the full sync, not seen by incremental syncs |
+
+Elasticsearch rejects a document with `NaN` or an infinity in a `real`, `double precision` or `numeric` column, so such a row has no document until the value is a number. A date or timestamp before year 1 or after year 9999, in any column, fails the sync that reads its row with `date value out of range`.
+
+A table without a saved position for its cursor column is read completely in cursor order. This applies to a new table and after the cursor column was changed.
