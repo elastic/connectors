@@ -42,8 +42,9 @@ class ESApi(ESClient):
         self._api_wrapper = TemporaryConnectorApiWrapper(elastic_config)
 
     async def connector_check_in(self, connector_id):
-        return await self._retrier.execute_with_retry(
-            partial(self.client.connector.check_in, connector_id=connector_id)
+        return await self._execute_with_retry(
+            lambda client: client.connector.check_in(connector_id=connector_id),
+            name="check_in",
         )
 
     async def connector_get(self, connector_id, include_deleted=False):
@@ -54,84 +55,85 @@ class ESApi(ESClient):
     async def connector_put(
         self, connector_id, service_type, connector_name, index_name, is_native
     ):
-        return await self._retrier.execute_with_retry(
-            partial(
-                self.client.connector.put,
+        return await self._execute_with_retry(
+            lambda client: client.connector.put(
                 connector_id=connector_id,
                 service_type=service_type,
                 name=connector_name,
                 index_name=index_name,
                 is_native=is_native,
-            )
+            ),
+            name="put",
         )
 
     async def connector_update_scheduling(self, connector_id, scheduling):
-        return await self._retrier.execute_with_retry(
-            partial(
-                self.client.connector.update_scheduling,
+        return await self._execute_with_retry(
+            lambda client: client.connector.update_scheduling(
                 connector_id=connector_id,
                 scheduling=scheduling,
-            )
+            ),
+            name="update_scheduling",
         )
 
     async def connector_update_configuration(self, connector_id, configuration, values):
-        return await self._retrier.execute_with_retry(
-            partial(
-                self.client.connector.update_configuration,
+        return await self._execute_with_retry(
+            lambda client: client.connector.update_configuration(
                 connector_id=connector_id,
                 configuration=configuration,
                 values=values,
-            )
+            ),
+            name="update_configuration",
         )
 
     async def connector_update_filtering_draft_validation(
         self, connector_id, validation_result
     ):
-        return await self._retrier.execute_with_retry(
-            partial(
-                self.client.connector.update_filtering_validation,
+        return await self._execute_with_retry(
+            lambda client: client.connector.update_filtering_validation(
                 connector_id=connector_id,
                 validation=validation_result,
-            )
+            ),
+            name="update_filtering_validation",
         )
 
     async def connector_activate_filtering_draft(self, connector_id):
-        return await self._retrier.execute_with_retry(
-            partial(
-                self.client.connector.update_active_filtering, connector_id=connector_id
-            )
+        return await self._execute_with_retry(
+            lambda client: client.connector.update_active_filtering(
+                connector_id=connector_id
+            ),
+            name="update_active_filtering",
         )
 
     async def connector_sync_job_claim(self, sync_job_id, worker_hostname, sync_cursor):
-        return await self._retrier.execute_with_retry(
-            partial(
-                self.client.connector.sync_job_claim,
+        return await self._execute_with_retry(
+            lambda client: client.connector.sync_job_claim(
                 connector_sync_job_id=sync_job_id,
                 worker_hostname=worker_hostname,
                 sync_cursor=sync_cursor,
-            )
+            ),
+            name="sync_job_claim",
         )
 
     async def connector_sync_job_create(self, connector_id, job_type, trigger_method):
-        return await self._retrier.execute_with_retry(
-            partial(
-                self.client.connector.sync_job_post,
+        return await self._execute_with_retry(
+            lambda client: client.connector.sync_job_post(
                 id=connector_id,
                 job_type=job_type,
                 trigger_method=trigger_method,
-            )
+            ),
+            name="sync_job_post",
         )
 
     async def connector_sync_job_update_stats(
         self, sync_job_id, ingestion_stats, metadata
     ):
-        return await self._retrier.execute_with_retry(
-            partial(
-                self.client.connector.sync_job_update_stats,
+        return await self._execute_with_retry(
+            lambda client: client.connector.sync_job_update_stats(
                 connector_sync_job_id=sync_job_id,
                 body=ingestion_stats,
                 metadata=metadata if metadata else {},
-            )
+            ),
+            name="sync_job_update_stats",
         )
 
     async def close(self):
@@ -182,8 +184,9 @@ class ESIndex(ESClient):
 
     async def fetch_response_by_id(self, doc_id):
         try:
-            resp = await self._retrier.execute_with_retry(
-                partial(self.client.get, index=self.index_name, id=doc_id)
+            resp = await self._execute_with_retry(
+                lambda client: client.get(index=self.index_name, id=doc_id),
+                name="get",
             )
         except ApiError as e:
             logger.error(f"The server returned {e.status_code}")
@@ -196,41 +199,42 @@ class ESIndex(ESClient):
         return resp.body
 
     async def index(self, doc):
-        return await self._retrier.execute_with_retry(
-            partial(self.client.index, index=self.index_name, document=doc)
+        return await self._execute_with_retry(
+            lambda client: client.index(index=self.index_name, document=doc),
+            name="index",
         )
 
     async def clean_index(self):
-        return await self._retrier.execute_with_retry(
-            partial(
-                self.client.delete_by_query,
+        return await self._execute_with_retry(
+            lambda client: client.delete_by_query(
                 index=self.index_name,
                 body={"query": {"match_all": {}}},
                 ignore_unavailable=True,
                 conflicts="proceed",
-            )
+            ),
+            name="delete_by_query",
         )
 
     async def update(self, doc_id, doc, if_seq_no=None, if_primary_term=None):
-        return await self._retrier.execute_with_retry(
-            partial(
-                self.client.update,
+        return await self._execute_with_retry(
+            lambda client: client.update(
                 index=self.index_name,
                 id=doc_id,
                 doc=doc,
                 if_seq_no=if_seq_no,
                 if_primary_term=if_primary_term,
-            )
+            ),
+            name="update",
         )
 
     async def update_by_script(self, doc_id, script):
-        return await self._retrier.execute_with_retry(
-            partial(
-                self.client.update,
+        return await self._execute_with_retry(
+            lambda client: client.update(
                 index=self.index_name,
                 id=doc_id,
                 script=script,
-            )
+            ),
+            name="update",
         )
 
     async def get_all_docs(self, query=None, sort=None, page_size=DEFAULT_PAGE_SIZE):
@@ -252,9 +256,8 @@ class ESIndex(ESClient):
 
         while True:
             try:
-                resp = await self._retrier.execute_with_retry(
-                    partial(
-                        self.client.search,
+                resp = await self._execute_with_retry(
+                    lambda client, offset=offset: client.search(
                         index=self.index_name,
                         query=query,
                         sort=sort,
@@ -262,7 +265,8 @@ class ESIndex(ESClient):
                         size=page_size,
                         expand_wildcards="hidden",
                         seq_no_primary_term=True,
-                    )
+                    ),
+                    name="search",
                 )
             except ApiError as e:
                 logger.error(
