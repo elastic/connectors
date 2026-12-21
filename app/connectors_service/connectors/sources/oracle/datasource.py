@@ -5,7 +5,6 @@
 #
 
 from asyncpg.exceptions._base import InternalClientError
-from connectors_sdk.source import BaseDataSource
 from connectors_sdk.utils import iso_utc
 from sqlalchemy.exc import ProgrammingError
 
@@ -13,9 +12,16 @@ from connectors.sources.oracle.client import OracleClient
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    ID_ANY,
+    ID_NUMBER,
+    Row,
+    SqlDocumentIds,
     check_fetch_size,
+    document_id_configuration,
     map_column_names,
 )
+
+NUMERIC_TYPES = ("NUMBER", "FLOAT", "BINARY_FLOAT", "BINARY_DOUBLE")
 
 DEFAULT_PROTOCOL = "TCP"
 DEFAULT_ORACLE_HOME = ""
@@ -23,8 +29,10 @@ SID = "sid"
 SERVICE_NAME = "service_name"
 
 
-class OracleDataSource(BaseDataSource):
+class OracleDataSource(SqlDocumentIds):
     """Oracle Database"""
+
+    _id_suffix = "_"
 
     name = "Oracle Database"
     service_type = "oracle"
@@ -167,6 +175,7 @@ class OracleDataSource(BaseDataSource):
                 "type": "str",
                 "ui_restrictions": ["advanced"],
             },
+            **document_id_configuration(order=14),
         }
 
     async def validate_config(self):
@@ -201,8 +210,10 @@ class OracleDataSource(BaseDataSource):
             if row_count > 0:
                 # Query to get the table's primary key
                 self._logger.debug(f"Total {row_count} rows found in table '{table}'")
-                keys = await self.oracle_client.get_table_primary_key(table=table)
-                keys = map_column_names(column_names=keys, tables=[table])
+                key_columns = await self.oracle_client.get_table_primary_key(
+                    table=table
+                )
+                keys = map_column_names(column_names=key_columns, tables=[table])
                 if keys:
                     try:
                         last_update_time = (
@@ -215,21 +226,20 @@ class OracleDataSource(BaseDataSource):
                             f"Unable to fetch last updated time for table '{table}'; error: {e}"
                         )
                         last_update_time = None
+                    if len(keys) > 1:
+                        await self._warn_ambiguous_key(
+                            table, self._key_id_values, key_columns
+                        )
                     streamer = self.oracle_client.data_streamer(table=table)
-                    column_names = await anext(streamer)
+                    columns = await anext(streamer)
                     column_names = map_column_names(
-                        column_names=column_names, tables=[table]
+                        column_names=columns, tables=[table]
                     )
                     async for row in streamer:
-                        row = dict(zip(column_names, row, strict=True))
-                        keys_value = ""
-                        for key in keys:
-                            keys_value += (
-                                f"{row.get(key)}_" if row.get(key) is not None else ""
-                            )
+                        row = Row(column_names, columns, row)
                         row.update(
                             {
-                                "_id": f"{self.database}_{table}_{keys_value}",
+                                "_id": self._doc_id(table, row, keys, key_columns),
                                 "_timestamp": last_update_time or iso_utc(),
                                 "Database": self.database,
                                 "Table": table,
@@ -248,16 +258,37 @@ class OracleDataSource(BaseDataSource):
             )
             raise
 
+    def _id_names(self):
+        return [self.database]
+
+    def _doc_id(self, table, row, key_names, key_columns=None):
+        if self._deconflicted_ids:
+            return self._deconflicted_id([table], row, key_names, key_columns)
+        keys_value = "".join(
+            f"{value}_" for key in key_names if (value := row.get(key)) is not None
+        )
+        return f"{self.database}_{table}_{keys_value}"
+
+    async def _key_id_values(self, table):
+        types = await self.oracle_client.get_table_primary_key_types(table)
+        return [
+            ID_NUMBER if types.get(column) in NUMERIC_TYPES else ID_ANY
+            for column in await self.oracle_client.get_table_primary_key(table)
+        ]
+
     async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Executes the logic to fetch databases, tables and rows in async manner.
 
         Yields:
             dictionary: Row dictionary containing meta-data of the row.
         """
-        table_count = 0
-        async for table in self.oracle_client.get_tables_to_fetch():
-            table_count += 1
+        tables = [table async for table in self.oracle_client.get_tables_to_fetch()]
+        await self._check_table_ids(
+            {table: f"{self.database}_{table}" for table in tables},
+            self._key_id_values,
+        )
+        for table in tables:
             async for row in self.fetch_documents(table=table):
                 yield row, None
-        if table_count < 1:
+        if not tables:
             self._logger.warning(f"Fetched 0 tables for the database '{self.database}'")

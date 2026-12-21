@@ -58,9 +58,18 @@ from connectors.sources.postgresql import (
     PostgreSQLQueries,
 )
 from connectors.sources.postgresql.client import TableSnapshot
-from connectors.sources.shared.database.generic_database import QueryIdColumnsError
+from connectors.sources.postgresql.datasource import id_values
+from connectors.sources.shared.database.generic_database import (
+    DocumentIdCollisionError,
+    QueryIdColumnsError,
+)
 from tests.commons import AsyncIterator
-from tests.sources.support import create_source
+from tests.sources.support import create_source as create_source_with_defaults
+
+
+def create_source(klass, **extras):
+    return create_source_with_defaults(klass, **({"deconflicted_ids": False} | extras))
+
 
 ADVANCED_SNIPPET = "advanced_snippet"
 POSTGRESQL_CONNECTION_STRING = (
@@ -1853,6 +1862,141 @@ async def test_advanced_rules_statement_timeout_configuration(configured, expect
         advanced_rules_statement_timeout=configured,
     ) as source:
         assert source.postgresql_client.advanced_rules_statement_timeout == expected
+
+
+def mock_keys(client, keys):
+    """`keys` maps a table to the name and (type, type category) of its key columns."""
+    client.get_table_primary_key = AsyncMock(
+        side_effect=lambda table: list(keys[table])
+    )
+    client.get_table_primary_key_types = AsyncMock(
+        side_effect=lambda table: dict(keys[table])
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_docs_refuses_tables_whose_rows_can_get_the_same_id():
+    async with create_postgresql_source() as source:
+        client = source.postgresql_client
+        client.get_tables_to_fetch = Mock(
+            return_value=AsyncIterator(["orders", "orders_2024", "users"])
+        )
+        mock_keys(
+            client,
+            {
+                "orders": {"year": ("integer", "N"), "number": ("integer", "N")},
+                "orders_2024": {"id": ("bigint", "N")},
+            },
+        )
+        client.data_streamer = Mock()
+
+        with pytest.raises(DocumentIdCollisionError) as error:
+            async for _ in source.get_docs():
+                pass
+
+    assert "table 'orders' and table 'orders_2024'" in str(error.value)
+    assert "'xe_public_orders_2024_1'" in str(error.value)
+    client.data_streamer.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "keys",
+    [
+        pytest.param(
+            {
+                "orders": {"year": ("integer", "N"), "number": ("integer", "N")},
+                "orders_archive": {"id": ("integer", "N")},
+            },
+            id="name-part-is-no-integer",
+        ),
+        pytest.param(
+            {
+                "orders": {"day": ("date", "D"), "number": ("integer", "N")},
+                "orders_archive": {"id": ("integer", "N")},
+            },
+            id="name-part-is-no-date",
+        ),
+        pytest.param(
+            {
+                "orders": {"code": ("character varying(3)", "S"), "n": ("uuid", "U")},
+                "orders_abc": {"id": ("integer", "N")},
+            },
+            id="integer-is-no-uuid",
+        ),
+        pytest.param(
+            {
+                "orders": {},
+                "orders_2024": {"id": ("integer", "N")},
+            },
+            id="table-without-key-is-not-synced",
+        ),
+    ],
+)
+async def test_get_docs_syncs_tables_whose_ids_differ(keys):
+    async with create_postgresql_source() as source:
+        client = source.postgresql_client
+        client.get_tables_to_fetch = Mock(return_value=AsyncIterator(list(keys)))
+        mock_keys(client, keys)
+        source.fetch_documents_from_table = Mock(
+            side_effect=lambda table: AsyncIterator([{"_id": table}])
+        )
+
+        docs = [doc async for doc, _ in source.get_docs()]
+
+    assert docs == [{"_id": table} for table in keys]
+
+
+@pytest.mark.parametrize(
+    "type_, category, text, expected",
+    [
+        ("integer", "N", "2024", True),
+        ("integer", "N", "archive", False),
+        ("numeric(10,2)", "N", "1.50", True),
+        ("numeric(10,2)", "N", "archive", False),
+        ("boolean", "B", "True", True),
+        ("timestamp with time zone", "D", "2024-01-01 00:00:00+00:00", True),
+        ("timestamp with time zone", "D", "archive", False),
+        ("character(2)", "S", "abc", False),
+        ("text", "S", "archive", True),
+        ("integer[]", "A", "archive", True),
+        ("some_domain", "N", "archive", True),
+    ],
+)
+def test_id_values_of_a_key_column_type(type_, category, text, expected):
+    assert id_values(type_, category).can_be(text) is expected
+
+
+@pytest.mark.asyncio
+async def test_get_docs_refuses_queries_whose_rows_can_get_the_same_id():
+    async with create_postgresql_source() as source:
+        mock_keys(
+            source.postgresql_client,
+            {"orders": {"year": ("integer", "N"), "number": ("integer", "N")}},
+        )
+        source.fetch_documents_from_query = Mock()
+        filtering = Filter(
+            {
+                ADVANCED_SNIPPET: {
+                    "value": [
+                        {"tables": ["orders"], "query": "SELECT * FROM orders"},
+                        {
+                            "tables": ["orders", "shipments"],
+                            "query": "SELECT * FROM orders, shipments",
+                            "id_columns": ["id"],
+                        },
+                    ]
+                }
+            }
+        )
+
+        with pytest.raises(DocumentIdCollisionError) as error:
+            async for _ in source.get_docs(filtering):
+                pass
+
+    assert "the query on orders and the query on orders, shipments" in str(error.value)
+    assert "'xe_public_orders_shipments_1'" in str(error.value)
+    source.fetch_documents_from_query.assert_not_called()
 
 
 @pytest.mark.asyncio

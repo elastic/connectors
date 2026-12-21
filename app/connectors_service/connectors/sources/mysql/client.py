@@ -160,6 +160,19 @@ class MySQLClient:
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
+    async def get_primary_key_column_types(self, table):
+        async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
+            await cursor.execute(
+                f"SELECT COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = '{self.database}' AND TABLE_NAME = '{table}' AND COLUMN_KEY = 'PRI'"
+            )
+
+            return {name: type_.lower() for name, type_ in await cursor.fetchall()}
+
+    @retryable(
+        retries=RETRIES,
+        interval=RETRY_INTERVAL,
+        strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
+    )
     async def get_last_update_time(self, table):
         async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
             await cursor.execute(
@@ -311,11 +324,11 @@ class MySQLClient:
                 self.connection.close()
 
 
-def row2doc(row, column_names, primary_key_columns, table, timestamp):
+def row2doc(row, column_names, primary_key_columns, table, timestamp, make_id=None):
     row = dict(zip(column_names, row, strict=True))
     row.update(
         {
-            "_id": generate_id(table, row, primary_key_columns),
+            "_id": (make_id or generate_id)(table, row, primary_key_columns),
             "_timestamp": timestamp or iso_utc(),
             "Table": table,
         }

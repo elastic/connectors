@@ -31,6 +31,20 @@ class PostgreSQLQueries(Queries):
             f"ORDER BY array_position(i.indkey, a.attnum)"
         )
 
+    def table_primary_key_types(self, **kwargs):
+        """Query to get name, type and type category of the primary key columns"""
+        return (
+            f"SELECT a.attname, format_type(a.atttypid, a.atttypmod), CAST(ty.typcategory AS text) "
+            f"FROM pg_index i "
+            f"JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
+            f"JOIN pg_type ty ON ty.oid = a.atttypid "
+            f"JOIN pg_class t ON t.oid = i.indrelid "
+            f"JOIN pg_constraint c ON c.conindid = i.indexrelid "
+            f"""WHERE i.indrelid = '"{kwargs["schema"]}"."{kwargs["table"]}"'::regclass """
+            f"AND t.relkind = 'r' "
+            f"AND c.contype = 'p'"
+        )
+
     def table_data(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Query to get one page of the table in primary key order, starting after a given key"""
         columns = ", ".join(f'"{column}"' for column in kwargs["columns"])

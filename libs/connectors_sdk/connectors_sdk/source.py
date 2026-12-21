@@ -458,6 +458,16 @@ class BaseDataSource:
         raise NotImplementedError
 
     @classmethod
+    def existing_connector_values(cls):
+        """Values by field for a connector whose stored configuration lacks the field.
+
+        A field that is added to the default configuration reaches the connectors that exist
+        with its default value. A source lists the fields here whose default would change what
+        such a connector already synced.
+        """
+        return {}
+
+    @classmethod
     def basic_rules_validators(cls):
         """Return default basic rule validators.
 
