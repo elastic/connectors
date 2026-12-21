@@ -293,6 +293,8 @@ class TransientElasticsearchRetrier:
                 if retry >= self._max_retries:
                     raise
 
+            if not self._keep_retrying:
+                break
             await self._sleep(retry)
 
         msg = "Retry operation was interrupted"

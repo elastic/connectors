@@ -474,6 +474,18 @@ class TestTransientElasticsearchRetrier:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(retrying, timeout=1)
 
+    @pytest.mark.asyncio
+    async def test_stop_during_request_does_not_start_a_new_wait(self):
+        retrier = TransientElasticsearchRetrier(self.logger_mock, 5, 60)
+
+        async def _func():
+            retrier.stop()
+            msg = "refused"
+            raise elasticsearch.ConnectionError(msg)
+
+        with pytest.raises(RetryInterruptedError):
+            await asyncio.wait_for(retrier.execute_with_retry(_func), timeout=1)
+
 
 @pytest.mark.asyncio
 async def test_stop_waiting_stops_the_retries():
