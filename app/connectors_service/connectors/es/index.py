@@ -161,6 +161,10 @@ class ESIndex(ESClient):
         self.index_name = index_name
         self.elastic_config = elastic_config
 
+    def stop_waiting(self):
+        super().stop_waiting()
+        self.api.stop_waiting()
+
     async def close(self):
         await self.api.close()
         await super().close()
