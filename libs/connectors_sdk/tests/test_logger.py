@@ -245,3 +245,9 @@ def test_colored_logging_with_filebeat():
         assert len(logs) == 5
         for log in logs:
             assert not log.startswith("\x1b")
+
+
+def test_color_formatter_can_disable_color():
+    formatter = ColorFormatter("FMWK", color=False)
+    record = logging.LogRecord("connectors", logging.INFO, "test", 1, "hello", (), None)
+    assert "\x1b[" not in formatter.format(record)
