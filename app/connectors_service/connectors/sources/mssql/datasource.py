@@ -4,6 +4,8 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 
+from collections.abc import AsyncGenerator
+
 from asyncpg.exceptions._base import InternalClientError
 from connectors_sdk.source import BaseDataSource
 from connectors_sdk.utils import iso_utc
@@ -146,7 +148,7 @@ class MSSQLDataSource(BaseDataSource):
         return [MSSQLAdvancedRulesValidator(self)]
 
     async def close(self):
-        self.mssql_client.close()
+        await self.mssql_client.aclose()
 
     async def ping(self):
         """Verify the connection with the database-server configured by user"""
@@ -189,21 +191,27 @@ class MSSQLDataSource(BaseDataSource):
             streamer = self.mssql_client.data_streamer(table=tables[0])
         else:
             streamer = self.mssql_client.data_streamer(query=query)
-        raw_column_names = await anext(streamer)
-        returned = {column.lower() for column in raw_column_names}
-        missing = {
-            column for column in primary_key_columns if column.lower() not in returned
-        }
-        if missing:
-            raise QueryIdColumnsError.not_returned(tables, query, missing)
+        try:
+            raw_column_names = await anext(streamer)
+            returned = {column.lower() for column in raw_column_names}
+            missing = {
+                column
+                for column in primary_key_columns
+                if column.lower() not in returned
+            }
+            if missing:
+                raise QueryIdColumnsError.not_returned(tables, query, missing)
 
-        column_names = map_column_names(
-            column_names=raw_column_names, schema=self.schema, tables=tables
-        )
+            column_names = map_column_names(
+                column_names=raw_column_names, schema=self.schema, tables=tables
+            )
 
-        async for row in streamer:
-            row = dict(zip(column_names, row, strict=True))
-            yield row
+            async for row in streamer:
+                row = dict(zip(column_names, row, strict=True))
+                yield row
+        finally:
+            if isinstance(streamer, AsyncGenerator):
+                await streamer.aclose()
 
     async def fetch_documents_from_table(self, table):
         """Fetches all the table entries and format them in Elasticsearch documents

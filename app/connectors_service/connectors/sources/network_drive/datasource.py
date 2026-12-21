@@ -5,6 +5,7 @@
 #
 import asyncio
 import csv
+import threading
 from collections import deque
 from functools import cached_property, partial
 
@@ -28,12 +29,14 @@ from connectors.access_control import (
     prefix_identity,
 )
 from connectors.sources.network_drive.netdrive import (
+    DEFAULT_SMB_TIMEOUT,
     MAX_CHUNK_SIZE,
     NetworkDriveAdvancedRulesValidator,
     SecurityInfo,
     SMBSession,
     smbclient,
 )
+from connectors.sources.shared.blocking import BlockingThread
 from connectors.utils import (
     RetryStrategy,
     retryable,
@@ -75,8 +78,15 @@ class NASDataSource(BaseDataSource):
         self.drive_path = self.configuration["drive_path"]
         self.drive_type = self.configuration["drive_type"]
         self.identity_mappings = self.configuration["identity_mappings"]
-        self.security_info = SecurityInfo(self.username, self.password, self.server_ip)
+        self.connection_timeout = DEFAULT_SMB_TIMEOUT
+        self.security_info = SecurityInfo(
+            self.username,
+            self.password,
+            self.server_ip,
+            timeout=self.connection_timeout,
+        )
         self._connection_cache = {}
+        self._worker = BlockingThread("network-drive", max_outstanding=1)
 
     def advanced_rules_validators(self):
         return [NetworkDriveAdvancedRulesValidator(self)]
@@ -89,6 +99,7 @@ class NASDataSource(BaseDataSource):
             self.password,
             self.port,
             self._connection_cache,
+            connection_timeout=self.connection_timeout,
         )
 
     @classmethod
@@ -203,6 +214,7 @@ class NASDataSource(BaseDataSource):
                 username=self.username,
                 password=self.password,
                 port=self.port,
+                connection_timeout=self.connection_timeout,
                 connection_cache=self._connection_cache,
             )
         )
@@ -217,13 +229,13 @@ class NASDataSource(BaseDataSource):
         # Retry one directory at a time: retrying the whole traversal would start
         # over from the top folder and yield every file found so far again.
         try:
-            return await asyncio.to_thread(self._list_directory, path)
+            return await self._worker.run(self._list_directory, path)
         except SMBConnectionClosed as exception:
             self._logger.exception(
                 f"Connection got closed. Error {exception}. Registering new session"
             )
             try:
-                await asyncio.to_thread(self.smb_connection.create_connection)
+                await self._worker.run(self.smb_connection.create_connection)
             except (SMBOSError, SMBException) as reconnect_error:
                 # The callers skip a folder on any other SMB error. Keep this a
                 # closed connection, so it is retried and then fails the sync.
@@ -362,24 +374,80 @@ class NASDataSource(BaseDataSource):
     async def ping(self):
         """Verify the connection with Network Drive"""
         if self.smb_connection.session is None:
-            await asyncio.to_thread(self.smb_connection.create_connection)
+            await self._worker.run(self.smb_connection.create_connection)
 
         self._logger.info("Successfully connected to the Network Drive")
 
-    async def close(self):
-        """Close all the open smb sessions"""
-        if self.smb_connection.session is None:
+    def _abort_connections(self):
+        for connection in list(self._connection_cache.values()):
+            disconnect = getattr(connection, "disconnect", None)
+            if callable(disconnect):
+                try:
+                    disconnect(close=False)
+                except Exception as error:
+                    self._logger.debug(f"Failed to abort SMB connection: {error}")
+
+    def _delete_session(self):
+        has_smb_connection = "smb_connection" in self.__dict__
+        if (
+            not (has_smb_connection and self.smb_connection.session is not None)
+            and not self._connection_cache
+        ):
             return
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(
-            executor=None,
-            func=partial(
-                smbclient.delete_session,
+        try:
+            smbclient.delete_session(
                 server=self.server_ip,
                 port=self.port,
                 connection_cache=self._connection_cache,
-            ),
+            )
+        except Exception as error:
+            self._logger.debug(f"Failed to delete SMB session: {error}")
+        finally:
+            if has_smb_connection:
+                self.smb_connection.session = None
+
+    async def close(self):
+        """Close all the open smb sessions"""
+        needs_cleanup = (
+            self._worker.is_busy
+            or (
+                "smb_connection" in self.__dict__
+                and self.smb_connection.session is not None
+            )
+            or bool(self._connection_cache)
         )
+        await self._worker.aclose(
+            cleanup=self._delete_session if needs_cleanup else None,
+            abort=self._abort_connections if needs_cleanup else None,
+        )
+
+    def _open_file(self, path, cancelled):
+        context = smbclient.open_file(
+            path=path,
+            encoding="utf-8",
+            errors="ignore",
+            mode="rb",
+            username=self.username,
+            password=self.password,
+            port=self.port,
+            connection_timeout=self.connection_timeout,
+            connection_cache=self._connection_cache,
+        )
+        try:
+            file = context.__enter__()
+        except BaseException:
+            self._close_file(context)
+            raise
+        if cancelled.is_set():
+            self._close_file(context)
+            return None, None
+        return context, file
+
+    def _close_file(self, context):
+        try:
+            context.__exit__(None, None, None)
+        except Exception as error:
+            self._logger.debug(f"Failed to close SMB file handle: {error}")
 
     async def fetch_file_content(self, path):
         """Fetches the file content from the given drive path
@@ -388,25 +456,27 @@ class NASDataSource(BaseDataSource):
             path (str): The file path of the file on the Network Drive
         """
         self._logger.debug(f"Fetching the contents of file on path: {path}")
+        cancelled = threading.Event()
+        context = None
         try:
-            with smbclient.open_file(
-                path=path,
-                encoding="utf-8",
-                errors="ignore",
-                mode="rb",
-                username=self.username,
-                password=self.password,
-                port=self.port,
-                connection_cache=self._connection_cache,
-            ) as file:
-                chunk = True
-                while chunk:
-                    chunk = file.read(MAX_CHUNK_SIZE) or b""
-                    yield chunk  # noqa: ASYNC119
+            context, file = await self._worker.run(self._open_file, path, cancelled)
+            if file is None:
+                return
+            while True:
+                chunk = await self._worker.run(file.read, MAX_CHUNK_SIZE)
+                if not chunk:
+                    break
+                yield chunk
         except SMBOSError as error:
             self._logger.error(
                 f"Cannot read the contents of file on path:{path}. Error {error}"
             )
+        except BaseException:
+            cancelled.set()
+            raise
+        finally:
+            if context is not None:
+                await self._worker.close_resource(partial(self._close_file, context))
 
     async def get_content(self, file, timestamp=None, doit=None):
         """Get the content for a given file
@@ -462,6 +532,7 @@ class NASDataSource(BaseDataSource):
                 username=self.username,
                 password=self.password,
                 port=self.port,
+                connection_timeout=self.connection_timeout,
                 connection_cache=self._connection_cache,
             ) as file:
                 descriptor = self.security_info.get_descriptor(
@@ -559,7 +630,7 @@ class NASDataSource(BaseDataSource):
                     f"Fetching all groups and users from configured file path '{self.identity_mappings}'"
                 )
 
-                for user in self.read_user_info_csv():
+                for user in await asyncio.to_thread(self.read_user_info_csv):
                     yield await self._user_access_control_doc(
                         user=user["name"],
                         sid=user["user_sid"],
@@ -598,7 +669,7 @@ class NASDataSource(BaseDataSource):
         allow_permissions = []
         deny_permissions = []
         if file_type == "file":
-            list_permissions = await asyncio.to_thread(
+            list_permissions = await self._worker.run(
                 self.list_file_permission,
                 file_path=file_path,
                 file_type="file",
@@ -606,7 +677,7 @@ class NASDataSource(BaseDataSource):
                 access=FilePipePrinterAccessMask.READ_CONTROL,
             )
         else:
-            list_permissions = await asyncio.to_thread(
+            list_permissions = await self._worker.run(
                 self.list_file_permission,
                 file_path=file_path,
                 file_type="dir",
@@ -652,7 +723,7 @@ class NASDataSource(BaseDataSource):
             dictionary: Dictionary containing the Network Drive files and folders as documents
         """
         if self.smb_connection.session is None:
-            await asyncio.to_thread(self.smb_connection.create_connection)
+            await self._worker.run(self.smb_connection.create_connection)
 
         if filtering and filtering.has_advanced_rules():
             advanced_rules = filtering.get_advanced_rules()

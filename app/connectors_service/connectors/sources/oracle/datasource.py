@@ -4,6 +4,8 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 
+from collections.abc import AsyncGenerator
+
 from asyncpg.exceptions._base import InternalClientError
 from connectors_sdk.source import BaseDataSource
 from connectors_sdk.utils import iso_utc
@@ -168,7 +170,7 @@ class OracleDataSource(BaseDataSource):
         }
 
     async def close(self):
-        self.oracle_client.close()
+        await self.oracle_client.aclose()
 
     async def ping(self):
         """Verify the connection with the database-server configured by user"""
@@ -210,26 +212,32 @@ class OracleDataSource(BaseDataSource):
                         )
                         last_update_time = None
                     streamer = self.oracle_client.data_streamer(table=table)
-                    column_names = await anext(streamer)
-                    column_names = map_column_names(
-                        column_names=column_names, tables=[table]
-                    )
-                    async for row in streamer:
-                        row = dict(zip(column_names, row, strict=True))
-                        keys_value = ""
-                        for key in keys:
-                            keys_value += (
-                                f"{row.get(key)}_" if row.get(key) is not None else ""
-                            )
-                        row.update(
-                            {
-                                "_id": f"{self.database}_{table}_{keys_value}",
-                                "_timestamp": last_update_time or iso_utc(),
-                                "Database": self.database,
-                                "Table": table,
-                            }
+                    try:
+                        column_names = await anext(streamer)
+                        column_names = map_column_names(
+                            column_names=column_names, tables=[table]
                         )
-                        yield self.serialize(doc=row)
+                        async for row in streamer:
+                            row = dict(zip(column_names, row, strict=True))
+                            keys_value = ""
+                            for key in keys:
+                                keys_value += (
+                                    f"{row.get(key)}_"
+                                    if row.get(key) is not None
+                                    else ""
+                                )
+                            row.update(
+                                {
+                                    "_id": f"{self.database}_{table}_{keys_value}",
+                                    "_timestamp": last_update_time or iso_utc(),
+                                    "Database": self.database,
+                                    "Table": table,
+                                }
+                            )
+                            yield self.serialize(doc=row)
+                    finally:
+                        if isinstance(streamer, AsyncGenerator):
+                            await streamer.aclose()
                 else:
                     self._logger.warning(
                         f"Skipping '{table}' table from database '{self.database}' since no primary key is associated with it. Assign a primary key to the table to index it in the next sync interval."
