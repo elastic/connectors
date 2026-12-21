@@ -265,6 +265,20 @@ class TestESClient:
         node = list(es_client.client.transport.node_pool.all())[0]
         assert es_client._http_compress is True
         assert node.config.http_compress is True
+        assert node.config.http_compress_level == 1
+
+    def test_http_compress_level_can_be_configured(self):
+        es_client = ESClient({**BASIC_CONFIG, "http_compress_level": 6})
+
+        node = list(es_client.client.transport.node_pool.all())[0]
+        assert node.config.http_compress is True
+        assert node.config.http_compress_level == 6
+
+    def test_http_compress_level_none_uses_default(self):
+        es_client = ESClient({**BASIC_CONFIG, "http_compress_level": None})
+
+        node = list(es_client.client.transport.node_pool.all())[0]
+        assert node.config.http_compress_level == 1
 
     def test_http_compress_can_be_disabled(self):
         es_client = ESClient({**BASIC_CONFIG, "http_compress": False})
@@ -272,6 +286,7 @@ class TestESClient:
         node = list(es_client.client.transport.node_pool.all())[0]
         assert es_client._http_compress is False
         assert node.config.http_compress is False
+        assert node.config.http_compress_level is None
 
     @pytest.mark.parametrize(
         "status, message, body",
@@ -357,6 +372,7 @@ class TestESClient:
         assert compressed_client in es_client._retired_clients
         es_ctor.assert_called_once()
         assert es_ctor.call_args.kwargs["http_compress"] is False
+        assert "http_compress_level" not in es_ctor.call_args.kwargs
         assert es_ctor.call_args.kwargs["headers"]["X-Custom"] == "val"
         assert compressed_client.index.await_count == 1
         assert uncompressed_client.index.await_count == 2

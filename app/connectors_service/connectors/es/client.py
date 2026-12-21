@@ -28,6 +28,7 @@ from connectors.config import (
     DEFAULT_ELASTICSEARCH_BACKOFF_MULTIPLIER,
     DEFAULT_ELASTICSEARCH_HOST,
     DEFAULT_ELASTICSEARCH_HTTP_COMPRESS,
+    DEFAULT_ELASTICSEARCH_HTTP_COMPRESS_LEVEL,
     DEFAULT_ELASTICSEARCH_INITIAL_BACKOFF_DURATION,
     DEFAULT_ELASTICSEARCH_MAX_RETRIES,
     DEFAULT_ELASTICSEARCH_MAX_WAIT_DURATION,
@@ -128,6 +129,14 @@ class ESClient:
         if http_compress is None:
             http_compress = DEFAULT_ELASTICSEARCH_HTTP_COMPRESS
 
+        http_compress_level = config.get(
+            "http_compress_level", DEFAULT_ELASTICSEARCH_HTTP_COMPRESS_LEVEL
+        )
+        if http_compress_level is None:
+            http_compress_level = DEFAULT_ELASTICSEARCH_HTTP_COMPRESS_LEVEL
+        elif isinstance(http_compress_level, str):
+            http_compress_level = int(http_compress_level)
+
         options = {
             "hosts": [self.host],
             "request_timeout": config.get(
@@ -138,6 +147,8 @@ class ESClient:
             ),
             "http_compress": bool(http_compress),
         }
+        if options["http_compress"]:
+            options["http_compress_level"] = http_compress_level
         logger.debug(f"Initial Elasticsearch node configuration is {self.host}")
 
         if "api_key" in config:
@@ -205,13 +216,13 @@ class ESClient:
                 "Elasticsearch rejected gzip-compressed HTTP request "
                 f"(status {error.status_code}); falling back to uncompressed HTTP requests"
             )
-            new_client = AsyncElasticsearch(
-                **{
-                    **self._client_options,
-                    "headers": dict(self._client_options["headers"]),
-                    "http_compress": False,
-                }
-            )
+            fallback_options = {
+                **self._client_options,
+                "headers": dict(self._client_options["headers"]),
+                "http_compress": False,
+            }
+            fallback_options.pop("http_compress_level", None)
+            new_client = AsyncElasticsearch(**fallback_options)
             self._http_compress = False
             self._retired_clients.append(self.client)
             self.client = new_client
