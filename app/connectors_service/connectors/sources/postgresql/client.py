@@ -94,6 +94,8 @@ class PostgreSQLClient:
         self.ssl_ca = ssl_ca
         self.queries = PostgreSQLQueries()
         self._table_snapshots = []
+        self._stream_connections = []
+        self._table_key_types = {}
         self.connection_pool = None
         self.connection = None
         self._logger = logger_
@@ -149,10 +151,13 @@ class PostgreSQLClient:
             await asyncio.shield(connection.close())
 
     async def close(self):
-        # A sync that is stopped does not get to end the snapshot of the table it reads, and disposing the engine leaves its connection open.
+        # A sync that is stopped does not get to end an open snapshot or query stream, and disposing the engine leaves checked-out connections open.
         for snapshot in self._table_snapshots:
             await snapshot.close()
         self._table_snapshots = []
+        for stream in self._stream_connections:
+            await stream.close()
+        self._stream_connections = []
         if "engine" in self.__dict__:
             await self.engine.dispose()
 
@@ -207,9 +212,9 @@ class PostgreSQLClient:
                 yield table
 
     async def get_table_primary_key(self, table):
-        primary_keys = [
-            key
-            async for [key] in fetch(
+        rows = [
+            row
+            async for row in fetch(
                 cursor_func=partial(
                     self.get_cursor,
                     self.queries.table_primary_key(
@@ -221,6 +226,11 @@ class PostgreSQLClient:
                 retry_count=self.retry_count,
             )
         ]
+        primary_keys = [row[0] for row in rows]
+        if rows and len(rows[0]) >= 3:
+            self._table_key_types[table] = [None if row[2] else row[1] for row in rows]
+        else:
+            self._table_key_types.pop(table, None)
 
         self._logger.debug(f"Found primary keys for table '{table}': {primary_keys}")
 
@@ -235,7 +245,12 @@ class PostgreSQLClient:
         )(func)
 
     async def data_streamer(
-        self, table=None, query=None, order_by_columns=None, snapshot=None
+        self,
+        table=None,
+        query=None,
+        order_by_columns=None,
+        snapshot=None,
+        key_types=None,
     ):
         """Streams a table in primary key order, or the result of a query.
 
@@ -244,13 +259,14 @@ class PostgreSQLClient:
             query (str): Query.
             order_by_columns (list): Primary key columns of the table.
             snapshot (TableSnapshot): Snapshot of the database to read every page of the table in.
+            key_types (list): Optional per-key PostgreSQL type names for text-cast keyset continuation.
 
         Yields:
             list: It will first yield the column names, then data in each row
         """
         if query is None:
             self._logger.debug(f"Streaming records from database for table '{table}'")
-            rows = self._table_rows(table, order_by_columns, snapshot)
+            rows = self._table_rows(table, order_by_columns, snapshot, key_types)
             source = f"from table '{table}'"
         else:
             self._logger.debug(f"Streaming records from database using query: {query}")
@@ -267,30 +283,55 @@ class PostgreSQLClient:
             await rows.aclose()
         self._logger.info(f"Found {record_count} records {source}")
 
-    async def _table_rows(self, table, primary_key_columns, snapshot=None):
+    async def _table_rows(
+        self, table, primary_key_columns, snapshot=None, key_types=None
+    ):
+        resolved_key_types = key_types
+        if resolved_key_types is None:
+            cached = self._table_key_types.get(table)
+            if cached is not None and len(cached) == len(primary_key_columns):
+                resolved_key_types = cached
+        cast_positions = (
+            [i for i, key_type in enumerate(resolved_key_types) if key_type is not None]
+            if resolved_key_types
+            else []
+        )
+        extra_count = len(cast_positions)
+        cast_slot = {pk_idx: slot for slot, pk_idx in enumerate(cast_positions)}
+
         last_key = None
         while True:
             column_names, rows = await self._table_page(  # pyright: ignore
-                table, primary_key_columns, last_key, snapshot
+                table, primary_key_columns, last_key, snapshot, resolved_key_types
             )
+            table_columns = column_names[:-extra_count] if extra_count else column_names
             if last_key is None:
-                yield column_names
+                yield table_columns
             for row in rows:
-                yield row
+                yield row[:-extra_count] if extra_count else row
 
             if not rows or len(rows) < self.fetch_size:
                 return
-            key_positions = [column_names.index(key) for key in primary_key_columns]
-            last_key = [rows[-1][position] for position in key_positions]
+            last_row = rows[-1]
+            key_positions = [table_columns.index(key) for key in primary_key_columns]
+            last_key = [
+                last_row[-extra_count + cast_slot[idx]]
+                if idx in cast_slot
+                else last_row[position]
+                for idx, position in enumerate(key_positions)
+            ]
             await asyncio.sleep(0)
 
-    async def _table_page(self, table, primary_key_columns, last_key, snapshot=None):
+    async def _table_page(
+        self, table, primary_key_columns, last_key, snapshot=None, key_types=None
+    ):
         query = self.queries.table_data(
             schema=self.schema,
             table=table,
             columns=primary_key_columns,
             limit=self.fetch_size,
             after_key=last_key is not None,
+            key_types=key_types,
         )
         parameters = self.queries.table_data_parameters(last_key or [])
         return await self._snapshot_page(query, parameters, snapshot)
@@ -358,6 +399,10 @@ class PostgreSQLClient:
         async def _open():
             connection = await self._connect()
             try:
+                # The transaction is idle while yielded rows are indexed downstream.
+                await connection.execute(
+                    text("SET LOCAL idle_in_transaction_session_timeout = 0")
+                )
                 result = await connection.stream(text(query))
             except BaseException:
                 await connection.close()
@@ -366,13 +411,22 @@ class PostgreSQLClient:
 
         # Rows are handed on as they arrive, so only opening the query can be retried.
         connection, result = await self._retryable(_open)()  # pyright: ignore
+        stream = TableSnapshot(connection)
+        self._stream_connections = [
+            opened
+            for opened in self._stream_connections
+            if opened.connection is not None
+        ]
+        self._stream_connections.append(stream)
         try:
             yield list(result.keys())
             async for rows in result.partitions(self.fetch_size):
                 for row in rows:
                     yield row
         finally:
-            await connection.close()
+            await stream.close()
+            with contextlib.suppress(ValueError):
+                self._stream_connections.remove(stream)
 
     def _get_connect_args(self):
         """Convert string to pem format and create an SSL context

@@ -764,11 +764,15 @@ def test_table_primary_key_query():
 
     # Assert
     expected_query = (
-        "SELECT a.attname AS c "
+        "SELECT a.attname AS c, "
+        "pg_catalog.format_type(a.atttypid, a.atttypmod) AS t, "
+        "ty.typtype = 'b' AND ty.typnamespace = 'pg_catalog'::regnamespace "
+        "AND ty.typname IN ('int2', 'int4', 'int8', 'text', 'varchar', 'bpchar', 'name', 'uuid', 'bytea', 'bool', 'oid') AS native "
         "FROM pg_index i "
         "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
         "JOIN pg_class t ON t.oid = i.indrelid "
         "JOIN pg_constraint c ON c.conindid = i.indexrelid "
+        "JOIN pg_type ty ON ty.oid = a.atttypid "
         'WHERE i.indrelid = \'"test_schema"."test_table"\'::regclass '
         "AND t.relkind = 'r' "
         "AND c.contype = 'p' "
@@ -789,11 +793,15 @@ def test_table_primary_key_query_with_special_characters():
 
     # Assert
     expected_query = (
-        "SELECT a.attname AS c "
+        "SELECT a.attname AS c, "
+        "pg_catalog.format_type(a.atttypid, a.atttypmod) AS t, "
+        "ty.typtype = 'b' AND ty.typnamespace = 'pg_catalog'::regnamespace "
+        "AND ty.typname IN ('int2', 'int4', 'int8', 'text', 'varchar', 'bpchar', 'name', 'uuid', 'bytea', 'bool', 'oid') AS native "
         "FROM pg_index i "
         "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
         "JOIN pg_class t ON t.oid = i.indrelid "
         "JOIN pg_constraint c ON c.conindid = i.indexrelid "
+        "JOIN pg_type ty ON ty.oid = a.atttypid "
         'WHERE i.indrelid = \'"test-schema"."test_table-with.special"chars"\'::regclass '
         "AND t.relkind = 'r' "
         "AND c.contype = 'p' "
@@ -1448,6 +1456,7 @@ class FakeResult:
     def __init__(self, columns, rows):
         self.columns = columns
         self.rows = rows
+        self._offset = 0
         self.partition_sizes = []
 
     def keys(self):
@@ -1455,6 +1464,14 @@ class FakeResult:
 
     def fetchall(self):
         return self.rows
+
+    def fetchmany(self, size=None):
+        if size is None:
+            chunk = self.rows[self._offset :]
+        else:
+            chunk = self.rows[self._offset : self._offset + size]
+        self._offset += len(chunk)
+        return chunk
 
     async def partitions(self, size):
         for start in range(0, len(self.rows), size):
@@ -1649,25 +1666,125 @@ async def test_data_streamer_raises_when_a_page_keeps_failing():
 
 
 QUERY = "select * from emp_table"
+STREAM_IDLE_TIMEOUT = "SET LOCAL idle_in_transaction_session_timeout = 0"
 QUERY_ROWS = [(1, "a", "x"), (2, "b", "x"), (3, "c", "x"), (4, "d", "x"), (5, "e", "x")]
+
+
+@pytest.mark.parametrize(
+    "columns, key_types, after_key, expected_query",
+    [
+        (
+            ["k"],
+            ["interval"],
+            False,
+            'SELECT "public"."emp_table".*, CAST("public"."emp_table"."k" AS text) AS _pg_key_0 FROM "public"."emp_table" ORDER BY "public"."emp_table"."k" LIMIT 50',
+        ),
+        (
+            ["k"],
+            ["interval"],
+            True,
+            'SELECT "public"."emp_table".*, CAST("public"."emp_table"."k" AS text) AS _pg_key_0 FROM "public"."emp_table" WHERE ("public"."emp_table"."k") > (CAST(CAST(:key_0 AS text) AS interval)) ORDER BY "public"."emp_table"."k" LIMIT 50',
+        ),
+        (
+            ["id", "jb", "ts"],
+            [None, "jsonb", "timestamp without time zone"],
+            True,
+            'SELECT "public"."emp_table".*, CAST("public"."emp_table"."jb" AS text) AS _pg_key_1, CAST("public"."emp_table"."ts" AS text) AS _pg_key_2 FROM "public"."emp_table" WHERE ("public"."emp_table"."id", "public"."emp_table"."jb", "public"."emp_table"."ts") > (:key_0, CAST(CAST(:key_1 AS text) AS jsonb), CAST(CAST(:key_2 AS text) AS timestamp without time zone)) ORDER BY "public"."emp_table"."id", "public"."emp_table"."jb", "public"."emp_table"."ts" LIMIT 50',
+        ),
+    ],
+)
+def test_table_data_query_with_typed_keys(
+    columns, key_types, after_key, expected_query
+):
+    query = PostgreSQLQueries().table_data(
+        schema=SCHEMA,
+        table=TABLE,
+        columns=columns,
+        limit=50,
+        after_key=after_key,
+        key_types=key_types,
+    )
+
+    assert query == expected_query
+
+
+@pytest.mark.asyncio
+async def test_get_table_primary_key_caches_non_native_key_types():
+    engine = FakeEngine(
+        ["c", "t", "native"],
+        [
+            [
+                ("id", "integer", True),
+                ("payload", "jsonb", False),
+                ("dur", "interval", False),
+            ]
+        ],
+    )
+    client = create_client(engine, fetch_size=10)
+
+    keys = await client.get_table_primary_key(TABLE)
+
+    assert keys == ["id", "payload", "dur"]
+    assert client._table_key_types[TABLE] == [None, "jsonb", "interval"]
+
+
+@pytest.mark.asyncio
+async def test_data_streamer_pages_typed_keys_using_text_continuation():
+    engine = FakeEngine(
+        ["id", "jb", "iv", "_pg_key_1", "_pg_key_2"],
+        [
+            [(1, None, "decoded-365d", "null", "1 year")],
+            [(1, {"a": 1}, "decoded-362d", '{"a": 1}', "362 days")],
+            [],
+        ],
+    )
+    client = create_client(engine, fetch_size=1)
+    client._table_key_types[TABLE] = [None, "jsonb", "interval"]
+
+    rows = [
+        row
+        async for row in client.data_streamer(
+            table=TABLE, order_by_columns=["id", "jb", "iv"]
+        )
+    ]
+
+    assert rows == [
+        ["id", "jb", "iv"],
+        (1, None, "decoded-365d"),
+        (1, {"a": 1}, "decoded-362d"),
+    ]
+    assert engine.executed[0][1] == {}
+    assert engine.executed[1][1] == {
+        "key_0": 1,
+        "key_1": "null",
+        "key_2": "1 year",
+    }
+    assert engine.executed[2][1] == {
+        "key_0": 1,
+        "key_1": '{"a": 1}',
+        "key_2": "362 days",
+    }
+    assert "CAST(CAST(:key_1 AS text) AS jsonb)" in engine.executed[1][0]
+    assert "CAST(CAST(:key_2 AS text) AS interval)" in engine.executed[1][0]
+    assert engine.open_connections == 0
 
 
 @pytest.mark.asyncio
 async def test_data_streamer_reads_a_query_in_batches_of_fetch_size():
-    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    engine = FakeEngine(COLUMNS, [[], QUERY_ROWS])
     client = create_client(engine, fetch_size=2)
 
     rows = [row async for row in client.data_streamer(query=QUERY)]
 
     assert rows == [COLUMNS] + QUERY_ROWS
-    assert engine.executed == [(QUERY, None)]
-    assert engine.results[0].partition_sizes == [2, 2, 1]
+    assert engine.executed == [(STREAM_IDLE_TIMEOUT, None), (QUERY, None)]
+    assert engine.results[1].partition_sizes == [2, 2, 1]
     assert engine.open_connections == 0
 
 
 @pytest.mark.asyncio
 async def test_data_streamer_keeps_the_connection_open_only_while_reading_a_query():
-    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    engine = FakeEngine(COLUMNS, [[], QUERY_ROWS])
     client = create_client(engine, fetch_size=2)
 
     streamer = client.data_streamer(query=QUERY)
@@ -1678,19 +1795,41 @@ async def test_data_streamer_keeps_the_connection_open_only_while_reading_a_quer
     await streamer.aclose()
 
     assert engine.open_connections == 0
-    assert engine.results[0].partition_sizes == [2]
+    assert engine.results[1].partition_sizes == [2]
+
+
+@pytest.mark.asyncio
+async def test_close_closes_suspended_streamed_query_connection():
+    engine = FakeEngine(COLUMNS, [[], QUERY_ROWS])
+    client = create_client(engine, fetch_size=2)
+
+    streamer = client.data_streamer(query=QUERY)
+    assert await anext(streamer) == COLUMNS
+    assert await anext(streamer) == (1, "a", "x")
+    assert engine.open_connections == 1
+
+    await client.close()
+
+    assert engine.open_connections == 0
+    await streamer.aclose()
+    assert engine.open_connections == 0
 
 
 @pytest.mark.asyncio
 @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
 async def test_data_streamer_retries_opening_a_query():
-    engine = FakeEngine(COLUMNS, [Exception("connection refused"), QUERY_ROWS])
+    engine = FakeEngine(COLUMNS, [[], Exception("connection refused"), [], QUERY_ROWS])
     client = create_client(engine, retry_count=2)
 
     rows = [row async for row in client.data_streamer(query=QUERY)]
 
     assert rows == [COLUMNS] + QUERY_ROWS
-    assert engine.executed == [(QUERY, None), (QUERY, None)]
+    assert engine.executed == [
+        (STREAM_IDLE_TIMEOUT, None),
+        (QUERY, None),
+        (STREAM_IDLE_TIMEOUT, None),
+        (QUERY, None),
+    ]
     assert engine.open_connections == 0
 
 
@@ -1699,7 +1838,12 @@ async def test_data_streamer_retries_opening_a_query():
 async def test_data_streamer_does_not_restart_a_query_that_fails_partway():
     engine = FakeEngine(
         COLUMNS,
-        [[(1, "a", "x"), (2, "b", "x"), Exception("connection reset")], QUERY_ROWS],
+        [
+            [],
+            [(1, "a", "x"), (2, "b", "x"), Exception("connection reset")],
+            [],
+            QUERY_ROWS,
+        ],
     )
     client = create_client(engine, fetch_size=2, retry_count=3)
 
@@ -1709,7 +1853,7 @@ async def test_data_streamer_does_not_restart_a_query_that_fails_partway():
             rows.append(row)
 
     assert rows == [COLUMNS, (1, "a", "x"), (2, "b", "x")]
-    assert engine.executed == [(QUERY, None)]
+    assert engine.executed == [(STREAM_IDLE_TIMEOUT, None), (QUERY, None)]
     assert engine.open_connections == 0
 
 
@@ -1754,7 +1898,7 @@ async def test_get_docs_reads_tables_without_counting_or_scanning_them():
 
 @pytest.mark.asyncio
 async def test_yield_rows_for_query_closes_the_stream_when_the_id_column_is_missing():
-    engine = FakeEngine(COLUMNS, [QUERY_ROWS])
+    engine = FakeEngine(COLUMNS, [[], QUERY_ROWS])
     async with create_postgresql_source() as source:
         source.postgresql_client.engine = engine
 
