@@ -24,6 +24,13 @@ class JobCleanUpService(BaseService):
         self.native_service_types = self.service_config.get("service_types", []) or []
         self.connector_ids = list(self.connectors.keys())
 
+    def stop(self):
+        super().stop()
+        # A request that is retrying would hold up the restart the agent asks for with a new configuration.
+        for index in (self.connector_index, self.sync_job_index):
+            if index is not None:
+                index.stop_waiting()
+
     async def _run(self):
         self.logger.debug("Successfully started Job cleanup task...")
         self.connector_index = ConnectorIndex(self.es_config)
