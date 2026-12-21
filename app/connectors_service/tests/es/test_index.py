@@ -427,3 +427,12 @@ async def test_es_index_close_closes_nested_clients():
     index.api._api_wrapper.client.close.assert_awaited_once()
     index.api.client.close.assert_awaited_once()
     index.client.close.assert_awaited_once()
+
+
+def test_stop_waiting_stops_the_api_client():
+    index = ESIndex(index_name, config)
+
+    index.stop_waiting()
+
+    assert index._retrier._keep_retrying is False
+    assert index.api._retrier._keep_retrying is False
