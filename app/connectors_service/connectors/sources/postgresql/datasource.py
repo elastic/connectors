@@ -68,6 +68,9 @@ class PostgreSQLDataSource(BaseDataSource):
             ssl_ca=self.configuration["ssl_ca"],
             retry_count=self.configuration["retry_count"],
             fetch_size=self.configuration["fetch_size"],
+            advanced_rules_statement_timeout=self.configuration[
+                "advanced_rules_statement_timeout"
+            ],
             logger_=self._logger,
         )
 
@@ -149,6 +152,16 @@ class PostgreSQLDataSource(BaseDataSource):
                 "label": "SSL certificate",
                 "order": 11,
                 "type": "str",
+            },
+            "advanced_rules_statement_timeout": {
+                "default_value": 0,
+                "display": "numeric",
+                "label": "Advanced sync rule statement timeout (seconds)",
+                "order": 12,
+                "required": False,
+                "tooltip": "The database cancels an advanced sync rule query when it needs longer than this to return the next batch of rows. 0 means no limit.",
+                "type": "int",
+                "ui_restrictions": ["advanced"],
             },
         }
 

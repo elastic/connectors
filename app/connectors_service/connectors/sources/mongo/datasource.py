@@ -6,7 +6,6 @@
 import base64
 import os
 import urllib.parse
-from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import datetime
 from tempfile import NamedTemporaryFile
@@ -56,6 +55,7 @@ class MongoDataSource(BaseDataSource):
         self.datetime_conversion = self.configuration["datetime_conversion"]
         self.tls_insecure = self.configuration["tls_insecure"]
         self.collection = None
+        self._certfile = None
 
     @classmethod
     def get_default_configuration(cls):
@@ -146,9 +146,12 @@ class MongoDataSource(BaseDataSource):
             },
         }
 
-    @asynccontextmanager
-    async def get_client(self):
-        certfile = ""
+    def get_client(self):
+        if self.client is None:
+            self.client = self._create_client()
+        return self.client
+
+    def _create_client(self):
         try:
             client_params = {}
 
@@ -172,24 +175,36 @@ class MongoDataSource(BaseDataSource):
                         mode="w", suffix=".pem", delete=False
                     ) as cert:
                         cert.write(pem_certificates)
-                        certfile = cert.name
-                    client_params["tlsCAFile"] = certfile
+                        self._certfile = cert.name
+                    client_params["tlsCAFile"] = self._certfile
                 client_params["tlsInsecure"] = self.tls_insecure
             else:
                 client_params["tls"] = False
 
-            async with AsyncMongoClient(self.host, **client_params) as client:
-                yield client
-        finally:
-            if certfile:
-                self.remove_temp_file(certfile)
+            return AsyncMongoClient(self.host, **client_params)
+        except Exception:
+            self._remove_certfile()
+            raise
+
+    def _remove_certfile(self):
+        certfile, self._certfile = self._certfile, None
+        if certfile:
+            self.remove_temp_file(certfile)
 
     def advanced_rules_validators(self):
         return [MongoAdvancedRulesValidator()]
 
     async def ping(self):
-        async with self.get_client() as client:
-            await client.admin.command("ping")
+        await self.get_client().admin.command("ping")
+
+    async def close(self):
+        if self.client is not None:
+            client, self.client = self.client, None
+            try:
+                await client.close()
+            finally:
+                # With a `mongodb+srv` host the client reads the file again when it first connects.
+                self._remove_certfile()
 
     def remove_temp_file(self, temp_file):  # pyright: ignore[reportIncompatibleMethodOverride]
         if os.path.exists(temp_file):
@@ -246,33 +261,34 @@ class MongoDataSource(BaseDataSource):
         return doc
 
     async def get_docs(self, filtering=None):  # type: ignore
-        async with self.get_client() as client:
-            db = client[self.configuration["database"]]
-            collection = db[self.configuration["collection"]]
+        client = self.get_client()
+        db = client[self.configuration["database"]]
+        collection = db[self.configuration["collection"]]
 
-            if filtering and filtering.has_advanced_rules():
-                advanced_rules = filtering.get_advanced_rules()
+        if filtering and filtering.has_advanced_rules():
+            advanced_rules = filtering.get_advanced_rules()
 
-                if "find" in advanced_rules:
-                    find_kwargs = advanced_rules.get("find", {})
-                    check_find_options(find_kwargs)
-                    async with collection.find(**find_kwargs) as cursor:
-                        async for doc in cursor:
-                            yield self.serialize(doc), None  # noqa: ASYNC119
+            if "find" in advanced_rules:
+                find_kwargs = advanced_rules.get("find", {})
+                check_find_options(find_kwargs)
 
-                elif "aggregate" in advanced_rules:
-                    aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
-                    pipeline = aggregate_kwargs.pop("pipeline", [])
-
-                    async with await collection.aggregate(
-                        pipeline=pipeline, **aggregate_kwargs
-                    ) as cursor:
-                        async for doc in cursor:
-                            yield self.serialize(doc), None  # noqa: ASYNC119
-            else:
-                async with collection.find() as cursor:
+                async with collection.find(**find_kwargs) as cursor:
                     async for doc in cursor:
                         yield self.serialize(doc), None  # noqa: ASYNC119
+
+            elif "aggregate" in advanced_rules:
+                aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
+                pipeline = aggregate_kwargs.pop("pipeline", [])
+
+                async with await collection.aggregate(
+                    pipeline=pipeline, **aggregate_kwargs
+                ) as cursor:
+                    async for doc in cursor:
+                        yield self.serialize(doc), None  # noqa: ASYNC119
+        else:
+            async with collection.find() as cursor:
+                async for doc in cursor:
+                    yield self.serialize(doc), None  # noqa: ASYNC119
 
     def check_conflicting_values(self, value):
         if value == "true":
@@ -311,49 +327,53 @@ class MongoDataSource(BaseDataSource):
         configured_database_name = self.configuration["database"]
         configured_collection_name = self.configuration["collection"]
 
-        async with self.get_client() as client:
-            # First check if collection is accessible
-            try:
-                # This works on both standalone and Managed mongo in the same way
-                await client[configured_database_name].validate_collection(
-                    configured_collection_name
-                )
+        client = self.get_client()
+        # First check if collection is accessible
+        try:
+            # authorizedCollections lets a user with access to just this collection look it up
+            found_collection_names = await client[
+                configured_database_name
+            ].list_collection_names(
+                filter={"name": configured_collection_name},
+                authorizedCollections=True,
+            )
+            if configured_collection_name in found_collection_names:
                 return
-            except OperationFailure:
+        except OperationFailure:
+            self._logger.debug(
+                f"Unable to look up '{configured_database_name}.{configured_collection_name}' as user '{user}'"
+            )
+
+        # If it's not accessible, try to make a good user-friendly error message
+        try:
+            # We will try to access some databases/collections to give a friendly message
+            # That will suggest the name of existing collection - but only if the user
+            # that we use to log in into MongoDB has access to it
+            existing_database_names = await client.list_database_names()
+
+            self._logger.debug(f"Existing databases: {existing_database_names}")
+
+            if configured_database_name not in existing_database_names:
+                msg = f"Database '{configured_database_name}' does not exist. Existing databases: {', '.join(existing_database_names)}"
+                raise ConfigurableFieldValueError(msg)
+
+            database = client[configured_database_name]
+
+            existing_collection_names = await database.list_collection_names()
+            self._logger.debug(
+                f"Existing collections in {configured_database_name}: {existing_collection_names}"
+            )
+
+            if configured_collection_name not in existing_collection_names:
+                msg = f"Collection '{configured_collection_name}' does not exist within database '{configured_database_name}'. Existing collections: {', '.join(existing_collection_names)}"
+                raise ConfigurableFieldValueError(msg)
+            else:
                 self._logger.debug(
-                    f"Unable to validate '{configured_database_name}.{configured_collection_name}' as user '{user}'"
+                    f"Found {configured_database_name}.{configured_collection_name} as user {user}"
                 )
-
-            # If it's not accessible, try to make a good user-friendly error message
-            try:
-                # We will try to access some databases/collections to give a friendly message
-                # That will suggest the name of existing collection - but only if the user
-                # that we use to log in into MongoDB has access to it
-                existing_database_names = await client.list_database_names()
-
-                self._logger.debug(f"Existing databases: {existing_database_names}")
-
-                if configured_database_name not in existing_database_names:
-                    msg = f"Database '{configured_database_name}' does not exist. Existing databases: {', '.join(existing_database_names)}"
-                    raise ConfigurableFieldValueError(msg)
-
-                database = client[configured_database_name]
-
-                existing_collection_names = await database.list_collection_names()
-                self._logger.debug(
-                    f"Existing collections in {configured_database_name}: {existing_collection_names}"
-                )
-
-                if configured_collection_name not in existing_collection_names:
-                    msg = f"Collection '{configured_collection_name}' does not exist within database '{configured_database_name}'. Existing collections: {', '.join(existing_collection_names)}"
-                    raise ConfigurableFieldValueError(msg)
-                else:
-                    self._logger.debug(
-                        f"Found {configured_database_name}.{configured_collection_name} as user {user}"
-                    )
-            except OperationFailure as e:
-                # This happens if the user has no access to operations to list collection/database names
-                # Managed MongoDB never gets here, but if we're running against a standalone mongo
-                # Then this code can trigger
-                msg = f"Database '{configured_database_name}' or collection '{configured_collection_name}' is not accessible by user '{user}'. Verify that these database and collection exist, and specified user has access to it"
-                raise ConfigurableFieldValueError(msg) from e
+        except OperationFailure as e:
+            # This happens if the user has no access to operations to list collection/database names
+            # Managed MongoDB never gets here, but if we're running against a standalone mongo
+            # Then this code can trigger
+            msg = f"Database '{configured_database_name}' or collection '{configured_collection_name}' is not accessible by user '{user}'. Verify that these database and collection exist, and specified user has access to it"
+            raise ConfigurableFieldValueError(msg) from e

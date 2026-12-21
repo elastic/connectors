@@ -10,7 +10,12 @@ from dataclasses import dataclass
 from functools import cached_property, partial
 from urllib.parse import quote
 
-from asyncpg.exceptions import PostgresConnectionError, PostgresError
+from asyncpg.exceptions import (
+    PostgresConnectionError,
+    PostgresError,
+    QueryCanceledError,
+    ReadOnlySQLTransactionError,
+)
 from asyncpg.exceptions._base import InternalClientError
 from sqlalchemy import event, text
 from sqlalchemy.exc import InterfaceError, ProgrammingError
@@ -80,6 +85,7 @@ class PostgreSQLClient:
         logger_,
         retry_count=DEFAULT_RETRY_COUNT,
         fetch_size=DEFAULT_FETCH_SIZE,
+        advanced_rules_statement_timeout=0,
     ):
         self.host = host
         self.port = port
@@ -90,6 +96,8 @@ class PostgreSQLClient:
         self.tables = tables
         self.retry_count = retry_count
         self.fetch_size = fetch_size
+        # A job queued before the field existed has no value for it.
+        self.advanced_rules_statement_timeout = advanced_rules_statement_timeout or 0
         self.ssl_enabled = ssl_enabled
         self.ssl_ca = ssl_ca
         self.queries = PostgreSQLQueries()
@@ -231,7 +239,12 @@ class PostgreSQLClient:
             retries=self.retry_count,
             interval=DEFAULT_WAIT_MULTIPLIER,
             strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
-            skipped_exceptions=[InternalClientError, ProgrammingError],
+            skipped_exceptions=[
+                InternalClientError,
+                ProgrammingError,
+                QueryCanceledError,
+                ReadOnlySQLTransactionError,
+            ],
         )(func)
 
     async def data_streamer(
@@ -358,6 +371,13 @@ class PostgreSQLClient:
         async def _open():
             connection = await self._connect()
             try:
+                await connection.execution_options(postgresql_readonly=True)
+                if self.advanced_rules_statement_timeout > 0:
+                    await connection.execute(
+                        text(
+                            f"SET LOCAL statement_timeout = {self.advanced_rules_statement_timeout * 1000}"
+                        )
+                    )
                 result = await connection.stream(text(query))
             except BaseException:
                 await connection.close()
