@@ -8,10 +8,12 @@
 import asyncio
 import re
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
 from pydoc import locate
+from typing import Any
 
 import aiofiles
 from aiofiles.os import remove
@@ -38,6 +40,7 @@ from connectors_sdk.utils import (
 
 CHUNK_SIZE = 1024 * 64  # 64KB default SSD page size
 CURSOR_SYNC_TIMESTAMP = "cursor_timestamp"
+STREAM_FIELD = "_sync_stream"
 
 DEFAULT_CONFIGURATION = {
     "default_value": None,
@@ -384,6 +387,19 @@ class DataSourceConfiguration:
         return True
 
 
+@dataclass(frozen=True)
+class Checkpoint:
+    """A resume position of one stream, yielded by a data source in order with its documents.
+
+    `state` is JSON-serializable and defined by the source. `complete` marks the
+    stream as fully enumerated, which allows a full sync to delete its stale documents.
+    """
+
+    stream: str
+    state: Any
+    complete: bool = False
+
+
 class BaseDataSource:
     """Base class, defines a loose contract."""
 
@@ -393,6 +409,7 @@ class BaseDataSource:
     advanced_rules_enabled = False
     dls_enabled = False
     incremental_sync_enabled = False
+    checkpointing_enabled = False
     native_connector_api_keys_enabled = False
 
     def __init__(self, configuration):
@@ -407,6 +424,7 @@ class BaseDataSource:
         self._features = None
         # A dictionary, the structure of which is connector dependent, to indicate a point where the sync is at
         self._sync_cursor = None
+        self._checkpoints = {}
 
         if self.configuration.get("use_text_extraction_service"):
             self.extraction_service = ContentExtraction()
@@ -705,6 +723,17 @@ class BaseDataSource:
     def sync_cursor(self):
         """Returns the sync cursor of the current sync"""
         return self._sync_cursor
+
+    def set_checkpoints(self, checkpoints):
+        """Receives the last acknowledged `Checkpoint` of every stream before a sync starts.
+
+        Only called when `checkpointing_enabled` is set. A full sync gets the checkpoints of
+        the interrupted full sync it resumes, an incremental sync those of the last sync.
+        """
+        self._checkpoints = checkpoints
+
+    def checkpoint(self, stream):
+        return self._checkpoints.get(stream)
 
     @staticmethod
     def is_premium():

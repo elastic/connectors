@@ -17,6 +17,7 @@ from connectors_sdk.filtering.validation import (
 )
 from connectors_sdk.source import (
     BaseDataSource,
+    Checkpoint,
     ConfigurableFieldDependencyError,
     ConfigurableFieldValueError,
     DataSourceConfiguration,
@@ -697,6 +698,18 @@ async def test_invalid_configuration_raises_error():
 
     assert e.match(".*DataSourceConfiguration.*")  # expected
     assert e.match(".*dict.*")  # actual
+
+
+def test_checkpoints():
+    ds = DataSource(configuration=DataSourceConfiguration({}))
+
+    assert ds.checkpointing_enabled is False
+    assert ds.checkpoint("table") is None
+
+    ds.set_checkpoints({"table": Checkpoint("table", {"key": 1})})
+
+    assert ds.checkpoint("table") == Checkpoint("table", {"key": 1}, complete=False)
+    assert ds.checkpoint("other") is None
 
 
 @pytest.mark.asyncio

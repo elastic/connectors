@@ -728,6 +728,9 @@ class Connector(ESDocument):
         doc = {"status": Status.CONNECTED.value, "error": None}
         await self.index.update(doc_id=self.id, doc=doc)
 
+    async def update_sync_cursor(self, cursor):
+        await self.index.update(doc_id=self.id, doc={"sync_cursor": cursor})
+
     async def sync_done(self, job, cursor=None):
         job_status = JobStatus.ERROR if job is None else job.status
         job_error = JOB_NOT_FOUND_ERROR if job is None else job.error
