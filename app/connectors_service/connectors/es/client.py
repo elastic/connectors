@@ -139,6 +139,7 @@ class ESClient:
     def stop_waiting(self):
         self._keep_waiting = False
         self._sleeps.cancel()
+        self._retrier.stop()
 
     async def has_active_license_enabled(self, license_):
         """This method checks, whether an active license or a more powerful active license is enabled.
@@ -240,9 +241,12 @@ class TransientElasticsearchRetrier:
         self._retry_interval = retry_interval
         self._retry_strategy = retry_strategy
 
-    async def close(self):
-        self._sleeps.cancel()
+    def stop(self):
         self._keep_retrying = False
+        self._sleeps.cancel()
+
+    async def close(self):
+        self.stop()
 
     async def _sleep(self, retry):
         time_to_sleep = time_to_sleep_between_retries(
@@ -289,6 +293,8 @@ class TransientElasticsearchRetrier:
                 if retry >= self._max_retries:
                     raise
 
+            if not self._keep_retrying:
+                break
             await self._sleep(retry)
 
         msg = "Retry operation was interrupted"
