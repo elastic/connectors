@@ -134,8 +134,11 @@ def test_get_configuration():
     assert config.to_dict()["client_secret"]["sensitive"] is True
 
 
-def test_outlook_cloud_is_not_registered_in_config():
-    assert "outlook_cloud" not in _default_config()["sources"]
+def test_outlook_cloud_is_registered_in_config():
+    assert (
+        _default_config()["sources"]["outlook_cloud"]
+        == "connectors.sources.outlook_cloud:OutlookCloudDataSource"
+    )
 
 
 def test_outlook_cloud_uses_timestamp_skipping_incremental_sync_like_legacy():
