@@ -41,11 +41,16 @@ class OutlookCloudDataSource(BaseDataSource):
     Not registered in `connectors/config.py` on purpose (dark launch): the service type is
     added there by the last content-sync PR of #4264, so no release exposes a connector
     that cannot sync yet.
+
+    Incremental syncs skip documents whose `_timestamp` has not changed (the framework
+    default; `get_docs_incrementally` is not overridden), like legacy `outlook`. They
+    do not detect deletions: a full sync does.
     """
 
     name = "Outlook Cloud"
     service_type = "outlook_cloud"
     dls_enabled = True
+    incremental_sync_enabled = True
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
