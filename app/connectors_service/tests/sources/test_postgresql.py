@@ -218,8 +218,22 @@ def test_get_connect_args():
     )
 
     # Execute
-    with patch.object(ssl, "create_default_context", return_value=MockSsl()):
-        client._get_connect_args()
+    ctx = MockSsl()
+    with patch.object(ssl, "create_default_context", return_value=ctx):
+        connect_args = client._get_connect_args()
+
+    assert connect_args == {
+        "server_settings": {"extra_float_digits": "3"},
+        "ssl": ctx,
+    }
+
+
+def test_connect_args_keep_float_keys_exact_without_ssl():
+    client = create_client()
+
+    assert client._get_connect_args() == {
+        "server_settings": {"extra_float_digits": "3"}
+    }
 
 
 @pytest.mark.asyncio
@@ -1301,6 +1315,7 @@ def mock_tables(source, tables):
     with (
         patch.object(client, "get_tables_to_fetch", get_tables_to_fetch),
         patch.object(client, "get_table_primary_key", AsyncMock(return_value=["ids"])),
+        patch.object(client, "table_snapshot", AsyncMock(return_value=None)),
         patch.object(client, "data_streamer", data_streamer),
     ):
         yield

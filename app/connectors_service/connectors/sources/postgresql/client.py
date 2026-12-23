@@ -434,11 +434,15 @@ class PostgreSQLClient:
         Returns:
             dictionary: Connection arguments
         """
+        # Keys that are paged by their text must come back exactly: below 1, a float is rounded to 15 digits.
+        connect_args: dict[str, object] = {
+            "server_settings": {"extra_float_digits": "3"}
+        }
         if not self.ssl_enabled:
-            return {}
+            return connect_args
 
         pem_format = get_pem_format(key=self.ssl_ca)
         ctx = ssl.create_default_context()
         ctx.load_verify_locations(cadata=pem_format)
-        connect_args = {"ssl": ctx}
+        connect_args["ssl"] = ctx
         return connect_args

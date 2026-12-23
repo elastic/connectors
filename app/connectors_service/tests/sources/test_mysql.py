@@ -1622,6 +1622,7 @@ class FakeTableServer:
         self.before_page = None
         self.fail_snapshot = False
         self.fail_rollback = False
+        self._snapshot_rows = None
         self._result = []
 
         self.cursor = MagicMock(spec=aiomysql.SSCursor)
@@ -1645,9 +1646,11 @@ class FakeTableServer:
 
     async def _commit(self):
         self.statements.append("COMMIT")
+        self._snapshot_rows = None
 
     async def _rollback(self):
         self.statements.append("ROLLBACK")
+        self._snapshot_rows = None
         if self.fail_rollback:
             raise aiomysql.OperationalError(2013, "Lost connection")
 
@@ -1660,6 +1663,8 @@ class FakeTableServer:
         if not query.startswith("SELECT"):
             if self.fail_snapshot:
                 raise aiomysql.OperationalError(1064, "not supported")
+            if query.startswith("START TRANSACTION"):
+                self._snapshot_rows = list(self.rows)
             return
 
         self.page_statements.append((query, params))
@@ -1667,7 +1672,8 @@ class FakeTableServer:
             self.before_page(len(self.page_statements))
         key_columns = re.findall(r"`(\w+)`", query.split("ORDER BY")[1])
         self.cursor.description = [(column,) for column in self.columns]
-        rows = sorted(self.rows, key=lambda row: self._key(row, key_columns))
+        visible = self.rows if self._snapshot_rows is None else self._snapshot_rows
+        rows = sorted(visible, key=lambda row: self._key(row, key_columns))
         if params:
             last = tuple(self.collate(value) for value in params[-len(key_columns) :])
             rows = [row for row in rows if self._key(row, key_columns) > last]
@@ -1763,12 +1769,24 @@ async def test_table_read_has_no_offset_and_no_count(patch_connection_pool):
         assert "COUNT(" not in statement.upper()
 
 
+@pytest.mark.parametrize(
+    "fail_snapshot, expected_new_rows",
+    [
+        pytest.param(False, [], id="snapshot-hides-later-rows"),
+        pytest.param(
+            True,
+            [(5, "new"), (6, "new"), (7, "new")],
+            id="no-snapshot-returns-rows-added-ahead-of-the-reader",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_table_read_returns_rows_added_ahead_of_the_reader(
-    patch_connection_pool,
+async def test_table_read_sees_rows_added_during_the_read_only_without_a_snapshot(
+    patch_connection_pool, fail_snapshot, expected_new_rows
 ):
     rows = [(i, "text") for i in range(1, 5)]
     server = FakeTableServer(["id", "text"], ["id"], rows)
+    server.fail_snapshot = fail_snapshot
 
     def add_rows(page):
         if page == 2:
@@ -1778,9 +1796,7 @@ async def test_table_read_returns_rows_added_ahead_of_the_reader(
 
     assert await read_table(patch_connection_pool, server, ["id"]) == [
         *rows,
-        (5, "new"),
-        (6, "new"),
-        (7, "new"),
+        *expected_new_rows,
     ]
 
 
