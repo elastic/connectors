@@ -128,7 +128,7 @@ Labels name a release line (`vX.Y`, for example `v9.6`), never a patch release. 
 
 New pull requests to `main` automatically receive `auto-backport`, `v<main minor>`, and `vX.Y` for each branch listed in `maintenanceBranches` in [`.backportrc.json`](../.backportrc.json). On release rotation, update `maintenanceBranches`, `targetBranchChoices` and the `main` rule of `branchLabelMapping` in [`.backportrc.json`](../.backportrc.json). Renovate PRs get the same labels from this workflow, so `renovate.json` only sets `renovate`. Legacy `vX.Y.Z` labels on older PRs still work and route to the same branch. Remove labels on a PR if a fix should not be backported to a given branch.
 
-Backport PRs created by the backport bot are approved automatically. Auto-merge is not enabled automatically: merge them manually (or enable auto-merge yourself) once the required checks pass. The ruleset requires branches to be up to date, so a backport that falls behind its base branch (for example after another backport to the same branch) needs "Update branch" until a merge queue is enabled there.
+Backport PRs created by the backport bot are approved automatically. Auto-merge is not enabled automatically: merge them manually (or enable auto-merge yourself) once the required checks pass. Branches with a merge queue (see below) never need "Update branch": the queue rebuilds the merge on top of the current branch tip.
 
 For manual backports to any maintenance branch (`X.Y`, e.g. `9.5`, `9.4`, `8.19`), open a PR from a branch on this repository (not a fork) with title `[X.Y] …`, label `backport`, and a body line `Backported from #<main-pr>` (the main PR must be merged and carry the `vX.Y` label for that same branch; legacy `vX.Y.z` is accepted). The PR author must be an active member of one of the teams in the `BACKPORT_APPROVER_TEAMS` repository variable (default: `search-extract-and-transform`). Such PRs are approved automatically; everyone else needs a human review. Validation checks PR metadata only (not a diff against the cited main PR).
 
@@ -148,6 +148,16 @@ Every PR must also be from a branch in this repository, not a draft, modify exis
 
 Not covered on purpose: post-feature-freeze config and the DRA branch list (about one PR per release), and anything that touches code.
 
+
+### Merge queue
+
+`main` and the maintenance branches (`9.6`, `9.5`, `8.19`) merge through a GitHub merge queue. Click "Merge when ready" (or enable auto-merge) instead of "Merge". GitHub builds a temporary `gh-readonly-queue/<base>/pr-<n>-<sha>` branch with the current tip of `<base>` plus the PRs ahead of yours, and fast-forwards `<base>` to it only if `buildkite/connectors` and `CLA` pass on that exact commit. A failing entry is ejected and the entries behind it are rebuilt.
+
+- Rulesets: `Merge Queue` (`main`) and `Merge Queue (release)` (maintenance branches). Squash only, no bypass actors, merge group size 1. Build concurrency is 15 on `main` and 5 on the maintenance branches.
+- On a branch whose name is listed in the `(no-queue-branches)` regex of `.buildkite/pipeline.yml` (the placeholder matches nothing, so by default no branch), the PR build is an instant pass (`release_pr_gate`) and the full CI runs once, on the queue branch. Everywhere else the full CI runs on the PR. The `ci:packaging` label always runs it on the PR.
+- Buildkite builds queue branches because `catalog-info.yaml` allows `gh-readonly-queue/*` and the repository webhook for the pipeline lists `merge_group` (`webhook_events` in `catalog-info.yaml`). If an entry sits in "awaiting checks" with no Buildkite build, check that webhook first.
+- New release branch: add its ref to `Merge Queue (release)`, together with `maintenanceBranches` in `.backportrc.json` and the `# Add new maintenance branches here` anchor in `.buildkite/pipeline.yml`. Enable the queue ruleset first, then list the branch in both regexes (`full_ci_if`, `release_pr_gate_if`) on that branch.
+- Break-glass: first revert the branch's regex edit (restores full PR CI), then an admin disables the ruleset. Disabling the ruleset alone leaves queue-enabled branches without any CI.
 
 ## Pull Request Etiquette
 
