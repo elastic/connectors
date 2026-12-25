@@ -40,6 +40,7 @@ The columns provide specific information about each connector:
 | [Opentext Documentum](https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-opentext.html) | **Example** | n/a | n/a | n/a | n/a | - | [View code](https://github.com/elastic/connectors/tree/main/connectors/sources/opentext_documentum.py) |
 | [Oracle](https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-oracle.html) | **GA** | 8.12+ | - | - | - | - | [View code](https://github.com/elastic/connectors/tree/main/connectors/sources/oracle.py) |
 | [Outlook](https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-outlook.html) | **GA** (**Deprecated**, see [below](#outlook-deprecation)) | 8.13+ | - | 8.11+ | 8.13+ | 8.14+ | [View code](https://github.com/elastic/connectors/tree/main/connectors/sources/outlook.py) |
+| [Outlook Cloud](https://www.elastic.co/docs/reference/search-connectors/es-connectors-outlook-cloud) | **GA** | - | - | 9.7+ | 9.7+ | 9.7+ | [View code](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/outlook_cloud) |
 | [PostgreSQL](https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-postgresql.html) | **GA** | 8.8+ | 8.11+ | - | - | - | [View code](https://github.com/elastic/connectors/tree/main/connectors/sources/postgresql.py) |
 | [Redis](https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-redis.html) | **Preview** | - | - | - | - | - | [View code](https://github.com/elastic/connectors/tree/main/connectors/sources/redis.py) |
 | [Amazon S3](https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-s3.html) | **GA** | 8.12+ | 8.12+ | 8.11+ | - | - | [View code](https://github.com/elastic/connectors/tree/main/connectors/sources/s3.py) |
@@ -55,7 +56,7 @@ The columns provide specific information about each connector:
 
 The Outlook connector (`outlook`) is deprecated. It is frozen (no new features) and remains available only for existing deployments. Do not create new `outlook` connectors. Plan migration as follows:
 
-* **Exchange Online (Microsoft 365)**: the replacement is the upcoming Outlook Cloud connector (`outlook_cloud`, Microsoft Graph), which is not registered in this release yet. Until it is available, existing Outlook Cloud mode connectors can keep syncing only while EWS remains enabled in the tenant (see below).
+* **Exchange Online (Microsoft 365)**: the replacement is the Outlook Cloud connector (`outlook_cloud`, Microsoft Graph), available from 9.7. Until you migrate, existing Outlook Cloud mode connectors can keep syncing only while EWS remains enabled in the tenant (see below).
 * **On-premises Exchange**: use the Exchange Server connector (`exchange_server`), available now. It syncs the same content with the same configuration as the Outlook connector's "Outlook Server" mode.
 
 The Outlook connector's "Outlook Cloud" mode reads mailboxes through Exchange Web Services (EWS) with the `full_access_as_app` application permission. Microsoft is [retiring EWS in Exchange Online](https://techcommunity.microsoft.com/blog/exchange/exchange-online-ews-your-time-is-almost-up/4492361):
