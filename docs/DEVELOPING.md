@@ -129,7 +129,7 @@ To sync both sides, the CLI uses these steps:
   - if there is a timestamp, and it matches the one in Elasticsearch, ignores it
   - if not, adds it as an `upsert` operation into a `bulk` call to Elasticsearch
 - for each id from Elasticsearch that is not present in the documents sent by the data source class, adds it as a `delete` operation into the `bulk` call
-- `bulk` calls are emitted every 500 operations (this is configurable for slow networks).
+- `bulk` calls are emitted every 4000 bulk entries (up to 2,000 index/update documents) or 5 MiB, whichever comes first (configurable via `elasticsearch.bulk.chunk_size` and `elasticsearch.bulk.chunk_max_mem_size`).
 - If incremental sync is available for the connector, `self._sync_cursor` should also be updated in the connector document in the end of the sync, so that when an incremental sync starts, it knows where to start from.
 
 See [implementing a new source](#implementing-a-new-source).
