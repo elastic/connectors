@@ -118,6 +118,9 @@
       "enabled": false
     }
   ],
+  "poetry": {
+    "enabled": false
+  },
   "constraints": {
     "python": "3.11.0"
   },
