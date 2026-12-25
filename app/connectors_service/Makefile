@@ -35,6 +35,7 @@ config.yml:
 
 notice: .venv/bin/python .venv/bin/pip-licenses .venv/bin/elastic-ingest
 	.venv/bin/pip-licenses --format=plain-vertical --with-license-file --no-license-path > NOTICE.txt
+	.venv/bin/python scripts/append_mpl_licenses.py NOTICE.txt
 
 install: .venv/bin/python .venv/bin/elastic-ingest notice
 

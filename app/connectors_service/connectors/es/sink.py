@@ -19,18 +19,21 @@ Elasticsearch <== Sink <== queue <== Extractor <== generator
 """
 
 import asyncio
-import copy
 import functools
 import logging
+import math
 import time
+from typing import NamedTuple
 
+import orjson
 from connectors_sdk.filtering.basic_rule import BasicRuleEngine, parse
 from connectors_sdk.filtering.validation import Filter
 from connectors_sdk.logger import logger, tracer
 from connectors_sdk.utils import (
     iso_utc,
 )
-from elastic_transport import JsonSerializer
+from elastic_transport import SerializationError
+from elasticsearch.serializer import JsonSerializer
 
 from connectors.config import (
     DEFAULT_CHUNK_MAX_MEM_SIZE,
@@ -102,15 +105,94 @@ SUCCESSFUL_RESULTS = ("created", "deleted", "updated", "noop")
 # Per-item bulk failures that should be retried (aligned with TransientElasticsearchRetrier).
 TRANSIENT_ITEM_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
-# Reuse the same serializer the elasticsearch client uses to send bulk
-# requests, so the cap check below sees byte-for-byte the wire payload
-# (incl. its `default()` handling for `datetime`/`UUID`/`Decimal`).
+# The serializer the elasticsearch client would use for a bulk request. It
+# defines how `datetime`, `UUID`, `Decimal` and the like are written, and it
+# takes over for values orjson refuses.
 _BULK_JSON_SERIALIZER = JsonSerializer()
+# Dates and dataclasses go through `_BULK_JSON_SERIALIZER.default`, as before.
+_ORJSON_OPTIONS = orjson.OPT_PASSTHROUGH_DATETIME | orjson.OPT_PASSTHROUGH_DATACLASS
+
+
+def _orjson_default(value):
+    converted = _BULK_JSON_SERIALIZER.default(value)
+    if isinstance(converted, float) and not math.isfinite(converted):
+        raise TypeError
+    return converted
+
+
+def _has_non_finite_float(value):
+    if type(value) is float:
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(_has_non_finite_float(item) for item in value.values())
+    if isinstance(value, list | tuple):
+        return any(_has_non_finite_float(item) for item in value)
+    return False
+
+
+def _client_serialize(value):
+    try:
+        return _BULK_JSON_SERIALIZER.json_dumps(value)
+    except (TypeError, ValueError, RecursionError) as e:
+        raise SerializationError(str(e), errors=(e,)) from e
+
+
+def serialize(value):
+    """Serializes a bulk request line to the bytes the elasticsearch client
+    would send for it.
+
+    orjson refuses keys that aren't strings, integers beyond 64 bits and
+    types it doesn't know, and it writes `NaN` and `Infinity` as `null`. Those
+    values go to the client's serializer.
+    """
+    try:
+        data = orjson.dumps(value, default=_orjson_default, option=_ORJSON_OPTIONS)
+    except TypeError:
+        return _client_serialize(value)
+    if b"null" in data and _has_non_finite_float(value):
+        return _client_serialize(value)
+    return data
 
 
 def get_mib_size(obj):
     """Returns the size of ob in MiB"""
     return round(get_size(obj) / (1024 * 1024), 2)
+
+
+class BulkOperation(NamedTuple):
+    """An operation as it travels through the queue, already serialized."""
+
+    op_type: str
+    doc_id: str
+    index_name: str
+    # the request lines of the operation, each ending in a newline
+    payload: bytes
+    source_size: int
+    has_attachment: bool
+
+
+def bulk_operation(doc):
+    op_type = doc["_op_type"]
+    if op_type not in (OP_INDEX, OP_UPDATE, OP_DELETE):
+        raise TypeError(op_type)
+
+    doc_id = doc["_id"]
+    index_name = doc["_index"]
+    action = serialize({op_type: {"_index": index_name, "_id": doc_id}})
+    if op_type == OP_DELETE:
+        return BulkOperation(op_type, doc_id, index_name, action + b"\n", 0, False)
+
+    source = doc["doc"]
+    has_attachment = "_attachment" in source
+    if op_type == OP_UPDATE:
+        source = {"doc": source, "doc_as_upsert": True}
+    source = serialize(source)
+    # The serializer returns buffers several times the size of their content,
+    # so we keep a copy of the exact size.
+    payload = b"".join((action, b"\n", source, b"\n"))
+    return BulkOperation(
+        op_type, doc_id, index_name, payload, len(source), has_attachment
+    )
 
 
 class UnsupportedJobType(Exception):
@@ -166,9 +248,10 @@ class Sink:
 
     - `client` -- an instance of `connectors.es.ESManagementClient`
     - `queue` -- an instance of `asyncio.Queue` to pull docs from
-    - `chunk_size` -- a maximum number of operations to send per request
+    - `chunk_size` -- a maximum number of lines to send per request: two for
+      an index or update, one for a delete
     - `pipeline` -- ingest pipeline settings to pass to the bulk API
-    - `chunk_mem_size` -- a maximum size in MiB for each bulk request
+    - `chunk_mem_size` -- a maximum size in MiB for each bulk request body
     - `max_concurrency` -- a maximum number of concurrent bulk requests
     - `max_text_document_size` -- hard per-document cap in MiB for docs
       whose `doc` body has no `_attachment` key, measured against the
@@ -218,29 +301,14 @@ class Sink:
         )
         self.counters = Counters()
 
-    def _bulk_op(self, doc, operation=OP_INDEX):
-        doc_id = doc["_id"]
-        index = doc["_index"]
-
-        if operation == OP_INDEX:
-            return [{operation: {"_index": index, "_id": doc_id}}, doc["doc"]]
-        if operation == OP_UPDATE:
-            return [
-                {operation: {"_index": index, "_id": doc_id}},
-                {"doc": doc["doc"], "doc_as_upsert": True},
-            ]
-        if operation == OP_DELETE:
-            return [{operation: {"_index": index, "_id": doc_id}}]
-
-        raise TypeError(operation)
-
     @tracer.start_as_current_span("_bulk API call", slow_log=1.0)
     async def _batch_bulk(self, operations, stats):
         task_num = len(self.bulk_tasks)
 
         if self._logger.isEnabledFor(logging.DEBUG):
+            size = sum(len(operation.payload) for operation in operations)
             self._logger.debug(
-                f"Task {task_num} - Sending a batch of {len(operations)} ops -- {get_mib_size(operations)}MiB"
+                f"Task {task_num} - Sending a batch of {len(operations)} ops -- {round(size / (1024 * 1024), 2)}MiB"
             )
 
         res = await self._bulk_insert_with_transient_item_retries(
@@ -266,32 +334,7 @@ class Sink:
         return res
 
     def _map_id_to_op(self, operations):
-        """
-        Takes operations like: [{operation: {"_index": index, "_id": doc_id}}, doc["doc"]]
-        and turns them into { doc_id : operation }
-        """
-        result = {}
-        for entry in operations:
-            if len(entry.keys()) == 1:  # only looking at "operation" entries
-                for op, doc in entry.items():
-                    if (
-                        isinstance(doc, dict)
-                        and "_id" in doc.keys()
-                        and "_index" in doc.keys()
-                    ):  # avoiding update bulk extra entries
-                        result[doc["_id"]] = op
-        return result
-
-    def _split_operations(self, operations):
-        """Groups flat bulk lines into one entry per action (delete: 1 line,
-        index/update: 2 lines), in request order."""
-        entries = []
-        i = 0
-        while i < len(operations):
-            size = 1 if OP_DELETE in operations[i] else 2
-            entries.append(operations[i : i + size])
-            i += size
-        return entries
+        return {operation.doc_id: operation.op_type for operation in operations}
 
     def _bulk_item_doc_id(self, item):
         for action in (OP_INDEX, OP_DELETE, OP_CREATE, OP_UPDATE):
@@ -319,14 +362,18 @@ class Sink:
                 break
         return {"items": items, "errors": errors}
 
+    async def _bulk_insert(self, operations, pipeline_name):
+        return await self.client.bulk_insert(
+            [operation.payload for operation in operations], pipeline_name
+        )
+
     async def _bulk_insert_with_transient_item_retries(self, operations, pipeline_name):
-        res = await self.client.bulk_insert(operations, pipeline_name)
+        res = await self._bulk_insert(operations, pipeline_name)
         items = list(res.get("items", []))
-        entries = self._split_operations(operations)
 
         # Bulk response items are returned in request order, so items are
         # correlated by position (document ids may repeat within a batch).
-        if len(entries) == len(items):
+        if len(operations) == len(items):
             for attempt in range(1, self.max_retries + 1):
                 failed = [
                     i
@@ -346,10 +393,10 @@ class Sink:
                     )
                 )
 
-                retry_ops = [line for i in failed for line in entries[i]]
-                retry_items = (
-                    await self.client.bulk_insert(retry_ops, pipeline_name)
-                ).get("items", [])
+                retry_ops = [operations[i] for i in failed]
+                retry_items = (await self._bulk_insert(retry_ops, pipeline_name)).get(
+                    "items", []
+                )
                 if len(retry_items) != len(failed):
                     break
                 for i, item in zip(failed, retry_items, strict=True):
@@ -506,7 +553,7 @@ class Sink:
     async def _run(self):
         """Creates batches of bulk calls given a queue of items.
 
-        An item is a (size, object) tuple. Exits when the
+        An item is a (size, `BulkOperation`) tuple. Exits when the
         item is the `END_DOCS` or `EXTRACTOR_ERROR` string.
 
         Bulk calls are executed concurrently with a maximum number of concurrent
@@ -516,85 +563,65 @@ class Sink:
             batch = []
             # stats is a dictionary containing stats for 3 operations. In each sub-dictionary, it is a doc id to size map.
             stats = {OP_INDEX: {}, OP_UPDATE: {}, OP_DELETE: {}}
+            batch_lines = 0
             bulk_size = 0
-            overhead_size = None
             batch_num = 0  # incremented per dispatched batch
 
             async def _dispatch_batch():
-                nonlocal batch_num, stats, bulk_size
+                nonlocal batch, batch_num, stats, batch_lines, bulk_size
                 batch_num += 1
                 await self.bulk_tasks.put(
-                    functools.partial(
-                        self._batch_bulk,
-                        copy.copy(batch),
-                        copy.copy(stats),
-                    ),
+                    functools.partial(self._batch_bulk, batch, stats),
                     name=f"Elasticsearch Sink: _bulk batch #{batch_num}",
                 )
-                batch.clear()
+                batch = []
                 stats = {OP_INDEX: {}, OP_UPDATE: {}, OP_DELETE: {}}
+                batch_lines = 0
                 bulk_size = 0
 
             while True:
-                doc_size, doc = await self.fetch_doc()
-                if doc in (END_DOCS, EXTRACTOR_ERROR):
+                _, operation = await self.fetch_doc()
+                if operation in (END_DOCS, EXTRACTOR_ERROR):
                     break
-                operation = doc["_op_type"]
-                doc_id = doc["_id"]
+                op_type, doc_id, index_name, payload, source_size, _ = operation
                 if not doc_id:
-                    self._logger.warning(f"Skip document {doc} as '_id' is missing.")
+                    self._logger.warning(
+                        f"Skip document {payload.decode(errors='replace')} as '_id' is missing."
+                    )
                     continue
-                ops = self._bulk_op(doc, operation)
+                lines = 1 if op_type == OP_DELETE else 2
+                # The cap applies to the request lines without their newlines.
+                text_size = len(payload) - lines
                 if (
                     self.max_text_document_size
-                    and operation != OP_DELETE
-                    and "_attachment" not in doc["doc"]
+                    and op_type != OP_DELETE
+                    and not operation.has_attachment
+                    and text_size > self.max_text_document_size
                 ):
-                    # Reuse the elasticsearch client's own JSON serializer so
-                    # the measured size matches the actual bulk payload on the
-                    # wire, including its `default()` handling for non-JSON
-                    # native types like `datetime`/`UUID`/`Decimal`.
-                    serialized_size = sum(
-                        len(_BULK_JSON_SERIALIZER.json_dumps(op)) for op in ops
+                    self._logger.warning(
+                        f"Dropping doc id={doc_id} index={index_name} op={op_type}: "
+                        f"serialized text size {text_size}B exceeds "
+                        f"elasticsearch.bulk.max_text_document_size "
+                        f"({self.max_text_document_size}B)"
                     )
-                    if serialized_size > self.max_text_document_size:
-                        self._logger.warning(
-                            f"Dropping doc id={doc_id} index={doc['_index']} op={operation}: "
-                            f"serialized text size {serialized_size}B exceeds "
-                            f"elasticsearch.bulk.max_text_document_size "
-                            f"({self.max_text_document_size}B)"
-                        )
-                        self.counters.increment(DOCS_DROPPED_TOO_LARGE)
-                        continue
+                    self.counters.increment(DOCS_DROPPED_TOO_LARGE)
+                    continue
                 # Flush before adding if this doc would overflow either cap.
-                # `len(ops)` matches `_bulk_op`'s output (1 entry for delete,
-                # 2 for index/update), so we compare prospective entry count.
                 if batch and (
-                    len(batch) + len(ops) > self.chunk_size
-                    or bulk_size + doc_size > self.chunk_mem_size
+                    batch_lines + lines > self.chunk_size
+                    or bulk_size + len(payload) > self.chunk_mem_size
                 ):
                     await _dispatch_batch()
 
-                if operation == OP_DELETE:
-                    stats[operation][doc_id] = 0
-                else:
-                    # the doc_size also includes _op_type, _index and _id,
-                    # which we want to exclude when calculating the size.
-                    if overhead_size is None:
-                        overhead = {
-                            "_op_type": operation,
-                            "_index": doc["_index"],
-                            "_id": doc_id,
-                        }
-                        overhead_size = get_size(overhead)
-                    stats[operation][doc_id] = max(doc_size - overhead_size, 0)
-                self.counters.increment(operation, namespace=BULK_OPERATIONS)
-                batch.extend(ops)
-                bulk_size += doc_size
+                stats[op_type][doc_id] = source_size
+                self.counters.increment(op_type, namespace=BULK_OPERATIONS)
+                batch.append(operation)
+                batch_lines += lines
+                bulk_size += len(payload)
 
                 # Also flush when this doc fills the batch up to (or past) the
                 # cap, so a full batch isn't held waiting for the next doc.
-                if len(batch) >= self.chunk_size or bulk_size >= self.chunk_mem_size:
+                if batch_lines >= self.chunk_size or bulk_size >= self.chunk_mem_size:
                     await _dispatch_batch()
 
                 await asyncio.sleep(0)
@@ -676,7 +703,7 @@ class Extractor:
                     "doc": doc,
                 }
             )
-        except ForceCanceledError:
+        except (ForceCanceledError, SerializationError):
             raise
         except Exception as ex:
             self._logger.error(
@@ -687,10 +714,17 @@ class Extractor:
         self._canceled = True
 
     async def put_doc(self, doc):
+        """Serializes an operation and queues it. A document that can't be
+        serialized fails the sync."""
         if self._canceled:
             raise ForceCanceledError
 
-        await self.queue.put(doc)
+        if doc in (END_DOCS, EXTRACTOR_ERROR):
+            await self.queue.put(doc)
+            return
+
+        operation = bulk_operation(doc)
+        await self.queue.put(operation, len(operation.payload))
 
     async def run(self, generator, job_type):
         sanitized_generator = (
