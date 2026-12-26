@@ -8,10 +8,18 @@
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock, patch
 
+import aiohttp
 import pytest
 from connectors_sdk.source import ConfigurableFieldValueError, DataSourceConfiguration
 
-from connectors.sources.gitlab.client import GitLabClient
+from connectors.sources.gitlab.client import (
+    RETRIES,
+    GitLabClient,
+    GitLabForbiddenError,
+    GitLabGraphQLException,
+    GitLabNotFoundError,
+    GitLabRateLimitException,
+)
 from connectors.sources.gitlab.datasource import GitLabDataSource
 from connectors.sources.gitlab.models import (
     GitLabAssetLink,
@@ -34,6 +42,12 @@ from connectors.sources.gitlab.models import (
     WorkItemTypeInfo,
     WorkItemWidgetAssignees,
     WorkItemWidgetDescription,
+)
+from connectors.sources.gitlab.queries import (
+    MERGE_REQUESTS_QUERY,
+    RELEASES_QUERY,
+    WORK_ITEMS_GROUP_QUERY,
+    WORK_ITEMS_PROJECT_QUERY,
 )
 from tests.sources.support import create_source
 
@@ -2003,10 +2017,8 @@ class TestGitLabDataSourceIntegration:
 
         async def mock_get_epics(*args, **kwargs):
             # Simulate Premium/Ultimate tier error
-            import aiohttp
-
             msg = "Epics require Premium tier"
-            raise aiohttp.ClientError(msg)
+            raise GitLabGraphQLException(msg)
             yield  # Never reached
 
         source.gitlab_client.get_projects = mock_get_projects
@@ -2696,10 +2708,9 @@ class TestGitLabClientAsyncGeneratorErrors:
     import aiohttp
 
     @pytest.mark.asyncio
+    @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
     async def test_get_merge_requests_exception(self):
-        """Test get_merge_requests handles exceptions."""
-        import aiohttp
-
+        """Test get_merge_requests raises once its retries are used up."""
         client = GitLabClient(token="test-token")
 
         with patch.object(
@@ -2707,11 +2718,11 @@ class TestGitLabClientAsyncGeneratorErrors:
         ) as mock_graphql:
             mock_graphql.side_effect = aiohttp.ClientError("Network error")
 
-            mrs = []
-            async for mr in client.get_merge_requests("group/project"):
-                mrs.append(mr)
+            with pytest.raises(aiohttp.ClientError, match="Network error"):
+                async for _item in client.get_merge_requests("group/project"):
+                    pass
 
-            assert len(mrs) == 0
+            assert mock_graphql.await_count == RETRIES
 
     @pytest.mark.asyncio
     async def test_get_merge_requests_missing_project(self):
@@ -2730,10 +2741,9 @@ class TestGitLabClientAsyncGeneratorErrors:
             assert len(mrs) == 0
 
     @pytest.mark.asyncio
+    @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
     async def test_get_releases_exception(self):
-        """Test get_releases handles exceptions."""
-        import aiohttp
-
+        """Test get_releases raises once its retries are used up."""
         client = GitLabClient(token="test-token")
 
         with patch.object(
@@ -2741,17 +2751,16 @@ class TestGitLabClientAsyncGeneratorErrors:
         ) as mock_graphql:
             mock_graphql.side_effect = aiohttp.ClientError("Permission denied")
 
-            releases = []
-            async for release in client.get_releases("group/project"):
-                releases.append(release)
+            with pytest.raises(aiohttp.ClientError, match="Permission denied"):
+                async for _item in client.get_releases("group/project"):
+                    pass
 
-            assert len(releases) == 0
+            assert mock_graphql.await_count == RETRIES
 
     @pytest.mark.asyncio
+    @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
     async def test_get_work_items_project_exception(self):
-        """Test get_work_items_project handles exceptions."""
-        import aiohttp
-
+        """Test get_work_items_project raises once its retries are used up."""
         client = GitLabClient(token="test-token")
 
         with patch.object(
@@ -2759,19 +2768,18 @@ class TestGitLabClientAsyncGeneratorErrors:
         ) as mock_graphql:
             mock_graphql.side_effect = aiohttp.ClientError("Query failed")
 
-            items = []
-            async for item in client.get_work_items_project(
-                "group/project", [WorkItemType.ISSUE]
-            ):
-                items.append(item)
+            with pytest.raises(aiohttp.ClientError, match="Query failed"):
+                async for _item in client.get_work_items_project(
+                    "group/project", [WorkItemType.ISSUE]
+                ):
+                    pass
 
-            assert len(items) == 0
+            assert mock_graphql.await_count == RETRIES
 
     @pytest.mark.asyncio
+    @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
     async def test_get_work_items_group_exception(self):
-        """Test get_work_items_group handles exceptions."""
-        import aiohttp
-
+        """Test get_work_items_group raises once its retries are used up."""
         client = GitLabClient(token="test-token")
 
         with patch.object(
@@ -2779,11 +2787,13 @@ class TestGitLabClientAsyncGeneratorErrors:
         ) as mock_graphql:
             mock_graphql.side_effect = aiohttp.ClientError("Group not found")
 
-            items = []
-            async for item in client.get_work_items_group("group", [WorkItemType.EPIC]):
-                items.append(item)
+            with pytest.raises(aiohttp.ClientError, match="Group not found"):
+                async for _item in client.get_work_items_group(
+                    "group", [WorkItemType.EPIC]
+                ):
+                    pass
 
-            assert len(items) == 0
+            assert mock_graphql.await_count == RETRIES
 
     @pytest.mark.asyncio
     @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
@@ -3537,6 +3547,321 @@ class TestGitLabAPIResilience:
 
             assert len(rels) == 2
             assert all(isinstance(r, dict) for r in rels)
+
+
+LISTING_PROJECT = GitLabProject(
+    id="gid://gitlab/Project/123",
+    name="project1",
+    path="project1",
+    full_path="group/project1",
+    visibility="public",
+    star_count=0,
+    forks_count=0,
+    created_at="2023-01-01T00:00:00Z",
+    web_url="https://gitlab.com/group/project1",
+    repository=GitLabRepository(root_ref="main"),
+    group=GitLabGroup(id="gid://gitlab/Group/456", full_path="group"),
+)
+
+
+def _empty_connection():
+    return {"nodes": [], "pageInfo": {"hasNextPage": False}}
+
+
+def _merge_request_node(page):
+    return {
+        "iid": page,
+        "title": f"MR {page}",
+        "state": "opened",
+        "createdAt": "2023-01-01T00:00:00Z",
+        "updatedAt": "2023-01-01T00:00:00Z",
+        "webUrl": f"https://gitlab.com/group/project1/-/merge_requests/{page}",
+        "sourceBranch": "feature",
+        "targetBranch": "main",
+        "assignees": _empty_connection(),
+        "reviewers": _empty_connection(),
+        "labels": _empty_connection(),
+        "discussions": _empty_connection(),
+        "approvedBy": _empty_connection(),
+    }
+
+
+def _work_item_node(type_name):
+    def node(page):
+        return {
+            "id": f"gid://gitlab/WorkItem/{page}",
+            "iid": page,
+            "title": f"{type_name} {page}",
+            "state": "opened",
+            "createdAt": "2023-01-01T00:00:00Z",
+            "updatedAt": "2023-01-01T00:00:00Z",
+            "webUrl": f"https://gitlab.com/group/project1/-/work_items/{page}",
+            "workItemType": {"name": type_name},
+            "widgets": [],
+        }
+
+    return node
+
+
+def _release_node(page):
+    return {
+        "tagName": f"v{page}",
+        "name": f"Release {page}",
+        "createdAt": "2023-01-01T00:00:00Z",
+        "milestones": {"nodes": []},
+        "assets": {"count": 0, "links": {"nodes": []}},
+    }
+
+
+# query: (root field, connection field, node for a page, document _id for a page)
+LISTINGS = {
+    MERGE_REQUESTS_QUERY: (
+        "project",
+        "mergeRequests",
+        _merge_request_node,
+        lambda page: f"mr_123_{page}",
+    ),
+    WORK_ITEMS_PROJECT_QUERY: (
+        "project",
+        "workItems",
+        _work_item_node("Issue"),
+        lambda page: f"issue_123_{page}",
+    ),
+    WORK_ITEMS_GROUP_QUERY: (
+        "group",
+        "workItems",
+        _work_item_node("Epic"),
+        lambda page: f"epic_group_{page}",
+    ),
+    RELEASES_QUERY: (
+        "project",
+        "releases",
+        _release_node,
+        lambda page: f"release_123_v{page}",
+    ),
+}
+LISTING_IDS = {
+    MERGE_REQUESTS_QUERY: "merge_requests",
+    WORK_ITEMS_PROJECT_QUERY: "issues",
+    WORK_ITEMS_GROUP_QUERY: "epics",
+    RELEASES_QUERY: "releases",
+}
+# Errors raised by a request once its retries are used up
+REQUEST_ERRORS = [
+    pytest.param(aiohttp.ClientError("Server disconnected"), id="client_error"),
+    pytest.param(TimeoutError(), id="timeout"),
+    pytest.param(GitLabRateLimitException("Rate limit exceeded"), id="rate_limit"),
+]
+LISTING_ERRORS = [
+    *REQUEST_ERRORS,
+    pytest.param(GitLabGraphQLException("GraphQL errors"), id="graphql"),
+]
+
+
+def _two_page_listings(failing_query=None, fail_on_page=None, error=None):
+    """Answer every listing with two pages; `failing_query` raises `error` on
+    page `fail_on_page`."""
+
+    async def execute_graphql(query, variables=None):
+        root, connection, node, _ = LISTINGS[query]
+        page = 2 if variables.get("cursor") else 1
+        if query == failing_query and page == fail_on_page:
+            raise error
+        return {
+            root: {
+                connection: {
+                    "nodes": [node(page)],
+                    "pageInfo": {
+                        "hasNextPage": page == 1,
+                        "endCursor": "cursor1" if page == 1 else None,
+                    },
+                }
+            }
+        }
+
+    return execute_graphql
+
+
+async def _collect_doc_ids(execute_graphql, doc_ids):
+    """Run get_docs over one project and append the _id of every document."""
+    config = GitLabDataSource.get_default_configuration()
+    config["token"]["value"] = "test-token-123"
+    config["projects"]["value"] = ["group/project1"]
+    source = GitLabDataSource(configuration=DataSourceConfiguration(config))
+
+    async def get_projects():
+        yield LISTING_PROJECT
+
+    source.gitlab_client.get_projects = get_projects
+    source.gitlab_client._execute_graphql = AsyncMock(side_effect=execute_graphql)
+    source.gitlab_client._get_rest = AsyncMock(return_value=[])
+
+    async for doc, _ in source.get_docs():
+        doc_ids.append(doc["_id"])
+
+
+class TestGitLabListingErrors:
+    """A listing that fails part-way must fail the sync: a full sync deletes
+    every document the sync did not list."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", LISTING_ERRORS)
+    @pytest.mark.parametrize(
+        "query", list(LISTINGS), ids=[LISTING_IDS[q] for q in LISTINGS]
+    )
+    @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+    async def test_client_raises_when_a_later_page_fails(self, query, error):
+        client = GitLabClient(token="test-token")
+        listing = {
+            MERGE_REQUESTS_QUERY: lambda: client.get_merge_requests("group/project1"),
+            WORK_ITEMS_PROJECT_QUERY: lambda: client.get_work_items_project(
+                "group/project1", [WorkItemType.ISSUE]
+            ),
+            WORK_ITEMS_GROUP_QUERY: lambda: client.get_work_items_group(
+                "group", [WorkItemType.EPIC]
+            ),
+            RELEASES_QUERY: lambda: client.get_releases("group/project1"),
+        }[query]
+
+        with patch.object(
+            client,
+            "_execute_graphql",
+            AsyncMock(side_effect=_two_page_listings(query, 2, error)),
+        ) as execute_graphql:
+            with pytest.raises(type(error)):
+                async for _item in listing():
+                    pass
+
+        # Every attempt read page 1 and failed on page 2: the error reached
+        # the retries instead of ending the listing after page 1.
+        assert execute_graphql.await_count == 2 * RETRIES
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", LISTING_ERRORS)
+    @pytest.mark.parametrize(
+        "query", list(LISTINGS), ids=[LISTING_IDS[q] for q in LISTINGS]
+    )
+    @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+    async def test_get_docs_raises_when_a_later_page_fails(self, query, error):
+        """Without the fix the sync ended with page 1 of the listing, and a full
+        sync deleted the documents of the pages after it."""
+        doc_id = LISTINGS[query][3]
+
+        doc_ids = []
+        with pytest.raises(type(error)):
+            await _collect_doc_ids(_two_page_listings(query, 2, error), doc_ids)
+
+        assert doc_id(1) in doc_ids
+        assert doc_id(2) not in doc_ids
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", REQUEST_ERRORS)
+    @pytest.mark.parametrize(
+        "query", list(LISTINGS), ids=[LISTING_IDS[q] for q in LISTINGS]
+    )
+    @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+    async def test_get_docs_raises_when_the_first_page_fails(self, query, error):
+        """Ending the listing would end the sync without it, and a full sync would
+        then delete every document of the listing."""
+        doc_id = LISTINGS[query][3]
+
+        doc_ids = []
+        with pytest.raises(type(error)):
+            await _collect_doc_ids(_two_page_listings(query, 1, error), doc_ids)
+
+        assert doc_id(1) not in doc_ids
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "query", list(LISTINGS), ids=[LISTING_IDS[q] for q in LISTINGS]
+    )
+    @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+    async def test_get_docs_skips_listing_unavailable(self, query):
+        """A first page that answers with GraphQL errors, such as epics on a
+        group without them, skips that listing and the sync goes on."""
+        doc_ids = []
+        await _collect_doc_ids(
+            _two_page_listings(query, 1, GitLabGraphQLException("GraphQL errors")),
+            doc_ids,
+        )
+
+        for listed_query, (_, _, _, doc_id) in LISTINGS.items():
+            listed = [doc_id(1), doc_id(2)]
+            expected = [] if listed_query == query else listed
+            assert [i for i in doc_ids if i in listed] == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(GitLabForbiddenError("Access forbidden"), id="403"),
+            pytest.param(GitLabNotFoundError("Resource not found"), id="404"),
+        ],
+    )
+    async def test_fetch_readme_files_skips_tree_that_cannot_be_read(
+        self, mock_configuration, mock_gitlab_project, error
+    ):
+        source = GitLabDataSource(configuration=mock_configuration)
+        source.gitlab_client._get_rest = AsyncMock(side_effect=error)
+
+        readme_docs = []
+        async for doc, _ in source._fetch_readme_files("123", mock_gitlab_project):
+            readme_docs.append(doc)
+
+        assert readme_docs == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fail_on_page", [1, 2])
+    @pytest.mark.parametrize("error", REQUEST_ERRORS)
+    @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+    async def test_fetch_readme_files_raises_when_a_tree_page_fails(
+        self, mock_configuration, mock_gitlab_project, error, fail_on_page
+    ):
+        """The README files of the tree would be deleted by a full sync."""
+        source = GitLabDataSource(configuration=mock_configuration)
+        first_page = [
+            {"type": "tree", "name": f"dir{i}", "path": f"dir{i}"} for i in range(100)
+        ]
+
+        async def get_rest(endpoint, params=None):
+            if params["page"] == fail_on_page:
+                raise error
+            return first_page
+
+        source.gitlab_client._get_rest = AsyncMock(side_effect=get_rest)
+
+        with pytest.raises(type(error)):
+            async for _ in source._fetch_readme_files("123", mock_gitlab_project):
+                pass
+
+        # The failing page was retried
+        failed_calls = [
+            call
+            for call in source.gitlab_client._get_rest.await_args_list
+            if call.kwargs["params"]["page"] == fail_on_page
+        ]
+        assert len(failed_calls) == RETRIES
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(GitLabForbiddenError("Access forbidden"), id="403"),
+            pytest.param(GitLabNotFoundError("Resource not found"), id="404"),
+        ],
+    )
+    async def test_fetch_readme_files_raises_when_a_later_tree_page_is_unavailable(
+        self, mock_configuration, mock_gitlab_project, error
+    ):
+        source = GitLabDataSource(configuration=mock_configuration)
+        first_page = [
+            {"type": "tree", "name": f"dir{i}", "path": f"dir{i}"} for i in range(100)
+        ]
+        source.gitlab_client._get_rest = AsyncMock(side_effect=[first_page, error])
+
+        with pytest.raises(type(error)):
+            async for _ in source._fetch_readme_files("123", mock_gitlab_project):
+                pass
 
 
 # Helper for empty async generators

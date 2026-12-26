@@ -270,6 +270,31 @@ class GitLabDataSource(BaseDataSource):
 
         return project_id
 
+    async def _list_unless_unavailable(self, listing, description):
+        """Yield the items of a project or group listing.
+
+        A listing whose first page answers with GraphQL errors, such as a feature
+        the project or group cannot use, is skipped as empty. Any other error, or
+        an error once items have been listed, fails the sync: a full sync would
+        otherwise delete every document the listing did not reach.
+
+        Args:
+            listing: Async generator of the listing
+            description: What is listed, for the log
+
+        Yields:
+            Items of the listing
+        """
+        listed = False
+        try:
+            async for item in listing:
+                listed = True
+                yield item
+        except GitLabGraphQLException as e:
+            if listed:
+                raise
+            self._logger.warning(f"Skipping {description}: {e}")
+
     T = TypeVar("T", bound=BaseModel)
 
     async def _fetch_remaining_paginated_field(
@@ -388,8 +413,11 @@ class GitLabDataSource(BaseDataSource):
         Yields:
             tuple: (work item document dict, None)
         """
-        async for work_item in self.gitlab_client.get_work_items_project(
-            project.full_path, [work_item_type]
+        async for work_item in self._list_unless_unavailable(
+            self.gitlab_client.get_work_items_project(
+                project.full_path, [work_item_type]
+            ),
+            f"work items for {project.full_path}",
         ):
             assignees_widget = work_item.get_widget(WorkItemWidgetAssignees)
             assignees_data = (
@@ -468,7 +496,10 @@ class GitLabDataSource(BaseDataSource):
         Yields:
             tuple: (merge request document dict, None)
         """
-        async for mr in self.gitlab_client.get_merge_requests(project.full_path):
+        async for mr in self._list_unless_unavailable(
+            self.gitlab_client.get_merge_requests(project.full_path),
+            f"merge requests for {project.full_path}",
+        ):
             await self._fetch_remaining_mr_fields(mr, project.full_path)
 
             notes = await self._extract_notes_from_discussions(
@@ -491,7 +522,10 @@ class GitLabDataSource(BaseDataSource):
         Yields:
             tuple: (release document dict, None)
         """
-        async for release in self.gitlab_client.get_releases(project.full_path):
+        async for release in self._list_unless_unavailable(
+            self.gitlab_client.get_releases(project.full_path),
+            f"releases for {project.full_path}",
+        ):
             release_doc = self._format_release_doc(release, project)
             yield release_doc, None
 
@@ -512,83 +546,78 @@ class GitLabDataSource(BaseDataSource):
         seen_groups.add(group_path)
         self._logger.debug(f"Fetching epics for group: {group_path}")
 
-        try:
-            async for epic in self.gitlab_client.get_work_items_group(
-                group_path, [WorkItemType.EPIC]
-            ):
-                assignees_widget = epic.get_widget(WorkItemWidgetAssignees)
-                assignees_data = (
-                    assignees_widget.assignees
-                    if assignees_widget
-                    else PaginatedList[GitLabUser](nodes=[])
-                )
+        # Epics need the Premium or Ultimate tier
+        async for epic in self._list_unless_unavailable(
+            self.gitlab_client.get_work_items_group(group_path, [WorkItemType.EPIC]),
+            f"epics for group {group_path}",
+        ):
+            assignees_widget = epic.get_widget(WorkItemWidgetAssignees)
+            assignees_data = (
+                assignees_widget.assignees
+                if assignees_widget
+                else PaginatedList[GitLabUser](nodes=[])
+            )
 
-                labels_widget = epic.get_widget(WorkItemWidgetLabels)
-                labels_data = (
-                    labels_widget.labels
-                    if labels_widget
-                    else PaginatedList[GitLabLabel](nodes=[])
-                )
+            labels_widget = epic.get_widget(WorkItemWidgetLabels)
+            labels_data = (
+                labels_widget.labels
+                if labels_widget
+                else PaginatedList[GitLabLabel](nodes=[])
+            )
 
-                if assignees_data.page_info.has_next_page:
-                    cursor = assignees_data.page_info.end_cursor
-                    if cursor:
-                        async for assignee in self.gitlab_client.fetch_remaining_work_item_assignees_group(
-                            group_path, epic.iid, WorkItemType.EPIC, cursor
-                        ):
-                            assignees_data.nodes.append(assignee)
+            if assignees_data.page_info.has_next_page:
+                cursor = assignees_data.page_info.end_cursor
+                if cursor:
+                    async for (
+                        assignee
+                    ) in self.gitlab_client.fetch_remaining_work_item_assignees_group(
+                        group_path, epic.iid, WorkItemType.EPIC, cursor
+                    ):
+                        assignees_data.nodes.append(assignee)
 
-                if labels_data.page_info.has_next_page:
-                    cursor = labels_data.page_info.end_cursor
-                    if cursor:
-                        async for (
-                            label
-                        ) in self.gitlab_client.fetch_remaining_work_item_labels_group(
-                            group_path, epic.iid, WorkItemType.EPIC, cursor
-                        ):
-                            labels_data.nodes.append(label)
+            if labels_data.page_info.has_next_page:
+                cursor = labels_data.page_info.end_cursor
+                if cursor:
+                    async for (
+                        label
+                    ) in self.gitlab_client.fetch_remaining_work_item_labels_group(
+                        group_path, epic.iid, WorkItemType.EPIC, cursor
+                    ):
+                        labels_data.nodes.append(label)
 
-                notes_widget = epic.get_widget(WorkItemWidgetNotes)
-                discussions_data = (
-                    notes_widget.discussions
-                    if notes_widget
-                    else PaginatedList[GitLabDiscussion](nodes=[])
-                )
+            notes_widget = epic.get_widget(WorkItemWidgetNotes)
+            discussions_data = (
+                notes_widget.discussions
+                if notes_widget
+                else PaginatedList[GitLabDiscussion](nodes=[])
+            )
 
-                if discussions_data.page_info.has_next_page:
-                    cursor = discussions_data.page_info.end_cursor
-                    if cursor:
-                        async for discussion in self.gitlab_client.fetch_remaining_work_item_group_discussions(
-                            group_path, epic.iid, WorkItemType.EPIC, cursor
-                        ):
-                            discussions_data.nodes.append(discussion)
+            if discussions_data.page_info.has_next_page:
+                cursor = discussions_data.page_info.end_cursor
+                if cursor:
+                    async for (
+                        discussion
+                    ) in self.gitlab_client.fetch_remaining_work_item_group_discussions(
+                        group_path, epic.iid, WorkItemType.EPIC, cursor
+                    ):
+                        discussions_data.nodes.append(discussion)
 
-                notes = await self._extract_notes_from_discussions(
-                    discussions_data,
-                    group_path,
-                    epic.iid,
-                    "epic",
-                )
+            notes = await self._extract_notes_from_discussions(
+                discussions_data,
+                group_path,
+                epic.iid,
+                "epic",
+            )
 
-                epic_doc = self._format_work_item_doc(
-                    epic,
-                    assignees_data,
-                    labels_data,
-                    notes,
-                    group_path=group_path,
-                )
+            epic_doc = self._format_work_item_doc(
+                epic,
+                assignees_data,
+                labels_data,
+                notes,
+                group_path=group_path,
+            )
 
-                yield epic_doc, None
-        except (
-            aiohttp.ClientError,
-            TimeoutError,
-            GitLabRateLimitException,
-            GitLabGraphQLException,
-            GitLabUnauthorizedError,
-            GitLabForbiddenError,
-            GitLabNotFoundError,
-        ) as e:
-            self._logger.warning(f"Failed to fetch epics for group {group_path}: {e}")
+            yield epic_doc, None
 
     async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Main method to fetch documents from GitLab using Work Items API.
@@ -1039,15 +1068,8 @@ class GitLabDataSource(BaseDataSource):
         try:
             # The tree endpoint is paginated (20 items per page by default)
             while True:
-                tree_page = await self.gitlab_client._get_rest(
-                    f"projects/{project_id}/repository/tree",
-                    params={
-                        "ref": default_branch,
-                        "path": "/",
-                        "recursive": "false",
-                        "per_page": REPOSITORY_TREE_PAGE_SIZE,
-                        "page": page,
-                    },
+                tree_page = await self.gitlab_client.get_repository_tree_page(
+                    project_id, default_branch, page, REPOSITORY_TREE_PAGE_SIZE
                 )
                 if not tree_page:
                     break
@@ -1055,15 +1077,12 @@ class GitLabDataSource(BaseDataSource):
                 if len(tree_page) < REPOSITORY_TREE_PAGE_SIZE:
                     break
                 page += 1
-        except (
-            aiohttp.ClientError,
-            TimeoutError,
-            GitLabRateLimitException,
-            GitLabGraphQLException,
-            GitLabUnauthorizedError,
-            GitLabForbiddenError,
-            GitLabNotFoundError,
-        ) as e:
+        except (GitLabForbiddenError, GitLabNotFoundError) as e:
+            if page > 1:
+                # A partial tree would make a full sync delete the README files
+                # it did not reach.
+                raise
+            # The repository cannot be read (403) or does not exist (404)
             self._logger.debug(f"Failed to fetch tree for project {project_id}: {e}")
             return
 

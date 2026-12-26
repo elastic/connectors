@@ -382,10 +382,11 @@ class GitLabClient:
                 GitLabRateLimitException,
                 GitLabGraphQLException,
             ) as e:
-                self._logger.warning(
+                # A partial listing would make a full sync delete the rest.
+                self._logger.error(
                     f"Failed to fetch merge requests for {project_path}: {e}"
                 )
-                return
+                raise
 
             # Try validation with graceful fallback
             response = validate_with_fallback(
@@ -473,10 +474,11 @@ class GitLabClient:
                 GitLabRateLimitException,
                 GitLabGraphQLException,
             ) as e:
-                self._logger.warning(
+                # A partial listing would make a full sync delete the rest.
+                self._logger.error(
                     f"Failed to fetch work items for {project_path}: {e}"
                 )
-                return
+                raise
 
             # Try validation with graceful fallback
             response = validate_with_fallback(
@@ -562,10 +564,11 @@ class GitLabClient:
                 GitLabRateLimitException,
                 GitLabGraphQLException,
             ) as e:
-                self._logger.warning(
+                # A partial listing would make a full sync delete the rest.
+                self._logger.error(
                     f"Failed to fetch work items for group {group_path}: {e}"
                 )
-                return
+                raise
 
             # Try validation with graceful fallback
             response = validate_with_fallback(
@@ -650,10 +653,9 @@ class GitLabClient:
                 GitLabRateLimitException,
                 GitLabGraphQLException,
             ) as e:
-                self._logger.warning(
-                    f"Failed to fetch releases for {project_path}: {e}"
-                )
-                return
+                # A partial listing would make a full sync delete the rest.
+                self._logger.error(f"Failed to fetch releases for {project_path}: {e}")
+                raise
 
             # Try validation with graceful fallback
             response = validate_with_fallback(
@@ -1275,6 +1277,39 @@ class GitLabClient:
                 break
 
             cursor = page_info.get("endCursor")
+
+    @retryable(
+        retries=RETRIES,
+        interval=RETRY_INTERVAL,
+        strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
+        skipped_exceptions=[
+            GitLabUnauthorizedError,
+            GitLabForbiddenError,
+            GitLabNotFoundError,
+        ],
+    )
+    async def get_repository_tree_page(self, project_id, ref, page, per_page):
+        """Get one page of the top level of a repository tree using REST API.
+
+        Args:
+            project_id (int): Project ID
+            ref (str): Branch/tag name
+            page (int): Page number, starting at 1
+            per_page (int): Number of entries per page
+
+        Returns:
+            list: Tree entries of the page
+        """
+        return await self._get_rest(
+            f"projects/{project_id}/repository/tree",
+            params={
+                "ref": ref,
+                "path": "/",
+                "recursive": "false",
+                "per_page": per_page,
+                "page": page,
+            },
+        )
 
     @retryable(
         retries=RETRIES,
