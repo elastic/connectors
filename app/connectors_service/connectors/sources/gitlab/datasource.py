@@ -35,6 +35,7 @@ from connectors.sources.gitlab.client import (
     GitLabNotFoundError,
     GitLabRateLimitException,
     GitLabUnauthorizedError,
+    ListingProgress,
 )
 from connectors.sources.gitlab.document_schemas import (
     FileDocument,
@@ -270,28 +271,31 @@ class GitLabDataSource(BaseDataSource):
 
         return project_id
 
-    async def _list_unless_unavailable(self, listing, description):
+    async def _list_unless_unavailable(self, list_pages, description):
         """Yield the items of a project or group listing.
 
         A listing whose first page answers with GraphQL errors, such as a feature
         the project or group cannot use, is skipped as empty. Any other error, or
-        an error once items have been listed, fails the sync: a full sync would
-        otherwise delete every document the listing did not reach.
+        an error once a page has been read, fails the sync: a full sync would
+        otherwise delete every document the listing did not reach. Pages are
+        counted rather than items, because a page can be empty and still have a
+        next page, and the count is kept across the client's retries, which
+        restart the listing from its first page.
 
         Args:
-            listing: Async generator of the listing
+            list_pages: Callable that takes a ListingProgress and returns the
+                async generator of the listing
             description: What is listed, for the log
 
         Yields:
             Items of the listing
         """
-        listed = False
+        progress = ListingProgress()
         try:
-            async for item in listing:
-                listed = True
+            async for item in list_pages(progress):
                 yield item
         except GitLabGraphQLException as e:
-            if listed:
+            if progress.pages:
                 raise
             self._logger.warning(f"Skipping {description}: {e}")
 
@@ -414,8 +418,8 @@ class GitLabDataSource(BaseDataSource):
             tuple: (work item document dict, None)
         """
         async for work_item in self._list_unless_unavailable(
-            self.gitlab_client.get_work_items_project(
-                project.full_path, [work_item_type]
+            lambda progress: self.gitlab_client.get_work_items_project(
+                project.full_path, [work_item_type], progress=progress
             ),
             f"work items for {project.full_path}",
         ):
@@ -497,7 +501,9 @@ class GitLabDataSource(BaseDataSource):
             tuple: (merge request document dict, None)
         """
         async for mr in self._list_unless_unavailable(
-            self.gitlab_client.get_merge_requests(project.full_path),
+            lambda progress: self.gitlab_client.get_merge_requests(
+                project.full_path, progress=progress
+            ),
             f"merge requests for {project.full_path}",
         ):
             await self._fetch_remaining_mr_fields(mr, project.full_path)
@@ -523,7 +529,9 @@ class GitLabDataSource(BaseDataSource):
             tuple: (release document dict, None)
         """
         async for release in self._list_unless_unavailable(
-            self.gitlab_client.get_releases(project.full_path),
+            lambda progress: self.gitlab_client.get_releases(
+                project.full_path, progress=progress
+            ),
             f"releases for {project.full_path}",
         ):
             release_doc = self._format_release_doc(release, project)
@@ -548,7 +556,9 @@ class GitLabDataSource(BaseDataSource):
 
         # Epics need the Premium or Ultimate tier
         async for epic in self._list_unless_unavailable(
-            self.gitlab_client.get_work_items_group(group_path, [WorkItemType.EPIC]),
+            lambda progress: self.gitlab_client.get_work_items_group(
+                group_path, [WorkItemType.EPIC], progress=progress
+            ),
             f"epics for group {group_path}",
         ):
             assignees_widget = epic.get_widget(WorkItemWidgetAssignees)

@@ -3658,19 +3658,23 @@ LISTING_ERRORS = [
 ]
 
 
-def _two_page_listings(failing_query=None, fail_on_page=None, error=None):
+def _two_page_listings(
+    failing_query=None, fail_on_page=None, error=None, empty_first_page=False
+):
     """Answer every listing with two pages; `failing_query` raises `error` on
-    page `fail_on_page`."""
+    page `fail_on_page`, and with `empty_first_page` its first page has no
+    nodes."""
 
     async def execute_graphql(query, variables=None):
         root, connection, node, _ = LISTINGS[query]
         page = 2 if variables.get("cursor") else 1
         if query == failing_query and page == fail_on_page:
             raise error
+        empty = query == failing_query and empty_first_page and page == 1
         return {
             root: {
                 connection: {
-                    "nodes": [node(page)],
+                    "nodes": [] if empty else [node(page)],
                     "pageInfo": {
                         "hasNextPage": page == 1,
                         "endCursor": "cursor1" if page == 1 else None,
@@ -3789,6 +3793,141 @@ class TestGitLabListingErrors:
             listed = [doc_id(1), doc_id(2)]
             expected = [] if listed_query == query else listed
             assert [i for i in doc_ids if i in listed] == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "query", list(LISTINGS), ids=[LISTING_IDS[q] for q in LISTINGS]
+    )
+    @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+    async def test_get_docs_raises_when_the_page_after_an_empty_first_page_fails(
+        self, query
+    ):
+        """A first page can have no nodes and still have a next page. It was
+        read, so a GraphQL error on the next page fails the sync instead of
+        skipping the listing."""
+        doc_ids = []
+        with pytest.raises(GitLabGraphQLException):
+            await _collect_doc_ids(
+                _two_page_listings(
+                    query,
+                    2,
+                    GitLabGraphQLException("GraphQL errors"),
+                    empty_first_page=True,
+                ),
+                doc_ids,
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "query", list(LISTINGS), ids=[LISTING_IDS[q] for q in LISTINGS]
+    )
+    @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+    async def test_get_docs_raises_when_a_retry_fails_on_the_first_page(self, query):
+        """The retries restart a listing from its first page. Once an attempt
+        has read a page, a GraphQL error on the first page of a later attempt
+        still fails the sync."""
+        listings = _two_page_listings(query, empty_first_page=True)
+        first_pages = []
+
+        async def execute_graphql(listed_query, variables=None):
+            if listed_query == query:
+                page = 2 if variables.get("cursor") else 1
+                if page == 1:
+                    first_pages.append(page)
+                # Attempt 1 reads its empty first page and fails on page 2;
+                # the retries then fail on page 1.
+                if page == 2 or len(first_pages) > 1:
+                    msg = "GraphQL errors"
+                    raise GitLabGraphQLException(msg)
+            return await listings(listed_query, variables)
+
+        doc_ids = []
+        with pytest.raises(GitLabGraphQLException):
+            await _collect_doc_ids(execute_graphql, doc_ids)
+
+        assert len(first_pages) == RETRIES
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(aiohttp.ClientError("Server disconnected"), id="client_error"),
+            pytest.param(GitLabGraphQLException("GraphQL errors"), id="graphql"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("helper", "widget", "field"),
+        [
+            pytest.param(
+                "fetch_remaining_work_item_assignees_group",
+                "WorkItemWidgetAssignees",
+                "assignees",
+                id="assignees",
+            ),
+            pytest.param(
+                "fetch_remaining_work_item_labels_group",
+                "WorkItemWidgetLabels",
+                "labels",
+                id="labels",
+            ),
+            pytest.param(
+                "fetch_remaining_work_item_group_discussions",
+                "WorkItemWidgetNotes",
+                "discussions",
+                id="discussions",
+            ),
+        ],
+    )
+    async def test_get_docs_raises_when_the_rest_of_an_epic_field_fails(
+        self, helper, widget, field, error
+    ):
+        """An epic whose remaining assignees, labels or discussions cannot be
+        read fails the sync instead of ending the epics of the group without
+        it."""
+        epic = GitLabWorkItem.model_validate(
+            {
+                **_work_item_node("Epic")(1),
+                "widgets": [
+                    {
+                        "__typename": widget,
+                        field: {
+                            "nodes": [],
+                            "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+                        },
+                    }
+                ],
+            }
+        )
+
+        config = GitLabDataSource.get_default_configuration()
+        config["token"]["value"] = "test-token-123"
+        config["projects"]["value"] = ["group/project1"]
+        source = GitLabDataSource(configuration=DataSourceConfiguration(config))
+
+        async def get_projects():
+            yield LISTING_PROJECT
+
+        async def get_epics(*args, **kwargs):
+            yield epic
+
+        async def fail(*args, **kwargs):
+            raise error
+            yield  # pragma: no cover
+
+        source.gitlab_client.get_projects = get_projects
+        source.gitlab_client.get_work_items_project = lambda *a, **k: async_gen_empty()
+        source.gitlab_client.get_work_items_group = get_epics
+        source.gitlab_client.get_merge_requests = lambda *a, **k: async_gen_empty()
+        source.gitlab_client.get_releases = lambda *a, **k: async_gen_empty()
+        setattr(source.gitlab_client, helper, fail)
+        source.gitlab_client._get_rest = AsyncMock(return_value=[])
+
+        docs = []
+        with pytest.raises(type(error)):
+            async for doc, _ in source.get_docs():
+                docs.append(doc)
+
+        assert not [d for d in docs if d["type"] == "Epic"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
