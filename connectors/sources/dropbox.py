@@ -139,6 +139,25 @@ class InvalidPathException(Exception):
     pass
 
 
+# The member listing of one file or folder is skipped when its first page fails
+# with one of these statuses: the item is gone or its members can't be read (409,
+# Dropbox's status for endpoint-specific errors, raised as InvalidPathException),
+# or access to them is denied (403). Any other error, any error after the first
+# page, and any error in a listing the sync is built from (files and folders,
+# received files, search results, team members) is raised: a partial listing would
+# make a full sync delete what it did not reach.
+SKIPPED_MEMBER_LISTING_STATUS_CODES = (403, 409)
+
+
+def is_unavailable_listing(exception):
+    if isinstance(exception, InvalidPathException):
+        return True
+    return (
+        isinstance(exception, ClientResponseError)
+        and exception.status in SKIPPED_MEMBER_LISTING_STATUS_CODES
+    )
+
+
 class BreakingField(Enum):
     CURSOR = "cursor"
     HAS_MORE = "has_more"
@@ -354,7 +373,12 @@ class DropboxClient:
                 await self._sleeps.sleep(retry_seconds)
 
     async def _paginated_api_call(
-        self, base_url, breaking_field, continue_endpoint=None, **kwargs
+        self,
+        base_url,
+        breaking_field,
+        continue_endpoint=None,
+        skip_unavailable_first_page=False,
+        **kwargs,
     ):
         """Make a paginated API call for fetching Dropbox files/folders.
 
@@ -362,12 +386,15 @@ class DropboxClient:
             base_url (str): Base URL for dropbox APIs
             breaking_field (str): Breaking field to break the pagination
             is_shared (bool): Flag to determine the method flow. If `True` then fetching shared files, else normal files/folders.
+            skip_unavailable_first_page (bool): If `True`, a first page that fails
+                with `is_unavailable_listing` ends the listing instead of raising.
 
         Yields:
             dictionary: JSON response
         """
         data = kwargs["data"]
         url_name = kwargs["url_name"]
+        is_first_page = True
         while True:
             try:
                 async for response in self.api_call(
@@ -378,6 +405,7 @@ class DropboxClient:
                 ):
                     json_response = await response.json()
                     yield json_response
+                    is_first_page = False
 
                     if isinstance(json_response, list):
                         return
@@ -401,10 +429,20 @@ class DropboxClient:
                             EndpointName.FILES_FOLDERS_CONTINUE.value
                         )
             except Exception as exception:
-                self._logger.warning(
-                    f"Skipping of fetching files/folders for url: {parse.urljoin(base_url, url_name)}. Exception: {exception}"
+                url = parse.urljoin(base_url, url_name)
+                if (
+                    skip_unavailable_first_page
+                    and is_first_page
+                    and is_unavailable_listing(exception)
+                ):
+                    self._logger.warning(
+                        f"Skipping of fetching files/folders for url: {url}. Exception: {exception}"
+                    )
+                    return
+                self._logger.error(
+                    f"Failed to fetch files/folders for url: {url}. Exception: {exception}"
                 )
-                return
+                raise
 
     async def ping(self, endpoint):
         return await anext(
@@ -451,6 +489,7 @@ class DropboxClient:
             url_name=ENDPOINTS.get(EndpointName.FILE_MEMBERS.value),
             data=data,
             breaking_field=BreakingField.CURSOR.value,
+            skip_unavailable_first_page=True,
         ):
             yield result
 
@@ -490,6 +529,7 @@ class DropboxClient:
             url_name=ENDPOINTS.get(EndpointName.FOLDER_MEMBERS.value),
             data=data,
             breaking_field=BreakingField.CURSOR.value,
+            skip_unavailable_first_page=True,
         ):
             yield result
 
