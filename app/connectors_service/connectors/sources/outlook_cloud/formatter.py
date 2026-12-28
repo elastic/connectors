@@ -77,7 +77,9 @@ class OutlookCloudDocFormatter:
                     "attendees": _required_attendees(event.get("attendees")),
                     "start_date": start,
                     "end_date": _event_time(event.get("end")),
-                    "location": (event.get("location") or {}).get("displayName"),
+                    # Graph sends "" for no location; legacy (EWS) indexes null.
+                    "location": (event.get("location") or {}).get("displayName")
+                    or None,
                     "content": _message_text(event.get("body")),
                 }
             )
@@ -264,7 +266,8 @@ def _message_text(body):
     if not isinstance(body, dict):
         return None
     content = body.get("content")
-    if not isinstance(content, str):
+    # Graph sends "" for an empty body; legacy (EWS) indexes null.
+    if not isinstance(content, str) or content == "":
         return None
     if body.get("contentType") == "text":
         return content

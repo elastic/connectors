@@ -1210,6 +1210,41 @@ async def test_get_docs_handles_null_event_fields(graph):
     assert_conforms(document)
 
 
+def test_empty_strings_from_graph_are_indexed_as_null_like_legacy():
+    formatter = OutlookCloudDocFormatter()
+    empty_body = {"contentType": "html", "content": ""}
+
+    event = formatter.calendar_doc_formatter(
+        {"id": "1", "location": {"displayName": ""}, "body": empty_body}
+    )
+    task = formatter.task_doc_formatter(
+        {"id": "2", "body": {"contentType": "text", "content": ""}}, "Owner"
+    )
+    mail = formatter.mail_doc_formatter(
+        {"id": "3", "body": empty_body}, {"constant": "Inbox Mails"}
+    )
+
+    assert event["location"] is None
+    assert event["content"] is None
+    assert task["content"] is None
+    assert mail["message"] is None
+
+
+def test_non_empty_text_is_not_turned_into_null():
+    formatter = OutlookCloudDocFormatter()
+
+    event = formatter.calendar_doc_formatter(
+        {
+            "id": "1",
+            "location": {"displayName": "Room 1"},
+            "body": {"contentType": "html", "content": "<p>Agenda</p>"},
+        }
+    )
+
+    assert event["location"] == "Room 1"
+    assert event["content"] == "Agenda"
+
+
 def test_calendar_attendees_ignore_malformed_entries():
     event = {
         "id": "1",
