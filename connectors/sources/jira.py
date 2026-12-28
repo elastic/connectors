@@ -116,6 +116,22 @@ class EmptyResponseError(Exception):
     pass
 
 
+# A paginated listing whose first page fails with one of these statuses (or with
+# NotFound) is skipped: a JQL query Jira rejects (400) or a listing the account is
+# not allowed to read (403). Any other error, and any error after the first page,
+# is raised: a partial listing would make a full sync delete what it did not reach.
+SKIPPED_LISTING_STATUS_CODES = (400, 403)
+
+
+def is_unavailable_listing(exception):
+    if isinstance(exception, NotFound):
+        return True
+    return (
+        isinstance(exception, ClientResponseError)
+        and exception.status in SKIPPED_LISTING_STATUS_CODES
+    )
+
+
 class JiraClient:
     """Jira client to handle API calls made to Jira"""
 
@@ -302,6 +318,12 @@ class JiraClient:
                         ),
                     )
             except Exception as exception:
+                is_first_page = next_page_token is None
+                if not (is_first_page and is_unavailable_listing(exception)):
+                    self._logger.error(
+                        f"Failed to fetch data for type: {url_name}, query params: jql={jql}, nextPageToken={next_page_token}, maxResults={FETCH_SIZE}. Error: {exception}."
+                    )
+                    raise
                 self._logger.warning(
                     f"Skipping data for type: {url_name}, query params: jql={jql}, nextPageToken={next_page_token}, maxResults={FETCH_SIZE}. Error: {exception}."
                 )
@@ -338,6 +360,12 @@ class JiraClient:
                         return
                     start_at += FETCH_SIZE
             except Exception as exception:
+                is_first_page = start_at == 0
+                if not (is_first_page and is_unavailable_listing(exception)):
+                    self._logger.error(
+                        f"Failed to fetch data for type: {url_name}, query params: jql={jql}, startAt={start_at}, maxResults={FETCH_SIZE}. Error: {exception}."
+                    )
+                    raise
                 self._logger.warning(
                     f"Skipping data for type: {url_name}, query params: jql={jql}, startAt={start_at}, maxResults={FETCH_SIZE}. Error: {exception}."
                 )
@@ -1026,7 +1054,7 @@ class JiraDataSource(BaseDataSource):
                 await self.queue.put(
                     (document_with_access_control, None)  # pyright: ignore
                 )
-                attachments = issue_metadata.get("fields", {}).get("attachment")
+                attachments = issue_metadata.get("fields", {}).get("attachment") or []
                 if len(attachments) > 0:
                     await self._put_attachment(
                         attachments=attachments,
@@ -1140,4 +1168,6 @@ class JiraDataSource(BaseDataSource):
         async for item in self._consumer():
             yield item
 
-        await self.fetchers.join()
+        # Raise a failed issue listing here, before the sync reaches the deletion
+        # phase: otherwise a full sync deletes every issue the listing did not reach.
+        await self.fetchers.join(raise_on_error=True)
