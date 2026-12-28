@@ -1724,7 +1724,7 @@ Apache License
 
 
 annotated-types
-0.8.0
+0.9.0
 MIT
 The MIT License (MIT)
 
