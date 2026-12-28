@@ -30,6 +30,7 @@ from connectors.sources.atlassian.jira.client import (
     InternalServerError,
     InvalidJiraDataSourceTypeError,
     NotFound,
+    ThrottledError,
 )
 from connectors.sources.atlassian.jira.constants import (
     JIRA_CLOUD,
@@ -1464,3 +1465,194 @@ async def test_get_docs_with_dls_enabled():
             async for item, _ in source.get_docs():
                 item.get(ACCESS_CONTROL, []).sort()
                 assert item in EXPECTED_RESPONSES
+
+
+def _listing_error(status_code):
+    """The error a Jira request raises: an HTTP status, or None for a request that
+    got no response at all."""
+    if status_code is None:
+        return aiohttp.ServerDisconnectedError()
+    return ClientResponseError(
+        request_info=aiohttp.RequestInfo(
+            url=HOST_URL, method="GET", headers=None, real_url=HOST_URL
+        ),
+        history=(),
+        status=status_code,
+        headers={"Retry-After": "0"},
+    )
+
+
+def _expected_listing_error(status_code):
+    return {
+        None: aiohttp.ServerDisconnectedError,
+        404: NotFound,
+        429: ThrottledError,
+        500: InternalServerError,
+    }.get(status_code, ClientResponseError)
+
+
+def _is_second_issues_page(url):
+    return "nextPageToken=" in url or "startAt=100" in url
+
+
+def _issues_page(url):
+    if _is_second_issues_page(url):
+        return {"issues": [MOCK_ISSUE_TYPE_BUG], "total": 150}
+    return {"issues": [MOCK_ISSUE], "total": 150, "nextPageToken": "token_123"}
+
+
+def _issue_search_failing_on(failing_page, status_code):
+    def get(url, ssl):
+        is_second_page = _is_second_issues_page(url)
+        if (failing_page == 2) == is_second_page:
+            raise _listing_error(status_code)
+        return get_json_mock(mock_response=_issues_page(url))
+
+    return get
+
+
+async def _list_issue_keys(source, issue_keys):
+    async for issue_key in source.jira_client.get_issues_for_jql(
+        jql="key IS NOT EMPTY"
+    ):
+        issue_keys.append(issue_key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_source", [JIRA_CLOUD, JIRA_SERVER])
+@pytest.mark.parametrize("status_code", [400, 403, 404, 429, 500, 503, None])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_issues_for_jql_raises_when_a_later_page_fails(
+    data_source, status_code
+):
+    """Once the first page of an issue search was yielded, a failed page must fail
+    the search. Ending it early would make a full sync delete the remaining issues."""
+    async with create_jira_source(data_source=data_source) as source:
+        issue_keys = []
+        with patch(
+            "aiohttp.ClientSession.get",
+            side_effect=_issue_search_failing_on(2, status_code),
+        ):
+            with pytest.raises(_expected_listing_error(status_code)):
+                await _list_issue_keys(source, issue_keys)
+
+    assert issue_keys == [MOCK_ISSUE["key"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_source", [JIRA_CLOUD, JIRA_SERVER])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_issues_for_jql_raises_when_a_page_body_is_incomplete(data_source):
+    def get(url, ssl):
+        if not _is_second_issues_page(url):
+            return get_json_mock(mock_response=_issues_page(url))
+        broken_page = AsyncMock()
+        broken_page.json.side_effect = aiohttp.ClientPayloadError(
+            "Response payload is not completed"
+        )
+        response = AsyncMock()
+        response.__aenter__ = AsyncMock(return_value=broken_page)
+        return response
+
+    async with create_jira_source(data_source=data_source) as source:
+        issue_keys = []
+        with patch("aiohttp.ClientSession.get", side_effect=get):
+            with pytest.raises(aiohttp.ClientPayloadError):
+                await _list_issue_keys(source, issue_keys)
+
+    assert issue_keys == [MOCK_ISSUE["key"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_source", [JIRA_CLOUD, JIRA_SERVER])
+@pytest.mark.parametrize("status_code", [401, 429, 500, 503, None])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_issues_for_jql_raises_when_the_first_page_fails(
+    data_source, status_code
+):
+    async with create_jira_source(data_source=data_source) as source:
+        issue_keys = []
+        with patch(
+            "aiohttp.ClientSession.get",
+            side_effect=_issue_search_failing_on(1, status_code),
+        ):
+            with pytest.raises(_expected_listing_error(status_code)):
+                await _list_issue_keys(source, issue_keys)
+
+    assert issue_keys == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_source", [JIRA_CLOUD, JIRA_SERVER])
+@pytest.mark.parametrize("status_code", [400, 403, 404])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_issues_for_jql_skips_a_search_that_cannot_be_read(
+    data_source, status_code
+):
+    """A query Jira rejects, or one the account may not run, is still skipped with a
+    warning when its first page fails."""
+    async with create_jira_source(data_source=data_source) as source:
+        issue_keys = []
+        with patch(
+            "aiohttp.ClientSession.get",
+            side_effect=_issue_search_failing_on(1, status_code),
+        ):
+            await _list_issue_keys(source, issue_keys)
+
+    assert issue_keys == []
+
+
+@freeze_time("2023-01-24T04:07:19")
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_docs_raises_when_the_issue_listing_fails():
+    """A failed issue search page must fail the sync, not end it as completed with
+    only the issues listed before the failure."""
+    second_page = (
+        f"{HOST_URL}/rest/api/3/search/jql?jql=key%20IS%20NOT%20EMPTY"
+        "&fields=*all&maxResults=100&nextPageToken=token_123"
+    )
+
+    def get(url, ssl):
+        if url == second_page:
+            raise _listing_error(503)
+        return side_effect_function(url, ssl)
+
+    async with create_jira_source() as source:
+        source.jira_client.projects = ["*"]
+        source.get_content = Mock(return_value=EXPECTED_CONTENT)
+
+        yielded_docs = []
+        with patch("aiohttp.ClientSession.get", side_effect=get):
+            with pytest.raises(ClientResponseError):
+                async for item, _ in source.get_docs():
+                    yielded_docs.append(item)
+
+    assert EXPECTED_ISSUE in yielded_docs
+    assert EXPECTED_ISSUE_TYPE_BUG not in yielded_docs
+
+
+@pytest.mark.asyncio
+async def test_put_issue_without_attachment_field():
+    """An issue whose response has no "attachment" field is indexed without
+    attachments, and does not fail the sync."""
+    issue = copy(MOCK_ISSUE)
+    issue["fields"] = {
+        key: value for key, value in MOCK_ISSUE["fields"].items() if key != "attachment"
+    }
+
+    async with create_jira_source() as source:
+        source.custom_fields = {}
+        source.jira_client.get_issues_for_issue_key = Mock(
+            return_value=AsyncIterator([issue])
+        )
+
+        await source._put_issue(issue_key=issue["key"])
+
+        items = []
+        while not source.queue.empty():
+            _, item = await source.queue.get()
+            items.append(item)
+
+    assert [doc["Key"] for doc, _ in items[:-1]] == [issue["key"]]
+    assert items[-1] == "FINISHED"

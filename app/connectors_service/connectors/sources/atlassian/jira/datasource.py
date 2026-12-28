@@ -565,7 +565,7 @@ class JiraDataSource(BaseDataSource):
                 await self.queue.put(
                     (document_with_access_control, None)  # pyright: ignore
                 )
-                attachments = issue_metadata.get("fields", {}).get("attachment")
+                attachments = issue_metadata.get("fields", {}).get("attachment") or []
                 if len(attachments) > 0:
                     await self._put_attachment(
                         attachments=attachments,
@@ -679,4 +679,6 @@ class JiraDataSource(BaseDataSource):
         async for item in self._consumer():
             yield item
 
-        await self.fetchers.join()
+        # Raise a failed issue listing here, before the sync reaches the deletion
+        # phase: otherwise a full sync deletes every issue the listing did not reach.
+        await self.fetchers.join(raise_on_error=True)
