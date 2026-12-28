@@ -38,6 +38,7 @@ from connectors.sources.confluence import (
     InternalServerError,
     InvalidConfluenceDataSourceTypeError,
     NotFound,
+    ThrottledError,
     Unauthorized,
 )
 from connectors.utils import ssl_context
@@ -2417,3 +2418,163 @@ async def test_fetch_documents_with_html():
         source.confluence_client.index_labels = True
         async for response, _, _, _, _, _ in source.fetch_documents(api_query=""):
             assert response == EXPECTED_PAGE
+
+
+def _listing_error(status_code):
+    """The error a Confluence request raises: an HTTP status, or None for a request
+    that got no response at all."""
+    if status_code is None:
+        return aiohttp.ServerDisconnectedError()
+    return ClientResponseError(
+        request_info=aiohttp.RequestInfo(
+            url=HOST_URL, method="GET", headers=None, real_url=HOST_URL
+        ),
+        history=(),
+        status=status_code,
+        headers={"Retry-After": "0"},
+    )
+
+
+def _expected_listing_error(status_code):
+    return {
+        None: aiohttp.ServerDisconnectedError,
+        400: BadRequest,
+        401: Unauthorized,
+        403: Forbidden,
+        404: NotFound,
+        429: ThrottledError,
+        500: InternalServerError,
+    }.get(status_code, ClientResponseError)
+
+
+def _is_second_search_page(url):
+    # Cloud follows the "next" link, Server/Data Center moves "start" by LIMIT.
+    return "cursor=" in url or f"start={LIMIT}" in url
+
+
+def _search_failing_on(failing_page, status_code):
+    async def get(url, ssl):
+        is_second_page = _is_second_search_page(url)
+        if (failing_page == 2) == is_second_page:
+            raise _listing_error(status_code)
+        if is_second_page:
+            return JSONAsyncMock({"results": [{"title": "Last page"}], "_links": {}})
+        return JSONAsyncMock(
+            {
+                "results": [{"title": f"Page {i}"} for i in range(LIMIT)],
+                "_links": {"next": "/rest/api/search?cql=type%3Dpage&cursor=abc"},
+            }
+        )
+
+    return get
+
+
+async def _search(source, documents):
+    async for document in source.confluence_client.search_by_query(query="type=page"):
+        documents.append(document)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_source", [CONFLUENCE_CLOUD, CONFLUENCE_DATA_CENTER])
+@pytest.mark.parametrize("status_code", [400, 401, 403, 404, 429, 500, 503, None])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_search_by_query_raises_when_a_later_page_fails(data_source, status_code):
+    """Once the first page of a listing was yielded, a failed page must fail the
+    listing. Ending it early would make a full sync delete the remaining documents."""
+    async with create_confluence_source(data_source=data_source) as source:
+        documents = []
+        with patch(
+            "aiohttp.ClientSession.get",
+            new=AsyncMock(side_effect=_search_failing_on(2, status_code)),
+        ):
+            with pytest.raises(_expected_listing_error(status_code)):
+                await _search(source, documents)
+
+    assert len(documents) == LIMIT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_source", [CONFLUENCE_CLOUD, CONFLUENCE_DATA_CENTER])
+@pytest.mark.parametrize("status_code", [401, 429, 500, 503, None])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_search_by_query_raises_when_the_first_page_fails(
+    data_source, status_code
+):
+    async with create_confluence_source(data_source=data_source) as source:
+        documents = []
+        with patch(
+            "aiohttp.ClientSession.get",
+            new=AsyncMock(side_effect=_search_failing_on(1, status_code)),
+        ):
+            with pytest.raises(_expected_listing_error(status_code)):
+                await _search(source, documents)
+
+    assert documents == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_source", [CONFLUENCE_CLOUD, CONFLUENCE_DATA_CENTER])
+@pytest.mark.parametrize("status_code", [400, 403, 404])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_search_by_query_skips_a_listing_that_cannot_be_read(
+    data_source, status_code
+):
+    """A query Confluence rejects, a listing the account may not read, or content
+    that is gone is still skipped with a warning when its first page fails."""
+    async with create_confluence_source(data_source=data_source) as source:
+        documents = []
+        with patch(
+            "aiohttp.ClientSession.get",
+            new=AsyncMock(side_effect=_search_failing_on(1, status_code)),
+        ):
+            await _search(source, documents)
+
+    assert documents == []
+
+
+@pytest.mark.asyncio
+@freeze_time("2024-04-02T09:53:15.818621+00:00")
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_docs_raises_when_a_content_listing_page_fails():
+    """A page listing whose second page keeps failing must fail the sync, not end
+    it as completed with only the pages listed before the failure."""
+
+    def page(page_id, title):
+        return {
+            "id": page_id,
+            "title": title,
+            "type": "page",
+            "history": {
+                "lastUpdated": {"when": "2023-01-24T04:07:19.672Z"},
+                "createdDate": "2023-01-03T09:24:50.633Z",
+                "createdBy": {"publicName": "user1"},
+            },
+            "children": {"attachment": {"size": 0}},
+            "body": {"storage": {"value": title}},
+            "space": {"name": "DEMO", "key": "DM"},
+            "_links": {"webui": f"/spaces/DM/pages/{page_id}"},
+            "ancestors": [],
+        }
+
+    async def get(url, ssl):
+        if "rest/api/space?" in url:
+            return JSONAsyncMock({"results": [copy(SPACE)], "_links": {}})
+        if "cursor=" in url:
+            raise _listing_error(503)
+        if "type=page" in url:
+            return JSONAsyncMock(
+                {
+                    "results": [page(1, "First page")],
+                    "_links": {"next": "/rest/api/content/search?cursor=abc"},
+                }
+            )
+        return JSONAsyncMock({"results": [], "_links": {}})
+
+    async with create_confluence_source(data_source=CONFLUENCE_CLOUD) as source:
+        documents = []
+        with patch("aiohttp.ClientSession.get", new=AsyncMock(side_effect=get)):
+            with pytest.raises(ClientResponseError):
+                async for document, _ in source.get_docs():
+                    documents.append(document)
+
+    assert [document["title"] for document in documents] == ["DEMO", "First page"]

@@ -14,7 +14,6 @@ from urllib.parse import quote
 
 import aiohttp
 from aiohttp.client_exceptions import (
-    ClientPayloadError,
     ClientResponseError,
     ServerDisconnectedError,
 )
@@ -135,6 +134,18 @@ class ContentRestrictionFetchError(Exception):
     """Raised when content restrictions cannot be evaluated safely for DLS."""
 
     pass
+
+
+# A paginated listing whose first page fails with one of these errors is skipped:
+# a CQL query Confluence rejects (400), a listing the account is not allowed to
+# read (403), or content that no longer exists (404). Any other error, and any
+# error after the first page, is raised: a partial listing would make a full sync
+# delete what it did not reach.
+SKIPPED_LISTING_EXCEPTIONS = (BadRequest, Forbidden, NotFound)
+
+
+def is_unavailable_listing(exception):
+    return isinstance(exception, SKIPPED_LISTING_EXCEPTIONS)
 
 
 class EffectiveReadAccess(NamedTuple):
@@ -309,36 +320,25 @@ class ConfluenceClient:
             response: JSON response.
         """
         url = os.path.join(self.host_url, URLS[url_name].format(**url_kwargs))
+        is_first_page = True
         while True:
             try:
                 self._logger.debug(f"Starting pagination for API endpoint {url}")
                 response = await self.api_call(url=url)
                 json_response = await response.json()
-                links = json_response.get("_links")
+                links = json_response.get("_links") or {}
                 yield json_response
-                if links.get("next") is None:
+                is_first_page = False
+                next_link = links.get("next")
+                if next_link is None:
                     return
-                url = os.path.join(
-                    self.host_url,
-                    links.get("next")[1:],
-                )
-            # re-raise on specific exceptions
-            except ServerDisconnectedError:
-                self._logger.error(
-                    f"Server was disconnected during paginated GET request to API endpoint {url}."
-                )
-                raise
-            except InternalServerError:
-                self._logger.error(
-                    f"Internal Server Error occurred during paginated GET request to API endpoint {url}"
-                )
-                raise
-            except ClientPayloadError:
-                self._logger.error(
-                    f"Response payload could not be read during paginated GET request to API endpoint {url}"
-                )
-                raise
+                url = os.path.join(self.host_url, next_link[1:])
             except Exception as exception:
+                if not (is_first_page and is_unavailable_listing(exception)):
+                    self._logger.error(
+                        f"Failed to fetch data for type {url_name} from {url}. Exception: {exception}."
+                    )
+                    raise
                 self._logger.warning(
                     f"Skipping data for type {url_name} from {url}. Exception: {exception}."
                 )
@@ -352,6 +352,7 @@ class ConfluenceClient:
             response: JSON response.
         """
         start = 0
+        is_first_page = True
         while True:
             url = os.path.join(self.host_url, URLS[url_name].format(**url_kwargs))
             json_response = {}
@@ -362,18 +363,19 @@ class ConfluenceClient:
                 response = await self.api_call(url=url)
                 json_response = await response.json()
                 yield json_response
+                is_first_page = False
 
                 start = url_kwargs.get("start", 0)
                 start += LIMIT
                 url_kwargs["start"] = start
                 if len(json_response.get("results", [])) < LIMIT:
                     break
-            except ClientPayloadError:
-                self._logger.error(
-                    f"Response payload could not be read during paginated GET request to API endpoint {url}"
-                )
-                raise
             except Exception as exception:
+                if not (is_first_page and is_unavailable_listing(exception)):
+                    self._logger.error(
+                        f"Failed to fetch data for type {url_name} from {url}. Exception: {exception}."
+                    )
+                    raise
                 self._logger.warning(
                     f"Skipping data for type {url_name} from {url}. Exception: {exception}."
                 )
