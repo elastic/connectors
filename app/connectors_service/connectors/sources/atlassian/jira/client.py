@@ -378,8 +378,14 @@ class JiraClient:
                 issue = await response.json()
                 yield issue
         except Exception as exception:
+            # The issue was listed, so skip it only if it can no longer be read (it was
+            # deleted or restricted since). After any other error a full sync would
+            # delete it from the index.
+            if not is_unavailable_listing(exception):
+                self._logger.error(f"Failed to fetch issue {key}. Error: {exception}")
+                raise
             self._logger.warning(
-                f"Skipping data for type: {ISSUE_DATA}. Error: {exception}"
+                f"Skipping data for type: {ISSUE_DATA}, issue: {key}. Error: {exception}"
             )
 
     async def get_projects(self):
