@@ -139,9 +139,67 @@ def without_requirements(data: dict) -> dict:
     return rest
 
 
+PY_SPLIT = "3.11"  # release branches 9.5, 9.6 and 8.19 still allow Python 3.10; main does not
+
+
+def squash(marker: str) -> str:
+    """A marker without its ';', spaces and quote style, for comparing."""
+    return re.sub(r"\s+", "", marker.lstrip("; ")).replace('"', "'")
+
+
+def split_markers(marker: str) -> dict[str, set[str]] | None:
+    """The only markers a pin may be split into: its own marker AND python_version below or
+    from PY_SPLIT. None when the marker already says anything about the Python version."""
+    own = squash(marker)
+    if "python_version" in own or "python_full_version" in own:
+        return None
+    forms = {}
+    for label, op in (("below", "<"), ("from", ">=")):
+        tail = f"python_version{op}'{PY_SPLIT}'"
+        if not own:
+            forms[label] = {tail}
+        elif re.search(r"\bor\b", marker):
+            forms[label] = {f"({own})and{tail}"}  # an `or` must stay inside parentheses
+        else:
+            forms[label] = {f"{own}and{tail}", f"({own})and{tail}"}
+    return forms
+
+
+def find_split(key: tuple, old_group: dict, new_group: dict) -> dict[str, tuple] | None:
+    """The two new keys a removed key was split into, or None."""
+    forms = split_markers(key[2])
+    if forms is None:
+        return None
+    pair = {}
+    for label, accepted in forms.items():
+        hits = [k for k in new_group if k[:2] == key[:2] and k not in old_group and squash(k[2]) in accepted]
+        if len(hits) != 1:
+            return None
+        pair[label] = hits[0]
+    return pair
+
+
+def split_error(name: str, old_spec: str, below: str, above: str) -> str | None:
+    """A split may only keep or raise versions, the Python 3.10 side never above the other."""
+    if not all(PIN_RE.match(spec) for spec in (old_spec, below, above)):
+        return f"{name}: a Python split needs '==' pins before and after."
+    try:
+        old, low, high = (version_tuple(spec[2:]) for spec in (old_spec, below, above))
+    except ValueError:
+        return f"{name}: a Python split needs plain numeric versions."
+    if low < old or high < old:
+        return f"{name}: a Python split must not lower a version."
+    if low > high:
+        return f"{name}: the python_version<'{PY_SPLIT}' pin must not be newer than the other."
+    if low == old == high:
+        return f"{name}: a Python split must change a version."
+    return None
+
+
 def check_deps(files: dict, title: str, read: Callable, base: str) -> str | None:
     """Only dependency specs may change: new version of a pinned package, a loose
-    spec tightened to `==`, or a pin for an installed package that was not listed."""
+    spec tightened to `==`, a pin for an installed package that was not listed, or a
+    pin split in two by python_version (see split_markers)."""
     pyprojects = [path for path in files if path.endswith("pyproject.toml")]
     if not pyprojects:
         return "A pyproject.toml pin must change."
@@ -159,18 +217,27 @@ def check_deps(files: dict, title: str, read: Callable, base: str) -> str | None
         installed = {norm(n) for n in NOTICE_NAME_RE.findall(read(path.rsplit("/", 1)[0] + "/NOTICE.txt", "tip"))}
         changed = False
         for group, reqs in new_reqs.items():
-            old_names = {key[0] for key in old_reqs[group]}
-            if any(key not in reqs for key in old_reqs[group]):
-                return f"{path}: a dependency was removed or its extras or marker changed."
+            old_group = old_reqs[group]
+            old_names = {key[0] for key in old_group}
+            split_keys: set[tuple] = set()
+            for key in (k for k in old_group if k not in reqs):
+                pair = find_split(key, old_group, reqs)
+                if not pair or split_keys & set(pair.values()):
+                    return f"{path}: a dependency was removed or its extras or marker changed."
+                if error := split_error(key[0], old_group[key], reqs[pair["below"]], reqs[pair["from"]]):
+                    return f"{path}: {error}"
+                split_keys |= set(pair.values())
             for key, spec in reqs.items():
-                if old_reqs[group].get(key) == spec:
+                if old_group.get(key) == spec:
                     continue
                 changed = True
                 if not PIN_RE.match(spec):
                     return f"{path}: {key[0]} must be pinned with '=='."
                 if not re.search(rf"(?<![a-z0-9-]){re.escape(key[0])}(?![a-z0-9-])", title_names):
                     return f"{path}: {key[0]} is not named in the PR title."
-                if key not in old_reqs[group] and (key[1] or key[0] in old_names or key[0] not in installed):
+                if key in split_keys:
+                    continue
+                if key not in old_group and (key[1] or key[0] in old_names or key[0] not in installed):
                     return f"{path}: {key[0]} is not a plain pin of an installed, unlisted package."
         if not changed:
             return f"{path}: no dependency changed."

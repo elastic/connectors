@@ -40,10 +40,12 @@ def toml(*replacements, extra_dep=None):
     return text.replace("    \"loose>=1\",\n", f"    \"loose>=1\",\n{extra_dep}" if extra_dep else "    \"loose>=1\",\n")
 
 
-def classify(title, files, author="dev", body="", member=True, head_toml=BASE_TOML, notice=BASE_NOTICE, base="main"):
+def classify(
+    title, files, author="dev", body="", member=True, head_toml=BASE_TOML, notice=BASE_NOTICE, base="main", base_toml=BASE_TOML
+):
     def read(path, ref):
         if path.endswith("pyproject.toml"):
-            return head_toml if ref == "head" else BASE_TOML
+            return head_toml if ref == "head" else base_toml
         return notice
 
     return v.classify(title=title, body=body, author=author, is_member=lambda u: member, files=files, read=read, base=base)
@@ -197,6 +199,104 @@ class TestDependencyBump(unittest.TestCase):
         files = [modified(PYPROJECT, "-x", "+y"), modified("app/connectors_service/connectors/x.py", "-a", "+b")]
         head = BASE_TOML.replace("graphql-core==3.2.3", "graphql-core==3.2.12")
         self.assertIsNone(classify(self.TITLE, files, head_toml=head)[0])
+
+
+
+class TestPythonSplit(unittest.TestCase):
+    """One pin becomes two lines split at Python 3.11, so main stays cherry-pickable to 3.10 branches."""
+
+    TITLE = "fix(deps): bump graphql-core to 3.2.12 for CVE-2026-1234"
+    BELOW = "graphql-core==3.2.3; python_version<'3.11'"
+    FROM = "graphql-core==3.2.12; python_version>='3.11'"
+
+    def split(self, below=BELOW, above=FROM, base_toml=BASE_TOML, old="    \"graphql-core==3.2.3\",\n", title=TITLE):
+        head = base_toml.replace(old, f'    "{below}",\n    "{above}",\n' if above else f'    "{below}",\n', 1)
+        files = [modified(PYPROJECT, "-x", "+y")]
+        return classify(title, files, head_toml=head, base_toml=base_toml)[0]
+
+    def test_accepts_split_keeping_old_version_on_python_310(self):
+        self.assertEqual(self.split(), "dependency-bump")
+
+    def test_accepts_split_raising_both_sides_and_equal_sides(self):
+        self.assertEqual(self.split(below="graphql-core==3.2.5; python_version<'3.11'"), "dependency-bump")
+        self.assertEqual(
+            self.split(below="graphql-core==3.2.12; python_version<'3.11'"), "dependency-bump"
+        )
+
+    def test_accepts_marker_spelling_variants(self):
+        self.assertEqual(
+            self.split(below='graphql-core==3.2.3;python_version < \\"3.11\\"', above="graphql-core==3.2.12 ;  python_version >= '3.11'"),
+            "dependency-bump",
+        )
+
+    def test_accepts_platform_marker_kept_with_and(self):
+        base = BASE_TOML
+        old = '    "pymongo==4.0; platform_machine==\'x86_64\'",\n'
+        title = "fix(deps): bump pymongo to 4.1 for CVE-2026-1234"
+        for below, above in (
+            ("pymongo==4.0; platform_machine=='x86_64' and python_version<'3.11'", "pymongo==4.1; platform_machine=='x86_64' and python_version>='3.11'"),
+            ("pymongo==4.0; (platform_machine=='x86_64') and python_version<'3.11'", "pymongo==4.1; (platform_machine=='x86_64') and python_version>='3.11'"),
+        ):
+            self.assertEqual(self.split(below, above, base, old, title), "dependency-bump", below)
+
+    def test_accepts_extras_and_or_marker_with_parentheses(self):
+        base = BASE_TOML.replace("platform_machine=='aarch64'", "platform_machine=='aarch64' or platform_machine=='arm64'")
+        old = '    "pymongo[srv]==4.0; platform_machine==\'aarch64\' or platform_machine==\'arm64\'",\n'
+        title = "fix(deps): bump pymongo to 4.1 for CVE-2026-1234"
+        below = "pymongo[srv]==4.0; (platform_machine=='aarch64' or platform_machine=='arm64') and python_version<'3.11'"
+        above = "pymongo[srv]==4.1; (platform_machine=='aarch64' or platform_machine=='arm64') and python_version>='3.11'"
+        self.assertEqual(self.split(below, above, base, old, title), "dependency-bump")
+        flat = below.replace("(", "").replace(")", "")
+        self.assertIsNone(self.split(flat, above, base, old, title))  # `or` without parentheses changes the meaning
+
+    def test_accepts_bumping_either_line_of_an_existing_split(self):
+        base = BASE_TOML.replace('    "graphql-core==3.2.3",\n', f'    "{self.BELOW}",\n    "graphql-core==3.2.12; python_version>=\'3.11\'",\n')
+        files = [modified(PYPROJECT, "-x", "+y")]
+        for old, new in (("graphql-core==3.2.12;", "graphql-core==3.2.13;"), ("graphql-core==3.2.3; python", "graphql-core==3.2.4; python")):
+            title = "fix(deps): bump graphql-core to 3.2.13 for CVE-2026-1234"
+            self.assertEqual(classify(title, files, head_toml=base.replace(old, new), base_toml=base)[0], "dependency-bump", old)
+
+    def test_rejects_lowering_or_not_changing_a_version(self):
+        self.assertIsNone(self.split(below="graphql-core==3.2.1; python_version<'3.11'"))
+        self.assertIsNone(self.split(above="graphql-core==3.2.1; python_version>='3.11'"))
+        self.assertIsNone(self.split(above="graphql-core==3.2.3; python_version>='3.11'"))
+
+    def test_rejects_python_310_pin_newer_than_python_311_pin(self):
+        self.assertIsNone(self.split(below="graphql-core==3.2.13; python_version<'3.11'"))
+
+    def test_rejects_other_thresholds_and_swapped_or_overlapping_markers(self):
+        self.assertIsNone(self.split("graphql-core==3.2.3; python_version<'3.12'", "graphql-core==3.2.12; python_version>='3.12'"))
+        self.assertIsNone(self.split(above="graphql-core==3.2.12; python_version>='3.10'"))
+        self.assertIsNone(self.split("graphql-core==3.2.3; python_version>='3.11'", "graphql-core==3.2.12; python_version<'3.11'"))
+        self.assertIsNone(self.split("graphql-core==3.2.3; python_version<='3.11'", "graphql-core==3.2.12; python_version>'3.11'"))
+        self.assertIsNone(self.split(below="graphql-core==3.2.3; python_full_version<'3.11'"))
+
+    def test_rejects_other_marker_and_unrelated_conditions(self):
+        self.assertIsNone(self.split(below="graphql-core==3.2.3; sys_platform=='win32' and python_version<'3.11'"))
+        self.assertIsNone(self.split(above="graphql-core==3.2.12; sys_platform=='win32' or python_version>='3.11'"))
+
+    def test_rejects_incomplete_extra_or_mismatched_splits(self):
+        self.assertIsNone(self.split(above=None))  # only one side left: the other line was removed
+        head = BASE_TOML.replace('    "graphql-core==3.2.3",\n', f'    "{self.BELOW}",\n    "{self.FROM}",\n    "graphql-core==3.2.12; sys_platform==\'x\'",\n')
+        self.assertIsNone(classify(self.TITLE, [modified(PYPROJECT, "-x", "+y")], head_toml=head)[0])
+        self.assertIsNone(self.split(below="graphql-core[x]==3.2.3; python_version<'3.11'"))  # extras changed
+        self.assertIsNone(self.split(below="other==3.2.3; python_version<'3.11'"))  # different package
+
+    def test_rejects_loose_old_spec_and_non_pins_and_odd_versions(self):
+        base = BASE_TOML.replace("graphql-core==3.2.3", "graphql-core>=3.2.3")
+        self.assertIsNone(self.split(base_toml=base, old='    "graphql-core>=3.2.3",\n'))
+        self.assertIsNone(self.split(below="graphql-core>=3.2.3; python_version<'3.11'"))
+        self.assertIsNone(self.split(above="graphql-core==3.2.12rc1; python_version>='3.11'"))
+
+    def test_rejects_split_of_an_already_python_marked_pin(self):
+        base = BASE_TOML.replace('    "graphql-core==3.2.3",\n', '    "graphql-core==3.2.3; python_version>=\'3.10\'",\n')
+        old = '    "graphql-core==3.2.3; python_version>=\'3.10\'",\n'
+        self.assertIsNone(self.split(base_toml=base, old=old))
+
+    def test_rejects_title_without_package_name_and_missing_advisory(self):
+        self.assertIsNone(self.split(title="fix(deps): bump something to 3.2.12 for CVE-2026-1234"))
+        self.assertIsNone(self.split(title="fix(deps): bump graphql-core to 3.2.12"))
+        self.assertIsNone(self.split(title="chore(deps): bump graphql-core to 3.2.12 for CVE-2026-1234"))
 
 
 class TestGlobalRules(unittest.TestCase):
