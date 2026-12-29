@@ -351,15 +351,19 @@ class ConfluenceClient:
                     yield space
 
     async def fetch_server_space_permission(self, url):
+        """Return who can view a space, as reported by the Extender app.
+
+        Errors are raised: without the permissions, the documents of the space
+        would be indexed with an empty access control list, hidden from everyone.
+        """
         try:
             permissions = await self.api_call(url=os.path.join(self.host_url, url))
-            permission = await permissions.json()
-            return permission
-        except ClientResponseError as exception:
-            self._logger.warning(
-                f"Something went wrong. Make sure you have installed Extender for running confluence datacenter/server DLS. Exception: {exception}."
+            return await permissions.json()
+        except Exception as exception:
+            self._logger.error(
+                f"Failed to fetch space permissions from {url}. Make sure you have installed Extender for running confluence datacenter/server DLS. Exception: {exception!r}."
             )
-            return {}
+            raise
 
     async def fetch_page_blog_documents(self, api_query):
         async for response in self.paginated_api_call(
