@@ -423,15 +423,18 @@ class SharepointServerDataSource(BaseDataSource):
         """
 
         for collection in self.sharepoint_client.site_collections:
-            is_invalid = True
-            async for _ in self.sharepoint_client._api_call(
-                url_name=PING,
-                site_collections=collection,
-                site_url=collection,
-                host_url=self.sharepoint_client.host_url,
-            ):
-                is_invalid = False
-            if is_invalid:
+            try:
+                async for _ in self.sharepoint_client._api_call(
+                    url_name=PING,
+                    site_collections=collection,
+                    site_url=collection,
+                    host_url=self.sharepoint_client.host_url,
+                ):
+                    pass
+            except Exception as exception:
+                self._logger.warning(
+                    f"Collection {collection} is not available: {exception}"
+                )
                 self.invalid_collections.append(collection)
         if self.invalid_collections:
             msg = (
