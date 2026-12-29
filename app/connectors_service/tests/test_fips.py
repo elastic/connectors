@@ -168,6 +168,7 @@ class TestConnectorCompliance:
             "onedrive",
             "oracle",
             "outlook",
+            "outlook_cloud",
             "postgresql",
             "redis",
             "s3",

@@ -127,6 +127,7 @@ The legacy Outlook connector in `outlook_server` mode uses the same code path. I
 | OneDrive | ✅ Yes | Uses Microsoft OAuth |
 | Oracle | ✅ Yes | Uses TLS |
 | Outlook | ✅ Yes | OAuth for `outlook_cloud`; Kerberos for `outlook_server` in FIPS mode |
+| Outlook Cloud | ✅ Yes | OAuth (client credentials) over Microsoft Graph |
 | PostgreSQL | ✅ Yes | Uses TLS |
 | Redis | ✅ Yes | Uses TLS |
 | S3 | ✅ Yes | Uses AWS SigV4 (HMAC-SHA256) |
