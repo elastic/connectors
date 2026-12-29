@@ -935,12 +935,13 @@ async def test_put_issue_emits_finished_on_error():
 @freeze_time("2023-01-24T04:07:19")
 @pytest.mark.asyncio
 async def test_get_projects_emits_finished_on_error():
-    """FINISHED sentinel is enqueued even if fetching projects fails."""
+    """FINISHED is still emitted on error, and the error propagates."""
 
     async with create_jira_source() as source:
         source.jira_client.get_timezone = AsyncMock(side_effect=Exception("boom"))
 
-        await source._get_projects()
+        with pytest.raises(Exception, match="boom"):
+            await source._get_projects()
 
         items = []
         while not source.queue.empty():
@@ -1697,6 +1698,69 @@ async def test_get_docs_raises_when_the_issue_listing_fails():
 
     assert EXPECTED_ISSUE in yielded_docs
     assert EXPECTED_ISSUE_TYPE_BUG not in yielded_docs
+
+
+ISSUE_URL = f"{HOST_URL}/rest/api/2/issue/TP-1"
+PROJECTS_URL = f"{HOST_URL}/rest/api/2/project?expand=description,lead,url"
+MYSELF_URL = f"{HOST_URL}/rest/api/2/myself"
+
+
+async def _get_docs_failing_on(failing_url, status_code, yielded_docs):
+    def get(url, ssl):
+        if url == failing_url:
+            raise _listing_error(status_code)
+        return side_effect_function(url, ssl)
+
+    async with create_jira_source() as source:
+        source.jira_client.projects = ["*"]
+        source.get_content = Mock(return_value=EXPECTED_CONTENT)
+
+        with patch("aiohttp.ClientSession.get", side_effect=get):
+            async for item, _ in source.get_docs():
+                yielded_docs.append(item)
+
+
+@freeze_time("2023-01-24T04:07:19")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [401, 429, 500, 503, None])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_docs_raises_when_an_issue_cannot_be_fetched(status_code):
+    """An issue that was listed but could not be fetched must fail the sync. Skipping
+    it would make a full sync delete the issue and its attachments."""
+    yielded_docs = []
+    with pytest.raises(_expected_listing_error(status_code)):
+        await _get_docs_failing_on(ISSUE_URL, status_code, yielded_docs)
+
+    assert EXPECTED_ISSUE not in yielded_docs
+    assert EXPECTED_ISSUE_TYPE_BUG in yielded_docs
+
+
+@freeze_time("2023-01-24T04:07:19")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [403, 404])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_docs_skips_an_issue_that_is_no_longer_available(status_code):
+    """An issue deleted or restricted after it was listed is left out of the sync."""
+    yielded_docs = []
+    await _get_docs_failing_on(ISSUE_URL, status_code, yielded_docs)
+
+    assert EXPECTED_ISSUE not in yielded_docs
+    assert EXPECTED_ISSUE_TYPE_BUG in yielded_docs
+
+
+@freeze_time("2023-01-24T04:07:19")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_url", [MYSELF_URL, PROJECTS_URL])
+@pytest.mark.parametrize("status_code", [401, 403, 404, 429, 500, 503, None])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_docs_raises_when_the_projects_cannot_be_fetched(
+    failing_url, status_code
+):
+    yielded_docs = []
+    with pytest.raises(_expected_listing_error(status_code)):
+        await _get_docs_failing_on(failing_url, status_code, yielded_docs)
+
+    assert EXPECTED_ISSUE in yielded_docs
 
 
 @pytest.mark.asyncio
