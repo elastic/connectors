@@ -430,8 +430,14 @@ class JiraClient:
                 issue = await response.json()
                 yield issue
         except Exception as exception:
+            # The issue was listed, so skip it only if it can no longer be read (it was
+            # deleted or restricted since). After any other error a full sync would
+            # delete it from the index.
+            if not is_unavailable_listing(exception):
+                self._logger.error(f"Failed to fetch issue {key}. Error: {exception}")
+                raise
             self._logger.warning(
-                f"Skipping data for type: {ISSUE_DATA}. Error: {exception}"
+                f"Skipping data for type: {ISSUE_DATA}, issue: {key}. Error: {exception}"
             )
 
     async def get_projects(self):
@@ -991,11 +997,12 @@ class JiraDataSource(BaseDataSource):
             async for project in self.jira_client.get_projects():
                 await self._put_projects(project=project, timestamp=timestamp)
         except Exception as exception:
-            self._logger.warning(
-                f"Skipping data for type: {PROJECT}. Error: {exception}"
+            self._logger.error(
+                f"Failed to fetch data for type: {PROJECT}. Error: {exception}"
             )
+            raise
         finally:
-            # Always signal completion so the consumer drains.
+            # Always signal completion (even on error); the error still propagates.
             await self.queue.put("FINISHED")  # pyright: ignore
 
     async def _put_issue(self, issue_key):
@@ -1168,6 +1175,6 @@ class JiraDataSource(BaseDataSource):
         async for item in self._consumer():
             yield item
 
-        # Raise a failed issue listing here, before the sync reaches the deletion
-        # phase: otherwise a full sync deletes every issue the listing did not reach.
+        # Raise a failed project or issue request here, before the sync reaches the
+        # deletion phase: otherwise a full sync deletes everything it did not reach.
         await self.fetchers.join(raise_on_error=True)
