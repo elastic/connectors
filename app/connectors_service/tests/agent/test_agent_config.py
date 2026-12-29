@@ -510,3 +510,40 @@ def test_agent_config_uses_the_service_polling_defaults():
 
     for setting in ("idling", "idling_after_error", "data_source_check_interval"):
         assert service[setting] == defaults[setting]
+
+
+def test_try_update_without_output_unit_updates_connector_config():
+    config_wrapper = prepare_config_wrapper()
+
+    assert (
+        config_wrapper.try_update(
+            connector_id="new-connector-id",
+            service_type=SERVICE_TYPE,
+        )
+        is True
+    )
+    assert config_wrapper.get_specific_config()["connectors"] == [
+        {"connector_id": "new-connector-id", "service_type": SERVICE_TYPE}
+    ]
+
+
+def test_try_update_without_output_unit_keeps_elasticsearch_config():
+    hosts = ["https://localhost:9200"]
+    api_key = "lemme_in"
+
+    config_wrapper = prepare_config_wrapper()
+    config_wrapper.try_update(
+        connector_id=CONNECTOR_ID,
+        service_type=SERVICE_TYPE,
+        output_unit=prepare_unit_mock({"hosts": hosts, "api_key": api_key}, None),
+    )
+
+    assert (
+        config_wrapper.try_update(
+            connector_id=CONNECTOR_ID,
+            service_type=SERVICE_TYPE,
+        )
+        is False
+    )
+    assert config_wrapper.get()["elasticsearch"]["host"] == hosts[0]
+    assert config_wrapper.get()["elasticsearch"]["api_key"] == api_key
