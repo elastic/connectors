@@ -23,7 +23,7 @@ from aiohttp.client_exceptions import (
     ServerDisconnectedError,
 )
 from aioresponses.core import normalize_url
-from connectors_sdk.source import DataSourceConfiguration
+from connectors_sdk.source import BaseDataSource, DataSourceConfiguration
 from exchangelib.recurrence import (
     AbsoluteMonthlyPattern,
     AbsoluteYearlyPattern,
@@ -134,8 +134,20 @@ def test_get_configuration():
     assert config.to_dict()["client_secret"]["sensitive"] is True
 
 
-def test_outlook_cloud_is_not_registered_in_config():
-    assert "outlook_cloud" not in _default_config()["sources"]
+def test_outlook_cloud_is_registered_in_config():
+    assert (
+        _default_config()["sources"]["outlook_cloud"]
+        == "connectors.sources.outlook_cloud:OutlookCloudDataSource"
+    )
+
+
+def test_outlook_cloud_uses_timestamp_skipping_incremental_sync_like_legacy():
+    assert OutlookCloudDataSource.incremental_sync_enabled is True
+    # Not overridden: the framework falls back to get_docs and skips unchanged `_timestamp`s.
+    assert (
+        OutlookCloudDataSource.get_docs_incrementally
+        is BaseDataSource.get_docs_incrementally
+    )
 
 
 def test_outlook_cloud_does_not_use_ews():
