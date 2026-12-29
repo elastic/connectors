@@ -41,6 +41,12 @@ from connectors.utils import (
     ssl_context,
 )
 
+# A listing whose first page fails with one of these statuses is skipped: the
+# account may not read it (403), or its site or list no longer exists (404). Any
+# other error, and any error after the first page, is raised, because a full sync
+# deletes the documents it did not receive.
+UNAVAILABLE_LISTING_STATUSES = (403, 404)
+
 
 class SharepointServerClient:
     """SharePoint client to handle API calls made to SharePoint"""
@@ -144,7 +150,8 @@ class SharepointServerClient:
             url(str, optional): Paginated url for drive and list items. Defaults to "".
             url_kwargs (dict): Url kwargs to format the query.
         Raises:
-            exception: An instance of an exception class.
+            exception: The last error, once the retries are exhausted. It is an
+                httpx.HTTPStatusError when SharePoint answered with an error status.
 
         Yields:
             data: API response.
@@ -164,7 +171,9 @@ class SharepointServerClient:
                 )
                 if result.is_success is False:
                     msg = f"Error accessing {url}: {result.reason_phrase}"
-                    raise Exception(msg)
+                    raise httpx.HTTPStatusError(
+                        msg, request=result.request, response=result
+                    )
                 if url_name == ATTACHMENT:
                     yield result
                 else:
@@ -177,7 +186,7 @@ class SharepointServerClient:
                 ):
                     await self.close_session()
                 if retry > self.retry_count:
-                    break
+                    raise
                 logger.warning(
                     f"Retry count: {retry} out of {self.retry_count}. Exception: {exception}"
                 )
@@ -185,10 +194,15 @@ class SharepointServerClient:
 
                 await self._sleeps.sleep(RETRY_INTERVAL**retry)
 
+    def _is_unavailable_listing(self, exception):
+        return exception.response.status_code in UNAVAILABLE_LISTING_STATUSES
+
     async def _fetch_data_with_next_url(
         self, site_url, list_id, param_name, selected_field=""
     ):
         """Invokes a GET call to the SharePoint Server for calling list and drive item API.
+
+        A 403 or 404 on the first page ends the listing. Any other error is raised.
 
         Args:
             site_url(string): site url to the SharePoint farm.
@@ -200,69 +214,76 @@ class SharepointServerClient:
         """
         next_url = ""
         while True:
-            # `_api_call` yields nothing once its retries are exhausted
-            page_fetched = False
-            if next_url != "":
-                async for response in self._api_call(
-                    url_name=param_name,
-                    url=next_url,
-                ):
-                    page_fetched = True
-                    yield response.get("value", [])  # pyright: ignore
-
-                    next_url = response.get("odata.nextLink", "")  # pyright: ignore
-            else:
-                async for response in self._api_call(
-                    url_name=param_name,
-                    parent_site_url=site_url,
-                    list_id=list_id,
-                    top=TOP,
-                    host_url=self.host_url,
-                    selected_field=selected_field,
-                ):
-                    page_fetched = True
-                    yield response.get("value", [])  # pyright: ignore
-
-                    next_url = response.get("odata.nextLink", "")  # pyright: ignore
-            if not page_fetched:
+            try:
                 if next_url != "":
-                    self._logger.warning(
-                        f"Stopping pagination for '{param_name}': the request for {next_url} failed after retries."
-                    )
+                    async for response in self._api_call(
+                        url_name=param_name,
+                        url=next_url,
+                    ):
+                        yield response.get("value", [])  # pyright: ignore
+
+                        next_url = response.get("odata.nextLink", "")  # pyright: ignore
+                else:
+                    async for response in self._api_call(
+                        url_name=param_name,
+                        parent_site_url=site_url,
+                        list_id=list_id,
+                        top=TOP,
+                        host_url=self.host_url,
+                        selected_field=selected_field,
+                    ):
+                        yield response.get("value", [])  # pyright: ignore
+
+                        next_url = response.get("odata.nextLink", "")  # pyright: ignore
+            except httpx.HTTPStatusError as exception:
+                if next_url != "" or not self._is_unavailable_listing(exception):
+                    raise
+                self._logger.warning(
+                    f"Skipping '{param_name}' of list {list_id} in {site_url}: {exception}"
+                )
                 break
             if next_url == "":
                 break
 
-    async def _fetch_data_with_query(self, site_url, param_name, **kwargs):
+    async def _fetch_data_with_query(
+        self, site_url, param_name, skip_unavailable=True, **kwargs
+    ):
         """Invokes a GET call to the SharePoint Server for calling site and list API.
 
         Args:
             site_url(string): site url to the SharePoint farm.
             param_name(string): parameter name whether it is SITES, LISTS.
+            skip_unavailable(bool): Whether a 403 or 404 on the first page ends the
+                listing instead of being raised. Any other error is always raised.
         Yields:
             Response of the GET call.
         """
         skip = 0
         while True:
-            # `_api_call` yields nothing once its retries are exhausted
-            response_result = None
-            async for response in self._api_call(
-                url_name=param_name,
-                parent_site_url=site_url,
-                skip=skip,
-                top=TOP,
-                host_url=self.host_url,
-                **kwargs,
-            ):
-                response_result = response.get("value", [])  # pyright: ignore
-                yield response_result
+            response_result = []
+            try:
+                async for response in self._api_call(
+                    url_name=param_name,
+                    parent_site_url=site_url,
+                    skip=skip,
+                    top=TOP,
+                    host_url=self.host_url,
+                    **kwargs,
+                ):
+                    response_result = response.get("value", [])  # pyright: ignore
+                    yield response_result
 
-                skip += TOP
-            if response_result is None:
-                if skip > 0:
-                    self._logger.warning(
-                        f"Stopping pagination for '{param_name}' of {site_url}: the request at offset {skip} failed after retries."
-                    )
+                    skip += TOP
+            except httpx.HTTPStatusError as exception:
+                if (
+                    skip > 0
+                    or not skip_unavailable
+                    or not self._is_unavailable_listing(exception)
+                ):
+                    raise
+                self._logger.warning(
+                    f"Skipping '{param_name}' of {site_url}: {exception}"
+                )
                 break
             if len(response_result) < TOP:
                 break
@@ -458,8 +479,10 @@ class SharepointServerClient:
 
     async def fetch_users(self):
         for site_url in self.site_collections:
+            # The access control sync is built from this listing alone, so an
+            # unreadable one must not look like a site without users.
             async for users in self._fetch_data_with_query(
-                site_url=site_url, param_name=USERS
+                site_url=site_url, param_name=USERS, skip_unavailable=False
             ):
                 for user in users:
                     yield user
