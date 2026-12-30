@@ -324,10 +324,13 @@ class Sink:
         # populate stats in `finally` to still count already-accepted docs.
         try:
             await self._process_bulk_response(
-                res, ids_to_ops, do_log=self._enable_bulk_operations_logging
+                res,
+                ids_to_ops,
+                do_log=self._enable_bulk_operations_logging,
+                operations=operations,
             )
         finally:
-            if res.get("errors"):
+            if self._may_have_failed_items(res):
                 for item in res["items"]:
                     for op, data in item.items():
                         if "error" in data:
@@ -340,6 +343,17 @@ class Sink:
 
     def _map_id_to_op(self, operations):
         return {operation.doc_id: operation.op_type for operation in operations}
+
+    def _may_have_failed_items(self, res):
+        """A response without `errors` gets its items inspected."""
+        return res.get("errors") is not False
+
+    def _requested_index(self, operations, position):
+        """The bulk response is filtered down to the fields we read, so the
+        index name comes from the operation at the same position."""
+        if position < len(operations):
+            return operations[position].index_name
+        return None
 
     def _bulk_item_doc_id(self, item):
         for action in (OP_INDEX, OP_DELETE, OP_CREATE, OP_UPDATE):
@@ -375,6 +389,8 @@ class Sink:
     async def _bulk_insert_with_transient_item_retries(self, operations, pipeline_name):
         res = await self._bulk_insert(operations, pipeline_name)
         items = list(res.get("items", []))
+        if not self._may_have_failed_items(res):
+            return {"items": items, "errors": False}
 
         # Bulk response items are returned in request order, so items are
         # correlated by position (document ids may repeat within a batch).
@@ -420,8 +436,10 @@ class Sink:
 
         return self._bulk_response_from_items(items)
 
-    async def _process_bulk_response(self, res, ids_to_ops, do_log=False):
-        for item in res.get("items", []):
+    async def _process_bulk_response(
+        self, res, ids_to_ops, do_log=False, operations=None
+    ):
+        for position, item in enumerate(res.get("items", [])):
             if OP_INDEX in item:
                 action_item = OP_INDEX
             elif OP_DELETE in item:
@@ -480,8 +498,9 @@ class Sink:
                         # complete with silently missing documents. Like the error
                         # monitor thresholds, this is skipped when the monitor is disabled.
                         self.counters.increment(RESULT_ERROR, namespace=BULK_RESPONSES)
+                        index = self._requested_index(operations or [], position)
                         msg = (
-                            f"Index '{item[action_item].get('_index')}' reached its mapping total fields limit, "
+                            f"Index '{index}' reached its mapping total fields limit, "
                             "so documents adding new fields are being rejected. Reduce the number of synced fields "
                             "(e.g. with sync rules or an ingest pipeline) or increase the "
                             f"'index.mapping.total_fields.limit' index setting. {message}"
@@ -506,16 +525,17 @@ class Sink:
                 self.counters.increment(RESULT_SUCCESS)
 
     def _populate_stats(self, stats, res):
-        for item in res["items"]:
-            for op, data in item.items():
-                # "result" is only present in successful operations
-                if "result" not in data:
-                    if data["_id"] in stats[op]:
-                        del stats[op][data["_id"]]
-                    else:
-                        self._logger.debug(
-                            f"Document {data['_id']} not in stats for operation: {op}"
-                        )
+        if self._may_have_failed_items(res):
+            for item in res["items"]:
+                for op, data in item.items():
+                    # "result" is only present in successful operations
+                    if "result" not in data:
+                        if data["_id"] in stats[op]:
+                            del stats[op][data["_id"]]
+                        else:
+                            self._logger.debug(
+                                f"Document {data['_id']} not in stats for operation: {op}"
+                            )
 
         self.counters.increment(
             INDEXED_DOCUMENT_COUNT, len(stats[OP_INDEX]) + len(stats[OP_UPDATE])
