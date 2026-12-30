@@ -106,7 +106,7 @@
 #
 #
 ##  The max size of the bulk queue
-#elasticsearch.bulk.queue_max_size: 1024
+#elasticsearch.bulk.queue_max_size: 4096
 #
 #
 ##  The max size in MB of the bulk queue.
@@ -130,10 +130,10 @@
 #elasticsearch.bulk.queue_refresh_timeout: 1300
 #
 #
-##  The max size in MB of a bulk request.
+##  The max size in MiB of a bulk request.
 ##    When the next request being prepared reaches that size, the query is
 ##    emitted even if `chunk_size` is not yet reached.
-#elasticsearch.bulk.chunk_max_mem_size: 3
+#elasticsearch.bulk.chunk_max_mem_size: 5
 #
 #
 ##  Per-document cap in MiB for docs whose `doc` body has no `_attachment`
@@ -151,12 +151,12 @@
 #elasticsearch.bulk.max_text_document_size: 3
 #
 #
-##  The max size of the bulk operation to Elasticsearch.
-#elasticsearch.bulk.chunk_size: 500
+##  The max number of bulk entries (NDJSON lines) per bulk request (2 per index/update document, 1 per delete).
+#elasticsearch.bulk.chunk_size: 4000
 #
 #
 ##  Maximum number of concurrent bulk requests.
-#elasticsearch.bulk.max_concurrency: 5
+#elasticsearch.bulk.max_concurrency: 10
 #
 #
 ##  Maximum number of concurrent downloads in the backend.
