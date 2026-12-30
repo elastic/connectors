@@ -201,6 +201,13 @@ class CursorAsync:
         pass
 
 
+def test_schema_defaults_to_public():
+    schema = PostgreSQLDataSource.get_default_configuration()["schema"]
+
+    assert schema["value"] == "public"
+    assert "public" in schema["tooltip"]
+
+
 def test_get_connect_args():
     """This function test _get_connect_args with dummy certificate"""
     # Setup
