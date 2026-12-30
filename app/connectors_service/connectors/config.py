@@ -17,6 +17,8 @@ DEFAULT_ELASTICSEARCH_MAX_RETRIES = 5
 DEFAULT_ELASTICSEARCH_RETRY_INTERVAL = 10
 DEFAULT_ELASTICSEARCH_INITIAL_BACKOFF_DURATION = 1
 DEFAULT_ELASTICSEARCH_BACKOFF_MULTIPLIER = 2
+DEFAULT_ELASTICSEARCH_HTTP_COMPRESS = True
+DEFAULT_ELASTICSEARCH_HTTP_COMPRESS_LEVEL = 1
 
 # --- Elasticsearch bulk-ingest defaults ----------------------------------------------
 DEFAULT_QUEUE_MAX_SIZE = 1024
@@ -91,6 +93,8 @@ def _default_config():
             "max_retries": DEFAULT_ELASTICSEARCH_MAX_RETRIES,
             "retry_interval": DEFAULT_ELASTICSEARCH_RETRY_INTERVAL,
             "retry_on_timeout": DEFAULT_ELASTICSEARCH_RETRY_ON_TIMEOUT,
+            "http_compress": DEFAULT_ELASTICSEARCH_HTTP_COMPRESS,
+            "http_compress_level": DEFAULT_ELASTICSEARCH_HTTP_COMPRESS_LEVEL,
             "request_timeout": DEFAULT_ELASTICSEARCH_REQUEST_TIMEOUT,
             "max_wait_duration": DEFAULT_ELASTICSEARCH_MAX_WAIT_DURATION,
             "initial_backoff_duration": DEFAULT_ELASTICSEARCH_INITIAL_BACKOFF_DURATION,
@@ -101,7 +105,9 @@ def _default_config():
         "service": {
             "worker_mode": False,
             "service_types": [],
-            "idling": 30,
+            "idling": 3,
+            "idling_after_error": 30,
+            "data_source_check_interval": 30,
             "heartbeat": 300,
             "preflight_max_attempts": 10,
             "preflight_idle": 30,

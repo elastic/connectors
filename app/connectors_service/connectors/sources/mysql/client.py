@@ -6,12 +6,13 @@
 import re
 
 import aiomysql
+from connectors_sdk.source import ConfigurableFieldValueError
 from connectors_sdk.utils import iso_utc
-from pymysql.constants import SERVER_STATUS
 
 from connectors.sources.mysql.common import (
     DEFAULT_FETCH_SIZE,
     MAX_POOL_SIZE,
+    QUERY_STREAM_WRITE_TIMEOUT,
     RETRIES,
     RETRY_INTERVAL,
 )
@@ -29,49 +30,21 @@ def strip_trailing_semicolons(query):
     return re.sub(r"[\s;]+$", "", query)
 
 
-def _order_by_scan(backslash_escapes):
-    """Tokens that matter when looking for the ORDER BY of the query itself:
-    string literals, quoted identifiers and comments (skipped), parentheses and
-    ORDER BY. A backslash escapes a quote unless the server runs with the
-    NO_BACKSLASH_ESCAPES SQL mode. The content of an executable comment
-    (`/*! ... */`, `/*!80000 ... */`) is SQL, so only its delimiters are skipped."""
-    escape = r"|\\." if backslash_escapes else ""
-    single = r"\\'" if backslash_escapes else "'"
-    double = r'\\"' if backslash_escapes else '"'
-    return re.compile(
-        rf"'(?:[^{single}]{escape}|'')*'"
-        rf'|"(?:[^{double}]{escape}|"")*"'
-        r"|`(?:[^`]|``)*`"
-        r"|(?:--(?=\s)|\#)[^\n]*"
-        r"|/\*(?!!).*?\*/"
-        r"|(?P<open>\()"
-        r"|(?P<close>\))"
-        r"|(?P<order_by>\bORDER\s+BY\b)",
-        flags=re.IGNORECASE | re.DOTALL,
-    )
+def keyset_condition(primary_keys):
+    """Rows after the last one read, in primary key order.
 
-
-_ORDER_BY_SCAN = _order_by_scan(backslash_escapes=True)
-_ORDER_BY_SCAN_NO_BACKSLASH_ESCAPES = _order_by_scan(backslash_escapes=False)
-
-
-def has_top_level_order_by(query, backslash_escapes=True):
-    """Whether the query orders its own result.
-
-    An ORDER BY inside parentheses belongs to a subquery, a derived table or a
-    window definition (`ROW_NUMBER() OVER (ORDER BY ...)`) and doesn't order the
-    rows the query returns. One inside a string literal or a comment isn't SQL.
+    MySQL scans the index from its start for a row comparison like (a, b) > (x, y),
+    so it is written as a > x OR (a = x AND b > y).
     """
-    scan = _ORDER_BY_SCAN if backslash_escapes else _ORDER_BY_SCAN_NO_BACKSLASH_ESCAPES
-    depth = 0
-    for match in scan.finditer(query):
-        if match.group("open"):
-            depth += 1
-        elif match.group("close"):
-            depth = max(depth - 1, 0)
-        elif match.group("order_by") and depth == 0:
-            return True
-    return False
+    if len(primary_keys) == 1:
+        return f"`{primary_keys[0]}` > %s"
+
+    branches = []
+    for position, primary_key in enumerate(primary_keys):
+        terms = [f"`{column}` = %s" for column in primary_keys[:position]]
+        terms.append(f"`{primary_key}` > %s")
+        branches.append(f"({' AND '.join(terms)})")
+    return " OR ".join(branches)
 
 
 class MySQLClient:
@@ -94,7 +67,10 @@ class MySQLClient:
         self.password = password
         self.database = database
         self.max_pool_size = max_pool_size
-        self.fetch_size = fetch_size
+        self.fetch_size = DEFAULT_FETCH_SIZE if fetch_size is None else fetch_size
+        if self.fetch_size <= 0:
+            msg = f"'Rows fetched per request' (fetch_size) is {self.fetch_size} and must be greater than 0. Set it to a positive number, or clear it to use the default of {DEFAULT_FETCH_SIZE}."
+            raise ConfigurableFieldValueError(msg)
         self.ssl_enabled = ssl_enabled
         self.ssl_certificate = ssl_certificate
         self.connection_pool = None
@@ -202,144 +178,137 @@ class MySQLClient:
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
-    async def yield_rows_for_table(self, table, primary_keys):
-        last_primary_key_values = None
-        primary_keys_str = ", ".join(f"`{pk}`" for pk in primary_keys)
-
-        while True:
-            # Build WHERE clause for cursor-based pagination
-            where_clause = ""
-            params = []
-
-            if last_primary_key_values:
-                # For composite keys, we need a more sophisticated WHERE clause
-                # to handle cases like (a,b) > (last_a, last_b)
-                if len(primary_keys) == 1:
-                    # Simple case: single primary key
-                    where_clause = f"WHERE `{primary_keys[0]}` > %s"
-                    params = [last_primary_key_values[0]]
-                else:
-                    # Complex case: composite primary key using tuple comparison
-                    pk_tuple = f"({primary_keys_str})"
-                    param_tuple = f"({', '.join(['%s'] * len(primary_keys))})"
-                    # (a,b) > (last_a, last_b)
-                    where_clause = f"WHERE {pk_tuple} > {param_tuple}"
-                    params = last_primary_key_values
-
-            query = f"""
-                SELECT * FROM `{self.database}`.`{table}`
-                {where_clause}
-                ORDER BY {primary_keys_str}
-                LIMIT {self.fetch_size}
-            """
-            self._logger.debug(f"Running query: {query}")
-
-            batch_count = 0
-            async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-                if params:
-                    self._logger.debug(f"Params: {params}")
-                    await cursor.execute(query, params)
-                else:
-                    await cursor.execute(query)
-
-                column_names = [desc[0] for desc in cursor.description]
-                pk_positions = [column_names.index(pk) for pk in primary_keys]
-
-                async for row in cursor:
-                    yield row  # noqa: ASYNC119
-                    # Update the cursor to this row's primary key values
-                    # Since we SELECT * and order by primary keys first,
-                    # we need to find the primary key values by column position
-                    last_primary_key_values = [row[pos] for pos in pk_positions]
-                    batch_count += 1
-
-            # If we got fewer rows than fetch_size, we've reached the end
-            if batch_count < self.fetch_size:
-                self._logger.debug(
-                    f"Fetched final batch of {batch_count} rows. Fetch size: {self.fetch_size}."
-                )
-                break
-
-    async def _get_table_row_count_for_query(self, query):
-        table_row_count_query = re.sub(
-            r"SELECT\s.*?\sFROM",
-            "SELECT COUNT(*) FROM",
-            query,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
+    async def _in_primary_key_index_order(self, table, primary_keys):
         async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-            await cursor.execute(table_row_count_query)
-            table_row_count = await cursor.fetchone()
-            return int(table_row_count[0])
+            await cursor.execute(
+                f"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = '{self.database}' AND TABLE_NAME = '{table}' AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX"
+            )
+            index_columns = [f"{column[0]}" for column in await cursor.fetchall()]
 
-    def _backslash_escapes(self):
-        """Whether a backslash escapes a quote in string literals. The server
-        reports the NO_BACKSLASH_ESCAPES SQL mode in the status of every reply,
-        which is also what pymysql escapes parameters by."""
-        server_status = getattr(self.connection, "server_status", None) or 0
-        return not server_status & SERVER_STATUS.SERVER_STATUS_NO_BACKSLASH_ESCAPES
+        if sorted(index_columns) != sorted(primary_keys):
+            return primary_keys
+        return index_columns
 
-    def _update_query_with_pagination_attributes(
-        self, query, offset, primary_key_columns
-    ):
-        updated_query = ""
-        # Paging with LIMIT/OFFSET needs a stable order, so add one unless the
-        # query already orders its result.
-        has_orderby = has_top_level_order_by(
-            query, backslash_escapes=self._backslash_escapes()
-        )
-        query = strip_trailing_semicolons(query)
-        # The newline keeps a trailing `-- comment` from swallowing the generated suffix
-        if has_orderby:
-            updated_query = f"{query}\nLIMIT {self.fetch_size} OFFSET {offset};"
-        else:
-            updated_query = f"{query}\nORDER BY {', '.join(primary_key_columns)} LIMIT {self.fetch_size} OFFSET {offset};"
+    async def _start_table_snapshot(self, table):
+        try:
+            # The isolation level can only be set outside a transaction, and the metadata queries opened one.
+            await self.connection.commit()
+            async with self.connection.cursor() as cursor:
+                await cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                await cursor.execute(
+                    "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"
+                )
+        except aiomysql.Error as error:
+            self._logger.warning(
+                f"Could not open a consistent snapshot for table '{table}', rows whose primary key changes during the sync can be skipped or read twice: {error}"
+            )
 
-        return updated_query
+    async def _end_table_snapshot(self, table):
+        if self.connection.closed:
+            return
+        try:
+            await self.connection.rollback()
+        except (aiomysql.Error, OSError) as error:
+            self._logger.warning(
+                f"Could not end the transaction that read table '{table}': {error}"
+            )
 
     @retryable(
         retries=RETRIES,
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
-    async def yield_rows_for_query(self, query, primary_key_columns):
-        table_row_count_for_query = await self._get_table_row_count_for_query(
-            query=query
-        )
-        offset = 0
-        while offset < table_row_count_for_query:
-            async for row in self._fetchmany_in_batches(
-                query=self._update_query_with_pagination_attributes(
-                    query=query, offset=offset, primary_key_columns=primary_key_columns
-                )
-            ):
-                if row:
-                    yield row
-                else:
+    async def yield_rows_for_table(self, table, primary_keys):
+        # ORDER BY has to follow the primary key index, otherwise every page sorts the whole table.
+        primary_keys = await self._in_primary_key_index_order(table, primary_keys)
+        last_primary_key_values = None
+        primary_keys_str = ", ".join(f"`{pk}`" for pk in primary_keys)
+
+        await self._start_table_snapshot(table)
+        try:
+            while True:
+                where_clause = ""
+                params = []
+
+                if last_primary_key_values:
+                    where_clause = f"WHERE {keyset_condition(primary_keys)}"
+                    params = [
+                        value
+                        for position in range(len(primary_keys))
+                        for value in last_primary_key_values[: position + 1]
+                    ]
+
+                query = f"""
+                    SELECT * FROM `{self.database}`.`{table}`
+                    {where_clause}
+                    ORDER BY {primary_keys_str}
+                    LIMIT {self.fetch_size}
+                """
+                self._logger.debug(f"Running query: {query}")
+
+                batch_count = 0
+                async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
+                    if params:
+                        self._logger.debug(f"Params: {params}")
+                        await cursor.execute(query, params)
+                    else:
+                        await cursor.execute(query)
+
+                    column_names = [desc[0] for desc in cursor.description]
+                    pk_positions = [column_names.index(pk) for pk in primary_keys]
+
+                    async for row in cursor:
+                        yield row  # noqa: ASYNC119
+                        last_primary_key_values = [row[pos] for pos in pk_positions]
+                        batch_count += 1
+
+                if batch_count < self.fetch_size:
+                    self._logger.debug(
+                        f"Fetched final batch of {batch_count} rows. Fetch size: {self.fetch_size}."
+                    )
                     break
-            offset += self.fetch_size
+        finally:
+            await self._end_table_snapshot(table)
 
-    async def _fetchmany_in_batches(self, query):
-        async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-            await cursor.execute(query)
+    @retryable(
+        retries=RETRIES,
+        interval=RETRY_INTERVAL,
+        strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
+    )
+    async def _open_query_stream(self, query):
+        cursor = await self.connection.cursor(aiomysql.cursors.SSCursor)
+        try:
+            # The sink can hold us back for longer than the default net_write_timeout, after which the server ends the statement.
+            await cursor.execute(
+                f"SET SESSION net_write_timeout = {QUERY_STREAM_WRITE_TIMEOUT}"
+            )
+        except aiomysql.Error as error:
+            self._logger.warning(
+                f"Could not raise net_write_timeout for the advanced sync rule query: {error}"
+            )
+        await cursor.execute(strip_trailing_semicolons(query))
+        return cursor
 
-            fetched_rows = 0
-            successful_batches = 0
+    async def yield_rows_for_query(self, query):
+        """Reads the query once through an unbuffered cursor.
 
-            try:
-                rows = await cursor.fetchall()
-
+        LIMIT/OFFSET pages are separate statements, and MySQL may order rows that
+        tie in the ORDER BY differently in each of them.
+        """
+        cursor = await self._open_query_stream(query)
+        complete = False
+        try:
+            while rows := await cursor.fetchmany(self.fetch_size):
                 for row in rows:
-                    yield row  # noqa: ASYNC119
-
-                fetched_rows += len(rows)
-                successful_batches += 1
-
+                    yield row
                 await self._sleeps.sleep(0)
-            except IndexError as e:
-                self._logger.exception(
-                    f"Fetched {fetched_rows} rows in {successful_batches} batches. Encountered exception {e} in batch {successful_batches + 1}."
-                )
+            complete = True
+        finally:
+            if complete:
+                await cursor.close()
+            else:
+                # Closing the cursor would first read the rest of the result from the server.
+                self.connection.close()
 
 
 def row2doc(row, column_names, primary_key_columns, table, timestamp):

@@ -874,7 +874,7 @@ async def test_api_call():
 
 
 @pytest.mark.asyncio
-async def test_paginated_api_call_when_skipping_api_call():
+async def test_paginated_api_call_raises_when_api_call_fails():
     async with create_source(DropboxDataSource) as source:
         setup_dropbox(source)
         source.dropbox_client.retry_count = 1
@@ -885,14 +885,15 @@ async def test_paginated_api_call_when_skipping_api_call():
             "api_call",
             side_effect=Exception("Something went wrong"),
         ):
-            async for response in source.dropbox_client._paginated_api_call(
-                base_url=HOST_URLS["FILES_FOLDERS_HOST_URL"],
-                breaking_field="xyz",
-                continue_endpoint="shared_file",
-                data={"data": "xyz"},
-                url_name="url_name",
-            ):
-                assert response is None
+            with pytest.raises(Exception, match="Something went wrong"):
+                async for _ in source.dropbox_client._paginated_api_call(
+                    base_url=HOST_URLS["FILES_FOLDERS_HOST_URL"],
+                    breaking_field="xyz",
+                    continue_endpoint="shared_file",
+                    data={"data": "xyz"},
+                    url_name="url_name",
+                ):
+                    pass
 
 
 @pytest.mark.asyncio
@@ -1497,6 +1498,28 @@ async def test_get_permission_list_for_folder():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "item",
+    [
+        {},
+        {"parent_shared_folder_id": "root-namespace-id"},
+    ],
+)
+async def test_get_permission_list_for_private_or_team_root_folder(item):
+    async with create_source(DropboxDataSource) as source:
+        setup_dropbox(source)
+        source.dropbox_client.root_namespace_id = "root-namespace-id"
+        source.dropbox_client.api_call = Mock()
+
+        actual_response = await source.get_permission_list(
+            item_type="Folder", item=item, account_id="dbid:123"
+        )
+
+        assert actual_response == ["user_id:dbid:123"]
+        source.dropbox_client.api_call.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_get_account_details():
     async with create_source(DropboxDataSource) as source:
         setup_dropbox(source)
@@ -1665,3 +1688,256 @@ async def test_add_document_to_list_follows_the_member_cursor_of_a_batch_result(
         assert sorted(documents[0]["_allow_access_control"]) == sorted(
             [f"user_id:dbid:{i}" for i in range(25)] + ["group:g:1"]
         )
+
+
+def _listing_error(status_code):
+    """The error a Dropbox request raises: an HTTP status, or None for a request
+    that got no response at all."""
+    if status_code is None:
+        return ServerDisconnectedError()
+    return ClientResponseError(
+        request_info=aiohttp.RequestInfo(
+            real_url="", method=None, headers=None, url=""
+        ),
+        history=(),
+        status=status_code,
+        headers={"Retry-After": "0"},
+    )
+
+
+def _expected_listing_error(status_code):
+    return {
+        None: ServerDisconnectedError,
+        409: InvalidPathException,
+    }.get(status_code, ClientResponseError)
+
+
+def _post_failing_on(failing_endpoint, status_code, pages):
+    """A Dropbox session whose request to `failing_endpoint` fails, and whose
+    other requests return the page for their endpoint."""
+
+    def post(url, headers, data):
+        endpoint = url.removeprefix(HOST_URLS["FILES_FOLDERS_HOST_URL"])
+        if endpoint == failing_endpoint:
+            raise _listing_error(status_code)
+        return get_json_mock(pages[endpoint], 200)
+
+    return post
+
+
+FILES_FOLDERS_PAGES = {
+    "files/list_folder": MOCK_FILES_FOLDERS,
+    "files/list_folder/continue": MOCK_FILES_FOLDERS_CONTINUE,
+}
+
+MEMBER_PAGES = {
+    "sharing/list_file_members": {
+        "users": [_file_member("dbid:1")],
+        "groups": [],
+        "invitees": [],
+        "cursor": "members-cursor",
+    },
+    "sharing/list_file_members/continue": {
+        "users": [_file_member("dbid:2")],
+        "groups": [],
+        "invitees": [],
+    },
+    "sharing/list_folder_members": {
+        "users": [_file_member("dbid:1")],
+        "groups": [],
+        "invitees": [],
+        "cursor": "members-cursor",
+    },
+    "sharing/list_folder_members/continue": {
+        "users": [_file_member("dbid:2")],
+        "groups": [],
+        "invitees": [],
+    },
+}
+
+MEMBER_LISTINGS = {
+    "file": ("sharing/list_file_members", {"id": "id:1"}),
+    "Folder": ("sharing/list_folder_members", {"shared_folder_id": "123"}),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [401, 403, 409, 429, 500, 503, None])
+@pytest.mark.parametrize("failing_page", [1, 2])
+async def test_get_files_folders_raises_when_a_page_fails(
+    patch_default_wait_multiplier, failing_page, status_code
+):
+    """A failed page of the file and folder listing must fail the listing, the
+    first page included: a full sync would delete every file it did not reach."""
+    failing_endpoint = (
+        "files/list_folder" if failing_page == 1 else "files/list_folder/continue"
+    )
+    async with create_dropbox_source() as source:
+        pages = []
+        with patch.object(
+            aiohttp.ClientSession,
+            "post",
+            side_effect=_post_failing_on(
+                failing_endpoint, status_code, FILES_FOLDERS_PAGES
+            ),
+        ):
+            with pytest.raises(_expected_listing_error(status_code)):
+                async for page in source.dropbox_client.get_files_folders(
+                    path="/", folder_id=None
+                ):
+                    pages.append(page)
+
+    assert pages == [MOCK_FILES_FOLDERS][: failing_page - 1]
+
+
+@pytest.mark.asyncio
+@freeze_time("2023-01-01T06:06:06")
+@patch.object(
+    DropboxClient,
+    "ping",
+    return_value=JSONAsyncMock(MOCK_AUTHENTICATED_ADMIN, 200),
+)
+async def test_get_docs_raises_when_a_files_folders_page_fails(
+    ping_patch, patch_default_wait_multiplier
+):
+    async with create_dropbox_source() as source:
+        documents = []
+        with patch.object(
+            aiohttp.ClientSession,
+            "post",
+            side_effect=_post_failing_on(
+                "files/list_folder/continue", 503, FILES_FOLDERS_PAGES
+            ),
+        ):
+            with pytest.raises(ClientResponseError):
+                async for document, _ in source.get_docs():
+                    documents.append(document)
+
+    assert [document["_id"] for document in documents] == ["id:1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("item_type", ["file", "Folder"])
+@pytest.mark.parametrize("status_code", [403, 409])
+async def test_get_permission_list_skips_an_unavailable_member_listing(
+    patch_default_wait_multiplier, item_type, status_code
+):
+    """The members of one file or folder that is gone or not readable (403, or 409
+    for Dropbox's endpoint-specific errors) are skipped, as before."""
+    failing_endpoint, item = MEMBER_LISTINGS[item_type]
+    async with create_dropbox_source() as source:
+        with patch.object(
+            aiohttp.ClientSession,
+            "post",
+            side_effect=_post_failing_on(failing_endpoint, status_code, MEMBER_PAGES),
+        ):
+            permissions = await source.get_permission_list(
+                item_type=item_type, item=item, account_id="dbid:0"
+            )
+
+    assert permissions is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("item_type", ["file", "Folder"])
+@pytest.mark.parametrize("status_code", [401, 429, 500, 503, None])
+async def test_get_permission_list_raises_when_the_first_member_page_fails(
+    patch_default_wait_multiplier, item_type, status_code
+):
+    """A member listing that fails for any other reason must fail the sync, not
+    leave the item with an empty access control list."""
+    failing_endpoint, item = MEMBER_LISTINGS[item_type]
+    async with create_dropbox_source() as source:
+        with patch.object(
+            aiohttp.ClientSession,
+            "post",
+            side_effect=_post_failing_on(failing_endpoint, status_code, MEMBER_PAGES),
+        ):
+            with pytest.raises(_expected_listing_error(status_code)):
+                await source.get_permission_list(
+                    item_type=item_type, item=item, account_id="dbid:0"
+                )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("item_type", ["file", "Folder"])
+@pytest.mark.parametrize("status_code", [403, 409, 500, None])
+async def test_get_permission_list_raises_when_a_later_member_page_fails(
+    patch_default_wait_multiplier, item_type, status_code
+):
+    """Once a member page was read, a failed page must fail the sync: the item
+    would otherwise be indexed with only the members read so far."""
+    first_endpoint, item = MEMBER_LISTINGS[item_type]
+    async with create_dropbox_source() as source:
+        with patch.object(
+            aiohttp.ClientSession,
+            "post",
+            side_effect=_post_failing_on(
+                f"{first_endpoint}/continue", status_code, MEMBER_PAGES
+            ),
+        ):
+            with pytest.raises(_expected_listing_error(status_code)):
+                await source.get_permission_list(
+                    item_type=item_type, item=item, account_id="dbid:0"
+                )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [403, 409, 500])
+async def test_add_document_to_list_raises_when_a_member_batch_fails(
+    patch_default_wait_multiplier, status_code
+):
+    """The documents of a failed list_file_members/batch request are never
+    yielded, so the request must fail the sync rather than drop them."""
+    async with create_dropbox_source() as source:
+        source._dls_enabled = MagicMock(return_value=True)
+        source._fetch_files_folders = Mock(
+            return_value=AsyncIterator(
+                [({"_id": "id:1", "type": "File"}, {"id": "id:1", "name": "a.txt"})]
+            )
+        )
+        with patch.object(
+            aiohttp.ClientSession,
+            "post",
+            side_effect=_post_failing_on(
+                "sharing/list_file_members/batch", status_code, {}
+            ),
+        ):
+            with pytest.raises(_expected_listing_error(status_code)):
+                async for _ in source.add_document_to_list(
+                    func=source._fetch_files_folders, account_id="dbid:0"
+                ):
+                    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [403, 409, 500])
+@pytest.mark.parametrize("failing_page", [1, 2])
+async def test_get_access_control_raises_when_a_members_page_fails(
+    patch_default_wait_multiplier, failing_page, status_code
+):
+    failing_endpoint = (
+        "team/members/list_v2" if failing_page == 1 else "team/members/list/continue_v2"
+    )
+    async with create_dropbox_source() as source:
+        source._dls_enabled = MagicMock(return_value=True)
+        documents = []
+        with patch.object(
+            aiohttp.ClientSession,
+            "post",
+            side_effect=_post_failing_on(
+                failing_endpoint,
+                status_code,
+                {
+                    "team/members/list_v2": MOCK_MEMBERS,
+                    "team/members/list/continue_v2": MOCK_MEMBERS_CONTINUE,
+                },
+            ),
+        ):
+            with pytest.raises(_expected_listing_error(status_code)):
+                async for document in source.get_access_control():
+                    documents.append(document)
+
+    assert [document["_id"] for document in documents] == ["dummy@gmail.com"][
+        : failing_page - 1
+    ]

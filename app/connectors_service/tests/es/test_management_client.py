@@ -3,12 +3,18 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
+import gzip
 from datetime import datetime
 from unittest import mock
 from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
+from aioresponses import CallbackResult
+from elasticsearch import (
+    ApiError,
+    BadRequestError,
+)
 from elasticsearch import (
     NotFoundError as ElasticNotFoundError,
 )
@@ -332,3 +338,217 @@ class TestESManagementClient:
         index = await es_management_client.get_index_or_alias("nonexistent")
 
         assert index is None
+
+    @pytest.mark.asyncio
+    async def test_bulk_insert_falls_back_to_uncompressed_on_code_31(
+        self, mock_responses, patch_logger
+    ):
+        config = {
+            "username": "elastic",
+            "password": "changeme",
+            "host": "http://nowhere.com:9200",
+        }
+        client = ESManagementClient(config)
+        seen_requests = []
+
+        def bulk_callback(url, **kwargs):
+            headers = {k.lower(): v for k, v in kwargs.get("headers", {}).items()}
+            data = kwargs.get("data")
+            seen_requests.append((headers.get("content-encoding"), data))
+            if headers.get("content-encoding") == "gzip":
+                return CallbackResult(
+                    status=400,
+                    headers={
+                        "X-Elastic-Product": "Elasticsearch",
+                        "Content-Type": "application/json",
+                    },
+                    payload={
+                        "error": {
+                            "root_cause": [
+                                {
+                                    "type": "json_parse_exception",
+                                    "reason": "Illegal character ((CTRL-CHAR, code 31)): only regular white space (\\r, \\n, \\t) is allowed between tokens",
+                                }
+                            ],
+                            "type": "json_parse_exception",
+                            "reason": "Illegal character ((CTRL-CHAR, code 31)): only regular white space (\\r, \\n, \\t) is allowed between tokens",
+                        },
+                        "status": 400,
+                    },
+                )
+            return CallbackResult(
+                status=200,
+                headers={
+                    "X-Elastic-Product": "Elasticsearch",
+                    "Content-Type": "application/json",
+                },
+                payload={"errors": False, "items": [{"index": {"_id": "1"}}]},
+            )
+
+        mock_responses.put(
+            "http://nowhere.com:9200/_bulk?pipeline=ent-search-generic-ingestion",
+            callback=bulk_callback,
+            repeat=True,
+        )
+
+        ops = [{"index": {"_index": "search-test", "_id": "1"}}, {"title": "hello"}]
+        res1 = await client.bulk_insert(ops, "ent-search-generic-ingestion")
+        res2 = await client.bulk_insert(ops, "ent-search-generic-ingestion")
+
+        assert res1["errors"] is False
+        assert res2["errors"] is False
+        assert client._http_compress is False
+        assert len(seen_requests) == 3
+
+        assert seen_requests[0][0] == "gzip"
+        assert seen_requests[0][1][:2] == b"\x1f\x8b"
+        decompressed = gzip.decompress(seen_requests[0][1])
+        assert b'"hello"' in decompressed
+
+        assert seen_requests[1][0] is None
+        assert seen_requests[1][1] == decompressed
+
+        assert seen_requests[2][0] is None
+        assert seen_requests[2][1] == decompressed
+
+        warning_logs = [
+            msg
+            for msg in patch_logger.logs
+            if "falling back to uncompressed HTTP requests" in msg
+        ]
+        assert len(warning_logs) == 1
+
+        retired_client = client._retired_clients[0]
+        retired_client.close = AsyncMock(wraps=retired_client.close)
+        active_client = client.client
+        active_client.close = AsyncMock(wraps=active_client.close)
+        await client.close()
+        retired_client.close.assert_awaited_once()
+        active_client.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_bulk_insert_falls_back_on_415_proxy_rejection(self, mock_responses):
+        config = {
+            "username": "elastic",
+            "password": "changeme",
+            "host": "http://nowhere.com:9200",
+        }
+        client = ESManagementClient(config)
+        encodings = []
+
+        def bulk_callback(url, **kwargs):
+            headers = {k.lower(): v for k, v in kwargs.get("headers", {}).items()}
+            encoding = headers.get("content-encoding")
+            encodings.append(encoding)
+            if encoding == "gzip":
+                return CallbackResult(
+                    status=415,
+                    headers={
+                        "X-Elastic-Product": "Elasticsearch",
+                        "Content-Type": "text/plain",
+                    },
+                    body="Unsupported Media Type",
+                )
+            return CallbackResult(
+                status=200,
+                headers={
+                    "X-Elastic-Product": "Elasticsearch",
+                    "Content-Type": "application/json",
+                },
+                payload={"errors": False, "items": []},
+            )
+
+        mock_responses.put(
+            "http://nowhere.com:9200/_bulk?pipeline=my-pipeline",
+            callback=bulk_callback,
+            repeat=True,
+        )
+
+        res = await client.bulk_insert(
+            [{"index": {"_index": "idx", "_id": "1"}}, {"a": 1}], "my-pipeline"
+        )
+        assert res["errors"] is False
+        assert encodings == ["gzip", None]
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_bulk_insert_does_not_fallback_on_non_compression_400(self):
+        config = {
+            "username": "elastic",
+            "password": "changeme",
+            "host": "http://nowhere.com:9200",
+        }
+        client = ESManagementClient(config)
+        mock_client = AsyncMock()
+        meta = Mock(status=400)
+        mock_client.bulk = AsyncMock(
+            side_effect=BadRequestError(
+                "BadRequestError",
+                meta,
+                {
+                    "error": {
+                        "type": "illegal_argument_exception",
+                        "reason": "The bulk request must be terminated by a newline",
+                    },
+                    "status": 400,
+                },
+            )
+        )
+        client.client = mock_client
+
+        with pytest.raises(BadRequestError):
+            await client.bulk_insert([], "my-pipeline")
+
+        assert client._http_compress is True
+        assert mock_client.bulk.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_yield_existing_documents_metadata_falls_back_on_compression_rejection(
+        self,
+    ):
+        config = {
+            "username": "elastic",
+            "password": "changeme",
+            "host": "http://nowhere.com:9200",
+        }
+        client = ESManagementClient(config)
+        client.index_exists = AsyncMock(return_value=True)
+        compressed_client = AsyncMock()
+        uncompressed_client = AsyncMock()
+        client.client = compressed_client
+
+        seen_clients = []
+        records = [
+            {"_id": "1", "_source": {"_timestamp": "2026-01-01T00:00:00Z"}},
+            {"_id": "2", "_source": {"_timestamp": "2026-01-02T00:00:00Z"}},
+        ]
+
+        async def fake_async_scan(*, client, **kwargs):
+            seen_clients.append(client)
+            if client is compressed_client:
+                msg = "Unsupported Media Type"
+                raise ApiError(msg, Mock(status=415), "")
+            for rec in records:
+                yield rec
+
+        with (
+            mock.patch(
+                "connectors.es.management_client.async_scan",
+                side_effect=fake_async_scan,
+            ),
+            mock.patch(
+                "connectors.es.client.AsyncElasticsearch",
+                return_value=uncompressed_client,
+            ),
+        ):
+            ids = [
+                doc_id
+                async for doc_id, _ in client.yield_existing_documents_metadata("idx")
+            ]
+
+        assert ids == ["1", "2"]
+        assert seen_clients == [compressed_client, uncompressed_client]
+        assert client._http_compress is False
+        await client.close()
+        compressed_client.close.assert_awaited_once()
+        uncompressed_client.close.assert_awaited_once()

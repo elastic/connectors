@@ -8,6 +8,8 @@
 import re
 from datetime import datetime, timezone
 
+from connectors.access_control import prefix_identity
+
 # Seconds, optional fraction of any length, then `Z` or an offset.
 _GRAPH_DATETIME = re.compile(
     r"^(?P<base>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})"
@@ -172,3 +174,29 @@ def graph_recurrence_to_legacy(pattern):
     except (KeyError, TypeError, ValueError):
         pass
     return None
+
+
+def prefix_email(email):
+    """DLS compares identities with a case-sensitive terms query, so the address is lowercased here, the one place both sides share."""
+    return prefix_identity("email", email.lower() if email else None)
+
+
+def prefix_display_name(name):
+    return prefix_identity("name", name)
+
+
+def prefix_user_id(user_id):
+    return prefix_identity("user_id", user_id)
+
+
+def prefix_job(job_title):
+    return prefix_identity("job_title", job_title)
+
+
+def mailbox_access_control(user):
+    """Identities allowed to read everything in a mailbox, in the dialect of the identity documents.
+
+    The Graph user id is used, not the email: it never changes, so a reassigned or renamed
+    address cannot hand the previous owner's documents to another account.
+    """
+    return [prefix_user_id(user["id"])]

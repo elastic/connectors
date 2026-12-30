@@ -15,6 +15,7 @@ from connectors.sources.mysql.common import (
 )
 from connectors.sources.mysql.validator import MySQLAdvancedRulesValidator
 from connectors.sources.shared.database.generic_database import (
+    QueryIdColumnsError,
     configured_tables,
     is_wildcard,
 )
@@ -99,6 +100,7 @@ class MySqlDataSource(BaseDataSource):
                 "required": False,
                 "type": "int",
                 "ui_restrictions": ["advanced"],
+                "validations": [{"type": "greater_than", "constraint": 0}],
             },
             "retry_count": {
                 "default_value": RETRIES,
@@ -139,15 +141,15 @@ class MySqlDataSource(BaseDataSource):
             ConfigurableFieldDependencyError: A inter-field dependency is not met
         """
         await super().validate_config()
-        await self._remote_validation()
+        await self._remote_validation(self.mysql_client())
 
     @retryable(
         retries=RETRIES,
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
-    async def _remote_validation(self):
-        async with self.mysql_client() as client:
+    async def _remote_validation(self, mysql_client):
+        async with mysql_client as client:
             async with client.connection.cursor() as cursor:
                 await self._validate_database_accessible(cursor)
                 await self._validate_tables_accessible(cursor)
@@ -262,10 +264,7 @@ class MySqlDataSource(BaseDataSource):
             primary_key_columns = id_columns
 
         if not primary_key_columns:
-            self._logger.warning(
-                f"Skipping tables {format_list(tables)} from database {self.database} since no primary key is associated with them. Assign primary key to the tables to index it in the next sync interval."
-            )
-            return
+            raise QueryIdColumnsError.no_key(tables, query)
 
         last_update_times = list(
             filter(
@@ -275,13 +274,11 @@ class MySqlDataSource(BaseDataSource):
         )
         column_names = await client.get_column_names_for_query(query)
 
-        if set(primary_key_columns) - set(column_names):
-            self._logger.warning(
-                f"Skipping query {query} for tables {', '.join(tables)} as primary key column name/id_column is not present in query."
-            )
-            return
+        missing = set(primary_key_columns) - set(column_names)
+        if missing:
+            raise QueryIdColumnsError.not_returned(tables, query, missing)
 
-        async for row in client.yield_rows_for_query(query, primary_key_columns):
+        async for row in client.yield_rows_for_query(query):
             yield row2doc(
                 row=row,
                 column_names=column_names,

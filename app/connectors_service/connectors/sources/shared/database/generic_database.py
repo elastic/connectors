@@ -7,6 +7,7 @@ import asyncio
 from abc import ABC, abstractmethod
 
 from asyncpg.exceptions._base import InternalClientError
+from connectors_sdk.source import ConfigurableFieldValueError
 from sqlalchemy.exc import ProgrammingError
 
 from connectors.utils import RetryStrategy, retryable
@@ -43,8 +44,33 @@ def configured_tables(tables):
     )
 
 
+def check_fetch_size(fetch_size):
+    """A read with a fetch size of 0 returns no rows without an error, and the sync then deletes every document."""
+    if fetch_size is not None and fetch_size <= 0:
+        msg = f"'Rows fetched per request' (fetch_size) is {fetch_size} and must be greater than 0. Set it to a positive number, or clear it to use the default of {DEFAULT_FETCH_SIZE}."
+        raise ConfigurableFieldValueError(msg)
+
+
 def is_wildcard(tables):
     return tables in (WILDCARD, [WILDCARD])
+
+
+class QueryIdColumnsError(Exception):
+    """The rows of an advanced sync rule query cannot get a document id."""
+
+    @classmethod
+    def no_key(cls, tables, query):
+        return cls(
+            f"The advanced sync rule with the query '{query}' has no id columns: the tables {', '.join(tables)} have no primary key and the rule has no 'id_columns'. "
+            "Add 'id_columns' to the rule or a primary key to the tables. No documents were deleted."
+        )
+
+    @classmethod
+    def not_returned(cls, tables, query, missing):
+        return cls(
+            f"The advanced sync rule with the query '{query}' on the tables {', '.join(tables)} does not return its id columns {', '.join(sorted(missing))}. "
+            "Select them in the query or name the columns it returns in 'id_columns'. No documents were deleted."
+        )
 
 
 def map_column_names(column_names, schema=None, tables=None):
@@ -132,16 +158,6 @@ class Queries(ABC):
     @abstractmethod
     def table_data(self, **kwargs):
         """Query to get the table data"""
-        pass
-
-    @abstractmethod
-    def table_last_update_time(self, **kwargs):
-        """Query to get the last update time of the table"""
-        pass
-
-    @abstractmethod
-    def table_data_count(self, **kwargs):
-        """Query to get the number of rows in the table"""
         pass
 
     @abstractmethod

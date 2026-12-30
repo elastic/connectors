@@ -33,6 +33,23 @@ def test_default_max_text_document_size(set_env):
     assert config["elasticsearch"]["bulk"]["max_text_document_size"] == 3
 
 
+def test_default_elasticsearch_http_compress():
+    assert add_defaults({})["elasticsearch"]["http_compress"] is True
+    assert add_defaults({})["elasticsearch"]["http_compress_level"] == 1
+    assert (
+        add_defaults({"elasticsearch": {"http_compress": False}})["elasticsearch"][
+            "http_compress"
+        ]
+        is False
+    )
+    assert (
+        add_defaults({"elasticsearch": {"http_compress_level": 6}})["elasticsearch"][
+            "http_compress_level"
+        ]
+        == 6
+    )
+
+
 def test_nest_config_when_nested_field_does_not_exist():
     config = {}
 
@@ -169,3 +186,17 @@ def test_service_lifecycle_intervals_are_consistent():
     assert service["preflight_idle"] >= 1
     assert service["max_concurrent_content_syncs"] >= 1
     assert 0 < service["max_file_download_size"] <= 1024**3
+
+
+def test_service_polls_every_few_seconds_by_default():
+    service = add_defaults({})["service"]
+
+    assert service["idling"] == 3
+    assert service["idling_after_error"] == 30
+    assert service["data_source_check_interval"] == 30
+
+
+def test_explicit_idling_is_kept():
+    service = add_defaults({"service": {"idling": 30}})["service"]
+
+    assert service["idling"] == 30

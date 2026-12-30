@@ -5,6 +5,8 @@
 #
 """Golden Elasticsearch document contract for Outlook-family connectors (#4346 §4)."""
 
+from connectors.access_control import ACCESS_CONTROL
+
 MAIL_DOC_TYPES = frozenset(
     {
         "Inbox Mails",
@@ -229,6 +231,11 @@ def assert_attachment_document(document):
 
 
 def assert_conforms(document):
+    if ACCESS_CONTROL in document:
+        # With DLS on, content documents carry the identities allowed to read them.
+        assert _is_str_list(document[ACCESS_CONTROL])
+        assert document[ACCESS_CONTROL]
+        document = {k: v for k, v in document.items() if k != ACCESS_CONTROL}
     doc_type = document.get("type")
     if doc_type in MAIL_DOC_TYPES:
         assert_mail_document(document)
@@ -245,3 +252,43 @@ def assert_conforms(document):
     else:
         msg = f"Unknown Outlook document type: {doc_type!r}"
         raise AssertionError(msg)
+
+
+IDENTITY_KEYS = frozenset({"user_id", "display_name", "email", "job_title"})
+
+
+def assert_identity_document(document):
+    """Access-control (identity) document, #4346 §4.3."""
+    assert set(document.keys()) == {"_id", "identity", "created_at", "query"}
+    assert isinstance(document["_id"], str)
+    identity = document["identity"]
+    assert set(identity.keys()) == IDENTITY_KEYS
+    for key, prefix in (
+        ("user_id", "user_id:"),
+        ("display_name", "name:"),
+        ("email", "email:"),
+        ("job_title", "job_title:"),
+    ):
+        assert identity[key] is None or identity[key].startswith(prefix)
+    if identity["email"]:
+        assert identity["email"] == identity["email"].lower()
+    granted = document["query"]["template"]["params"]["access_control"]
+    assert None not in granted
+    assert set(granted) <= {
+        identity["user_id"],
+        identity["display_name"],
+        identity["email"],
+    }
+
+
+def granted_identities(identity_document):
+    return set(identity_document["query"]["template"]["params"]["access_control"])
+
+
+def assert_reachable_by_owner(identity_document, content_documents):
+    """DLS filters content with a terms query over the identities the identity
+    document grants, so both sides must use the same dialect."""
+    assert content_documents
+    granted = granted_identities(identity_document)
+    for document in content_documents:
+        assert granted & set(document[ACCESS_CONTROL]), document["_id"]

@@ -8,7 +8,9 @@ from functools import cached_property, partial
 
 from aiohttp.client_exceptions import ClientResponseError
 from connectors_sdk.source import BaseDataSource
+from connectors_sdk.utils import iso_utc
 
+from connectors.access_control import ACCESS_CONTROL, es_access_control_query
 from connectors.sources.outlook_cloud.client import (
     NoAccessibleMailboxes,
     OutlookCloudClient,
@@ -23,6 +25,13 @@ from connectors.sources.outlook_cloud.constants import (
 )
 from connectors.sources.outlook_cloud.formatter import OutlookCloudDocFormatter
 from connectors.sources.outlook_cloud.mail_eml import mail_attachment_base64
+from connectors.sources.outlook_cloud.utils import (
+    mailbox_access_control,
+    prefix_display_name,
+    prefix_email,
+    prefix_job,
+    prefix_user_id,
+)
 from connectors.utils import url_encode
 
 
@@ -36,6 +45,7 @@ class OutlookCloudDataSource(BaseDataSource):
 
     name = "Outlook Cloud"
     service_type = "outlook_cloud"
+    dls_enabled = True
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
@@ -100,7 +110,58 @@ class OutlookCloudDataSource(BaseDataSource):
                 "type": "bool",
                 "value": False,
             },
+            "use_document_level_security": {
+                "display": "toggle",
+                "label": "Enable document level security",
+                "order": 7,
+                "tooltip": "Document level security ensures identities and permissions set in Outlook are maintained in Elasticsearch. This enables you to restrict and personalize read-access users and groups have to documents in this index. Access control syncs ensure this metadata is kept up to date in your Elasticsearch documents.",
+                "type": "bool",
+                "value": False,
+            },
         }
+
+    def _dls_enabled(self):
+        if (
+            self._features is None
+            or not self._features.document_level_security_enabled()
+        ):
+            return False
+        return self.configuration["use_document_level_security"]
+
+    def _decorate_with_access_control(self, document, access_control):
+        if self._dls_enabled():
+            identities = document.get(ACCESS_CONTROL, []) + access_control
+            document[ACCESS_CONTROL] = list(
+                {identity for identity in identities if identity is not None}
+            )
+        return document
+
+    async def get_access_control(self):  # pyright: ignore[reportIncompatibleMethodOverride]
+        if not self._dls_enabled():
+            self._logger.warning("DLS is not enabled. Skipping")
+            return
+
+        async for user in self.client.get_users():
+            yield self._user_access_control_doc(user)
+
+    @staticmethod
+    def _user_access_control_doc(user):
+        user_id = user.get("id", "")
+        prefixed_user_id = prefix_user_id(user_id)
+        prefixed_display_name = prefix_display_name(user.get("displayName", ""))
+        prefixed_email = prefix_email(user.get("mail", ""))
+        return {
+            "_id": user_id,
+            "identity": {
+                "user_id": prefixed_user_id,
+                "display_name": prefixed_display_name,
+                "email": prefixed_email,
+                "job_title": prefix_job(user.get("jobTitle", "")),
+            },
+            "created_at": iso_utc(),
+        } | es_access_control_query(
+            access_control=[prefixed_user_id, prefixed_display_name, prefixed_email]
+        )
 
     async def close(self):
         client = self.__dict__.get("client")
@@ -168,7 +229,7 @@ class OutlookCloudDataSource(BaseDataSource):
         yield content
 
     def _attachment_documents(
-        self, attachments, attachment_type, parent_id, content_prefix
+        self, attachments, attachment_type, parent_id, content_prefix, access_control
     ):
         """Yield (document, lazy_download) for each file attachment of a parent."""
         for attachment in attachments:
@@ -176,7 +237,7 @@ class OutlookCloudDataSource(BaseDataSource):
                 attachment, attachment_type, parent_id
             )
             yield (
-                document,
+                self._decorate_with_access_control(document, access_control),
                 partial(
                     self.get_content,
                     content_url=f"{content_prefix}/attachments/{url_encode(attachment['id'])}/$value",
@@ -189,7 +250,9 @@ class OutlookCloudDataSource(BaseDataSource):
                 ),
             )
 
-    async def _yield_mail_documents(self, user_id, folder_segment, mail_type):
+    async def _yield_mail_documents(
+        self, user_id, folder_segment, mail_type, access_control
+    ):
         async for message in self.client.get_messages(
             user_id, folder_segment, mail_type
         ):
@@ -199,21 +262,23 @@ class OutlookCloudDataSource(BaseDataSource):
                 message.get("attachments")
             )
             self.doc_formatter.add_attachments_field(document, attachments)
-            yield document, None
+            yield self._decorate_with_access_control(document, access_control), None
             for item in self._attachment_documents(
                 attachments,
                 MAIL_ATTACHMENT,
                 message["id"],
                 f"{GRAPH_BASE_URL}/users/{user_id}/messages/{url_encode(message['id'])}",
+                access_control,
             ):
                 yield item
 
     async def _yield_user_mail(self, user):
         user_id = user["id"]
+        access_control = mailbox_access_control(user)
         for entry in DEFAULT_MAIL_FOLDERS:
             mail_type = {"constant": entry["constant"]}
             async for document, lazy_download in self._yield_mail_documents(
-                user_id, entry["well_known"], mail_type
+                user_id, entry["well_known"], mail_type, access_control
             ):
                 yield document, lazy_download
 
@@ -222,46 +287,62 @@ class OutlookCloudDataSource(BaseDataSource):
 
         async for folder in self.client.get_additional_mail_folders(user_id):
             async for document, lazy_download in self._yield_mail_documents(
-                user_id, folder["folder_id"], folder["mail_type"]
+                user_id, folder["folder_id"], folder["mail_type"], access_control
             ):
                 yield document, lazy_download
 
-    async def _yield_calendar_documents(self, user_id, calendar=None):
+    async def _yield_calendar_documents(self, user_id, access_control, calendar=None):
         birthday = bool(calendar) and calendar.get("name") == BIRTHDAYS_CALENDAR_NAME
         async for event in self.client.get_events(user_id, calendar):
             document = self.doc_formatter.calendar_doc_formatter(event, birthday)
             attachments = self.doc_formatter.file_attachments(event.get("attachments"))
             self.doc_formatter.add_attachments_field(document, attachments)
-            yield document, None
+            yield self._decorate_with_access_control(document, access_control), None
             for item in self._attachment_documents(
                 attachments,
                 CALENDAR_ATTACHMENT,
                 event["id"],
                 f"{GRAPH_BASE_URL}/users/{user_id}/events/{url_encode(event['id'])}",
+                access_control,
             ):
                 yield item
 
     async def _yield_user_calendars(self, user):
-        async for document, lazy_download in self._yield_calendar_documents(user["id"]):
+        access_control = mailbox_access_control(user)
+        async for document, lazy_download in self._yield_calendar_documents(
+            user["id"], access_control
+        ):
             yield document, lazy_download
 
         async for calendar in self.client.get_child_calendars(user):
             async for document, lazy_download in self._yield_calendar_documents(
-                user["id"], calendar
+                user["id"], access_control, calendar
             ):
                 yield document, lazy_download
 
     async def _yield_user_contacts(self, user):
+        access_control = mailbox_access_control(user)
         async for contact in self.client.get_contacts(user["id"]):
-            yield self.doc_formatter.contact_doc_formatter(contact), None
+            yield (
+                self._decorate_with_access_control(
+                    self.doc_formatter.contact_doc_formatter(contact), access_control
+                ),
+                None,
+            )
         async for distribution_list in self.client.get_distribution_lists(user["id"]):
             yield (
-                self.doc_formatter.distribution_list_doc_formatter(distribution_list),
+                self._decorate_with_access_control(
+                    self.doc_formatter.distribution_list_doc_formatter(
+                        distribution_list
+                    ),
+                    access_control,
+                ),
                 None,
             )
 
     async def _yield_user_tasks(self, user):
         user_id = user["id"]
+        access_control = mailbox_access_control(user)
         async for task in self.client.get_tasks(user_id):
             document = self.doc_formatter.task_doc_formatter(
                 task, user.get("displayName")
@@ -277,12 +358,13 @@ class OutlookCloudDataSource(BaseDataSource):
                     ]
                 )
             self.doc_formatter.add_attachments_field(document, attachments)
-            yield document, None
+            yield self._decorate_with_access_control(document, access_control), None
             for item in self._attachment_documents(
                 attachments,
                 TASK_ATTACHMENT,
                 task["id"],
                 f"{GRAPH_BASE_URL}/users/{user_id}/todo/lists/{url_encode(task['_list_id'])}/tasks/{url_encode(task['id'])}",
+                access_control,
             ):
                 yield item
 

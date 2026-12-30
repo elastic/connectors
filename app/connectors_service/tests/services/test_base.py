@@ -36,6 +36,8 @@ def create_service(service_klass, config=None, config_file=None, idling=None):
         config = load_config(config_file) if config_file else {}
     service = service_klass(config)
     service.idling = 0
+    if hasattr(service, "idling_after_error"):
+        service.idling_after_error = 0
 
     return service
 
