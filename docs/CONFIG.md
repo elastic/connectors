@@ -78,6 +78,17 @@ The service polls Elasticsearch for connectors and sync jobs every `service.idli
 
 The data source is checked on its own interval, so a shorter `service.idling` only adds requests to Elasticsearch. An idle service process sends about 105 requests per minute to Elasticsearch with one connector and about 495 with ten, where it sent about 20 and 95 with `service.idling: 30`. Set `service.idling` to a higher value to poll less often.
 
+### HTTP compression
+
+Requests to Elasticsearch are gzip-compressed by default, which cuts the size of bulk requests by about 60%.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `elasticsearch.http_compress` | `true` | Gzip-compress requests to Elasticsearch and accept gzip responses |
+| `elasticsearch.http_compress_level` | `1` | Gzip level, an integer from 0 (none) to 9 (smallest). Level 1 is the cheapest in CPU. Any other value stops the service at startup |
+
+If Elasticsearch or a proxy in front of it rejects a compressed request, the service logs a warning and sends uncompressed requests from then on, until it is restarted. To skip the first rejected request, set `elasticsearch.http_compress: false`.
+
 ## Connector service on Elastic Cloud
 
 When you have an Enterprise Search deployment on Elastic Cloud (post 8.5.0), the connector service is **automatically deployed**.
