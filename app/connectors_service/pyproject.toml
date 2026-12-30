@@ -71,7 +71,7 @@ dependencies = [
     "python-tds==1.15.0",
     "pytz==2026.6",
     "pywinrm==0.4.3",
-    "pyyaml==6.0.1",
+    "pyyaml==6.0.5",
     "redis==5.0.1",
     "requests==2.33.0",
     "simple-term-menu==1.6.4",
