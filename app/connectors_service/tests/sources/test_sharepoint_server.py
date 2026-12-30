@@ -8,7 +8,7 @@
 import ssl
 from contextlib import asynccontextmanager
 from unittest import mock
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -1011,61 +1011,272 @@ async def test_fetch_data_with_next_url_list_items():
         ]
 
 
-def api_call_failing_after(responses, max_calls=5):
-    """Fake `_api_call` that yields each response once, then yields nothing,
-    like `_api_call` does when every retry of a request has failed."""
-    calls = []
+LIST_ID = "123abc"
+SITE_URL = f"{HOST_URL}/sites/collection1"
+NEXT_PAGE_URL = f"{HOST_URL}/next-page"
 
-    async def _api_call(url_name, url="", **url_kwargs):
-        calls.append(url or url_kwargs)
-        assert len(calls) <= max_calls, "the failed request was repeated forever"
-        if len(calls) <= len(responses):
-            yield responses[len(calls) - 1]
 
-    return _api_call, calls
+@pytest.fixture
+def small_pages():
+    """Two items make a full page, and failed requests are retried at once."""
+    client = "connectors.sources.sharepoint.sharepoint_server.client"
+    with patch(f"{client}.TOP", 2), patch(f"{client}.RETRY_INTERVAL", 0):
+        yield
+
+
+def mock_sharepoint(source, handler):
+    """Answer the requests of the source with `handler`, below `_api_call`, so that
+    its retries and error handling are part of the test. Returns the list of
+    requested URLs."""
+    requested = []
+
+    def _handler(request):
+        requested.append(str(request.url))
+        response = handler(request)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def _get_session():
+        return httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+
+    client = source.sharepoint_client
+
+    def _open_session():
+        if client.session is None:
+            client.session = _get_session()
+        return client.session
+
+    client._get_session = _open_session
+    return requested
+
+
+def failure(error):
+    return httpx.Response(error) if isinstance(error, int) else error
+
+
+async def collect(iterator, received):
+    async for item in iterator:
+        received.append(item)
+
+
+def query_listing(source):
+    return source.sharepoint_client._fetch_data_with_query(
+        site_url=SITE_URL, param_name="lists"
+    )
+
+
+def next_url_listing(source):
+    return source.sharepoint_client._fetch_data_with_next_url(
+        site_url=SITE_URL, list_id=LIST_ID, param_name="list_item"
+    )
+
+
+def fail_page(page, error):
+    """Handler that serves a full first page and fails the first or second one."""
+
+    def _handler(request):
+        is_second_page = (
+            request.url.params.get("$skip") == "2" or request.url.path == "/next-page"
+        )
+        if is_second_page == (page == 2):
+            return failure(error)
+        return httpx.Response(
+            200,
+            json={"value": [{"Id": 1}, {"Id": 2}], "odata.nextLink": NEXT_PAGE_URL},
+        )
+
+    return _handler
+
+
+CONNECT_ERROR = httpx.ConnectError(EXCEPTION_MESSAGE)
+READ_TIMEOUT = httpx.ReadTimeout(EXCEPTION_MESSAGE)
 
 
 @pytest.mark.asyncio
-@patch("connectors.sources.sharepoint.sharepoint_server.client.TOP", 2)
-async def test_fetch_data_with_query_stops_when_a_later_page_fails():
-    full_page = {"value": [{"Id": "1"}, {"Id": "2"}]}
-    async with create_sps_source() as source:
-        api_call, calls = api_call_failing_after([full_page])
-        source.sharepoint_client._api_call = api_call
+@pytest.mark.parametrize("listing", [query_listing, next_url_listing])
+@pytest.mark.parametrize(
+    "error", [401, 403, 404, 429, 500, 503, CONNECT_ERROR, READ_TIMEOUT]
+)
+async def test_listing_raises_when_a_later_page_fails(small_pages, listing, error):
+    async with create_sps_source(retry_count=1) as source:
+        requested = mock_sharepoint(source, fail_page(2, error))
+        pages = []
 
-        pages = [
-            page
-            async for page in source.sharepoint_client._fetch_data_with_query(
-                site_url="/sites/collection1", param_name="lists"
-            )
-        ]
+        with pytest.raises(httpx.HTTPError):
+            await collect(listing(source), pages)
 
-        assert pages == [[{"Id": "1"}, {"Id": "2"}]]
-        assert [call["skip"] for call in calls] == [0, 2]
+        assert pages == [[{"Id": 1}, {"Id": 2}]]
+        # the first page, then the second one with its retry
+        assert len(requested) == 3
+        assert requested[1] == requested[2] != requested[0]
 
 
 @pytest.mark.asyncio
-async def test_fetch_data_with_next_url_stops_when_a_later_page_fails():
-    first_page = {
-        "value": [{"Id": "1"}],
-        "odata.nextLink": "https://sharepoint.example/next-page",
+@pytest.mark.parametrize("listing", [query_listing, next_url_listing])
+@pytest.mark.parametrize("error", [401, 429, 500, 503, CONNECT_ERROR, READ_TIMEOUT])
+async def test_listing_raises_when_the_first_page_fails(small_pages, listing, error):
+    async with create_sps_source(retry_count=1) as source:
+        mock_sharepoint(source, fail_page(1, error))
+        pages = []
+
+        with pytest.raises(httpx.HTTPError):
+            await collect(listing(source), pages)
+
+        assert pages == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listing", [query_listing, next_url_listing])
+@pytest.mark.parametrize("status", [403, 404])
+async def test_listing_that_cannot_be_read_is_skipped(small_pages, listing, status):
+    async with create_sps_source(retry_count=1) as source:
+        mock_sharepoint(source, fail_page(1, status))
+        pages = []
+
+        await collect(listing(source), pages)
+
+        assert pages == []
+
+
+def farm(failing_path=None, error=None):
+    """Handler for a collection with one list that holds two pages of items."""
+    web = {
+        "Id": "site1",
+        "Url": SITE_URL,
+        "ServerRelativeUrl": "/sites/collection1",
+        "Title": "collection1",
+        "LastItemModifiedDate": "2026-12-01T00:00:00Z",
+        "Created": "2026-12-01T00:00:00Z",
     }
-    async with create_sps_source() as source:
-        api_call, calls = api_call_failing_after([first_page])
-        source.sharepoint_client._api_call = api_call
+    site_list = {
+        "Id": LIST_ID,
+        "Title": "Tasks",
+        "BaseType": 0,
+        "ParentWebUrl": "/sites/collection1",
+        "RootFolder": {"ServerRelativeUrl": "/sites/collection1/Lists/Tasks"},
+        "LastItemModifiedDate": "2026-12-01T00:00:00Z",
+        "Created": "2026-12-01T00:00:00Z",
+    }
 
-        pages = [
-            page
-            async for page in source.sharepoint_client._fetch_data_with_next_url(
-                site_url="/sites/collection1",
-                list_id="123abc",
-                param_name="list_items",
-            )
+    def list_item(item_id):
+        return {
+            "Id": item_id,
+            "GUID": f"item{item_id}",
+            "Title": f"Task {item_id}",
+            "ContentTypeId": "0x01",
+            "EditorId": 1,
+            "AuthorId": 1,
+            "Modified": "2026-12-01T00:00:00Z",
+            "Created": "2026-12-01T00:00:00Z",
+        }
+
+    responses = {
+        "/sites/collection1/_api/web": web,
+        "/sites/collection1/_api/web/webs": {"value": []},
+        "/sites/collection1/_api/web/lists": {"value": [site_list]},
+        f"/sites/collection1/_api/web/lists(guid'{LIST_ID}')/items": {
+            "value": [list_item(1)],
+            "odata.nextLink": NEXT_PAGE_URL,
+        },
+        "/next-page": {"value": [list_item(2)]},
+    }
+
+    def _handler(request):
+        if request.url.path == failing_path:
+            return failure(error)
+        return httpx.Response(200, json=responses[request.url.path])
+
+    return _handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failing_path, error, expected_types",
+    [
+        ("/sites/collection1/_api/web", 403, []),
+        ("/sites/collection1/_api/web", 503, []),
+        ("/sites/collection1/_api/web/webs", 503, ["sites"]),
+        ("/sites/collection1/_api/web/lists", 503, ["sites"]),
+        ("/next-page", 503, ["sites", "lists", "list_item"]),
+        ("/next-page", 404, ["sites", "lists", "list_item"]),
+    ],
+)
+async def test_get_docs_raises_when_a_listing_fails(
+    small_pages, failing_path, error, expected_types
+):
+    async with create_sps_source(retry_count=1) as source:
+        mock_sharepoint(source, farm(failing_path, error))
+        documents = []
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await collect(source.get_docs(), documents)
+
+        assert [document["type"] for document, _ in documents] == expected_types
+
+
+@pytest.mark.asyncio
+async def test_get_docs_reads_every_page(small_pages):
+    async with create_sps_source(retry_count=1) as source:
+        mock_sharepoint(source, farm())
+        documents = []
+
+        await collect(source.get_docs(), documents)
+
+        assert [document["type"] for document, _ in documents] == [
+            "sites",
+            "lists",
+            "list_item",
+            "list_item",
         ]
 
-        assert pages == [[{"Id": "1"}]]
-        assert len(calls) == 2
-        assert calls[1] == "https://sharepoint.example/next-page"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page", [1, 2])
+@pytest.mark.parametrize("error", [403, 404, 503])
+async def test_get_access_control_raises_when_the_user_listing_fails(
+    small_pages, page, error
+):
+    async with create_sps_source(retry_count=1) as source:
+        source._dls_enabled = Mock(return_value=True)
+        mock_sharepoint(source, fail_page(page, error))
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await collect(source.get_access_control(), [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [401, 404, 503, CONNECT_ERROR])
+async def test_validate_config_when_a_collection_is_not_available(small_pages, error):
+    async with create_sps_source(retry_count=1) as source:
+        mock_sharepoint(source, lambda _: failure(error))
+
+        with pytest.raises(
+            ConfigurableFieldValueError, match=f"Collections {SITE_URL} are not"
+        ):
+            await source._remote_validation()
+
+
+@pytest.mark.asyncio
+async def test_get_content_when_the_download_fails(small_pages):
+    async with create_sps_source(retry_count=1) as source:
+        mock_sharepoint(source, lambda _: httpx.Response(503))
+        source.handle_file_content_extraction = AsyncMock()
+        document = {
+            "id": 1,
+            "_timestamp": "2026-12-01T00:00:00Z",
+            "title": "report.pdf",
+            "type": "File",
+            "size": "10",
+        }
+
+        content = await source.get_content(
+            document, "/sites/collection1/report.pdf", SITE_URL, doit=True
+        )
+
+        assert content is None
+        # an empty file must not be indexed as the content of the document
+        source.handle_file_content_extraction.assert_not_called()
 
 
 class ClientSession:
@@ -1158,10 +1369,12 @@ async def test_api_call_when_status_429_exception(
         ):
             with patch("httpx.get", return_value=async_response):
                 source.sharepoint_client._get_session()
-                async for _ in source.sharepoint_client._api_call(
-                    url_name="attachment", url="abc.com"
-                ):
-                    assert "Skipping attachment for abc.com" in caplog.text
+                with pytest.raises(httpx.HTTPError):
+                    async for _ in source.sharepoint_client._api_call(
+                        url_name="attachment", url="abc.com"
+                    ):
+                        pass
+                assert "Retry count: 2 out of 2" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1178,10 +1391,12 @@ async def test_api_call_when_server_is_down(patch_default_wait_multiplier, caplo
         ):
             with patch("httpx.get", return_value=async_response):
                 source.sharepoint_client._get_session()
-                async for _ in source.sharepoint_client._api_call(
-                    url_name="attachment", url="abc.com"
-                ):
-                    assert "Skipping attachment for abc.com" in caplog.text
+                with pytest.raises(httpx.ConnectError):
+                    async for _ in source.sharepoint_client._api_call(
+                        url_name="attachment", url="abc.com"
+                    ):
+                        pass
+                assert "Retry count: 2 out of 2" in caplog.text
 
 
 @pytest.mark.asyncio

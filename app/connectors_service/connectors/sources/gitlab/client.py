@@ -81,6 +81,17 @@ class GitLabUnauthorizedError(Exception):
     pass
 
 
+class ListingProgress:
+    """Counts the pages a listing has read, across the retries of the listing.
+
+    The retries restart a listing from its first page with the same arguments,
+    so one instance passed in keeps the count of every attempt.
+    """
+
+    def __init__(self):
+        self.pages = 0
+
+
 GITLAB_FTEST_HOST = os.environ.get("GITLAB_FTEST_HOST")
 RUNNING_FTEST = "RUNNING_FTEST" in os.environ
 
@@ -358,11 +369,13 @@ class GitLabClient:
             GitLabNotFoundError,
         ],
     )
-    async def get_merge_requests(self, project_path):
+    async def get_merge_requests(self, project_path, progress=None):
         """Fetch merge requests for a project using GraphQL.
 
         Args:
             project_path (str): Full path of the project (e.g., 'namespace/project')
+            progress (ListingProgress, optional): Counts the pages read,
+                kept across retries
 
         Yields:
             GitLabMergeRequest | dict: Validated merge request data or raw dict on validation failure
@@ -382,10 +395,14 @@ class GitLabClient:
                 GitLabRateLimitException,
                 GitLabGraphQLException,
             ) as e:
-                self._logger.warning(
+                # A partial listing would make a full sync delete the rest.
+                self._logger.error(
                     f"Failed to fetch merge requests for {project_path}: {e}"
                 )
-                return
+                raise
+
+            if progress is not None:
+                progress.pages += 1
 
             # Try validation with graceful fallback
             response = validate_with_fallback(
@@ -446,12 +463,16 @@ class GitLabClient:
             GitLabNotFoundError,
         ],
     )
-    async def get_work_items_project(self, project_path, work_item_types):
+    async def get_work_items_project(
+        self, project_path, work_item_types, progress=None
+    ):
         """Fetch work items for a project using Work Items API.
 
         Args:
             project_path (str): Full path of the project (e.g., 'namespace/project')
             work_item_types (list): List of work item type names (e.g., ['ISSUE', 'TASK'])
+            progress (ListingProgress, optional): Counts the pages read,
+                kept across retries
 
         Yields:
             GitLabWorkItem | dict: Validated work item data or raw dict on validation failure
@@ -473,10 +494,14 @@ class GitLabClient:
                 GitLabRateLimitException,
                 GitLabGraphQLException,
             ) as e:
-                self._logger.warning(
+                # A partial listing would make a full sync delete the rest.
+                self._logger.error(
                     f"Failed to fetch work items for {project_path}: {e}"
                 )
-                return
+                raise
+
+            if progress is not None:
+                progress.pages += 1
 
             # Try validation with graceful fallback
             response = validate_with_fallback(
@@ -537,12 +562,14 @@ class GitLabClient:
             GitLabNotFoundError,
         ],
     )
-    async def get_work_items_group(self, group_path, work_item_types):
+    async def get_work_items_group(self, group_path, work_item_types, progress=None):
         """Fetch work items for a group using Work Items API (for Epics).
 
         Args:
             group_path (str): Full path of the group (e.g., 'group/subgroup')
             work_item_types (list): List of work item type names (e.g., ['EPIC'])
+            progress (ListingProgress, optional): Counts the pages read,
+                kept across retries
 
         Yields:
             GitLabWorkItem | dict: Validated work item data or raw dict on validation failure
@@ -562,10 +589,14 @@ class GitLabClient:
                 GitLabRateLimitException,
                 GitLabGraphQLException,
             ) as e:
-                self._logger.warning(
+                # A partial listing would make a full sync delete the rest.
+                self._logger.error(
                     f"Failed to fetch work items for group {group_path}: {e}"
                 )
-                return
+                raise
+
+            if progress is not None:
+                progress.pages += 1
 
             # Try validation with graceful fallback
             response = validate_with_fallback(
@@ -626,11 +657,13 @@ class GitLabClient:
             GitLabNotFoundError,
         ],
     )
-    async def get_releases(self, project_path):
+    async def get_releases(self, project_path, progress=None):
         """Fetch releases for a project using GraphQL.
 
         Args:
             project_path (str): Full path of the project (e.g., 'namespace/project')
+            progress (ListingProgress, optional): Counts the pages read,
+                kept across retries
 
         Yields:
             GitLabRelease | dict: Validated release data or raw dict on validation failure
@@ -650,10 +683,12 @@ class GitLabClient:
                 GitLabRateLimitException,
                 GitLabGraphQLException,
             ) as e:
-                self._logger.warning(
-                    f"Failed to fetch releases for {project_path}: {e}"
-                )
-                return
+                # A partial listing would make a full sync delete the rest.
+                self._logger.error(f"Failed to fetch releases for {project_path}: {e}")
+                raise
+
+            if progress is not None:
+                progress.pages += 1
 
             # Try validation with graceful fallback
             response = validate_with_fallback(
@@ -1275,6 +1310,39 @@ class GitLabClient:
                 break
 
             cursor = page_info.get("endCursor")
+
+    @retryable(
+        retries=RETRIES,
+        interval=RETRY_INTERVAL,
+        strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
+        skipped_exceptions=[
+            GitLabUnauthorizedError,
+            GitLabForbiddenError,
+            GitLabNotFoundError,
+        ],
+    )
+    async def get_repository_tree_page(self, project_id, ref, page, per_page):
+        """Get one page of the top level of a repository tree using REST API.
+
+        Args:
+            project_id (int): Project ID
+            ref (str): Branch/tag name
+            page (int): Page number, starting at 1
+            per_page (int): Number of entries per page
+
+        Returns:
+            list: Tree entries of the page
+        """
+        return await self._get_rest(
+            f"projects/{project_id}/repository/tree",
+            params={
+                "ref": ref,
+                "path": "/",
+                "recursive": "false",
+                "per_page": per_page,
+                "page": page,
+            },
+        )
 
     @retryable(
         retries=RETRIES,

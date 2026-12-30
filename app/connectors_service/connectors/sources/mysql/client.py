@@ -30,6 +30,23 @@ def strip_trailing_semicolons(query):
     return re.sub(r"[\s;]+$", "", query)
 
 
+def keyset_condition(primary_keys):
+    """Rows after the last one read, in primary key order.
+
+    MySQL scans the index from its start for a row comparison like (a, b) > (x, y),
+    so it is written as a > x OR (a = x AND b > y).
+    """
+    if len(primary_keys) == 1:
+        return f"`{primary_keys[0]}` > %s"
+
+    branches = []
+    for position, primary_key in enumerate(primary_keys):
+        terms = [f"`{column}` = %s" for column in primary_keys[:position]]
+        terms.append(f"`{primary_key}` > %s")
+        branches.append(f"({' AND '.join(terms)})")
+    return " OR ".join(branches)
+
+
 class MySQLClient:
     def __init__(
         self,
@@ -161,63 +178,97 @@ class MySQLClient:
         interval=RETRY_INTERVAL,
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
+    async def _in_primary_key_index_order(self, table, primary_keys):
+        async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
+            await cursor.execute(
+                f"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = '{self.database}' AND TABLE_NAME = '{table}' AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX"
+            )
+            index_columns = [f"{column[0]}" for column in await cursor.fetchall()]
+
+        if sorted(index_columns) != sorted(primary_keys):
+            return primary_keys
+        return index_columns
+
+    async def _start_table_snapshot(self, table):
+        try:
+            # The isolation level can only be set outside a transaction, and the metadata queries opened one.
+            await self.connection.commit()
+            async with self.connection.cursor() as cursor:
+                await cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                await cursor.execute(
+                    "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"
+                )
+        except aiomysql.Error as error:
+            self._logger.warning(
+                f"Could not open a consistent snapshot for table '{table}', rows whose primary key changes during the sync can be skipped or read twice: {error}"
+            )
+
+    async def _end_table_snapshot(self, table):
+        if self.connection.closed:
+            return
+        try:
+            await self.connection.rollback()
+        except (aiomysql.Error, OSError) as error:
+            self._logger.warning(
+                f"Could not end the transaction that read table '{table}': {error}"
+            )
+
+    @retryable(
+        retries=RETRIES,
+        interval=RETRY_INTERVAL,
+        strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
+    )
     async def yield_rows_for_table(self, table, primary_keys):
+        # ORDER BY has to follow the primary key index, otherwise every page sorts the whole table.
+        primary_keys = await self._in_primary_key_index_order(table, primary_keys)
         last_primary_key_values = None
         primary_keys_str = ", ".join(f"`{pk}`" for pk in primary_keys)
 
-        while True:
-            # Build WHERE clause for cursor-based pagination
-            where_clause = ""
-            params = []
+        await self._start_table_snapshot(table)
+        try:
+            while True:
+                where_clause = ""
+                params = []
 
-            if last_primary_key_values:
-                # For composite keys, we need a more sophisticated WHERE clause
-                # to handle cases like (a,b) > (last_a, last_b)
-                if len(primary_keys) == 1:
-                    # Simple case: single primary key
-                    where_clause = f"WHERE `{primary_keys[0]}` > %s"
-                    params = [last_primary_key_values[0]]
-                else:
-                    # Complex case: composite primary key using tuple comparison
-                    pk_tuple = f"({primary_keys_str})"
-                    param_tuple = f"({', '.join(['%s'] * len(primary_keys))})"
-                    # (a,b) > (last_a, last_b)
-                    where_clause = f"WHERE {pk_tuple} > {param_tuple}"
-                    params = last_primary_key_values
+                if last_primary_key_values:
+                    where_clause = f"WHERE {keyset_condition(primary_keys)}"
+                    params = [
+                        value
+                        for position in range(len(primary_keys))
+                        for value in last_primary_key_values[: position + 1]
+                    ]
 
-            query = f"""
-                SELECT * FROM `{self.database}`.`{table}`
-                {where_clause}
-                ORDER BY {primary_keys_str}
-                LIMIT {self.fetch_size}
-            """
-            self._logger.debug(f"Running query: {query}")
+                query = f"""
+                    SELECT * FROM `{self.database}`.`{table}`
+                    {where_clause}
+                    ORDER BY {primary_keys_str}
+                    LIMIT {self.fetch_size}
+                """
+                self._logger.debug(f"Running query: {query}")
 
-            batch_count = 0
-            async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
-                if params:
-                    self._logger.debug(f"Params: {params}")
-                    await cursor.execute(query, params)
-                else:
-                    await cursor.execute(query)
+                batch_count = 0
+                async with self.connection.cursor(aiomysql.cursors.SSCursor) as cursor:
+                    if params:
+                        self._logger.debug(f"Params: {params}")
+                        await cursor.execute(query, params)
+                    else:
+                        await cursor.execute(query)
 
-                column_names = [desc[0] for desc in cursor.description]
-                pk_positions = [column_names.index(pk) for pk in primary_keys]
+                    column_names = [desc[0] for desc in cursor.description]
+                    pk_positions = [column_names.index(pk) for pk in primary_keys]
 
-                async for row in cursor:
-                    yield row  # noqa: ASYNC119
-                    # Update the cursor to this row's primary key values
-                    # Since we SELECT * and order by primary keys first,
-                    # we need to find the primary key values by column position
-                    last_primary_key_values = [row[pos] for pos in pk_positions]
-                    batch_count += 1
+                    async for row in cursor:
+                        yield row  # noqa: ASYNC119
+                        last_primary_key_values = [row[pos] for pos in pk_positions]
+                        batch_count += 1
 
-            # If we got fewer rows than fetch_size, we've reached the end
-            if batch_count < self.fetch_size:
-                self._logger.debug(
-                    f"Fetched final batch of {batch_count} rows. Fetch size: {self.fetch_size}."
-                )
-                break
+                if batch_count < self.fetch_size:
+                    self._logger.debug(
+                        f"Fetched final batch of {batch_count} rows. Fetch size: {self.fetch_size}."
+                    )
+                    break
+        finally:
+            await self._end_table_snapshot(table)
 
     @retryable(
         retries=RETRIES,

@@ -6,7 +6,7 @@
 import base64
 import os
 import urllib.parse
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import datetime
 from tempfile import NamedTemporaryFile
@@ -23,7 +23,7 @@ from bson import (
 )
 from bson.binary import UUID_SUBTYPE
 from connectors_sdk.source import BaseDataSource, ConfigurableFieldValueError
-from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import AsyncMongoClient
 from pymongo.errors import OperationFailure
 
 from connectors.sources.mongo.validator import (
@@ -146,8 +146,8 @@ class MongoDataSource(BaseDataSource):
             },
         }
 
-    @contextmanager
-    def get_client(self):
+    @asynccontextmanager
+    async def get_client(self):
         certfile = ""
         try:
             client_params = {}
@@ -178,22 +178,17 @@ class MongoDataSource(BaseDataSource):
             else:
                 client_params["tls"] = False
 
-            yield AsyncIOMotorClient(self.host, **client_params)
+            async with AsyncMongoClient(self.host, **client_params) as client:
+                yield client
         finally:
-            if os.path.exists(certfile):
-                try:
-                    os.remove(certfile)
-                except Exception as exception:
-                    self._logger.warning(
-                        f"Something went wrong while removing temporary certificate file. Exception: {exception}",
-                        exc_info=True,
-                    )
+            if certfile:
+                self.remove_temp_file(certfile)
 
     def advanced_rules_validators(self):
         return [MongoAdvancedRulesValidator()]
 
     async def ping(self):
-        with self.get_client() as client:
+        async with self.get_client() as client:
             await client.admin.command("ping")
 
     def remove_temp_file(self, temp_file):  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -251,7 +246,7 @@ class MongoDataSource(BaseDataSource):
         return doc
 
     async def get_docs(self, filtering=None):  # type: ignore
-        with self.get_client() as client:
+        async with self.get_client() as client:
             db = client[self.configuration["database"]]
             collection = db[self.configuration["collection"]]
 
@@ -261,20 +256,23 @@ class MongoDataSource(BaseDataSource):
                 if "find" in advanced_rules:
                     find_kwargs = advanced_rules.get("find", {})
                     check_find_options(find_kwargs)
-                    async for doc in collection.find(**find_kwargs):
-                        yield self.serialize(doc), None  # noqa: ASYNC119
+                    async with collection.find(**find_kwargs) as cursor:
+                        async for doc in cursor:
+                            yield self.serialize(doc), None  # noqa: ASYNC119
 
                 elif "aggregate" in advanced_rules:
                     aggregate_kwargs = deepcopy(advanced_rules.get("aggregate", {}))
                     pipeline = aggregate_kwargs.pop("pipeline", [])
 
-                    async for doc in collection.aggregate(
+                    async with await collection.aggregate(
                         pipeline=pipeline, **aggregate_kwargs
-                    ):
-                        yield self.serialize(doc), None  # noqa: ASYNC119
+                    ) as cursor:
+                        async for doc in cursor:
+                            yield self.serialize(doc), None  # noqa: ASYNC119
             else:
-                async for doc in collection.find():
-                    yield self.serialize(doc), None  # noqa: ASYNC119
+                async with collection.find() as cursor:
+                    async for doc in cursor:
+                        yield self.serialize(doc), None  # noqa: ASYNC119
 
     def check_conflicting_values(self, value):
         if value == "true":
@@ -313,7 +311,7 @@ class MongoDataSource(BaseDataSource):
         configured_database_name = self.configuration["database"]
         configured_collection_name = self.configuration["collection"]
 
-        with self.get_client() as client:
+        async with self.get_client() as client:
             # First check if collection is accessible
             try:
                 # This works on both standalone and Managed mongo in the same way
