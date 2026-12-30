@@ -13,6 +13,7 @@ from connectors.sources.oracle.client import OracleClient
 from connectors.sources.shared.database.generic_database import (
     DEFAULT_FETCH_SIZE,
     DEFAULT_RETRY_COUNT,
+    check_fetch_size,
     map_column_names,
 )
 
@@ -125,6 +126,7 @@ class OracleDataSource(BaseDataSource):
                 "required": False,
                 "type": "int",
                 "ui_restrictions": ["advanced"],
+                "validations": [{"type": "greater_than", "constraint": 0}],
             },
             "retry_count": {
                 "default_value": DEFAULT_RETRY_COUNT,
@@ -166,6 +168,10 @@ class OracleDataSource(BaseDataSource):
                 "ui_restrictions": ["advanced"],
             },
         }
+
+    async def validate_config(self):
+        await super().validate_config()
+        check_fetch_size(self.configuration["fetch_size"])
 
     async def close(self):
         self.oracle_client.close()
