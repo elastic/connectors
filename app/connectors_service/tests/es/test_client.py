@@ -274,6 +274,18 @@ class TestESClient:
         assert node.config.http_compress is True
         assert node.config.http_compress_level == 6
 
+    @pytest.mark.parametrize("level", [0, 9, "6"])
+    def test_http_compress_level_accepts_zero_to_nine(self, level):
+        es_client = ESClient({**BASIC_CONFIG, "http_compress_level": level})
+
+        node = list(es_client.client.transport.node_pool.all())[0]
+        assert node.config.http_compress_level == int(level)
+
+    @pytest.mark.parametrize("level", [-1, 10, "abc", "", 1.5, True, False, []])
+    def test_http_compress_level_rejects_invalid_values(self, level):
+        with pytest.raises(ValueError, match="http_compress_level"):
+            ESClient({**BASIC_CONFIG, "http_compress_level": level})
+
     def test_http_compress_level_none_uses_default(self):
         es_client = ESClient({**BASIC_CONFIG, "http_compress_level": None})
 
@@ -293,19 +305,6 @@ class TestESClient:
         [
             (415, "Unsupported Media Type", {"error": "unsupported media type"}),
             (501, "Not Implemented", "Not Implemented"),
-            (
-                400,
-                "BadRequestError",
-                {
-                    "error": {
-                        "type": "illegal_argument_exception",
-                        "reason": "Unsupported Content-Encoding: gzip",
-                    },
-                    "status": 400,
-                },
-            ),
-            (400, "Bad Request", "gzip compression is disabled on proxy"),
-            (400, "Bad Request", b"HTTP compression not allowed"),
             (
                 400,
                 "json_parse_exception",
@@ -419,6 +418,28 @@ class TestESClient:
                 },
                 "status": 400,
             },
+            {
+                "error": {
+                    "type": "invalid_index_name_exception",
+                    "reason": "Invalid index name [BadGzip], must be lowercase",
+                },
+                "status": 400,
+            },
+            {
+                "error": {
+                    "type": "parsing_exception",
+                    "reason": "unknown query [gzip]",
+                },
+                "status": 400,
+            },
+            {
+                "error": {
+                    "type": "illegal_argument_exception",
+                    "reason": "unknown setting [compression], content-encoding 0x1f",
+                },
+                "status": 400,
+            },
+            "gzip compression is disabled on proxy",
         ],
     )
     @pytest.mark.asyncio

@@ -57,13 +57,15 @@ class License(Enum):
 USER_AGENT_BASE = f"elastic-connectors-{__version__}"
 
 _COMPRESSION_REJECTED_STATUS_CODES = frozenset({415, 501})
-_COMPRESSION_ERROR_MARKERS = (
-    "content-encoding",
-    "gzip",
-    "compression",
-    "code 31",
-    "0x1f",
+# Elasticsearch answers a gzip body it does not decompress with a JSON parse error
+# on the raw bytes. Only that shape is a rejection: other 400 errors can echo user
+# input (an index named "gzip", a query "unknown query [gzip]") and must not match.
+_COMPRESSION_REJECTED_ERROR_TYPES = frozenset(
+    {"json_parse_exception", "parse_exception", "x_content_parse_exception"}
 )
+_COMPRESSION_ERROR_MARKERS = ("code 31", "0x1f", "content-encoding")
+_MIN_HTTP_COMPRESS_LEVEL = 0
+_MAX_HTTP_COMPRESS_LEVEL = 9
 
 
 def _extract_es_error_types(body):
@@ -86,6 +88,22 @@ def _extract_es_error_types(body):
     return types
 
 
+def _extract_es_error_reasons(body):
+    reasons = []
+    err = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(err, dict):
+        return reasons
+    nodes = [err, *(err.get("root_cause") or ())]
+    caused_by = err.get("caused_by")
+    while isinstance(caused_by, dict):
+        nodes.append(caused_by)
+        caused_by = caused_by.get("caused_by")
+    for node in nodes:
+        if isinstance(node, dict) and isinstance(node.get("reason"), str):
+            reasons.append(node["reason"])
+    return reasons
+
+
 def _is_compression_rejected(error):
     status = error.status_code
     if status in _COMPRESSION_REJECTED_STATUS_CODES:
@@ -93,18 +111,29 @@ def _is_compression_rejected(error):
     if status != 400:
         return False
 
-    if "mapper_parsing_exception" in _extract_es_error_types(error.body):
+    if not _extract_es_error_types(error.body) & _COMPRESSION_REJECTED_ERROR_TYPES:
         return False
+    reasons = " ".join(_extract_es_error_reasons(error.body)).lower()
+    return any(marker in reasons for marker in _COMPRESSION_ERROR_MARKERS)
 
-    parts = [str(error)]
-    if error.message:
-        parts.append(str(error.message))
-    if isinstance(error.body, bytes):
-        parts.append(error.body.decode("utf-8", errors="ignore"))
-    elif error.body is not None:
-        parts.append(str(error.body))
-    details = " ".join(parts).lower()
-    return any(marker in details for marker in _COMPRESSION_ERROR_MARKERS)
+
+def _http_compress_level(value):
+    if value is None:
+        return DEFAULT_ELASTICSEARCH_HTTP_COMPRESS_LEVEL
+    level = value
+    if isinstance(level, str) and level.strip().isdigit():
+        level = int(level)
+    if (
+        isinstance(level, bool)
+        or not isinstance(level, int)
+        or not _MIN_HTTP_COMPRESS_LEVEL <= level <= _MAX_HTTP_COMPRESS_LEVEL
+    ):
+        msg = (
+            "elasticsearch.http_compress_level must be an integer from "
+            f"{_MIN_HTTP_COMPRESS_LEVEL} to {_MAX_HTTP_COMPRESS_LEVEL}, got {value!r}"
+        )
+        raise ValueError(msg)
+    return level
 
 
 class ESClient:
@@ -129,13 +158,9 @@ class ESClient:
         if http_compress is None:
             http_compress = DEFAULT_ELASTICSEARCH_HTTP_COMPRESS
 
-        http_compress_level = config.get(
-            "http_compress_level", DEFAULT_ELASTICSEARCH_HTTP_COMPRESS_LEVEL
+        http_compress_level = _http_compress_level(
+            config.get("http_compress_level", DEFAULT_ELASTICSEARCH_HTTP_COMPRESS_LEVEL)
         )
-        if http_compress_level is None:
-            http_compress_level = DEFAULT_ELASTICSEARCH_HTTP_COMPRESS_LEVEL
-        elif isinstance(http_compress_level, str):
-            http_compress_level = int(http_compress_level)
 
         options = {
             "hosts": [self.host],
