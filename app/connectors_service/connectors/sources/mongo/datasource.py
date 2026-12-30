@@ -62,6 +62,7 @@ class MongoDataSource(BaseDataSource):
         return {
             "host": {
                 "label": "Server hostname",
+                "tooltip": "MongoDB host URL with port. For example, mongodb://127.0.0.1:27017. If your user can only authenticate against a specific database, include it in the URL, for example mongodb://127.0.0.1:27017/foo_database.",
                 "order": 1,
                 "type": "str",
             },
