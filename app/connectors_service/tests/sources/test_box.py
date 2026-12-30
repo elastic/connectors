@@ -602,6 +602,49 @@ async def test_get_docs_raises_when_a_folder_listing_fails(folder_id, marker, st
 @pytest.mark.asyncio
 @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
 @pytest.mark.parametrize("status", [403, 404])
+async def test_fetch_raises_when_a_page_after_an_empty_one_fails(status):
+    async with create_source(BoxDataSource) as source:
+        source.client.token.get = AsyncMock()
+        empty_page = JSONAsyncMock(
+            json={"entries": [], "next_marker": "next"}, status=200
+        )
+        source.client._http_session.get = AsyncMock(
+            side_effect=[empty_page] + [box_error(status)] * 3
+        )
+
+        with pytest.raises((ClientResponseError, NotFound)):
+            await source._fetch("A")
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_fetch_does_not_log_the_access_token():
+    request_info = aiohttp.RequestInfo(
+        url="https://api.box.com",
+        method="GET",
+        headers={"Authorization": "Bearer secret"},
+        real_url="https://api.box.com",
+    )
+    error = ClientResponseError(request_info, (), status=503, message="Unavailable")
+    assert "secret" in repr(error)
+
+    async with create_source(BoxDataSource) as source:
+        source._logger = Mock()
+        source.client.token.get = AsyncMock()
+        source.client._http_session.get = AsyncMock(side_effect=error)
+
+        with pytest.raises(ClientResponseError):
+            await source._fetch("A")
+
+        source._logger.error.assert_called_once()
+        assert "secret" not in str(source._logger.mock_calls)
+        message = source._logger.error.call_args.args[0]
+        assert "ClientResponseError: 503, message='Unavailable'" in message
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+@pytest.mark.parametrize("status", [403, 404])
 async def test_get_docs_skips_a_folder_that_is_not_available(status):
     ids, error = await sync_box(("/2.0/folders/A/items", None, None), box_error(status))
 

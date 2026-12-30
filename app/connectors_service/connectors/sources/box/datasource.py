@@ -10,12 +10,11 @@ from functools import cached_property, partial
 import aiofiles
 from aiofiles.os import remove
 from aiofiles.tempfile import NamedTemporaryFile
-from aiohttp.client_exceptions import ClientResponseError
 from connectors_sdk.content_extraction import TIKA_SUPPORTED_FILETYPES
 from connectors_sdk.source import BaseDataSource
 from connectors_sdk.utils import convert_to_b64
 
-from connectors.sources.box.client import BoxClient, NotFound
+from connectors.sources.box.client import BoxClient
 from connectors.sources.box.constants import (
     BOX_ENTERPRISE,
     BOX_FREE,
@@ -30,13 +29,6 @@ from connectors.sources.box.constants import (
     ROOT_FOLDER,
 )
 from connectors.utils import ConcurrentTasks, MemQueue
-
-
-def _is_unavailable(exception):
-    """Whether Box answered that a folder is gone (404) or not accessible (403)."""
-    return isinstance(exception, NotFound) or (
-        isinstance(exception, ClientResponseError) and exception.status == 403
-    )
 
 
 class BoxDataSource(BaseDataSource):
@@ -149,9 +141,6 @@ class BoxDataSource(BaseDataSource):
         self._logger.info(
             f"Fetching files and folders recursively for folder ID: {doc_id}"
         )
-        # The root folder of the only account of a sync can't be skipped: nothing
-        # would be left to sync, and all indexed documents would be deleted.
-        can_skip = doc_id != ROOT_FOLDER or user_id is not None
         try:
             params = {
                 "fields": FIELDS,
@@ -160,8 +149,12 @@ class BoxDataSource(BaseDataSource):
                 url=ENDPOINTS["FOLDER"].format(folder_id=doc_id),
                 params=params,
                 headers={"as-user": user_id} if user_id else {},
+                # The root folder of the only account of a sync can't be skipped:
+                # nothing would be left to sync, and all indexed documents would
+                # be deleted.
+                skip_unavailable_first_page=doc_id != ROOT_FOLDER
+                or user_id is not None,
             ):
-                can_skip = False
                 doc = folder_entry.copy()
                 doc["_id"] = doc.pop("id")
                 doc["_timestamp"] = doc.pop("modified_at")
@@ -187,13 +180,10 @@ class BoxDataSource(BaseDataSource):
                         )
                     )
         except Exception as exception:
-            if can_skip and _is_unavailable(exception):
-                self._logger.warning(
-                    f"Skipping folder ID: {doc_id}, it is not available. Error: {exception}"
-                )
-                return
+            # Don't log the repr: for a ClientResponseError it includes the
+            # request headers, and with them the access token.
             self._logger.error(
-                f"Something went wrong while fetching data from the folder ID: {doc_id}. Error: {exception!r}"
+                f"Something went wrong while fetching data from the folder ID: {doc_id}. Error: {type(exception).__name__}: {exception}"
             )
             raise
         finally:
