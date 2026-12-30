@@ -314,14 +314,18 @@ class MongoDataSource(BaseDataSource):
         async with self.get_client() as client:
             # First check if collection is accessible
             try:
-                # This works on both standalone and Managed mongo in the same way
-                await client[configured_database_name].validate_collection(
-                    configured_collection_name
+                # authorizedCollections lets a user with access to just this collection look it up
+                found_collection_names = await client[
+                    configured_database_name
+                ].list_collection_names(
+                    filter={"name": configured_collection_name},
+                    authorizedCollections=True,
                 )
-                return
+                if configured_collection_name in found_collection_names:
+                    return
             except OperationFailure:
                 self._logger.debug(
-                    f"Unable to validate '{configured_database_name}.{configured_collection_name}' as user '{user}'"
+                    f"Unable to look up '{configured_database_name}.{configured_collection_name}' as user '{user}'"
                 )
 
             # If it's not accessible, try to make a good user-friendly error message
