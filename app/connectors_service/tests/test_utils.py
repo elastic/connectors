@@ -1386,3 +1386,52 @@ async def test_mem_queue_put_leaves_no_timeout_task_behind():
     await asyncio.sleep(0)
 
     assert asyncio.all_tasks() == before
+
+
+async def test_mem_queue_counts_a_batch_for_what_it_holds():
+    queue = MemQueue(
+        maxsize=10, maxmemsize=1000, refresh_interval=0.01, refresh_timeout=0.05
+    )
+
+    await queue.put(["a"] * 4, item_size=10, item_count=4)
+    await queue.put(["b"] * 6, item_size=10, item_count=6)
+
+    assert queue.qsize() == 2
+    assert queue.qcount() == 10
+    assert queue.qmemsize() == 20
+    assert queue.full()
+    with pytest.raises(asyncio.QueueFull):
+        queue.put_nowait("c", item_size=1)
+    with pytest.raises(asyncio.QueueFull):
+        await queue.put(["c"], item_size=1, item_count=1)
+
+    assert await queue.get() == (10, ["a"] * 4)
+    assert queue.qcount() == 6
+    with pytest.raises(asyncio.QueueFull):
+        queue.put_nowait(["c"] * 5, item_size=1, item_count=5)
+    queue.put_nowait(["c"] * 4, item_size=1, item_count=4)
+    assert queue.qcount() == 10
+
+
+@pytest.mark.asyncio
+async def test_mem_queue_takes_a_batch_over_the_limits_when_empty():
+    queue = MemQueue(maxsize=10, maxmemsize=1000)
+
+    await queue.put(["a"] * 50, item_size=5000, item_count=50)
+
+    assert queue.qcount() == 50
+    assert queue.full()
+    assert await queue.get() == (5000, ["a"] * 50)
+    assert queue.qcount() == 0
+    assert queue.qmemsize() == 0
+    assert not queue.full()
+
+
+@pytest.mark.asyncio
+async def test_mem_queue_uses_the_given_size():
+    queue = MemQueue(maxmemsize=1000)
+
+    await queue.put("x" * 5000, item_size=10)
+
+    assert queue.qmemsize() == 10
+    assert await queue.get() == (10, "x" * 5000)

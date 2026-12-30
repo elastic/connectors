@@ -80,6 +80,11 @@ OP_UPDATE = "update"
 OP_UNKNOWN = "operation_unknown"
 CANCELATION_TIMEOUT = 5
 
+# The extractor hands operations to the sink in batches. A batch is closed at
+# whichever of these it reaches first.
+QUEUE_BATCH_MAX_DOCS = 256
+QUEUE_BATCH_MAX_SIZE = 512 * 1024
+
 # counter keys
 BIN_DOCS_DOWNLOADED = "binary_docs_downloaded"
 BULK_OPERATIONS = "bulk_operations"
@@ -528,7 +533,7 @@ class Sink:
     def force_cancel(self):
         self._canceled = True
 
-    async def fetch_doc(self):
+    async def fetch_docs(self):
         if self._canceled:
             raise ForceCanceledError
 
@@ -553,8 +558,8 @@ class Sink:
     async def _run(self):
         """Creates batches of bulk calls given a queue of items.
 
-        An item is a (size, `BulkOperation`) tuple. Exits when the
-        item is the `END_DOCS` or `EXTRACTOR_ERROR` string.
+        An item is a (size, list of `BulkOperation`) tuple. Exits when the
+        second element is the `END_DOCS` or `EXTRACTOR_ERROR` string.
 
         Bulk calls are executed concurrently with a maximum number of concurrent
         requests.
@@ -580,49 +585,53 @@ class Sink:
                 bulk_size = 0
 
             while True:
-                _, operation = await self.fetch_doc()
-                if operation in (END_DOCS, EXTRACTOR_ERROR):
+                _, operations = await self.fetch_docs()
+                if operations in (END_DOCS, EXTRACTOR_ERROR):
                     break
-                op_type, doc_id, index_name, payload, source_size, _ = operation
-                if not doc_id:
-                    self._logger.warning(
-                        f"Skip document {payload.decode(errors='replace')} as '_id' is missing."
-                    )
-                    continue
-                lines = 1 if op_type == OP_DELETE else 2
-                # The cap applies to the request lines without their newlines.
-                text_size = len(payload) - lines
-                if (
-                    self.max_text_document_size
-                    and op_type != OP_DELETE
-                    and not operation.has_attachment
-                    and text_size > self.max_text_document_size
-                ):
-                    self._logger.warning(
-                        f"Dropping doc id={doc_id} index={index_name} op={op_type}: "
-                        f"serialized text size {text_size}B exceeds "
-                        f"elasticsearch.bulk.max_text_document_size "
-                        f"({self.max_text_document_size}B)"
-                    )
-                    self.counters.increment(DOCS_DROPPED_TOO_LARGE)
-                    continue
-                # Flush before adding if this doc would overflow either cap.
-                if batch and (
-                    batch_lines + lines > self.chunk_size
-                    or bulk_size + len(payload) > self.chunk_mem_size
-                ):
-                    await _dispatch_batch()
+                for operation in operations:
+                    op_type, doc_id, index_name, payload, source_size, _ = operation
+                    if not doc_id:
+                        self._logger.warning(
+                            f"Skip document {payload.decode(errors='replace')} as '_id' is missing."
+                        )
+                        continue
+                    lines = 1 if op_type == OP_DELETE else 2
+                    # The cap applies to the request lines without their newlines.
+                    text_size = len(payload) - lines
+                    if (
+                        self.max_text_document_size
+                        and op_type != OP_DELETE
+                        and not operation.has_attachment
+                        and text_size > self.max_text_document_size
+                    ):
+                        self._logger.warning(
+                            f"Dropping doc id={doc_id} index={index_name} op={op_type}: "
+                            f"serialized text size {text_size}B exceeds "
+                            f"elasticsearch.bulk.max_text_document_size "
+                            f"({self.max_text_document_size}B)"
+                        )
+                        self.counters.increment(DOCS_DROPPED_TOO_LARGE)
+                        continue
+                    # Flush before adding if this doc would overflow either cap.
+                    if batch and (
+                        batch_lines + lines > self.chunk_size
+                        or bulk_size + len(payload) > self.chunk_mem_size
+                    ):
+                        await _dispatch_batch()
 
-                stats[op_type][doc_id] = source_size
-                self.counters.increment(op_type, namespace=BULK_OPERATIONS)
-                batch.append(operation)
-                batch_lines += lines
-                bulk_size += len(payload)
+                    stats[op_type][doc_id] = source_size
+                    self.counters.increment(op_type, namespace=BULK_OPERATIONS)
+                    batch.append(operation)
+                    batch_lines += lines
+                    bulk_size += len(payload)
 
-                # Also flush when this doc fills the batch up to (or past) the
-                # cap, so a full batch isn't held waiting for the next doc.
-                if batch_lines >= self.chunk_size or bulk_size >= self.chunk_mem_size:
-                    await _dispatch_batch()
+                    # Also flush when this doc fills the batch up to (or past) the
+                    # cap, so a full batch isn't held waiting for the next doc.
+                    if (
+                        batch_lines >= self.chunk_size
+                        or bulk_size >= self.chunk_mem_size
+                    ):
+                        await _dispatch_batch()
 
                 await asyncio.sleep(0)
                 self.bulk_tasks.raise_any_exception()
@@ -649,6 +658,8 @@ class Extractor:
     - content_extraction_enabled: if `True`, download content -- default `True`
     - display_every -- display a log every `display_every` doc -- default: `DEFAULT_DISPLAY_EVERY`
     - concurrent_downloads: -- concurrency level for downloads -- default: `DEFAULT_CONCURRENT_DOWNLOADS`
+    - queue_batch_docs: -- queue a batch once it holds this many operations -- default: `QUEUE_BATCH_MAX_DOCS`
+    - queue_batch_size: -- queue a batch once it holds this many bytes -- default: `QUEUE_BATCH_MAX_SIZE`
     """
 
     def __init__(
@@ -663,11 +674,17 @@ class Extractor:
         concurrent_downloads=DEFAULT_CONCURRENT_DOWNLOADS,
         logger_=None,
         skip_unchanged_documents=False,
+        queue_batch_docs=QUEUE_BATCH_MAX_DOCS,
+        queue_batch_size=QUEUE_BATCH_MAX_SIZE,
     ):
         if filter_ is None:
             filter_ = Filter()
         self.client = client
         self.queue = queue
+        self.queue_batch_docs = queue_batch_docs
+        self.queue_batch_size = queue_batch_size
+        self._batch = []
+        self._batch_size = 0
         self.index = index
         self.loop = asyncio.get_event_loop()
         self.counters = Counters()
@@ -714,17 +731,37 @@ class Extractor:
         self._canceled = True
 
     async def put_doc(self, doc):
-        """Serializes an operation and queues it. A document that can't be
-        serialized fails the sync."""
+        """Serializes an operation and adds it to the batch that is queued
+        next. A document that can't be serialized fails the sync."""
         if self._canceled:
             raise ForceCanceledError
 
         if doc in (END_DOCS, EXTRACTOR_ERROR):
+            await self._queue_batch()
             await self.queue.put(doc)
             return
 
         operation = bulk_operation(doc)
-        await self.queue.put(operation, len(operation.payload))
+        self._batch.append(operation)
+        self._batch_size += len(operation.payload)
+        if (
+            len(self._batch) >= self.queue_batch_docs
+            or self._batch_size >= self.queue_batch_size
+        ):
+            await self._queue_batch()
+
+    async def _queue_batch(self):
+        if not self._batch:
+            return
+        batch, size = self._batch, self._batch_size
+        self._discard_batch()
+        await self.queue.put(batch, size, len(batch))
+        # This is where the extractor lets other tasks run.
+        await asyncio.sleep(0)
+
+    def _discard_batch(self):
+        self._batch = []
+        self._batch_size = 0
 
     async def run(self, generator, job_type):
         sanitized_generator = (
@@ -753,6 +790,7 @@ class Extractor:
             # We clear the queue as we could not actually ingest anything.
             # After that we indicate that we've encountered an error
             self.queue.clear()
+            self._discard_batch()
             await self.put_doc(EXTRACTOR_ERROR)
             self.error = ElasticsearchOverloadedError(e)
         except Exception as e:
@@ -855,8 +893,6 @@ class Extractor:
                 # too many errors happened when downloading
                 lazy_downloads.raise_any_exception()
 
-                await asyncio.sleep(0)
-
             # Sit and wait until an error happens
             await lazy_downloads.join(raise_on_error=True)
         except Exception as ex:
@@ -955,8 +991,6 @@ class Extractor:
                     if operation in (OP_INDEX, OP_UPDATE):
                         item["doc"] = doc
                     await self.put_doc(item)
-
-                await asyncio.sleep(0)
         finally:
             # wait for all downloads to be finished
             await lazy_downloads.join()
@@ -1018,7 +1052,6 @@ class Extractor:
                     "doc": doc,
                 }
             )
-            await asyncio.sleep(0)
 
         await self.enqueue_docs_to_delete(existing_ids)
         await self.put_doc(END_DOCS)
@@ -1277,6 +1310,10 @@ class SyncOrchestrator:
             concurrent_downloads=concurrent_downloads,
             logger_=self._logger,
             skip_unchanged_documents=skip_unchanged_documents,
+            queue_batch_docs=min(QUEUE_BATCH_MAX_DOCS, queue_size)
+            if queue_size > 0
+            else QUEUE_BATCH_MAX_DOCS,
+            queue_batch_size=min(QUEUE_BATCH_MAX_SIZE, stream.maxmemsize),
         )
         self._extractor_task = asyncio.create_task(
             self._extractor.run(generator, job_type),

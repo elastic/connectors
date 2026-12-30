@@ -11,7 +11,7 @@ import uuid
 from copy import deepcopy
 from decimal import Decimal
 from unittest import mock
-from unittest.mock import ANY, AsyncMock, Mock, call, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import pytest
 from elastic_transport import JsonSerializer
@@ -471,21 +471,27 @@ def crashing_lazy_download_fake():
     return lazy_download
 
 
-def queued(operation):
-    """The `queue.put` call the extractor makes for an operation."""
-    if isinstance(operation, str):
-        return call(operation)
-    serialized = bulk_operation(operation)
-    return call(serialized, len(serialized.payload))
+def queued_operations(queue):
+    """What the extractor queued, in order: the operations of every batch and
+    the markers between them."""
+    queued = []
+    for put in queue.put.call_args_list:
+        item = put.args[0]
+        if isinstance(item, str):
+            queued.append(item)
+            continue
+        _, size, count = put.args
+        assert size == sum(len(operation.payload) for operation in item)
+        assert count == len(item) > 0
+        queued.extend(item)
+    return queued
 
 
 def queue_called_with_operations(queue, operations):
-    expected_calls = [queued(operation) for operation in operations]
-    actual_calls = queue.put.call_args_list
-
-    return actual_calls == expected_calls and queue.put.call_count == len(
-        expected_calls
-    )
+    return queued_operations(queue) == [
+        operation if isinstance(operation, str) else bulk_operation(operation)
+        for operation in operations
+    ]
 
 
 async def basic_rule_engine_mock(return_values):
@@ -1256,7 +1262,7 @@ async def test_get_access_control_docs_lowercases_ids(
 
     await extractor.run(AsyncIterator(docs), JobType.ACCESS_CONTROL)
 
-    ops = [call.args[0] for call in queue.put.call_args_list]
+    ops = queued_operations(queue)
     by_op = {(o.op_type, o.doc_id) for o in ops if o != END_DOCS}
     assert by_op == {
         ("update", "user@acme.com"),
@@ -1805,15 +1811,15 @@ async def test_extractor_put_doc():
     doc = {"_op_type": OP_INDEX, "_index": INDEX, "_id": "123", "doc": {"id": "123"}}
     queue = Mock()
     queue.put = AsyncMock()
-    extractor = Extractor(None, queue, INDEX)
+    extractor = Extractor(None, queue, INDEX, queue_batch_docs=1)
 
     await extractor.put_doc(doc)
 
     payload = b'{"index":{"_index":"some-index","_id":"123"}}\n' + b'{"id":"123"}\n'
-    queue.put.assert_awaited_once_with(
-        BulkOperation(OP_INDEX, "123", INDEX, payload, len(b'{"id":"123"}'), False),
-        len(payload),
+    operation = BulkOperation(
+        OP_INDEX, "123", INDEX, payload, len(b'{"id":"123"}'), False
     )
+    queue.put.assert_awaited_once_with([operation], len(payload), 1)
 
 
 @pytest.mark.asyncio
@@ -1888,7 +1894,7 @@ async def test_force_canceled_extractor_with_other_errors(patch_logger):
 
 
 @pytest.mark.asyncio
-async def test_sink_fetch_doc():
+async def test_sink_fetch_docs():
     expected_doc = {"id": 123}
     queue = Mock()
     queue.get = AsyncMock(return_value=expected_doc)
@@ -1904,13 +1910,13 @@ async def test_sink_fetch_doc():
         retry_interval=10,
     )
 
-    doc = await sink.fetch_doc()
+    doc = await sink.fetch_docs()
     queue.get.assert_awaited_once()
     assert doc == expected_doc
 
 
 @pytest.mark.asyncio
-async def test_force_canceled_sink_fetch_doc():
+async def test_force_canceled_sink_fetch_docs():
     expected_doc = {"id": 123}
     queue = Mock()
     queue.get = AsyncMock(return_value=expected_doc)
@@ -1928,7 +1934,7 @@ async def test_force_canceled_sink_fetch_doc():
 
     sink.force_cancel()
     with pytest.raises(ForceCanceledError):
-        await sink.fetch_doc()
+        await sink.fetch_docs()
         queue.get.assert_not_awaited()
 
 
@@ -2025,7 +2031,7 @@ async def test_extractor_run_when_mem_full_is_raised():
     queue = await queue_mock()
     queue.clear = Mock()
 
-    def _put_side_effect(value, size=None):
+    def _put_side_effect(value, size=None, count=1):
         if isinstance(value, str):
             pass
         else:
@@ -2272,7 +2278,7 @@ def _queue_yielding(items):
     queue = Mock()
     queue.get = AsyncMock(
         side_effect=[
-            *((size, bulk_operation(doc)) for size, doc in items),
+            *((size, [bulk_operation(doc)]) for size, doc in items),
             (0, END_DOCS),
         ]
     )

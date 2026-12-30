@@ -214,7 +214,7 @@ def test_numpy_values_are_written_as_the_client_writes_them():
 def _sink(docs, **kwargs):
     queue = Mock()
     queue.get = AsyncMock(
-        side_effect=[*[(0, bulk_operation(doc)) for doc in docs], (0, END_DOCS)]
+        side_effect=[(0, [bulk_operation(doc) for doc in docs]), (0, END_DOCS)]
     )
     client = Mock()
     client.bulk_insert = AsyncMock(return_value={"errors": False, "items": []})
@@ -371,7 +371,7 @@ async def test_queue_is_charged_the_serialized_size():
 
     await _run_extractor(docs, queue)
 
-    size, operation = queue.get_nowait()
+    size, [operation] = queue.get_nowait()
     assert size == len(operation.payload)
     assert operation.payload.endswith(
         b'\n{"_timestamp":"t","body":"' + "é".encode() * 1000 + b'","id":"1"}\n'
@@ -392,7 +392,10 @@ async def test_extractor_fails_when_a_document_cannot_be_serialized(patch_logger
     assert isinstance(extractor.error, SerializationError)
     assert "Unable to serialize" in str(extractor.error)
     queued = [queue.get_nowait()[1] for _ in range(queue.qsize())]
-    assert [getattr(item, "doc_id", item) for item in queued] == ["1", EXTRACTOR_ERROR]
+    assert [[operation.doc_id for operation in queued[0]], queued[1]] == [
+        ["1"],
+        EXTRACTOR_ERROR,
+    ]
 
 
 @pytest.mark.asyncio
