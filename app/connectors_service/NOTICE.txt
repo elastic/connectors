@@ -74,7 +74,7 @@ SOFTWARE.
 
 
 Pygments
-2.21.0
+2.21.1
 BSD-2-Clause
 Copyright (c) 2006-2022 by the respective authors (see AUTHORS file).
 All rights reserved.
@@ -1724,7 +1724,7 @@ Apache License
 
 
 annotated-types
-0.8.0
+0.9.0
 MIT
 The MIT License (MIT)
 
@@ -1750,7 +1750,7 @@ SOFTWARE.
 
 
 anyio
-4.16.0
+4.17.0
 MIT
 The MIT License (MIT)
 
@@ -2711,7 +2711,7 @@ Apache Software License
 
 
 bracex
-3.3
+3.4
 MIT
 MIT License
 
