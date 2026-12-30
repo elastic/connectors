@@ -203,8 +203,11 @@ class MemQueue(asyncio.Queue):
             logger.debug("Queue Full")
             await asyncio.sleep(self.refresh_interval)
 
-    async def put(self, item):
-        item_size = get_size(item)
+    async def put(self, item, item_size=None):
+        """Adds an item, waiting while the queue is full. `item_size` is the
+        size in bytes to account for it, measured when it isn't given."""
+        if item_size is None:
+            item_size = get_size(item)
 
         # This block is taken from the original put() method but with two
         # changes:
@@ -247,8 +250,10 @@ class MemQueue(asyncio.Queue):
                     # the call.  Wake up the next in line.
                     self._wakeup_next(self._putters)  # pyright: ignore
                 raise
-
-            await putter_timeout
+            finally:
+                # The timeout task only looks at the putter once per
+                # refresh interval, so we don't wait for it to notice.
+                putter_timeout.cancel()
 
         super().put_nowait((item_size, item))
 
@@ -259,8 +264,9 @@ class MemQueue(asyncio.Queue):
             self.get_nowait()
             self.task_done()
 
-    def put_nowait(self, item):
-        item_size = get_size(item)
+    def put_nowait(self, item, item_size=None):
+        if item_size is None:
+            item_size = get_size(item)
         if self.full(item_size):
             msg = f"Queue is full: attempting to add item of size {item_size} bytes while {self.maxmemsize - self._current_memsize} free bytes left."
             raise asyncio.QueueFull(msg)

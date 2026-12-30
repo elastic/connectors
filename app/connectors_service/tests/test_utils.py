@@ -1354,3 +1354,35 @@ def test_get_source_klasses():
 
     sources = list(get_source_klasses(settings))
     assert sources == [MyConnector, MyConnector]
+
+
+@pytest.mark.asyncio
+async def test_mem_queue_put_continues_as_soon_as_there_is_room():
+    queue = MemQueue(maxsize=1, maxmemsize=1000, refresh_interval=5, refresh_timeout=60)
+    await queue.put("first")
+
+    async def make_room():
+        await asyncio.sleep(0.05)
+        await queue.get()
+
+    started = time.time()
+    await asyncio.gather(queue.put("second"), make_room())
+
+    assert time.time() - started < 1
+    assert queue.qsize() == 1
+
+
+@pytest.mark.asyncio
+async def test_mem_queue_put_leaves_no_timeout_task_behind():
+    queue = MemQueue(maxsize=1, maxmemsize=1000, refresh_interval=5, refresh_timeout=60)
+    await queue.put("first")
+    before = asyncio.all_tasks()
+
+    put = asyncio.create_task(queue.put("second"))
+    await asyncio.sleep(0.01)
+    put.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await put
+    await asyncio.sleep(0)
+
+    assert asyncio.all_tasks() == before

@@ -51,6 +51,7 @@ dependencies = [
     "notion-client==2.2.1",
     "oauthlib==4.0.0",
     "oracledb==2.3.0",
+    "orjson==3.13.0",
     "pip-licenses==5.5.5",
     "protobuf==5.29.6",
     "pymongo==4.20.3; platform_machine=='x86_64'",
