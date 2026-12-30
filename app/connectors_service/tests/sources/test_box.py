@@ -15,7 +15,7 @@ from connectors_sdk.source import ConfigurableFieldValueError
 
 from connectors.sources.box import BoxDataSource
 from connectors.sources.box.client import NotFound, TokenError
-from connectors.sources.box.constants import FINISHED
+from connectors.sources.box.constants import BOX_ENTERPRISE, FINISHED
 from tests.commons import AsyncIterator
 from tests.sources.support import create_source
 
@@ -510,3 +510,117 @@ async def test_end_signal_is_added_to_queue_in_case_of_exception():
             with pytest.raises(Exception):
                 await source._fetch(doc_id=0)
             assert source.queue.get_nowait()[1] == END_SIGNAL
+
+
+def box_entry(type_, id_):
+    return {
+        "type": type_,
+        "id": id_,
+        "name": id_,
+        "modified_at": "2023-08-04T03:17:55-07:00",
+        "size": 10,
+    }
+
+
+def box_error(status):
+    if status is None:
+        return aiohttp.ServerDisconnectedError()
+    return ClientResponseError(
+        request_info=Mock(real_url="https://api.box.com"),
+        history=(),
+        status=status,
+        headers={"retry-after": "0"},
+    )
+
+
+def box_api(failing_request, error):
+    """Serves two users who see the same root folder, which lists one page with
+    the folders A and B. Folder A has a file on each of its two pages, folder B
+    has one file. `failing_request`, a (url, user, marker) tuple, gets `error`."""
+    pages = {
+        ("/2.0/users", None): ([{"id": "user-1"}, {"id": "user-2"}], None),
+        ("/2.0/folders/0/items", None): (
+            [box_entry("folder", "A"), box_entry("folder", "B")],
+            None,
+        ),
+        ("/2.0/folders/A/items", None): ([box_entry("file", "A1")], "next"),
+        ("/2.0/folders/A/items", "next"): ([box_entry("file", "A2")], None),
+        ("/2.0/folders/B/items", None): ([box_entry("file", "B1")], None),
+    }
+
+    async def get(url, headers, params):
+        marker = params.get("marker")
+        if (url, headers.get("as-user"), marker) == failing_request:
+            raise error
+        entries, next_marker = pages[(url, marker)]
+        return JSONAsyncMock(
+            json={"entries": entries, "next_marker": next_marker}, status=200
+        )
+
+    return get
+
+
+async def sync_box(failing_request, error, **configuration):
+    """Returns the ids that a sync yields, and the error it ends with."""
+    ids = []
+    async with create_source(BoxDataSource, **configuration) as source:
+        source.client.token.get = AsyncMock()
+        source.client.token._set_access_token = AsyncMock()
+        source.client._http_session.get = box_api(failing_request, error)
+        try:
+            async for doc, _ in source.get_docs():
+                ids.append(doc["_id"])
+        except Exception as exception:
+            return sorted(ids), exception
+    return sorted(ids), None
+
+
+@pytest.mark.asyncio
+async def test_get_docs_lists_all_folders():
+    assert await sync_box(None, None) == (["A", "A1", "A2", "B", "B1"], None)
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+@pytest.mark.parametrize(
+    "folder_id, marker, statuses",
+    [
+        ("0", None, [401, 403, 404, 429, 500, 503, None]),
+        ("A", None, [401, 429, 500, 503, None]),
+        ("A", "next", [401, 403, 404, 429, 500, 503, None]),
+    ],
+)
+async def test_get_docs_raises_when_a_folder_listing_fails(folder_id, marker, statuses):
+    for status in statuses:
+        _, error = await sync_box(
+            (f"/2.0/folders/{folder_id}/items", None, marker), box_error(status)
+        )
+
+        assert error is not None, f"{status} did not fail the sync"
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+@pytest.mark.parametrize("status", [403, 404])
+async def test_get_docs_skips_a_folder_that_is_not_available(status):
+    ids, error = await sync_box(("/2.0/folders/A/items", None, None), box_error(status))
+
+    assert error is None
+    assert ids == ["A", "B", "B1"]
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+@pytest.mark.parametrize(
+    "status, fails",
+    [(403, False), (404, False), (401, True), (500, True), (None, True)],
+)
+async def test_get_docs_when_the_root_folder_of_a_user_fails(status, fails):
+    ids, error = await sync_box(
+        ("/2.0/folders/0/items", "user-1", None),
+        box_error(status),
+        is_enterprise=BOX_ENTERPRISE,
+    )
+
+    assert ids == ["A", "A1", "A2", "B", "B1"]
+    assert (error is not None) == fails
