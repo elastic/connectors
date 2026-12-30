@@ -5,13 +5,16 @@
 #
 """Tests the ServiceNow source class methods"""
 
+import base64
+import json
 from contextlib import asynccontextmanager
 from unittest import mock
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from aiohttp.client_exceptions import ServerDisconnectedError
+from aiohttp import RequestInfo
+from aiohttp.client_exceptions import ClientResponseError, ServerDisconnectedError
 
 from connectors.access_control import ACCESS_CONTROL, DLS_QUERY
 from connectors.filtering.validation import SyncRuleValidationResult
@@ -1552,3 +1555,175 @@ async def test_paged_apis_order_ties_by_sys_id():
     assert len(queries) == 4
     assert queries[:3] == ["ORDERBYsys_created_on^ORDERBYsys_id^active=true"] * 3
     assert queries[3] == "ORDERBYsys_created_on^ORDERBYsys_id^"
+
+
+def mock_servicenow_api(rows_by_table, failing_table, failure):
+    """Mock ServiceNowClient._api_call, with requests for one table failing.
+
+    `failure` is the request that fails: "length" for the row count of the
+    table, "batch" for the batch request that reads its rows, or "batch_item"
+    for the response to the table inside a successful batch request.
+    """
+
+    def json_response(body, total_count=0):
+        return MockResponse(
+            res=json.dumps(body).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "x-total-count": total_count,
+            },
+        )
+
+    async def api_call(url, params, actions, method):
+        if method == "get":
+            table = url.rsplit("/", 1)[-1]
+            if table == failing_table and failure == "length":
+                raise ClientResponseError(Mock(real_url=url), (), status=503)
+            return json_response({"result": []}, len(rows_by_table[table]))
+
+        serviced_requests = []
+        for request in actions["rest_requests"]:
+            path = urlparse(request["url"]).path
+            table = path.rsplit("/", 1)[-1]
+            status_code, body = 200, {"result": rows_by_table.get(table, [])}
+            if table == failing_table:
+                if failure == "batch":
+                    raise ServerDisconnectedError
+                status_code, body = 429, {"error": {"message": "Rate limit exceeded"}}
+            serviced_requests.append(
+                {
+                    "id": request["id"],
+                    "status_code": status_code,
+                    "body": base64.b64encode(json.dumps(body).encode()).decode(),
+                }
+            )
+        return json_response({"serviced_requests": serviced_requests})
+
+    return api_call
+
+
+def servicenow_row(sys_id, **fields):
+    return {"sys_id": sys_id, "sys_updated_on": "2023-10-10 05:21:45"} | fields
+
+
+ACCESS_CONTROL_ROWS = {
+    "incident": [servicenow_row("incident_1")],
+    "u_custom": [servicenow_row("custom_1")],
+    "sys_user": [servicenow_row("user_1", user_name="demo.user")],
+    "sys_user_role": [servicenow_row("role_1", name="itil")],
+    "sys_security_acl_role": [
+        servicenow_row("acl_1", sys_user_role={"value": "role_1"})
+    ],
+    "sys_user_has_role": [
+        servicenow_row("member_1", user={"value": "user_1"}, role={"value": "role_1"})
+    ],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["length", "batch", "batch_item"])
+@pytest.mark.parametrize(
+    "expand_role_members, table_name, failing_table",
+    [
+        # Without the roles, compact mode would index the table as world-readable
+        (False, "incident", "sys_user_role"),
+        (False, "u_custom", "sys_security_acl_role"),
+        # Without them, legacy mode would hide the table from its readers
+        (True, "incident", "sys_user_role"),
+        (True, "incident", "sys_user_has_role"),
+        (True, "u_custom", "sys_security_acl_role"),
+    ],
+)
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_docs_raises_when_access_control_cannot_be_read(
+    expand_role_members, table_name, failing_table, failure
+):
+    async with create_service_now_source(
+        expand_role_members=expand_role_members
+    ) as source:
+        source._dls_enabled = Mock(return_value=True)
+        source.servicenow_mapping = {"Service": table_name}
+        source.servicenow_client._api_call = mock_servicenow_api(
+            ACCESS_CONTROL_ROWS, failing_table, failure
+        )
+
+        docs = []
+        with pytest.raises(
+            (ClientResponseError, ServerDisconnectedError, InvalidResponse)
+        ):
+            async for doc, _ in source.get_docs():
+                docs.append(doc)
+
+        assert docs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["length", "batch", "batch_item"])
+@pytest.mark.parametrize("expand_role_members", [True, False])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_access_control_raises_when_users_cannot_be_read(
+    expand_role_members, failure
+):
+    async with create_service_now_source(
+        expand_role_members=expand_role_members
+    ) as source:
+        source._dls_enabled = Mock(return_value=True)
+        source._fetch_user_roles_map = mock.AsyncMock(return_value={})
+        source.servicenow_client._api_call = mock_servicenow_api(
+            ACCESS_CONTROL_ROWS, "sys_user", failure
+        )
+
+        with pytest.raises(
+            (ClientResponseError, ServerDisconnectedError, InvalidResponse)
+        ):
+            async for _ in source.get_access_control():
+                pass
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_access_control_error_does_not_log_credentials():
+    request_info = RequestInfo(
+        url="https://dev.service-now.com",
+        method="GET",
+        headers={"Authorization": "Basic c2VjcmV0"},
+        real_url="https://dev.service-now.com",
+    )
+    error = ClientResponseError(request_info, (), status=503, message="Unavailable")
+    assert "c2VjcmV0" in repr(error)
+
+    async with create_service_now_source() as source:
+        source._logger = Mock()
+        source.servicenow_client._api_call = mock.AsyncMock(side_effect=error)
+
+        with pytest.raises(ClientResponseError):
+            async for _ in source._table_data_generator("sys_user", {}):
+                pass
+
+        source._logger.error.assert_called_once()
+        assert "c2VjcmV0" not in str(source._logger.mock_calls)
+        message = source._logger.error.call_args.args[0]
+        assert "ClientResponseError: 503, message='Unavailable'" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "expand_role_members, access_control",
+    [(True, ["user_id:user_1"]), (False, ["role_id:role_1"])],
+)
+@pytest.mark.parametrize("table_name", ["incident", "u_custom"])
+async def test_get_docs_with_readable_access_control(
+    table_name, expand_role_members, access_control
+):
+    async with create_service_now_source(
+        expand_role_members=expand_role_members
+    ) as source:
+        source._dls_enabled = Mock(return_value=True)
+        source.servicenow_mapping = {"Service": table_name}
+        source.servicenow_client._api_call = mock_servicenow_api(
+            ACCESS_CONTROL_ROWS, failing_table=None, failure=None
+        )
+
+        docs = [doc async for doc, _ in source.get_docs()]
+
+        assert [doc[ACCESS_CONTROL] for doc in docs] == [access_control]

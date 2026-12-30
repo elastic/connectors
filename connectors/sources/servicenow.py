@@ -870,19 +870,13 @@ class ServiceNowDataSource(BaseDataSource):
             await self.queue.put(EndSignal.RECORD)
 
     async def _yield_table_data(self, batched_apis):
-        try:
-            async for table_data in self.servicenow_client.get_data(
-                batched_apis=batched_apis
-            ):
-                for record in table_data:
-                    formatted_table_data = self._format_doc(data=record)
-                    serialized_table_data = self.serialize(doc=formatted_table_data)
-                    yield serialized_table_data
-        except Exception as exception:
-            self._logger.warning(
-                f"Skipping batch data for {batched_apis}. Exception: {exception}.",
-                exc_info=True,
-            )
+        async for table_data in self.servicenow_client.get_data(
+            batched_apis=batched_apis
+        ):
+            for record in table_data:
+                formatted_table_data = self._format_doc(data=record)
+                serialized_table_data = self.serialize(doc=formatted_table_data)
+                yield serialized_table_data
 
     async def _fetch_table_data(self, batched_apis, table_access_control):
         try:
@@ -1091,16 +1085,24 @@ class ServiceNowDataSource(BaseDataSource):
             yield batched_apis
 
     async def _table_data_generator(self, service_name, params):
+        """Yield the rows of a table that access control is built from.
+
+        Errors are raised: a missing role, role member or user would change who
+        can read the documents. In compact mode, a table whose roles could not
+        be read would even be indexed as world-readable.
+        """
         self._logger.debug(f"Fetching {service_name} data")
         try:
             async for batched_apis in self._get_batched_apis(service_name, params):
                 async for user in self._yield_table_data(batched_apis=batched_apis):
                     yield user
         except Exception as exception:
-            self._logger.warning(
-                f"Skipping table data for {service_name}. Exception: {exception}.",
-                exc_info=True,
+            # Don't log the repr: for a ClientResponseError it includes the
+            # request headers, and with them the credentials.
+            self._logger.error(
+                f"Failed to fetch {service_name} data for access control. Exception: {type(exception).__name__}: {exception}."
             )
+            raise
 
     async def _table_data_producer(self, service_name, params, table_access_control):
         self._logger.debug(f"Fetching {service_name} data")
