@@ -723,8 +723,10 @@ class ServiceNowDataSource(BaseDataSource):
                 async for user in self._yield_table_data(batched_apis=batched_apis):
                     yield user
         except Exception as exception:
+            # Don't log the repr: for a ClientResponseError it includes the
+            # request headers, and with them the credentials.
             self._logger.error(
-                f"Failed to fetch {service_name} data for access control. Exception: {exception!r}."
+                f"Failed to fetch {service_name} data for access control. Exception: {type(exception).__name__}: {exception}."
             )
             raise
 

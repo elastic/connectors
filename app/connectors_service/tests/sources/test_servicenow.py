@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from aiohttp import RequestInfo
 from aiohttp.client_exceptions import ClientResponseError, ServerDisconnectedError
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
 from connectors_sdk.source import ConfigurableFieldValueError, DataSourceConfiguration
@@ -1767,6 +1768,32 @@ async def test_get_access_control_raises_when_users_cannot_be_read(
         ):
             async for _ in source.get_access_control():
                 pass
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_access_control_error_does_not_log_credentials():
+    request_info = RequestInfo(
+        url="https://dev.service-now.com",
+        method="GET",
+        headers={"Authorization": "Basic c2VjcmV0"},
+        real_url="https://dev.service-now.com",
+    )
+    error = ClientResponseError(request_info, (), status=503, message="Unavailable")
+    assert "c2VjcmV0" in repr(error)
+
+    async with create_service_now_source() as source:
+        source._logger = Mock()
+        source.servicenow_client._api_call = mock.AsyncMock(side_effect=error)
+
+        with pytest.raises(ClientResponseError):
+            async for _ in source._table_data_generator("sys_user", {}):
+                pass
+
+        source._logger.error.assert_called_once()
+        assert "c2VjcmV0" not in str(source._logger.mock_calls)
+        message = source._logger.error.call_args.args[0]
+        assert "ClientResponseError: 503, message='Unavailable'" in message
 
 
 @pytest.mark.asyncio
