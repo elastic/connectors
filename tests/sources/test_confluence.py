@@ -2019,6 +2019,51 @@ async def test_fetch_server_space_permission():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "status, expected_exception",
+    [
+        (403, Forbidden),
+        (404, NotFound),
+        (500, InternalServerError),
+        (502, ClientResponseError),
+        (503, ClientResponseError),
+        (504, ClientResponseError),
+    ],
+)
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_fetch_server_space_permission_raises_on_error(
+    status, expected_exception
+):
+    error = ClientResponseError(Mock(real_url=HOST_URL), ())
+    error.status = status
+
+    async with create_confluence_source() as source:
+        source._dls_enabled = MagicMock(return_value=True)
+        with patch("aiohttp.ClientSession.get", side_effect=error):
+            with pytest.raises(expected_exception):
+                await source.fetch_server_space_permission(space_key="key")
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_space_coro_does_not_yield_space_without_its_permissions():
+    error = ClientResponseError(Mock(real_url=HOST_URL), ())
+    error.status = 503
+
+    async with create_confluence_source(data_source=CONFLUENCE_SERVER) as source:
+        source._dls_enabled = MagicMock(return_value=True)
+        source.confluence_client.fetch_spaces = Mock(
+            return_value=AsyncIterator(
+                [{"id": 1, "key": "key", "name": "Space", "_links": {"webui": "/s"}}]
+            )
+        )
+        with patch("aiohttp.ClientSession.get", side_effect=error):
+            with pytest.raises(ClientResponseError):
+                async for _ in source._space_coro():
+                    pytest.fail("the space was indexed without its permissions")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "api_side_effect, api_return, expected, raises",
     [
         (
