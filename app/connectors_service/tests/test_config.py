@@ -33,6 +33,23 @@ def test_default_max_text_document_size(set_env):
     assert config["elasticsearch"]["bulk"]["max_text_document_size"] == 3
 
 
+def test_default_elasticsearch_http_compress():
+    assert add_defaults({})["elasticsearch"]["http_compress"] is True
+    assert add_defaults({})["elasticsearch"]["http_compress_level"] == 1
+    assert (
+        add_defaults({"elasticsearch": {"http_compress": False}})["elasticsearch"][
+            "http_compress"
+        ]
+        is False
+    )
+    assert (
+        add_defaults({"elasticsearch": {"http_compress_level": 6}})["elasticsearch"][
+            "http_compress_level"
+        ]
+        == 6
+    )
+
+
 def test_nest_config_when_nested_field_does_not_exist():
     config = {}
 

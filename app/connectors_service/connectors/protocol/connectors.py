@@ -17,7 +17,6 @@ import socket
 from collections import UserDict
 from datetime import datetime, timezone
 from enum import Enum
-from functools import partial
 
 from connectors_sdk.filtering.validation import (
     Filter,
@@ -1078,15 +1077,15 @@ class SyncJobIndex(ESIndex):
         """Whether any connector has a pending or suspended job, in one search that returns no documents."""
         if not job_types:
             return False
-        response = await self._retrier.execute_with_retry(
-            partial(
-                self.client.search,
+        response = await self._execute_with_retry(
+            lambda client: client.search(
                 index=self.index_name,
                 query=self._pending_jobs_query(job_types),
                 size=0,
                 terminate_after=1,
                 expand_wildcards="hidden",
-            )
+            ),
+            name="search",
         )
         return response["hits"]["total"]["value"] > 0
 
