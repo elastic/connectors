@@ -754,3 +754,48 @@ class TestTransientElasticsearchRetrier:
 
         assert e is not None
         assert patch_sleep.not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_stop_ends_the_wait_between_retries(self):
+        retrier = TransientElasticsearchRetrier(self.logger_mock, 5, 60)
+
+        async def _func():
+            msg = "refused"
+            raise elasticsearch.ConnectionError(msg)
+
+        retrying = asyncio.create_task(retrier.execute_with_retry(_func))
+        await asyncio.sleep(0.05)
+        retrier.stop()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(retrying, timeout=1)
+
+    @pytest.mark.asyncio
+    async def test_stop_during_request_does_not_start_a_new_wait(self):
+        retrier = TransientElasticsearchRetrier(self.logger_mock, 5, 60)
+
+        async def _func():
+            retrier.stop()
+            msg = "refused"
+            raise elasticsearch.ConnectionError(msg)
+
+        with pytest.raises(RetryInterruptedError):
+            await asyncio.wait_for(retrier.execute_with_retry(_func), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_stop_waiting_stops_the_retries():
+    client = ESClient({"host": "http://nowhere.com:9200", "retry_interval": 60})
+    client.client.search = AsyncMock(
+        side_effect=elasticsearch.ConnectionError("refused")
+    )
+
+    searching = asyncio.create_task(
+        client._retrier.execute_with_retry(client.client.search)
+    )
+    await asyncio.sleep(0.05)
+    client.stop_waiting()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(searching, timeout=1)
+    await client.close()

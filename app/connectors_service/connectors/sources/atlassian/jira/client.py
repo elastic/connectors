@@ -66,6 +66,22 @@ class EmptyResponseError(Exception):
     pass
 
 
+# A paginated listing whose first page fails with one of these statuses (or with
+# NotFound) is skipped: a JQL query Jira rejects (400) or a listing the account is
+# not allowed to read (403). Any other error, and any error after the first page,
+# is raised: a partial listing would make a full sync delete what it did not reach.
+SKIPPED_LISTING_STATUS_CODES = (400, 403)
+
+
+def is_unavailable_listing(exception):
+    if isinstance(exception, NotFound):
+        return True
+    return (
+        isinstance(exception, ClientResponseError)
+        and exception.status in SKIPPED_LISTING_STATUS_CODES
+    )
+
+
 class JiraClient:
     """Jira client to handle API calls made to Jira"""
 
@@ -271,6 +287,12 @@ class JiraClient:
                         ),
                     )
             except Exception as exception:
+                is_first_page = next_page_token is None
+                if not (is_first_page and is_unavailable_listing(exception)):
+                    self._logger.error(
+                        f"Failed to fetch data for type: {url_name}, query params: jql={jql}, nextPageToken={next_page_token}, maxResults={FETCH_SIZE}. Error: {exception}."
+                    )
+                    raise
                 self._logger.warning(
                     f"Skipping data for type: {url_name}, query params: jql={jql}, nextPageToken={next_page_token}, maxResults={FETCH_SIZE}. Error: {exception}."
                 )
@@ -307,6 +329,12 @@ class JiraClient:
                         return
                     start_at += FETCH_SIZE
             except Exception as exception:
+                is_first_page = start_at == 0
+                if not (is_first_page and is_unavailable_listing(exception)):
+                    self._logger.error(
+                        f"Failed to fetch data for type: {url_name}, query params: jql={jql}, startAt={start_at}, maxResults={FETCH_SIZE}. Error: {exception}."
+                    )
+                    raise
                 self._logger.warning(
                     f"Skipping data for type: {url_name}, query params: jql={jql}, startAt={start_at}, maxResults={FETCH_SIZE}. Error: {exception}."
                 )
@@ -371,8 +399,14 @@ class JiraClient:
                 issue = await response.json()
                 yield issue
         except Exception as exception:
+            # The issue was listed, so skip it only if it can no longer be read (it was
+            # deleted or restricted since). After any other error a full sync would
+            # delete it from the index.
+            if not is_unavailable_listing(exception):
+                self._logger.error(f"Failed to fetch issue {key}. Error: {exception}")
+                raise
             self._logger.warning(
-                f"Skipping data for type: {ISSUE_DATA}. Error: {exception}"
+                f"Skipping data for type: {ISSUE_DATA}, issue: {key}. Error: {exception}"
             )
 
     async def get_projects(self):
