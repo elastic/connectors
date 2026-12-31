@@ -11,7 +11,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import aioboto3
 import aiofiles
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from connectors_sdk.filtering.validation import Filter, SyncRuleValidationResult
 from connectors_sdk.source import ConfigurableFieldValueError
 
@@ -449,6 +449,96 @@ async def test_get_docs_with_advanced_rules(filtering):
                     "e2819e8a4e921caaf0250548ffaddde4",
                 )
                 num += 1
+
+
+def s3_error(code):
+    return ClientError({"Error": {"Code": code, "Message": code}}, "ListObjects")
+
+
+def mock_s3_api(listings):
+    """Mock the S3 API calls, but keep the pagination of aioboto3.
+
+    Args:
+        listings (dict): The pages of each bucket. A page is a list of keys, or
+            the exception that the request for this page raises.
+    """
+
+    async def make_api_call(self, operation_name, api_params):
+        if operation_name == "ListBuckets":
+            return {"Buckets": [{"Name": name} for name in listings]}
+        if operation_name == "GetBucketLocation":
+            return {"LocationConstraint": "eu-central-1"}
+
+        assert operation_name == "ListObjects"
+        pages = listings[api_params["Bucket"]]
+        index = int(api_params.get("Marker") or 0)
+        if isinstance(pages[index], Exception):
+            raise pages[index]
+        response = {
+            "IsTruncated": index + 1 < len(pages),
+            "Contents": [
+                {
+                    "Key": key,
+                    "Size": 12,
+                    "LastModified": datetime(2026, 1, 1),
+                    "StorageClass": "STANDARD",
+                    "Owner": {"DisplayName": "User1", "ID": "abcd1234"},
+                }
+                for key in pages[index]
+            ],
+        }
+        if response["IsTruncated"]:
+            response["NextMarker"] = str(index + 1)
+        return response
+
+    return mock.patch("aiobotocore.client.AioBaseClient._make_api_call", make_api_call)
+
+
+BUCKET_RULES = Filter(
+    {ADVANCED_SNIPPET: {"value": [{"bucket": "bucket1"}, {"bucket": "bucket2"}]}}
+)
+
+
+@pytest.mark.parametrize("filtering", [None, BUCKET_RULES])
+@pytest.mark.parametrize(
+    "pages",
+    [
+        [s3_error("InternalError")],
+        [s3_error("SlowDown")],
+        [EndpointConnectionError(endpoint_url="https://s3.amazonaws.com")],
+        [["1.txt"], s3_error("InternalError")],
+        # The bucket was readable a page ago, so this is not a bucket to skip
+        [["1.txt"], s3_error("AccessDenied")],
+        [["1.txt"], s3_error("NoSuchBucket")],
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_docs_raises_when_a_bucket_listing_fails(pages, filtering):
+    async with create_s3_source() as source:
+        source.s3_client.configuration.get_field("buckets").value = ["*"]
+        with mock_s3_api({"bucket1": pages, "bucket2": [["2.txt"]]}):
+            with pytest.raises(type(pages[-1])) as error:
+                async for _ in source.get_docs(filtering):
+                    pass
+
+        assert error.value is pages[-1]
+
+
+@pytest.mark.parametrize("filtering", [None, BUCKET_RULES])
+@pytest.mark.parametrize("code", ["AccessDenied", "AllAccessDisabled", "NoSuchBucket"])
+@pytest.mark.asyncio
+async def test_get_docs_skips_a_bucket_that_cannot_be_listed(code, filtering):
+    async with create_s3_source() as source:
+        source.s3_client.configuration.get_field("buckets").value = ["*"]
+        with mock_s3_api(
+            {"bucket1": [s3_error(code)], "bucket2": [["2.txt"], ["3.txt"]]}
+        ):
+            docs = [doc async for doc, _ in source.get_docs(filtering)]
+
+        assert [(doc["bucket"], doc["filename"]) for doc in docs] == [
+            ("bucket2", "2.txt"),
+            ("bucket2", "3.txt"),
+        ]
 
 
 @pytest.mark.asyncio
