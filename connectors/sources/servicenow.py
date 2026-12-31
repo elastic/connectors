@@ -269,9 +269,22 @@ class ServiceNowClient:
 
     async def get_data(self, batched_apis):
         try:
-            batch_data = self._prepare_batch(requests=batched_apis)
-            async for response in self._batch_api_call(batch_data=batch_data):
-                yield response
+            while batched_apis:
+                batch_data = self._prepare_batch(requests=batched_apis)
+                results, unserviced_ids = await self._batch_api_call(
+                    batch_data=batch_data
+                )
+                for result in results:
+                    yield result
+
+                if not unserviced_ids:
+                    return
+                self._logger.debug(
+                    f"ServiceNow did not process {len(unserviced_ids)} of {len(batched_apis)} requests in the batch. Sending them again."
+                )
+                batched_apis = [
+                    api for api in batched_apis if api["id"] in unserviced_ids
+                ]
         except Exception as exception:
             self._logger.debug(
                 f"Error while fetching batch: {batched_apis} data. Exception: {exception}."
@@ -287,17 +300,34 @@ class ServiceNowClient:
         strategy=RetryStrategy.EXPONENTIAL_BACKOFF,
     )
     async def _batch_api_call(self, batch_data):
+        """Send a batch request.
+
+        When a batch reaches a size or processing limit, ServiceNow still answers
+        with status 200, but lists the IDs of the requests that it did not process
+        in `unserviced_requests`.
+
+        Returns:
+            list, set: Results of the processed requests, IDs of the unprocessed ones.
+        """
         response = await self._api_call(
             url=ENDPOINTS["BATCH"], params={}, actions=batch_data, method="post"
         )
         json_response = json.loads(await self._read_response(response=response))
 
-        for response in json_response["serviced_requests"]:
+        serviced_requests = json_response["serviced_requests"]
+        unserviced_ids = set(json_response.get("unserviced_requests") or [])
+        if unserviced_ids and not serviced_requests:
+            msg = f"ServiceNow did not process any of the {len(unserviced_ids)} requests in the batch."
+            raise InvalidResponse(msg)
+
+        results = []
+        for response in serviced_requests:
             if response["status_code"] != 200:
                 error_message = json.loads(base64.b64decode(response["body"]))["error"]
                 msg = f"Cannot proceed due to invalid status code {response['status_code']}; Message {error_message}."
                 raise InvalidResponse(msg)
-            yield json.loads(base64.b64decode(response["body"]))["result"]
+            results.append(json.loads(base64.b64decode(response["body"]))["result"])
+        return results, unserviced_ids
 
     async def _api_call(self, url, params, actions, method):
         return await getattr(self._get_session, method)(
