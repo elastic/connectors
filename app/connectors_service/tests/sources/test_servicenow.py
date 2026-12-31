@@ -434,33 +434,6 @@ async def test_filter_services_when_sysparm_fields_missing_for_unrelated_table()
 
 
 @pytest.mark.asyncio
-async def test_get_docs_with_skipping_table_data():
-    async with create_service_now_source() as source:
-        source.servicenow_client._api_call = mock.AsyncMock(
-            return_value=MockResponse(
-                res=SAMPLE_RESPONSE,
-                headers={"Content-Type": "application/json", "x-total-count": 2},
-            )
-        )
-        response_list = []
-        with mock.patch(
-            "connectors.sources.servicenow.datasource.DEFAULT_SERVICE_NAMES",
-            {"incident": ["sn_incident_read"]},
-        ):
-            with mock.patch.object(
-                ServiceNowClient,
-                "get_data",
-                side_effect=[
-                    Exception("Something went wrong"),
-                ],
-            ):
-                async for response in source.get_docs():
-                    response_list.append(response)
-
-        assert response_list == []
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "dls_enabled, expected_response",
     [
@@ -491,7 +464,9 @@ async def test_get_docs_with_skipping_table_data():
         ),
     ],
 )
-async def test_get_docs_with_skipping_attachment_data(dls_enabled, expected_response):
+async def test_get_docs_raises_when_attachments_cannot_be_read(
+    dls_enabled, expected_response
+):
     async with create_service_now_source() as source:
         source._dls_enabled = Mock(return_value=dls_enabled)
         source._fetch_access_controls = mock.AsyncMock(
@@ -529,8 +504,9 @@ async def test_get_docs_with_skipping_attachment_data(dls_enabled, expected_resp
                     Exception("Something went wrong"),
                 ],
             ):
-                async for response in source.get_docs():
-                    response_list.append(response)
+                with pytest.raises(Exception, match="Something went wrong"):
+                    async for response in source.get_docs():
+                        response_list.append(response)
 
         assert (
             expected_response,
@@ -1661,7 +1637,7 @@ async def test_get_docs_compact_stamps_roles_on_records():
                             ]
                         ]
                     ),
-                    Exception("Something went wrong"),
+                    AsyncIterator([[]]),
                 ],
             ):
                 async for response in source.get_docs():
@@ -1767,12 +1743,13 @@ async def test_paged_apis_order_ties_by_sys_id():
     assert queries[3] == "ORDERBYsys_created_on^ORDERBYsys_id^"
 
 
-def mock_servicenow_api(rows_by_table, failing_table, failure):
+def mock_servicenow_api(rows_by_table, failing_table, failure, status=503):
     """Mock ServiceNowClient._api_call, with requests for one table failing.
 
     `failure` is the request that fails: "length" for the row count of the
     table, "batch" for the batch request that reads its rows, or "batch_item"
-    for the response to the table inside a successful batch request.
+    for the response to the table inside a successful batch request. `status` is
+    the HTTP status of the "length" failure.
     """
 
     def json_response(body, total_count=0):
@@ -1788,7 +1765,7 @@ def mock_servicenow_api(rows_by_table, failing_table, failure):
         if method == "get":
             table = url.rsplit("/", 1)[-1]
             if table == failing_table and failure == "length":
-                raise ClientResponseError(Mock(real_url=url), (), status=503)
+                raise ClientResponseError(Mock(real_url=url), (), status=status)
             return json_response({"result": []}, len(rows_by_table[table]))
 
         serviced_requests = []
@@ -1937,3 +1914,44 @@ async def test_get_docs_with_readable_access_control(
         docs = [doc async for doc, _ in source.get_docs()]
 
         assert [doc[ACCESS_CONTROL] for doc in docs] == [access_control]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failing_table, failure",
+    [
+        ("incident", "length"),
+        ("incident", "batch"),
+        ("incident", "batch_item"),
+        ("attachment", "batch"),
+        ("attachment", "batch_item"),
+    ],
+)
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_docs_raises_when_content_cannot_be_read(failing_table, failure):
+    async with create_service_now_source() as source:
+        source.servicenow_mapping = {"Incident": "incident", "Custom": "u_custom"}
+        source.servicenow_client._api_call = mock_servicenow_api(
+            ACCESS_CONTROL_ROWS, failing_table, failure
+        )
+
+        with pytest.raises(
+            (ClientResponseError, ServerDisconnectedError, InvalidResponse)
+        ):
+            async for _ in source.get_docs():
+                pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [403, 404])
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_docs_skips_a_table_the_user_cannot_read(status):
+    async with create_service_now_source() as source:
+        source.servicenow_mapping = {"Incident": "incident", "Custom": "u_custom"}
+        source.servicenow_client._api_call = mock_servicenow_api(
+            ACCESS_CONTROL_ROWS, "incident", "length", status=status
+        )
+
+        docs = [doc async for doc, _ in source.get_docs()]
+
+        assert [doc["_id"] for doc in docs] == ["custom_1"]
