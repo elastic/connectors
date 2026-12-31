@@ -10,6 +10,7 @@ from enum import Enum
 from functools import partial
 
 import dateutil.parser as parser
+from aiohttp.client_exceptions import ClientResponseError
 from connectors_sdk.source import BaseDataSource, ConfigurableFieldValueError
 from connectors_sdk.utils import (
     iso_utc,
@@ -458,9 +459,10 @@ class ServiceNowDataSource(BaseDataSource):
                         )
                 batched_apis = next_page_apis
         except Exception as exception:
-            self._logger.warning(
-                f"Skipping batch data for {batched_apis}. Exception: {exception}."
+            self._logger.error(
+                f"Failed to fetch attachments for {batched_apis}. Exception: {type(exception).__name__}: {exception}."
             )
+            raise
         finally:
             await self.queue.put(EndSignal.ATTACHMENT)
 
@@ -489,7 +491,7 @@ class ServiceNowDataSource(BaseDataSource):
                 self.task_count += 1
         except Exception as exception:
             self._logger.exception(
-                f"Skipping attachment metadata for {attachment_apis}. Exception: {exception}."
+                f"Failed to fetch attachments for {attachment_apis}. Exception: {type(exception).__name__}: {exception}."
             )
             raise
         finally:
@@ -533,9 +535,10 @@ class ServiceNowDataSource(BaseDataSource):
                 )
                 self.task_count += 1
         except Exception as exception:
-            self._logger.warning(
-                f"Skipping batch data for {batched_apis}. Exception: {exception}."
+            self._logger.error(
+                f"Failed to fetch table data for {batched_apis}. Exception: {type(exception).__name__}: {exception}."
             )
+            raise
         finally:
             await self.queue.put(EndSignal.RECORD)
 
@@ -731,6 +734,12 @@ class ServiceNowDataSource(BaseDataSource):
             raise
 
     async def _table_data_producer(self, service_name, params, table_access_control):
+        """Schedule the requests that read a table.
+
+        A table that the configured user can't read is skipped. Any other error is
+        raised: a full sync deletes the documents it doesn't get, so a table that
+        is missing because of an outage would be removed from the index.
+        """
         self._logger.debug(f"Fetching {service_name} data")
         try:
             async for batched_apis in self._get_batched_apis(service_name, params):
@@ -739,9 +748,18 @@ class ServiceNowDataSource(BaseDataSource):
                 )
                 self.task_count += 1
         except Exception as exception:
-            self._logger.warning(
-                f"Skipping table data for {service_name}. Exception: {exception}."
-            )
+            if isinstance(exception, ClientResponseError) and exception.status in (
+                403,
+                404,
+            ):
+                self._logger.warning(
+                    f"Skipping table data for {service_name}. Exception: {exception}."
+                )
+            else:
+                self._logger.error(
+                    f"Failed to fetch table data for {service_name}. Exception: {type(exception).__name__}: {exception}."
+                )
+                raise
         finally:
             await self.queue.put(EndSignal.SERVICE)
 
@@ -844,7 +862,7 @@ class ServiceNowDataSource(BaseDataSource):
         async for item in self._consumer():
             yield item
 
-        await self.fetchers.join()
+        await self.fetchers.join(raise_on_error=True)
 
     async def get_content(self, metadata, timestamp=None, doit=False):
         file_size = int(metadata["size_bytes"])
