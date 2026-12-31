@@ -47,6 +47,7 @@ MAX_CONCURRENCY = 2000
 MAX_CONCURRENT_DOWNLOADS = 15
 FIELDS = "name,modified_at,size,type,sequence_id,etag,created_at,modified_at,content_created_at,content_modified_at,description,created_by,modified_by,owned_by,parent,item_status"
 FILE = "file"
+ROOT_FOLDER = "0"
 BOX_FREE = "box_free"
 BOX_ENTERPRISE = "box_enterprise"
 
@@ -64,6 +65,11 @@ class TokenError(Exception):
 
 class NotFound(Exception):
     pass
+
+
+def _is_unavailable(exception):
+    """Whether Box answered that a resource is gone (404) or not accessible (403)."""
+    return isinstance(exception, NotFound) or exception.status == 403
 
 
 class AccessToken:
@@ -186,14 +192,35 @@ class BoxClient:
         except Exception:
             raise
 
-    async def paginated_call(self, url, params, headers):
+    async def paginated_call(
+        self, url, params, headers, skip_unavailable_first_page=False
+    ):
+        """Yield the entries of all pages of a listing.
+
+        With `skip_unavailable_first_page`, a listing whose first page answers 403
+        or 404 is skipped with a warning. Every other error is raised.
+        """
+        first_page = True
         try:
             # Box rejects offsets above 10000, so offset paging can't get past
             # the first 10000 entries of a folder or user list. Marker paging
             # has no such limit.
             params = {**params, "usemarker": "true", "limit": FETCH_LIMIT}
             while True:
-                response = await self.get(url=url, headers=headers, params=params)
+                try:
+                    response = await self.get(url=url, headers=headers, params=params)
+                except (NotFound, ClientResponseError) as exception:
+                    if (
+                        first_page
+                        and skip_unavailable_first_page
+                        and _is_unavailable(exception)
+                    ):
+                        self._logger.warning(
+                            f"Skipping {url}, it is not available. Error: {exception}"
+                        )
+                        return
+                    raise
+                first_page = False
                 json_response = await response.json()
                 for doc in json_response.get("entries", []):
                     yield doc
@@ -326,6 +353,11 @@ class BoxDataSource(BaseDataSource):
                 url=ENDPOINTS["FOLDER"].format(folder_id=doc_id),
                 params=params,
                 headers={"as-user": user_id} if user_id else {},
+                # The root folder of the only account of a sync can't be skipped:
+                # nothing would be left to sync, and all indexed documents would
+                # be deleted.
+                skip_unavailable_first_page=doc_id != ROOT_FOLDER
+                or user_id is not None,
             ):
                 doc = folder_entry.copy()
                 doc["_id"] = doc.pop("id")
@@ -352,8 +384,10 @@ class BoxDataSource(BaseDataSource):
                         )
                     )
         except Exception as exception:
-            self._logger.info(
-                f"Something went wrong while fetching data from the folder ID: {doc_id}. Error: {exception}"
+            # Don't log the repr: for a ClientResponseError it includes the
+            # request headers, and with them the access token.
+            self._logger.error(
+                f"Something went wrong while fetching data from the folder ID: {doc_id}. Error: {type(exception).__name__}: {exception}"
             )
             raise
         finally:
@@ -461,7 +495,6 @@ class BoxDataSource(BaseDataSource):
 
     async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         already_processed_ids = set()
-        root_folder = "0"
 
         if self.is_enterprise == BOX_ENTERPRISE:
             async for user_id in self.get_user_ids():
@@ -469,12 +502,12 @@ class BoxDataSource(BaseDataSource):
                     f"Fetching content for user with id '{user_id}' starting from root folder"
                 )
                 await self.fetchers.put(
-                    partial(self._fetch, doc_id=root_folder, user_id=user_id)
+                    partial(self._fetch, doc_id=ROOT_FOLDER, user_id=user_id)
                 )
                 self.tasks += 1
         else:
             logger.debug("Fetching content starting from root folder")
-            await self.fetchers.put(partial(self._fetch, doc_id=root_folder))
+            await self.fetchers.put(partial(self._fetch, doc_id=ROOT_FOLDER))
             self.tasks += 1
 
         async for item in self._consumer():
@@ -488,4 +521,6 @@ class BoxDataSource(BaseDataSource):
                 already_processed_ids.add(current_id)
                 yield item
 
-        await self.fetchers.join()
+        # Raise the error of a failed folder, so that the documents that were not
+        # listed are not deleted from the index.
+        await self.fetchers.join(raise_on_error=True)
