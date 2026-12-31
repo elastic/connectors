@@ -273,6 +273,67 @@ async def test_get_data_raises_when_no_request_is_serviced():
         assert batches == [["0", "1"]] * RETRIES
 
 
+def batch_response(*status_codes):
+    """Build a batch response whose requests "0", "1", ... have these status codes."""
+    serviced_requests = []
+    for index, status_code in enumerate(status_codes):
+        body = (
+            {"result": [{"sys_id": str(index)}]}
+            if status_code == 200
+            else {"error": "Something went wrong"}
+        )
+        serviced_requests.append(
+            {
+                "id": str(index),
+                "status_code": status_code,
+                "body": base64.b64encode(json.dumps(body).encode()).decode(),
+            }
+        )
+    return MockResponse(
+        res=json.dumps(
+            {"serviced_requests": serviced_requests, "unserviced_requests": []}
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_data_yields_each_result_once_when_a_batch_is_retried():
+    async with create_service_now_source() as source:
+        source.servicenow_client._api_call = mock.AsyncMock(
+            side_effect=[batch_response(200, 500), batch_response(200, 200)]
+        )
+
+        results = [
+            result
+            async for result in source.servicenow_client.get_data(
+                [{"id": "0"}, {"id": "1"}]
+            )
+        ]
+
+        assert results == [[{"sys_id": "0"}], [{"sys_id": "1"}]]
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_data_yields_nothing_from_a_batch_that_keeps_failing():
+    async with create_service_now_source() as source:
+        source.servicenow_client._api_call = mock.AsyncMock(
+            side_effect=[batch_response(200, 500) for _ in range(RETRIES)]
+        )
+
+        results = []
+        with pytest.raises(InvalidResponse, match="invalid status code 500"):
+            async for result in source.servicenow_client.get_data(
+                [{"id": "0"}, {"id": "1"}]
+            ):
+                results.append(result)
+
+        assert results == []
+        assert source.servicenow_client._api_call.await_count == RETRIES
+
+
 @pytest.mark.asyncio
 @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
 async def test_get_data_with_empty_response():
