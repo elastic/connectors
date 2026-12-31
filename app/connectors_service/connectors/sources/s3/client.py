@@ -17,6 +17,10 @@ if "AWS_ENDPOINT_URL" in os.environ:
 else:
     AWS_ENDPOINT = None
 
+# A bucket that may not be listed or no longer exists is skipped. Any other error
+# while listing fails the sync.
+SKIPPED_BUCKET_ERROR_CODES = ("AccessDenied", "AllAccessDisabled", "NoSuchBucket")
+
 # GetBucketLocation returns the legacy "EU" location constraint, not "eu-west-1",
 # for older buckets in Ireland. "EU" is not a valid region name for a client.
 LEGACY_LOCATION_CONSTRAINTS = {"EU": "eu-west-1"}
@@ -103,7 +107,12 @@ class S3Client:
         Yields:
             obj_summary: Bucket objects metadata
             s3_client: S3 client object
+
+        Raises:
+            Exception: If the listing fails, unless the bucket may not be listed
+                or does not exist.
         """
+        object_count = 0
         page_size = self.configuration["page_size"]
         region_name = await self.get_bucket_region(bucket)
         s3_client = await self.client(region=region_name)
@@ -125,11 +134,26 @@ class S3Client:
                     objects = bucket_obj.objects.page_size(page_size)
 
                 async for obj_summary in objects:
+                    object_count += 1
                     yield obj_summary, s3_client  # noqa: ASYNC119
             except Exception as exception:
-                self._logger.warning(
-                    f"Something went wrong while fetching documents from {bucket}. Error: {exception}"
+                if (
+                    object_count == 0
+                    and isinstance(exception, ClientError)
+                    and exception.response.get("Error", {}).get("Code")
+                    in SKIPPED_BUCKET_ERROR_CODES
+                ):
+                    self._logger.warning(
+                        f"Skipping bucket {bucket}: it cannot be listed or no longer exists. Error: {exception}"
+                    )
+                    return
+
+                # Skipping the rest of the bucket would end the sync with only part
+                # of its objects, and a full sync then deletes the others from the index.
+                self._logger.error(
+                    f"Something went wrong while fetching documents from {bucket} after {object_count} objects. Error: {exception}"
                 )
+                raise
 
     async def get_bucket_region(self, bucket_name):
         """This method return the name of region for a bucket.
