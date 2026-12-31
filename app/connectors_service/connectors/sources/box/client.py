@@ -36,6 +36,11 @@ class NotFound(Exception):
     pass
 
 
+def _is_unavailable(exception):
+    """Whether Box answered that a resource is gone (404) or not accessible (403)."""
+    return isinstance(exception, NotFound) or exception.status == 403
+
+
 class AccessToken:
     def __init__(self, configuration, http_session):
         global refresh_token
@@ -169,14 +174,35 @@ class BoxClient:
         except Exception:
             raise
 
-    async def paginated_call(self, url, params, headers):
+    async def paginated_call(
+        self, url, params, headers, skip_unavailable_first_page=False
+    ):
+        """Yield the entries of all pages of a listing.
+
+        With `skip_unavailable_first_page`, a listing whose first page answers 403
+        or 404 is skipped with a warning. Every other error is raised.
+        """
+        first_page = True
         try:
             # Box rejects offsets above 10000, so offset paging can't get past
             # the first 10000 entries of a folder or user list. Marker paging
             # has no such limit.
             params = {**params, "usemarker": "true", "limit": FETCH_LIMIT}
             while True:
-                response = await self.get(url=url, headers=headers, params=params)
+                try:
+                    response = await self.get(url=url, headers=headers, params=params)
+                except (NotFound, ClientResponseError) as exception:
+                    if (
+                        first_page
+                        and skip_unavailable_first_page
+                        and _is_unavailable(exception)
+                    ):
+                        self._logger.warning(
+                            f"Skipping {url}, it is not available. Error: {exception}"
+                        )
+                        return
+                    raise
+                first_page = False
                 json_response = await response.json()
                 for doc in json_response.get("entries", []):
                     yield doc
