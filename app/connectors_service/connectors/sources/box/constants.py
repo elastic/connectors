@@ -24,6 +24,7 @@ MAX_CONCURRENCY = 2000
 MAX_CONCURRENT_DOWNLOADS = 15
 FIELDS = "name,modified_at,size,type,sequence_id,etag,created_at,modified_at,content_created_at,content_modified_at,description,created_by,modified_by,owned_by,parent,item_status"
 FILE = "file"
+ROOT_FOLDER = "0"
 BOX_FREE = "box_free"
 BOX_ENTERPRISE = "box_enterprise"
 
