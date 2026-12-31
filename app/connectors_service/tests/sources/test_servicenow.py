@@ -21,6 +21,7 @@ from connectors_sdk.source import ConfigurableFieldValueError, DataSourceConfigu
 from connectors.access_control import ACCESS_CONTROL, DLS_QUERY
 from connectors.sources.servicenow.client import (
     ENDPOINTS,
+    RETRIES,
     InvalidResponse,
     ServiceNowClient,
 )
@@ -212,6 +213,64 @@ async def test_get_table_length_with_retry():
 
         with pytest.raises(Exception):
             await source.servicenow_client.get_table_length("Service1")
+
+
+def mock_batch_api(max_serviced):
+    """Mock ServiceNowClient._api_call, with batches that stop at a limit.
+
+    Returns the mock and the list of request IDs that each batch contained.
+    """
+    batches = []
+
+    async def api_call(url, params, actions, method):
+        ids = [request["id"] for request in actions["rest_requests"]]
+        batches.append(ids)
+        body = {
+            "serviced_requests": [
+                {
+                    "id": id_,
+                    "status_code": 200,
+                    "body": base64.b64encode(
+                        json.dumps({"result": [{"sys_id": id_}]}).encode()
+                    ).decode(),
+                }
+                for id_ in ids[:max_serviced]
+            ],
+            "unserviced_requests": ids[max_serviced:],
+        }
+        return MockResponse(
+            res=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+
+    return api_call, batches
+
+
+@pytest.mark.asyncio
+async def test_get_data_sends_unserviced_requests_again():
+    async with create_service_now_source() as source:
+        source.servicenow_client._api_call, batches = mock_batch_api(max_serviced=2)
+        apis = [{"id": str(index)} for index in range(5)]
+
+        results = [result async for result in source.servicenow_client.get_data(apis)]
+
+        assert results == [[{"sys_id": str(index)}] for index in range(5)]
+        assert batches == [["0", "1", "2", "3", "4"], ["2", "3", "4"], ["4"]]
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_get_data_raises_when_no_request_is_serviced():
+    async with create_service_now_source() as source:
+        source.servicenow_client._api_call, batches = mock_batch_api(max_serviced=0)
+
+        with pytest.raises(InvalidResponse, match="any of the 2 requests"):
+            async for _ in source.servicenow_client.get_data(
+                [{"id": "0"}, {"id": "1"}]
+            ):
+                pass
+
+        assert batches == [["0", "1"]] * RETRIES
 
 
 @pytest.mark.asyncio
