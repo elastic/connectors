@@ -26,6 +26,7 @@ from connectors.sources.box.constants import (
     MAX_CONCURRENCY,
     MAX_CONCURRENT_DOWNLOADS,
     QUEUE_MEM_SIZE,
+    ROOT_FOLDER,
 )
 from connectors.utils import ConcurrentTasks, MemQueue
 
@@ -148,6 +149,11 @@ class BoxDataSource(BaseDataSource):
                 url=ENDPOINTS["FOLDER"].format(folder_id=doc_id),
                 params=params,
                 headers={"as-user": user_id} if user_id else {},
+                # The root folder of the only account of a sync can't be skipped:
+                # nothing would be left to sync, and all indexed documents would
+                # be deleted.
+                skip_unavailable_first_page=doc_id != ROOT_FOLDER
+                or user_id is not None,
             ):
                 doc = folder_entry.copy()
                 doc["_id"] = doc.pop("id")
@@ -174,8 +180,10 @@ class BoxDataSource(BaseDataSource):
                         )
                     )
         except Exception as exception:
-            self._logger.info(
-                f"Something went wrong while fetching data from the folder ID: {doc_id}. Error: {exception}"
+            # Don't log the repr: for a ClientResponseError it includes the
+            # request headers, and with them the access token.
+            self._logger.error(
+                f"Something went wrong while fetching data from the folder ID: {doc_id}. Error: {type(exception).__name__}: {exception}"
             )
             raise
         finally:
@@ -283,18 +291,16 @@ class BoxDataSource(BaseDataSource):
 
     async def get_docs(self, filtering=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         seen_ids = set()
-        root_folder = "0"
         if self.is_enterprise == BOX_ENTERPRISE:
             self._logger.info("Fetching data from Box's Enterprise Account")
             async for user_id in self.get_users_id():
-                # "0" refers to the root folder
                 await self.fetchers.put(
-                    partial(self._fetch, doc_id=root_folder, user_id=user_id)
+                    partial(self._fetch, doc_id=ROOT_FOLDER, user_id=user_id)
                 )
                 self.tasks += 1
         else:
             self._logger.info("Fetching data from Box's Free Account")
-            await self.fetchers.put(partial(self._fetch, doc_id=root_folder))
+            await self.fetchers.put(partial(self._fetch, doc_id=ROOT_FOLDER))
             self.tasks += 1
 
         async for item in self._consumer():
@@ -308,4 +314,6 @@ class BoxDataSource(BaseDataSource):
                 seen_ids.add(current_id)
                 yield item
 
-        await self.fetchers.join()
+        # Raise the error of a failed folder, so that the documents that were not
+        # listed are not deleted from the index.
+        await self.fetchers.join(raise_on_error=True)
