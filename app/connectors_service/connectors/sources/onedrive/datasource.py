@@ -442,9 +442,13 @@ class OneDriveDataSource(BaseDataSource):
         if filtering and filtering.has_advanced_rules():
             advanced_rules = filtering.get_advanced_rules()
 
+            # Email addresses are case-insensitive, and Graph returns them as
+            # stored (e.g. "AdeleV@contoso.com"), so owners are matched by
+            # their lowercased address.
             user_mail_id_map = {}
             async for user in self.client.list_users():
-                user_mail_id_map[user["mail"]] = user["id"]
+                mail = user["mail"]
+                user_mail_id_map[mail.lower() if mail else mail] = user["id"]
 
             for query_info in advanced_rules:
                 skipped_extensions = query_info.get("skipFilesWithExtensions")
@@ -455,7 +459,12 @@ class OneDriveDataSource(BaseDataSource):
                 pattern = query_info.get("parentPathPattern", "")
 
                 for mail in user_mails:
-                    user_id = user_mail_id_map.get(mail)
+                    user_id = user_mail_id_map.get(mail.lower() if mail else mail)
+                    if user_id is None:
+                        self._logger.warning(
+                            f"Skipping owner '{mail}' of an advanced sync rule: no enabled, licensed user has this email address."
+                        )
+                        continue
                     async for entity, download_url in self.client.get_owned_files(
                         user_id, skipped_extensions, pattern
                     ):
