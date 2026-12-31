@@ -3,7 +3,7 @@
 # or more contributor license agreements. Licensed under the Elastic License 2.0;
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
 import pytest
@@ -62,6 +62,9 @@ FAILED_LOGIN_RESPONSE_DATA = {
 }
 
 # License Response Data
+# The license check compares the expiry with the current time, so a fixed date
+# would make these tests fail once it has passed.
+LICENSE_EXPIRY = format_sandfly_date(datetime.utcnow() + timedelta(days=365), False)
 LICENSE_EXPIRED_RESPONSE_DATA = {
     "version": 3,
     "date": {"expiry": "2025-04-30T19:30:45Z"},
@@ -70,13 +73,13 @@ LICENSE_EXPIRED_RESPONSE_DATA = {
 }
 NOT_LICENSED_RESPONSE_DATA = {
     "version": 3,
-    "date": {"expiry": "2026-12-30T19:30:45Z"},
+    "date": {"expiry": LICENSE_EXPIRY},
     "customer": {"name": "Sandfly"},
     "limits": {"features": ["demo"]},
 }
 LICENSE_RESPONSE_DATA = {
     "version": 3,
-    "date": {"expiry": "2026-12-30T19:30:45Z"},
+    "date": {"expiry": LICENSE_EXPIRY},
     "customer": {"name": "Sandfly"},
     "limits": {"features": ["demo", "elasticsearch_replication"]},
 }
@@ -334,7 +337,7 @@ async def test_client_get_license(sandfly_client, mock_responses):
         customer_name = license_data["customer"]["name"]
         assert customer_name == "Sandfly"
         expiry = license_data["date"]["expiry"]
-        assert expiry == "2026-12-30T19:30:45Z"
+        assert expiry == LICENSE_EXPIRY
 
 
 @pytest.mark.asyncio
