@@ -382,8 +382,10 @@ class ConfluenceClient:
             permissions = await self.api_call(url=os.path.join(self.host_url, url))
             return await permissions.json()
         except Exception as exception:
+            # Don't log the repr: for a ClientResponseError it includes the
+            # request headers, and with them the credentials.
             self._logger.error(
-                f"Failed to fetch space permissions from {url}. Make sure you have installed Extender for running confluence datacenter/server DLS. Exception: {exception!r}."
+                f"Failed to fetch space permissions from {url}. Make sure you have installed Extender for running confluence datacenter/server DLS. Exception: {type(exception).__name__}: {exception}."
             )
             raise
 

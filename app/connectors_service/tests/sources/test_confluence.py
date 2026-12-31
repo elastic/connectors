@@ -2130,6 +2130,29 @@ async def test_fetch_server_space_permission_raises_on_error(
 
 @pytest.mark.asyncio
 @patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
+async def test_fetch_server_space_permission_does_not_log_credentials():
+    request_info = aiohttp.RequestInfo(
+        url=HOST_URL,
+        method="GET",
+        headers={"Authorization": "Basic c2VjcmV0"},
+        real_url=HOST_URL,
+    )
+    error = ClientResponseError(request_info, (), status=503, message="Unavailable")
+    assert "c2VjcmV0" in repr(error)
+
+    async with create_confluence_source() as source:
+        source.confluence_client._logger = Mock()
+        with patch("aiohttp.ClientSession.get", side_effect=error):
+            with pytest.raises(ClientResponseError):
+                await source.confluence_client.fetch_server_space_permission(url="key")
+
+        assert "c2VjcmV0" not in str(source.confluence_client._logger.mock_calls)
+        message = source.confluence_client._logger.error.call_args.args[0]
+        assert "ClientResponseError: 503, message='Unavailable'" in message
+
+
+@pytest.mark.asyncio
+@patch("connectors.utils.time_to_sleep_between_retries", Mock(return_value=0))
 async def test_space_coro_does_not_yield_space_without_its_permissions():
     error = ClientResponseError(Mock(real_url=HOST_URL), ())
     error.status = 503
