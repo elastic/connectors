@@ -125,13 +125,15 @@ class RedisClient:
         else:
             try:
                 databases = await self._client.config_get("databases")
-                for database in list(range(int(databases.get("databases", 1)))):
-                    yield database
             except Exception as exception:
-                self._logger.warning(
-                    f"Something went wrong while fetching database list. Error: {exception}",
-                    exc_info=True,
+                # Without the database list there is nothing to sync, and a full
+                # sync that ends here deletes every document from the index.
+                self._logger.error(
+                    f"Something went wrong while fetching database list. If the server doesn't allow the CONFIG GET command, list the databases in the configuration instead of '*'. Error: {exception}"
                 )
+                raise
+            for database in range(int(databases.get("databases", 1))):
+                yield database
 
     async def get_paginated_key(self, db, pattern, type_=None):
         """Make a paginated call for fetching database keys.
