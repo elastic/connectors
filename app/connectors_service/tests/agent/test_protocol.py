@@ -80,6 +80,7 @@ class TestConnectorCheckingHandler:
     ):
         client_mock = Mock()
         config_wrapper_mock = Mock()
+        config_wrapper_mock.try_update.return_value = False
         service_manager_mock = Mock()
         unit_mock = Mock()
         unit_mock.unit_type = "Something else"
@@ -95,8 +96,42 @@ class TestConnectorCheckingHandler:
 
         await checkin_handler.apply_from_client()
 
-        assert not config_wrapper_mock.try_update.called
+        # A check-in without an Elasticsearch output still carries the connector
+        # input, so the connector configuration is applied.
+        config_wrapper_mock.try_update.assert_called_once_with(
+            connector_id="test-id",
+            service_type="test-service",
+            output_unit=None,
+        )
         assert not service_manager_mock.restart.called
+
+    @pytest.mark.asyncio
+    async def test_apply_from_client_without_output_restarts_when_connector_changed(
+        self, connector_record_manager_mock, input_mock
+    ):
+        client_mock = Mock()
+        config_wrapper_mock = Mock()
+        config_wrapper_mock.try_update.return_value = True
+        service_manager_mock = Mock()
+
+        client_mock.units = [input_mock]
+
+        checkin_handler = ConnectorCheckinHandler(
+            client_mock,
+            config_wrapper_mock,
+            service_manager_mock,
+        )
+        checkin_handler.connector_record_manager = connector_record_manager_mock
+
+        await checkin_handler.apply_from_client()
+
+        config_wrapper_mock.try_update.assert_called_once_with(
+            connector_id="test-id",
+            service_type="test-service",
+            output_unit=None,
+        )
+        connector_record_manager_mock.ensure_connector_records_exist.assert_awaited_once()
+        assert service_manager_mock.restart.called
 
     @pytest.mark.asyncio
     async def test_apply_from_client_when_units_with_output_and_non_updating_config(
