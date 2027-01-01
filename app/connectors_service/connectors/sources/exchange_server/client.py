@@ -23,6 +23,7 @@ from exchangelib.errors import (
     ErrorFolderNotFound,
     ErrorMailboxStoreUnavailable,
     ErrorManagedFolderNotFound,
+    EWSError,
     TransportError,
 )
 from exchangelib.folders import (
@@ -471,7 +472,7 @@ class ExchangeUsers:
         for user in self._fetch_admin_users(search_query=search_query):
             yield user
 
-    async def get_user_accounts(self):
+    async def get_user_accounts(self, users=None):
         # exchangelib applies HTTP_ADAPTER_CLS (and our CA context) process-wide;
         # safe because each connector uses a single CA.
         if self.ssl_enabled:
@@ -519,7 +520,9 @@ class ExchangeUsers:
                 retry_policy=FaultTolerance(max_wait=120),
             )
 
-        async for user in self.get_users():
+        if users is None:
+            users = self.get_users()
+        async for user in users:
             if "searchResRef" in user.get("type", ""):
                 continue
 
@@ -531,7 +534,9 @@ class ExchangeUsers:
                 )
                 continue
 
-            user_account = Account(
+            # Account construction can negotiate the EWS protocol version.
+            user_account = await asyncio.to_thread(
+                Account,
                 primary_smtp_address=mail,
                 config=configuration,
                 access_type=IMPERSONATION,
@@ -582,10 +587,25 @@ class ExchangeServerClient:
             yield user
 
     async def ping(self):
-        # Only the first user is needed; close the generator instead of leaving
-        # it suspended.
-        async with aclosing(self._get_user_instance.get_users()) as users:
-            await anext(users)
+        # Verify LDAP and EWS using only the first usable mailbox. Resolving the
+        # mailbox root performs a read-only GetFolder request as that user,
+        # rather than just negotiating the EWS server version.
+        try:
+            async with (
+                aclosing(self._get_user_instance.get_users()) as users,
+                aclosing(self._get_user_instance.get_user_accounts(users)) as accounts,
+            ):
+                account = await anext(accounts, None)
+                if account is None:
+                    msg = "No Exchange mailbox was found in Active Directory."
+                    raise RuntimeError(msg)
+                await asyncio.to_thread(getattr, account, "root")
+        except (EWSError, requests.exceptions.RequestException) as exc:
+            msg = (
+                "Could not connect to Exchange EWS or access the mailbox. "
+                "Check the Exchange server configuration and impersonation permissions."
+            )
+            raise RuntimeError(msg) from exc
 
     async def _resolve_default_mail_folder(self, account, mail_type):
         if mail_type["folder"] == "archive":

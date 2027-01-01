@@ -15,6 +15,7 @@ from exchangelib import UTC
 from exchangelib.attachments import FileAttachment
 from exchangelib.errors import (
     ErrorAccessDenied,
+    ErrorImpersonateUserDenied,
     ErrorNonExistentMailbox,
     ErrorNonPrimarySmtpAddress,
     TransportError,
@@ -457,17 +458,75 @@ async def test_kerberos_ews_configuration_uses_gssapi(
 
 
 @pytest.mark.asyncio
+@patch("connectors.sources.exchange_server.client.Account")
 @patch("connectors.sources.exchange_server.client.Connection")
-async def test_ping(mock_connection):
+async def test_ping(mock_connection, mock_account):
     mock_connection.return_value.search.return_value = (
         True,
         None,
-        [{"mail": MAILBOX}],
+        [LDAP_USER],
         None,
     )
+    root = mock.PropertyMock(return_value=MagicMock())
+    type(mock_account.return_value).root = root
 
     async with create_exchange_server_source() as source:
         await source.ping()
+
+    mock_account.assert_called_once()
+    assert mock_account.call_args.kwargs["primary_smtp_address"] == MAILBOX
+    root.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [TransportError("EWS unavailable"), ErrorImpersonateUserDenied("Access denied")],
+)
+@patch("connectors.sources.exchange_server.client.Account")
+@patch("connectors.sources.exchange_server.client.Connection")
+async def test_ping_raises_when_mailbox_cannot_be_accessed(
+    mock_connection, mock_account, error
+):
+    mock_connection.return_value.search.return_value = (True, None, [LDAP_USER], None)
+    type(mock_account.return_value).root = mock.PropertyMock(side_effect=error)
+
+    async with create_exchange_server_source() as source:
+        with pytest.raises(RuntimeError, match="Exchange EWS") as exc_info:
+            await source.ping()
+
+    assert exc_info.value.__cause__ is error
+
+
+@pytest.mark.asyncio
+@patch(
+    "connectors.sources.exchange_server.client.Account",
+    side_effect=TransportError("EWS server unavailable"),
+)
+@patch("connectors.sources.exchange_server.client.Connection")
+async def test_ping_raises_when_account_cannot_connect(mock_connection, mock_account):
+    mock_connection.return_value.search.return_value = (True, None, [LDAP_USER], None)
+
+    async with create_exchange_server_source() as source:
+        with pytest.raises(RuntimeError, match="Exchange EWS") as exc_info:
+            await source.ping()
+
+    assert exc_info.value.__cause__ is mock_account.side_effect
+
+
+@pytest.mark.asyncio
+@patch("connectors.sources.exchange_server.client.Account")
+async def test_ping_raises_when_no_mailbox_is_available(mock_account):
+    async def get_users():
+        yield {"type": "searchResRef"}
+        yield {"attributes": {"mail": []}}
+
+    async with create_exchange_server_source() as source:
+        source.client._get_user_instance.get_users = get_users
+        with pytest.raises(RuntimeError, match="No Exchange mailbox"):
+            await source.ping()
+
+    mock_account.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -589,11 +648,14 @@ def test_ldap_search_raises_on_a_failed_page_with_entries(
 
 
 @pytest.mark.asyncio
-async def test_ping_closes_the_users_generator():
+@patch("connectors.sources.exchange_server.client.Account")
+async def test_ping_closes_the_users_generator(mock_account):
     closed = []
 
     async def get_users():
         try:
+            yield {"type": "searchResRef"}
+            yield {"attributes": {"mail": []}}
             yield LDAP_USER
             yield LDAP_USER
         finally:
@@ -605,6 +667,7 @@ async def test_ping_closes_the_users_generator():
         await source.ping()
 
     assert closed == [True]
+    mock_account.assert_called_once()
 
 
 @pytest.mark.asyncio
