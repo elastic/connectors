@@ -176,16 +176,24 @@ async def test_get_databases_with_asterisk():
 
 
 @pytest.mark.asyncio
-async def test_get_databases_expect_no_databases_on_auth_error():
+@pytest.mark.parametrize(
+    "error",
+    [
+        redis.exceptions.ConnectionError("Connection lost"),
+        redis.exceptions.AuthenticationError("invalid username-password pair"),
+        redis.exceptions.ResponseError("unknown command 'CONFIG'"),
+    ],
+)
+async def test_get_docs_raises_when_databases_cannot_be_listed(error):
     async with create_redis_source() as source:
         source.client.database = ["*"]
         mocked_client = AsyncMock()
+        mocked_client.config_get = AsyncMock(side_effect=error)
         with mock.patch("redis.asyncio.from_url", return_value=mocked_client):
-            mocked_client.ping = AsyncMock(
-                side_effect=redis.exceptions.AuthenticationError
-            )
-            async for database in source.client.get_databases():
-                assert database == []
+            # Ending without an error would let a full sync delete every document.
+            with pytest.raises(type(error)):
+                async for _ in source.get_docs():
+                    pass
 
 
 @pytest.mark.asyncio
