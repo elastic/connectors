@@ -4,6 +4,7 @@
 # you may not use this file except in compliance with the Elastic License 2.0.
 #
 
+from contextlib import aclosing
 from functools import cached_property
 
 import aiohttp
@@ -164,6 +165,11 @@ class OutlookClient(ExchangeServerClient):
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
         self.is_cloud = self.configuration["data_source"] == OUTLOOK_CLOUD
+
+    async def ping(self):
+        # Preserve the frozen legacy connector's existing connection check.
+        async with aclosing(self._get_user_instance.get_users()) as users:
+            await anext(users)
 
     @cached_property
     def _get_user_instance(self):  # pyright: ignore[reportIncompatibleVariableOverride]
